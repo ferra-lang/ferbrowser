@@ -342,6 +342,16 @@ pub fn win_call4(
     return win_call(f, &args);
 }
 
+pub fn win_call5(f: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
+    let mut args: Vec<i64> = Vec::new();
+    args.push(a1);
+    args.push(a2);
+    args.push(a3);
+    args.push(a4);
+    args.push(a5);
+    return win_call(f, &args);
+}
+
 // ---- system root certificates ------------------------------------
 
 // The Windows ROOT certificate store as one PEM bundle for the
@@ -393,6 +403,35 @@ pub fn win_root_certs_pem(api: &WinApi) -> String {
     return pem;
 }
 
+
+// Directory of ferbrowser.exe with a trailing '\', "" on failure.
+pub fn win_exe_dir(api: &WinApi) -> String {
+    if api.load_library == 0 || api.get_proc == 0 {
+        return String::from("");
+    }
+    let mut scratch = win_words_new(64);
+    let k32 = win_call1(api.load_library, win_words_put_cstr(&mut scratch, 0, "kernel32.dll"));
+    let f = win_resolve(api, &mut scratch, k32, "GetModuleFileNameA");
+    if f == 0 {
+        return String::from("");
+    }
+    let mut buf = win_words_new(1040);
+    let base = win_words_addr(&mut buf);
+    let n = win_call3(f, 0, base, 1040);
+    let mut dir = String::from("");
+    let mut cut: i64 = -1;
+    let mut i: i64 = 0;
+    while i < n {
+        if win_peek_u8(base + i) == 92 { cut = i; }
+        i += 1;
+    }
+    i = 0;
+    while i <= cut {
+        dir.push(win_peek_u8(base + i) as u8 as char);
+        i += 1;
+    }
+    return dir;
+}
 // ---- PE parsing ---------------------------------------------------
 
 fn win_anchor() -> i64 {

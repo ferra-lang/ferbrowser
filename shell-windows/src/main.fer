@@ -210,12 +210,16 @@ fn sh_shell_new(api: win32::WinApi) -> Shell {
     }
     // Windows fills its ROOT store on demand, so add the Mozilla
     // bundle install.ps1 puts in the install dir.
-    // ponytail: read relative to the working dir (the shortcuts set it
-    // to the install dir); use GetModuleFileNameA if launched elsewhere.
+    // Next to the exe first, so launching from any directory works.
     let mut ca_pem = win32::win_root_certs_pem(&api);
-    let bundle = match std::fs::read_to_string("cacert.pem") {
+    let mut ca_path = win32::win_exe_dir(&api);
+    ca_path.push_str("cacert.pem");
+    let bundle = match std::fs::read_to_string(&ca_path) {
         Ok(s) => s,
-        Err(_) => String::from(""),
+        Err(_) => match std::fs::read_to_string("cacert.pem") {
+            Ok(s) => s,
+            Err(_) => String::from(""),
+        },
     };
     ca_pem.push_str(&bundle);
     println!("ferbrowser: system root certs {} bytes", ca_pem.len());
@@ -2317,9 +2321,11 @@ fn main() {
         let mut drained = false;
         loop {
             let msg_addr = win32::win_words_addr(&mut sh.msg);
-            let got = win32::win_call4(
+            // PeekMessageA takes 5 args: (msg, hwnd, min, max, remove).
+            let got = win32::win_call5(
                 sh.api.peek_message,
                 msg_addr,
+                0,
                 0,
                 0,
                 PM_REMOVE,
