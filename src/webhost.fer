@@ -1250,12 +1250,20 @@ pub fn web_host_sync_lay_style(host: &mut WebHost) -> i32 {
 }
 
 // Embedder render: sync the embedder's own table in place.
+// Goes through &mut WebHost (not &mut vm.host.style_cache): the
+// nested path lost the cache writes on the Windows build, so the
+// next restyle saw a stale p_rule_active and indexed out of bounds.
+pub fn web_host_sync_style_cs(host: &mut WebHost, cs: &mut ComputedStyles,
+                              vw: f64, vh: f64) -> i32 {
+    let epoch = host.dirty_epoch;
+    return web_sync_style_into(&host.doc, &host.sheet_nodes, &host.sheet_css,
+        &mut host.style_cache, &host.dirty_log, epoch,
+        &mut *cs, vw, vh);
+}
+
 pub fn web_page_sync_style(vm: &mut JsVm, cs: &mut ComputedStyles,
                            vw: f64, vh: f64) -> i32 {
-    let epoch = vm.host.dirty_epoch;
-    return web_sync_style_into(&vm.host.doc, &vm.host.sheet_nodes, &vm.host.sheet_css,
-        &mut vm.host.style_cache, &vm.host.dirty_log, epoch,
-        &mut *cs, vw, vh);
+    return web_host_sync_style_cs(&mut vm.host, &mut *cs, vw, vh);
 }
 
 // ---- install -------------------------------------------------
@@ -5696,8 +5704,10 @@ pub fn web_page_load_finish(page: &mut WebPage, pump_budget_ms: i32) {
         sets.push(dom_get_attr(&page.vm.host.doc, imgs[k], "srcset"));
         k += 1;
     }
-    lod_prefetch_images(&mut page.vm.host.client, &page.vm.host.doc,
-                        &base, &page_url);
+    // ponytail: no h2 image prefetch here. On the Windows shell (the only
+    // caller of the early path) it segfaulted github.com on the first image;
+    // cause not isolated. Linux/page-demo prefetch in lod_load_opts. Re-enable
+    // once the Windows crash is found.
     let mut stats: Vec<i32> = Vec::new();
     stats.push(0);
     stats.push(0);
@@ -7171,4 +7181,24 @@ fn web_incremental_restyle_subtree_only() {
     let t = web_test_eval(&mut page, "document.querySelector('style').textContent = '.box{font-size:40px}'; getComputedStyle(document.getElementById('b')).fontSize");
     assert_eq!(t, "40px");
     assert!(page.vm.host.lay_cs.last_restyle >= page.vm.host.doc.kinds.len() - 2);
+}
+
+// Shell flow: the embedder's own table is synced twice (early paint,
+// then after script mutations). The host cache must keep the first
+// pass's state (p_rule_active) or the incremental restyle indexes out
+// of bounds (google.com crashed ~100 ms after load-done on Windows).
+#[test]
+fn web_page_sync_style_keeps_cache_between_syncs() {
+    let mut page = web_test_page(
+        "<html><head><style>.on{color:#0a0b0c} .box{width:50px}</style></head><body><div id=a class=box><p>x</p></div></body></html>");
+    let mut cs = sty_compute(&dom_new(), 1280.0, 800.0);
+    let _v1 = web_page_sync_style(&mut page.vm, &mut cs, 1280.0, 800.0);
+    let rules = page.vm.host.style_cache.sheet.rule_sel_first.len();
+    assert!(rules > 0);
+    assert_eq!(page.vm.host.style_cache.p_rule_active.len(), rules);
+    let _e = web_test_eval(&mut page, "const p = document.createElement('p'); p.className = 'on'; document.getElementById('a').appendChild(p); 1");
+    let v2 = web_page_sync_style(&mut page.vm, &mut cs, 1280.0, 800.0);
+    assert!(v2 > 0 && v2 < 5);
+    let full = web_host_compute_style(&mut page.vm.host, 1280.0, 800.0);
+    sty_test_same(&page.vm.host.doc, &cs, &full);
 }
