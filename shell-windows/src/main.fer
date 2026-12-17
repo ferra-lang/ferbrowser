@@ -125,6 +125,7 @@ struct Page {
     canvas: i64,
     page_h: i32,
     px: Vec<u32>, // cached viewport raster, vp_w x vp_h XRGB
+    px_scroll: i32, // scroll offset px was rastered at
     mutations: i32,
 }
 
@@ -201,6 +202,7 @@ fn sh_page_blank(vp_w: i32, vp_h: i32) -> Page {
         canvas: ferbrowser::css::css_pack_color(255, 255, 255, 255),
         page_h: vp_h,
         px: px,
+        px_scroll: 0,
         mutations: -1,
     };
 }
@@ -834,6 +836,70 @@ fn sh_raster(
         page.canvas,
         &page.wp.images,
     );
+    page.px_scroll = scroll;
+}
+
+// Scroll without rastering the whole viewport again: shift the
+// cached bitmap by the scroll delta in place and raster only the
+// strip that scrolled into view (rows are independent, so a strip
+// drawn on its own is identical to the same rows of a full
+// raster). Falls back to a full raster when there is no cache of
+// the current size or the jump is a viewport or more.
+fn sh_raster_scroll(
+    sh: &Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    scroll: i32,
+) {
+    let w = sh.vp_w;
+    let h = sh.vp_h;
+    let d = scroll - page.px_scroll;
+    let adel = if d < 0 { 0 - d } else { d };
+    if page.px.len() != w * h || adel == 0 || adel >= h {
+        sh_raster(sh, &mut *page, font, scroll);
+        return;
+    }
+    let keep = h - adel;
+    if d > 0 {
+        // Content moves up: row r <- row r + d.
+        let mut i = 0;
+        let n = keep * w;
+        let off = adel * w;
+        while i < n {
+            page.px[i] = page.px[i + off];
+            i += 1;
+        }
+    } else {
+        // Content moves down: row r + a <- row r (copy backwards).
+        let mut i = keep * w;
+        let off = adel * w;
+        while i > 0 {
+            i -= 1;
+            page.px[i + off] = page.px[i];
+        }
+    }
+    // Exposed strip: bottom rows when scrolling down, top rows up.
+    let strip_top = if d > 0 { scroll + keep } else { scroll };
+    let dst_row = if d > 0 { keep } else { 0 };
+    let strip = ferbrowser::paint::pai_raster_packed_images(
+        &page.wp.vm.host.doc,
+        &page.cs,
+        font,
+        &page.dl,
+        w,
+        adel,
+        strip_top as f64,
+        page.canvas,
+        &page.wp.images,
+    );
+    let mut j = 0;
+    let n = adel * w;
+    let base = dst_row * w;
+    while j < n {
+        page.px[base + j] = strip[j];
+        j += 1;
+    }
+    page.px_scroll = scroll;
 }
 
 // Cascade/layout/paint the live page's current DOM and
@@ -1201,7 +1267,7 @@ fn sh_scroll_to(
     if v != sh.tab_scroll[sh.active] {
         sh.tab_scroll[sh.active] = v;
         let t_raster = std::time::unix_now_millis();
-        sh_raster(&*sh, &mut *page, font, v);
+        sh_raster_scroll(&*sh, &mut *page, font, v);
         println!(
             "ferbrowser: scroll y={} raster_ms={}",
             v,
