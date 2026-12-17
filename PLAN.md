@@ -259,62 +259,83 @@ known gaps, local commit (push only on Dat's order).
    runtime reusing the Stage 5a core is a separate track.
 6. **FerOS shell:** QEMU boot screenshot of FerBrowser rendering
    a page inside FerOS; Linux PNG gate stays as the fast loop.
-   **Stage 6 shell landed 2026-12-16 (v0.5.0), gate partial:** `/bin/ferbrowser` in the
-   FerOS Desktop/Dev editions (`gui/browser/` in the FerOS repo):
-   a display-server client window with tab strip (6 tabs,
-   per-tab history), back/forward/reload/home, address bar,
-   scrollbar, status bar and link clicking, rendering through
-   this core. The core is vendored as a generated amalgamation
-   (`scripts/feros-amalgamate.py` -> FerOS `gui/browser/core.fer`:
-   bytes/entities/dom/tokenizer/parser/css/style/font/layout/
-   image/paint/url; tests and `pai_render_png*` stripped,
-   `Font` renamed `WebFont`) because Ferra freestanding compiles
-   one file and cannot link package libraries yet. It needs
-   Ferra >= 4.10 (the FerOS pinned 4.5.0 lacks the stdlib ops);
-   FerOS `scripts/build.sh` compiles just this package with
-   `FERRA_BROWSER`. Heap: 56 MiB PT_NOTE cap + free-list
-   allocator patch; HTML capped at 1 MiB. Works on FerOS:
-   `about:home`/`about:example` (embedded example.com fixture)/
-   `about:about`, `file://`, `data:text/html`, and plain
-   `http://` over kernel socket syscalls (own DNS A query,
-   HTTP/1.1 GET, redirects, chunked bodies) — `std::net` is
-   still a compile error on the freestanding target, so the
-   shell talks to the kernel directly. Honest limits: **HTTPS
-   not wired** (ecosystem tls/crypto not amalgamated; an
-   https:// address gets an error page saying so), page
-   JavaScript does not run in the shell yet (Stage 5 engine not
-   vendored), no external subresource fetching, no cookies/
-   downloads, one process holds all tabs. Gate:
-   FerOS `tests/qemu/ferbrowser.sh` (setup -> console login ->
-   launch -> home/link/back/forward/new-tab/HTTP/link/reload/
-   file/HTTPS-error/close, pixel probes + serial lines),
-   screenshot FerOS `build/screenshots/ferbrowser-feros.png`
-   (example fixture rendering in the shell, verified).
-   Gate status 2026-12-16: 24 checks PASS (boot/setup/login,
-   home render + pixel probes, link click, example fixture,
-   back, forward, new tab), then the shell panicked on about
-   the sixth navigation: per-render allocation churn under
-   the 56 MiB heap cap + allocator quarantine exhausted the
-   heap (packed raster `pai_raster_packed` halved churn and
-   got back/forward/new-tab passing; smaller quarantine
-   rings corrupt via use-after-drop reuse). Allocator v2
-   (above) is the churn fix: freestanding programs now carry
-   exact size-class free lists behind the quarantine ring
-   with an 8 MiB byte cap, so recycling happens inside the
-   heap cap; FerOS `tools/patch-alloc.py` only sizes heap/
-   ring for such output. Gate re-run in the memory batch
-   did not complete: under four-worker host contention the
-   desktop setup screen/sign-in steps timed out repeatedly
-   (shell start measured 108 s vs the old 60 s wait, since
-   raised; setup typing lost during Argon2id), so the
-   navigation count past the old panic point and the
-   HTTP/file/HTTPS-error/close steps remain unproven in
-   QEMU until a quiet-host gate run. No allocator panic was
-   observed in the partial runs (boot/shell/setup-screen
-   PASS).
-   Next shell work: vendor JS engine + webhost (needs heap
-   headroom work), HTTPS via amalgamated tls/crypto, external
-   CSS/images, desktop launcher entry.
+   **Stage 6 shell landed 2026-12-16 (v0.5.0); HTTPS + JS
+   wired 2026-12-16 (v0.7.0):** `/bin/ferbrowser` in the
+   FerOS Desktop/Dev editions (`gui/browser/` in the FerOS
+   repo): a display-server client window with tab strip
+   (6 tabs, per-tab history), back/forward/reload/home,
+   address bar, scrollbar, status bar and link clicking,
+   rendering through this core. The core is vendored as a
+   generated amalgamation (`scripts/feros-amalgamate.py` ->
+   FerOS `gui/browser/core.fer`, ~52.7k lines: every core
+   module except the jstest corpus, plus ecosystem
+   crypto/tls/gzip; tests and fixture readers stripped,
+   `Font` -> `WebFont`, loader `Page` -> `LoadedPage`,
+   hosted `std::time/thread/fs/net` rewritten to shell
+   shims, `TlsStream::read/write` renamed so they do not
+   shadow raw-pointer builtins, UA platform token FerOS)
+   because Ferra freestanding compiles one file and cannot
+   link package libraries yet. It needs Ferra >= 4.10 (the
+   FerOS pinned 4.5.0 lacks the stdlib ops); FerOS
+   `scripts/build.sh` compiles just this package with
+   `FERRA_BROWSER`. Heap: 256 MiB demand-paged big
+   heap (per-navigation churn OOMs a contiguous heap
+   by about the sixth page; image + contiguous heap
+   must also fit the loader loadlist, 16372 pages —
+   both measured 2026-12-16); the shell sets
+   embedder resource caps on the client (2 MiB document,
+   16 sheets/1 MiB CSS, 48 images/3 MiB image bytes) and
+   frees the old page before each load. Works on FerOS:
+   `http://` and `https://` through the core loader
+   (TLS 1.3, ALPN `http/1.1`, Mozilla CA bundle embedded
+   in the binary — FerFS has 120 inodes and the Desktop
+   edition + runtime files exhaust them, so the bundle as
+   a file broke first-time setup; an on-disk bundle at
+   `/etc/ssl/certs/ca-certificates.crt` overrides, external
+   CSS/images, redirects, cookies/cache, gzip), page
+   JavaScript (DOM/events/timers/fetch/XHR; viewport clicks
+   dispatch into the page, timers pump in the shell loop),
+   `about:home`/`about:example`/`about:about`, `file://`,
+   `data:text/html`. Transport is the shell's
+   `FerosTcpStream` + own DNS A query over kernel socket
+   syscalls (`std::net` is still a compile error on the
+   freestanding target). Honest limits: one live page
+   (switching tabs reloads; JS state resets), IPv4 only,
+   no downloads/persistent profile, one process holds all
+   tabs, and the ~6 MiB binary pushed Desktop/Dev images
+   to the 16 MiB Stage 2 FerFS volume. Gate: FerOS
+   `tests/qemu/ferbrowser.sh` (setup -> login -> home JS ->
+   link/back/forward/new-tab -> host HTTP gate page with
+   external CSS/image/script/fetch + JS button click ->
+   link/reload/file -> real HTTPS example.com with `/s.js`
+   executing -> navigation-stability loop -> close; pixel
+   probes + serial lines), screenshots FerOS
+   `build/screenshots/ferbrowser-feros.png` (HTTPS page)
+   and `ferbrowser-feros-js.png` (gate page). The v0.5.0
+   gate panicked on about the sixth navigation (allocation
+   churn + allocator quarantine under the heap cap); the
+   allocator-v2 compiler work plus free-before-load and
+   the resource caps are what let the v0.7.0 gate run its
+   full navigation sequence. Next shell work: desktop
+   launcher entry, persistent profile, per-tab pages.
+   Allocator v2 (above) is the churn fix behind this:
+   freestanding programs carry exact size-class free lists
+   behind the quarantine ring with an 8 MiB byte cap, so
+   recycling happens inside the heap cap; FerOS
+   `tools/patch-alloc.py` only sizes heap/ring for such
+   output. A memory-batch QEMU gate re-run under
+   four-worker host contention did not complete (desktop
+   setup/sign-in timed out repeatedly; shell start 108 s
+   vs the old 60 s wait, since raised), so navigation past
+   the old panic point under contention remains unproven
+   until a quiet-host gate run; no allocator panic was
+   observed in the partial runs. The merged
+   modules/Proxy/workers/grid/JPEG/SVG/HTTP2 batch is
+   being added to the amalgamation module list in the
+   working tree (uncommitted, incl. an `std::sync::mpsc`
+   pool shim for freestanding); the shell does not carry
+   those features until that lands and passes the QEMU
+   gate.
 7. **Compatibility hardening (final layer):** real-site corpus
    checked per release with honest per-site results
    (loads / challenged-but-solvable / blocked); a human user
@@ -345,8 +366,9 @@ known gaps, local commit (push only on Dat's order).
    corpus 9 loads / 1 challenged / 0 errors. Remaining in
    this layer: parallel h2 streams (needs poll readiness),
    Brotli, Web API completeness for real pages, CSP/
-   SameSite/public-suffix list, and wiring Stage 7 into
-   the FerOS shell (heap-churn panic addressed by allocator v2; gate re-run pending a quiet host).
+   SameSite/public-suffix list. Stage 7 paths run in the
+   FerOS shell since v0.7.0 (persistent profile excluded;
+   HTTP/2 amalgamation in progress, see Stage 6).
 
 ## Honest modern-web milestones
 

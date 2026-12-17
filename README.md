@@ -4,7 +4,7 @@ A web browser core written from scratch in pure [Ferra](https://github.com/ferra
 
 FerBrowser parses HTML into a DOM, runs the CSS cascade, lays out and paints pages to PNG, fetches live sites over HTTP/1.1 and HTTPS, and runs page JavaScript in its own interpreter. It is not a Chromium or Firefox port, not a webview wrapper, and has no C/Rust bindings. The long-term goal is the modern web; the path there is a series of layered stages, each gated before the next one starts. See [PLAN.md](PLAN.md) for the architecture, stage order and milestones.
 
-Current version: **v0.6.0**, Stage 7 (compatibility hardening basics).
+Current version: **v0.7.0**, Stage 7 (compatibility hardening basics), plus ES modules, Proxy/Reflect, cooperative Web Workers, CSS grid, JPEG/SVG and HTTP/2.
 
 ## Status
 
@@ -19,7 +19,7 @@ Current version: **v0.6.0**, Stage 7 (compatibility hardening basics).
 | 6 | FerOS shell (`/bin/ferbrowser`, lives in the FerOS repo) | Partial gate |
 | 7 | Compatibility hardening: identity, profile, mixed content, CORS, challenges, corpus | Basics done |
 
-Stage 6 vendors this core into FerOS as a generated single-file amalgamation (`scripts/feros-amalgamate.py`) because Ferra freestanding cannot link package libraries yet. On FerOS the shell loads `about:` pages, `file://`, `data:text/html` and plain `http://`; HTTPS, page JavaScript, external subresources and the Stage 7 paths are not wired into the shell yet. Its QEMU gate is FerOS `tests/qemu/ferbrowser.sh`. Details are in [PLAN.md](PLAN.md).
+Stage 6 vendors this core into FerOS as a generated single-file amalgamation (`scripts/feros-amalgamate.py`) because Ferra freestanding cannot link package libraries yet. Since v0.7.0 the amalgamation carries the whole core — networking, loader, JS engine and browser host — plus the ecosystem `crypto`/`tls`/`gzip` libraries, so on FerOS the shell loads `http://` and `https://` (TLS 1.3) with external CSS/images, cookies/cache and page JavaScript, plus `about:` pages, `file://` and `data:text/html`. Honest limits there: one live page (switching tabs reloads, JS state resets), IPv4 only, no downloads or persistent profile yet. Its QEMU gate is FerOS `tests/qemu/ferbrowser.sh`. A pure-Ferra Windows desktop shell lives in `shell-windows/` (Win32 window, tabs, address bar; build with `shell-windows/build.sh`, needs Ferra with Windows `std::net`). Details are in [PLAN.md](PLAN.md).
 
 ## Features
 
