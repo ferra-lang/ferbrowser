@@ -416,6 +416,13 @@ pub fn js_module_load_graph(vm: &mut JsVm, realm: i32, url: &str,
                             json: bool) -> i32 {
     let existing = js_module_find(&*vm, realm, url, json);
     if existing >= 0 {
+        // A record whose load failed has missing deps: never
+        // reuse it, rethrow its error (github.com: a later
+        // import hit dep -1 and panicked "index out of bounds").
+        if vm.mod_state[existing] == JS_MOD_ERRORED {
+            js_module_rethrow(&mut *vm, existing);
+            return -1;
+        }
         return existing;
     }
     let src = js_module_fetch_source(&mut *vm, url, json);
@@ -446,7 +453,7 @@ pub fn js_module_load_graph(vm: &mut JsVm, realm: i32, url: &str,
             "\": JSON modules need an import attribute (with { type: \"json\" })");
         let msg = byt_to_string(&buf);
         js_throw_type(&mut *vm, &msg);
-        return -1;
+        return js_module_fail(&mut *vm, mod_idx);
     }
     let mut p = js_parser_new(src.clone());
     p.module = 1;
@@ -466,7 +473,7 @@ pub fn js_module_load_graph(vm: &mut JsVm, realm: i32, url: &str,
             msg
         };
         js_throw_syntax(&mut *vm, &body);
-        return -1;
+        return js_module_fail(&mut *vm, mod_idx);
     }
     vm.mod_ast[mod_idx] = first;
     // Recurse into static dependencies in source order.
@@ -488,10 +495,10 @@ pub fn js_module_load_graph(vm: &mut JsVm, realm: i32, url: &str,
             let spec = vm.strings[spec_id].clone();
             let resolved = js_module_resolve_specifier(
                 &mut *vm, &spec, url);
-            if vm.flow == JS_F_THROW { return -1; }
+            if vm.flow == JS_F_THROW { return js_module_fail(&mut *vm, mod_idx); }
             let dep = js_module_load_graph(
                 &mut *vm, realm, &resolved, dep_json);
-            if dep < 0 { return -1; }
+            if dep < 0 { return js_module_fail(&mut *vm, mod_idx); }
             vm.mod_dep_owner.push(mod_idx);
             vm.mod_dep_target.push(dep);
             vm.mod_dep_spec.push(spec_id);
@@ -500,6 +507,23 @@ pub fn js_module_load_graph(vm: &mut JsVm, realm: i32, url: &str,
         s = vm.a_next[s];
     }
     return mod_idx;
+}
+// Mark a module whose load failed (error pending in vm.comp_*)
+// as errored so later imports rethrow instead of reusing it.
+pub fn js_module_fail(vm: &mut JsVm, mod_idx: i32) -> i32 {
+    vm.mod_state[mod_idx] = JS_MOD_ERRORED;
+    vm.mod_err_k[mod_idx] = vm.comp_k;
+    vm.mod_err_n[mod_idx] = vm.comp_n;
+    vm.mod_err_o[mod_idx] = vm.comp_o;
+    return -1;
+}
+pub fn js_module_rethrow(vm: &mut JsVm, mod_idx: i32) {
+    let ev = JsVal {
+        k: vm.mod_err_k[mod_idx],
+        n: vm.mod_err_n[mod_idx],
+        o: vm.mod_err_o[mod_idx],
+    };
+    js_throw_val(&mut *vm, &ev);
 }
 // Dependency module index for (owner, specifier string id).
 pub fn js_module_dep(vm: &JsVm, owner: i32, spec_id: i32,
@@ -859,6 +883,10 @@ pub fn js_module_instantiate_graph(vm: &mut JsVm, root: i32) -> bool {
             i += 1;
         }
         if already { continue; }
+        if vm.mod_state[m] == JS_MOD_ERRORED {
+            js_module_rethrow(&mut *vm, m);
+            return false;
+        }
         seen.push(m);
         let deps = js_module_deps(&*vm, m);
         i = 0;
@@ -1093,12 +1121,7 @@ pub fn js_module_evaluate(vm: &mut JsVm, mod_idx: i32) -> bool {
         return true; // done, or cycle back-edge
     }
     if state == JS_MOD_ERRORED {
-        let ev = JsVal {
-            k: vm.mod_err_k[mod_idx],
-            n: vm.mod_err_n[mod_idx],
-            o: vm.mod_err_o[mod_idx],
-        };
-        js_throw_val(&mut *vm, &ev);
+        js_module_rethrow(&mut *vm, mod_idx);
         return false;
     }
     vm.mod_state[mod_idx] = JS_MOD_EVALUATING;
