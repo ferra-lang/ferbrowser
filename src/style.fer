@@ -31,7 +31,8 @@
 //   * Enum columns use the code tables at sty_display_name and
 //     friends below.
 //   * Custom properties (--*) are stored per element in the
-//     cust_* arena (inherited + own, cascade-resolved) and
+//     cust_* arena (own winners per scope; scopes chain to the
+//     parent's, no per-element copy) and
 //     var() is substituted at computed-value time, with fallback
 //     support. An unresolvable var() makes the property unset
 //     (inherit if inherited, else initial), per spec.
@@ -165,8 +166,11 @@ pub struct ComputedStyles {
     grid_auto_flow: Vec<String>,
     justify_items: Vec<i32>, // align-items codes
     justify_self: Vec<i32>,  // align-self codes
-    cust_first: Vec<i32>,
-    cust_count: Vec<i32>,
+    // Custom properties: one scope per element that declares any
+    // (cust_sc_parent = enclosing scope); cust_map "scope|name" -> arena index.
+    cust_scope: Vec<i32>,
+    cust_sc_parent: Vec<i32>,
+    cust_map: HashMap<String, i32>,
     cust_names: Vec<String>,
     cust_values: Vec<String>,
     imports: Vec<String>,
@@ -635,16 +639,28 @@ fn sty_value_ok(pid: i32, value: &str) -> bool {
 // Substitute var(--name) / var(--name, fallback) using the
 // element's custom properties. Returns "" when unresolvable
 // (caller treats the property as unset). Depth-capped.
-// var() substitution: own winners (overlay) shadow the
-// inherited custom-property range names[first..first+count].
-// The inherited range is shared, never copied per element —
-// copying ~100 Codex custom properties for every element of
-// a real page is gigabytes of allocator churn (arena blocks
-// are never reused), measured in Stage 4 live testing.
-fn sty_resolve_vars(value: &str, names: &Vec<String>, values: &Vec<String>,
-                    first: i32, count: i32,
-                    overlay_names: &Vec<String>,
-                    overlay_values: &Vec<String>) -> String {
+// var() substitution against the element's custom-property scope
+// chain (cust_map "scope|name" -> index into `values`). Scopes are
+// shared, never copied per element — copying ~100 Codex custom
+// properties for every element of a real page is gigabytes of
+// allocator churn (arena blocks are never reused), measured in
+// Stage 4 live testing.
+fn sty_cust_find(name: &str, scope: i32, sc_parent: &Vec<i32>,
+                 cmap: &HashMap<String, i32>) -> i32 {
+    let mut s = scope;
+    while s >= 0 {
+        match cmap.get(&format!("{}|{}", s, name)) {
+            Some(i) => { return i; }
+            None => {}
+        }
+        s = sc_parent[s];
+    }
+    return -1;
+}
+
+fn sty_resolve_vars(value: &str, values: &Vec<String>,
+                    cmap: &HashMap<String, i32>,
+                    sc_parent: &Vec<i32>, scope: i32) -> String {
     let mut current = String::from(value);
     let mut round = 0;
     while round < 8 {
@@ -679,25 +695,10 @@ fn sty_resolve_vars(value: &str, names: &Vec<String>, values: &Vec<String>,
         let name = css_trim(&parts[0].clone());
         let mut replacement = String::from("");
         let mut found = false;
-        let mut i = 0;
-        while i < overlay_names.len() {
-            if overlay_names[i] == name {
-                replacement = overlay_values[i].clone();
-                found = true;
-                break;
-            }
-            i += 1;
-        }
-        if !found && first >= 0 {
-            let mut k = 0;
-            while k < count {
-                if names[first + k] == name {
-                    replacement = values[first + k].clone();
-                    found = true;
-                    break;
-                }
-                k += 1;
-            }
+        let ci = sty_cust_find(&name, scope, sc_parent, cmap);
+        if ci >= 0 {
+            replacement = values[ci].clone();
+            found = true;
         }
         if !found {
             if parts.len() >= 2 {
@@ -1370,12 +1371,9 @@ fn sty_new(n: i32, vw: f64, vh: f64) -> ComputedStyles {
     let mut c_justify_self: Vec<i32> = Vec::new();
     let mut i_js = 0;
     while i_js < n { c_justify_self.push(0); i_js += 1; }
-    let mut c_cust_first: Vec<i32> = Vec::new();
-    let mut i_cust_first = 0;
-    while i_cust_first < n { c_cust_first.push(-1); i_cust_first += 1; }
-    let mut c_cust_count: Vec<i32> = Vec::new();
-    let mut i_cust_count = 0;
-    while i_cust_count < n { c_cust_count.push(0); i_cust_count += 1; }
+    let mut c_cust_scope: Vec<i32> = Vec::new();
+    let mut i_cust_scope = 0;
+    while i_cust_scope < n { c_cust_scope.push(-1); i_cust_scope += 1; }
     let cust_names: Vec<String> = Vec::new();
     let cust_values: Vec<String> = Vec::new();
     let imports: Vec<String> = Vec::new();
@@ -1491,8 +1489,9 @@ fn sty_new(n: i32, vw: f64, vh: f64) -> ComputedStyles {
         grid_auto_flow: c_grid_auto_flow,
         justify_items: c_justify_items,
         justify_self: c_justify_self,
-        cust_first: c_cust_first,
-        cust_count: c_cust_count,
+        cust_scope: c_cust_scope,
+        cust_sc_parent: Vec::new(),
+        cust_map: HashMap::new(),
         cust_names: cust_names,
         cust_values: cust_values,
         imports: imports,
@@ -2036,8 +2035,6 @@ fn sty_resolve_element(
     let p_grid_auto_flow = if parent >= 0 { cs.grid_auto_flow[parent].clone() } else { String::from("") };
     let p_justify_items = if parent >= 0 { cs.justify_items[parent] } else { 0 };
     let p_justify_self = if parent >= 0 { cs.justify_self[parent] } else { 0 };
-    let p_cust_first = if parent >= 0 { cs.cust_first[parent] } else { -1 };
-    let p_cust_count = if parent >= 0 { cs.cust_count[parent] } else { 0 };
     let nprops = sty_prop_count();
     let mut best_key: Vec<i64> = Vec::new();
     let mut best_val: Vec<String> = Vec::new();
@@ -2149,42 +2146,24 @@ fn sty_resolve_element(
         }
     }
 
-    // Custom properties: share the parent's arena range when
-    // this element defines none of its own (the common case);
-    // only elements with own winners materialize a merged copy
-    // for their subtree.
-    let inh_first = if parent >= 0 { cs.cust_first[parent] } else { -1 };
-    let inh_count = if parent >= 0 { cs.cust_count[parent] } else { 0 };
+    // Custom properties: an element with no winners of its own
+    // shares its parent's scope (the common case); one with winners
+    // opens a scope chained to the parent's. Lookup walks the
+    // chain, so nothing inherited is copied.
+    let inh_scope = if parent >= 0 { cs.cust_scope[parent] } else { -1 };
     if cust_w_names.len() == 0 {
-        cs.cust_first[node] = inh_first;
-        cs.cust_count[node] = inh_count;
+        cs.cust_scope[node] = inh_scope;
     } else {
-        // Inherited entries not shadowed by own winners, then own.
-        let start = cs.cust_names.len();
-        if inh_first >= 0 {
-            let mut ci = 0;
-            while ci < inh_count {
-                let shadowed = match cust_w_idx.get(&cs.cust_names[inh_first + ci]) {
-                    Some(_) => true,
-                    None => false,
-                };
-                if !shadowed {
-                    let nm = cs.cust_names[inh_first + ci].clone();
-                    let vl = cs.cust_values[inh_first + ci].clone();
-                    cs.cust_names.push(nm);
-                    cs.cust_values.push(vl);
-                }
-                ci += 1;
-            }
-        }
+        let sid = cs.cust_sc_parent.len();
+        cs.cust_sc_parent.push(inh_scope);
         let mut wi = 0;
         while wi < cust_w_names.len() {
+            cs.cust_map.insert(format!("{}|{}", sid, cust_w_names[wi]), cs.cust_names.len());
             cs.cust_names.push(cust_w_names[wi].clone());
             cs.cust_values.push(cust_w_vals[wi].clone());
             wi += 1;
         }
-        cs.cust_first[node] = start;
-        cs.cust_count[node] = cs.cust_names.len() - start;
+        cs.cust_scope[node] = sid;
     }
 
     // Substitute var() in winning values; unresolvable = unset.
@@ -2193,8 +2172,7 @@ fn sty_resolve_element(
     while vi < nprops {
         if has[vi] == 1 {
             let resolved = sty_resolve_vars(&best_val[vi].clone(),
-                    &cs.cust_names, &cs.cust_values, inh_first, inh_count,
-                    &cust_w_names, &cust_w_vals);
+                    &cs.cust_values, &cs.cust_map, &cs.cust_sc_parent, cs.cust_scope[node]);
             if css_trim(&resolved).len() == 0 {
                 has[vi] = 0;
                 vals.push(String::from(""));
@@ -2753,8 +2731,7 @@ fn sty_copy_parent(cs: &mut ComputedStyles, node: i32, parent: i32) {
     cs.justify_items[node] = cs.justify_items[parent];
     cs.justify_self[node] = cs.justify_self[parent];
     cs.display[node] = 0;
-    cs.cust_first[node] = cs.cust_first[parent];
-    cs.cust_count[node] = cs.cust_count[parent];
+    cs.cust_scope[node] = cs.cust_scope[parent];
 }
 
 // Compute styles for a document: UA sheet + author sheets in
@@ -3127,6 +3104,63 @@ fn sty_media_viewport_and_var() {
     assert_eq!(wide.border_top_color[p], wide.color[p]);
     let narrow = sty_compute_css(&doc, css, 500.0, 768.0);
     assert_eq!(narrow.color[p], css_pack_color(255, 0, 0, 255));
+}
+
+// Custom properties resolve through a chain of scopes (nothing
+// inherited is copied): shadowing, inheritance past scopeless
+// elements, fallback, var() inside a custom value, and a range
+// big enough that the old linear scan would have mattered.
+#[test]
+fn sty_custom_scope_chain() {
+    let doc = html_parse("<html><body><div id=a><p id=b><span id=c>t</span></p></div><i id=d>x</i></body></html>");
+    let mut css = String::from(":root{--c:#010203;--w:3px;--big:var(--c)} #a{--c:#0a0b0c;--x:7px} #c{--w:5px} ");
+    let mut n = 0;
+    while n < 40 {
+        css = format!("{}:root{{--pad{}:{}px}} ", css, n, n);
+        n += 1;
+    }
+    css = format!("{}span{{color:var(--c);border-top-width:var(--w);border-top-style:solid;margin-top:var(--x, 2px)}} p{{color:var(--pad39);padding-top:var(--pad39)}} i{{color:var(--big);margin-top:var(--x, 9px)}}", css);
+    let cs = sty_compute_css(&doc, &css, 800.0, 600.0);
+    let c = dom_by_tag(&doc, "span")[0];
+    let p = dom_by_tag(&doc, "p")[0];
+    let i = dom_by_tag(&doc, "i")[0];
+    // #a shadows --c; #c's own --w wins; --x inherited through <p>.
+    assert_eq!(cs.color[c], css_pack_color(10, 11, 12, 255));
+    assert!(sty_near(cs.border_top_width[c], 5.0));
+    assert!(sty_near(cs.margin_top[c], 7.0));
+    // 40-entry :root scope reached through two scopeless levels;
+    // 39px is not a color, so color falls back to inherited.
+    assert!(sty_near(cs.padding_top[p], 39.0));
+    // outside #a: root value, nested var(), fallback when unset.
+    assert_eq!(cs.color[i], css_pack_color(1, 2, 3, 255));
+    assert!(sty_near(cs.margin_top[i], 9.0));
+}
+
+// 1a: a stylesheet is parsed once per distinct content, however
+// often it recurs within a pass or across passes sharing a cache.
+#[test]
+fn sty_cache_dedupes_sheets() {
+    let doc = html_parse("<html><head><style>p{color:#0a0b0c}</style><link rel=stylesheet href=a.css><style>p{color:#0a0b0c}</style></head><body><p>t</p></body></html>");
+    let link = dom_by_tag(&doc, "link")[0];
+    let mut nodes: Vec<i32> = Vec::new();
+    nodes.push(link);
+    let mut css: Vec<String> = Vec::new();
+    css.push(String::from("p{color:#0a0b0c}"));
+    let mut cache = sty_cache_new();
+    let a = sty_compute_cached(&doc, &nodes, &css, "", 800.0, 600.0, &mut cache);
+    // UA sheet + one distinct author sheet, used three times.
+    assert_eq!(sty_cache_entries(&cache), 2);
+    let p = dom_by_tag(&doc, "p")[0];
+    assert_eq!(a.color[p], css_pack_color(10, 11, 12, 255));
+    // a second pass sharing the cache parses nothing new
+    let b = sty_compute_cached(&doc, &nodes, &css, "", 800.0, 600.0, &mut cache);
+    assert_eq!(sty_cache_entries(&cache), 2);
+    assert_eq!(b.rule_count, a.rule_count);
+    assert_eq!(b.color[p], a.color[p]);
+    // different content adds exactly one entry and still cascades last
+    let c = sty_compute_cached(&doc, &nodes, &css, "p{color:#010203}", 800.0, 600.0, &mut cache);
+    assert_eq!(sty_cache_entries(&cache), 3);
+    assert_eq!(c.color[p], css_pack_color(1, 2, 3, 255));
 }
 
 #[test]
