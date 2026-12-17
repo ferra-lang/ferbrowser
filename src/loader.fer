@@ -48,6 +48,9 @@ pub struct Page {
     // can re-cascade after JS mutation).
     sheet_nodes: Vec<i32>,
     sheet_css: Vec<String>,
+    // Parsed sheets + rule index from the load-time cascade, handed
+    // to the host so the first re-render does not parse again.
+    style_cache: StyleCache,
     // Stage 7: interstitial challenge kind ("" = none; see
     // compat::cmp_challenge_kind) and mixed-content blocks.
     challenge: String,
@@ -300,6 +303,7 @@ pub fn lod_load(client: &mut HttpClient, raw_url: &str,
         error: resp.error.clone(),
         sheet_nodes: empty_nodes,
         sheet_css: empty_css,
+        style_cache: sty_cache_new(),
         challenge: String::from(""),
         mixed_blocked: 0,
     };
@@ -396,7 +400,8 @@ pub fn lod_load(client: &mut HttpClient, raw_url: &str,
         page.css_failed = stats[1];
         page.css_bytes = stats[2];
         page.mixed_blocked = stats[3];
-    let cs = sty_compute_sheets(&doc, &sheet_nodes, &sheet_css, "", vw, vh);
+        let mut style_cache = sty_cache_new();
+        let cs = sty_compute_cached(&doc, &sheet_nodes, &sheet_css, "", vw, vh, &mut style_cache);
         // Images.
         let mut images = img_arena_new();
         let imgs = dom_by_tag(&doc, "img");
@@ -459,6 +464,7 @@ pub fn lod_load(client: &mut HttpClient, raw_url: &str,
         }
         page.sheet_nodes = sheet_nodes;
         page.sheet_css = sheet_css;
+        page.style_cache = style_cache;
         page.doc = doc;
         page.cs = cs;
         page.images = images;

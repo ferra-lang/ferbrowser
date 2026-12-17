@@ -1511,6 +1511,365 @@ fn sty_new(n: i32, vw: f64, vh: f64) -> ComputedStyles {
     };
 }
 
+// ---- Parsed-sheet cache + rule index (perf 1a/1b) ----
+//
+// Every distinct (origin, css text) is parsed once into ONE shared
+// Stylesheet arena; an "entry" is the rule/decl range that text
+// produced. A compute pass lists its sheets as segments (entry +
+// order base), so a sheet that appears four times is parsed once
+// and visited four times with different source order. The same
+// pass indexes rules by rightmost-compound key (id/class/tag/none)
+// and records up to 4 required ancestor keys per rule for the
+// per-element ancestor bloom filter. Entries are matched by
+// (length, two independent 30-bit polynomial hashes).
+// ponytail: content is not compared, ~2^-60 collision odds;
+// store texts and compare if that ever matters. The cache lives on
+// the page/host and is reset once it passes 64 entries.
+pub struct StyleCache {
+    sheet: Stylesheet,
+    e_len: Vec<i32>,
+    e_h1: Vec<i64>,
+    e_h2: Vec<i64>,
+    e_origin: Vec<i32>,
+    e_rule_count: Vec<i32>,
+    e_decl_count: Vec<i32>,
+    e_order_first: Vec<i32>,
+    e_order_count: Vec<i32>,
+    e_dropped: Vec<i32>,
+    e_skipped: Vec<i32>,
+    e_errors: Vec<i32>,
+    e_unknown: Vec<i32>,
+    e_invalid: Vec<i32>,
+    e_imp_first: Vec<i32>,
+    e_imp_count: Vec<i32>,
+    rule_entry: Vec<i32>,
+    decl_pid: Vec<i32>,
+    decl_ok: Vec<i32>,
+    idx_ids: HashMap<String, i32>,
+    idx_classes: HashMap<String, i32>,
+    idx_tags: HashMap<String, i32>,
+    idx_head: Vec<i32>,
+    idx_next: Vec<i32>,
+    idx_any: i32,
+    anc_first: Vec<i32>,
+    anc_count: Vec<i32>,
+    anc_hash: Vec<i32>,
+}
+
+pub fn sty_cache_new() -> StyleCache {
+    let ids: HashMap<String, i32> = HashMap::new();
+    let classes: HashMap<String, i32> = HashMap::new();
+    let tags: HashMap<String, i32> = HashMap::new();
+    return StyleCache {
+        sheet: css_new_sheet(),
+        e_len: Vec::new(),
+        e_h1: Vec::new(),
+        e_h2: Vec::new(),
+        e_origin: Vec::new(),
+        e_rule_count: Vec::new(),
+        e_decl_count: Vec::new(),
+        e_order_first: Vec::new(),
+        e_order_count: Vec::new(),
+        e_dropped: Vec::new(),
+        e_skipped: Vec::new(),
+        e_errors: Vec::new(),
+        e_unknown: Vec::new(),
+        e_invalid: Vec::new(),
+        e_imp_first: Vec::new(),
+        e_imp_count: Vec::new(),
+        rule_entry: Vec::new(),
+        decl_pid: Vec::new(),
+        decl_ok: Vec::new(),
+        idx_ids: ids,
+        idx_classes: classes,
+        idx_tags: tags,
+        idx_head: Vec::new(),
+        idx_next: Vec::new(),
+        idx_any: -1,
+        anc_first: Vec::new(),
+        anc_count: Vec::new(),
+        anc_hash: Vec::new(),
+    };
+}
+
+// Number of cached sheet texts (tests / diagnostics).
+pub fn sty_cache_entries(cache: &StyleCache) -> i32 {
+    return cache.e_len.len();
+}
+
+// Ancestor bloom filter: STY_BW words of 30 bits per node.
+const STY_BW: i32 = 10;
+
+// Hash of a tag (1), class (2) or id (3) name, below 2^30.
+fn sty_key_hash(kind: i32, name: &str) -> i32 {
+    let mut h: i64 = kind as i64;
+    let mut i = 0;
+    while i < name.len() {
+        h = (h * 131 + (name[i] as i64) + 1) % 1073741789;
+        i += 1;
+    }
+    return h as i32;
+}
+
+fn sty_bloom_set(bl: &mut Vec<i32>, base: i32, h: i32) {
+    let p1 = h % 300;
+    let p2 = (h / 300) % 300;
+    bl[base + p1 / 30] = bl[base + p1 / 30] | (1 << (p1 % 30));
+    bl[base + p2 / 30] = bl[base + p2 / 30] | (1 << (p2 % 30));
+}
+
+fn sty_bloom_has(bl: &Vec<i32>, base: i32, h: i32) -> bool {
+    let p1 = h % 300;
+    let p2 = (h / 300) % 300;
+    if (bl[base + p1 / 30] & (1 << (p1 % 30))) == 0 {
+        return false;
+    }
+    return (bl[base + p2 / 30] & (1 << (p2 % 30))) != 0;
+}
+
+fn sty_cache_find(cache: &StyleCache, origin: i32, len: i32, h1: i64, h2: i64) -> i32 {
+    let mut e = 0;
+    while e < cache.e_len.len() {
+        if cache.e_len[e] == len && cache.e_h1[e] == h1 && cache.e_h2[e] == h2 && cache.e_origin[e] == origin {
+            return e;
+        }
+        e += 1;
+    }
+    return -1;
+}
+
+// Bucket for a key name, created on first use; returns bucket id.
+fn sty_idx_bucket(cache: &mut StyleCache, kind: i32, name: &str) -> i32 {
+    let found = if kind == 3 {
+        cache.idx_ids.get(name)
+    } else if kind == 2 {
+        cache.idx_classes.get(name)
+    } else {
+        cache.idx_tags.get(name)
+    };
+    match found {
+        Some(b) => { return b; }
+        None => {}
+    }
+    let b = cache.idx_head.len();
+    cache.idx_head.push(-1);
+    if kind == 3 {
+        cache.idx_ids.insert(String::from(name), b);
+    } else if kind == 2 {
+        cache.idx_classes.insert(String::from(name), b);
+    } else {
+        cache.idx_tags.insert(String::from(name), b);
+    }
+    return b;
+}
+
+// Index one freshly parsed rule: key bucket + ancestor keys.
+fn sty_index_rule(cache: &mut StyleCache, r: i32, entry: i32) {
+    cache.rule_entry.push(entry);
+    cache.idx_next.push(-1);
+    cache.anc_first.push(cache.anc_hash.len());
+    let anc = 0;
+    if cache.sheet.rule_dropped[r] == 0 {
+        // ponytail: 1a scans every live rule linearly (one chain);
+        // 1b replaces this with key buckets + ancestor bloom.
+        cache.idx_next[r] = cache.idx_any;
+        cache.idx_any = r;
+    }
+    cache.anc_count.push(anc);
+}
+
+// Entry id for (origin, text): parse + index on first sight.
+fn sty_cache_entry(cache: &mut StyleCache, origin: i32, text: &str) -> i32 {
+    let mut h1: i64 = 7;
+    let mut h2: i64 = 11;
+    let mut i = 0;
+    while i < text.len() {
+        let c = (text[i] as i64) + 1;
+        h1 = (h1 * 31 + c) % 1000000007;
+        h2 = (h2 * 131 + c) % 998244353;
+        i += 1;
+    }
+    let found = sty_cache_find(&*cache, origin, text.len(), h1, h2);
+    if found >= 0 {
+        return found;
+    }
+    let entry = cache.e_len.len();
+    let rule_before = cache.sheet.rule_sel_first.len();
+    let decl_before = cache.sheet.decl_prop.len();
+    let order_before = cache.sheet.next_order;
+    let imp_before = cache.sheet.imports.len();
+    let skipped_before = cache.sheet.skipped_decls;
+    let errors_before = cache.sheet.parse_errors;
+    css_parse_into(&mut cache.sheet, text, origin);
+    let mut unknown = 0;
+    let mut invalid = 0;
+    let mut d = decl_before;
+    while d < cache.sheet.decl_prop.len() {
+        let prop = cache.sheet.decl_prop[d].clone();
+        if css_starts_with(&prop, "--") {
+            cache.decl_pid.push(-2);
+            cache.decl_ok.push(1);
+        } else {
+            let pid = sty_prop_id(&prop);
+            cache.decl_pid.push(pid);
+            if pid < 0 {
+                unknown += 1;
+                cache.decl_ok.push(0);
+            } else if sty_value_ok(pid, &cache.sheet.decl_value[d].clone()) {
+                cache.decl_ok.push(1);
+            } else {
+                invalid += 1;
+                cache.decl_ok.push(0);
+            }
+        }
+        d += 1;
+    }
+    let mut dropped = 0;
+    let mut r = rule_before;
+    while r < cache.sheet.rule_sel_first.len() {
+        if cache.sheet.rule_dropped[r] == 1 {
+            dropped += 1;
+        }
+        sty_index_rule(&mut *cache, r, entry);
+        r += 1;
+    }
+    cache.e_len.push(text.len());
+    cache.e_h1.push(h1);
+    cache.e_h2.push(h2);
+    cache.e_origin.push(origin);
+    cache.e_rule_count.push(cache.sheet.rule_sel_first.len() - rule_before);
+    cache.e_decl_count.push(cache.sheet.decl_prop.len() - decl_before);
+    cache.e_order_first.push(order_before);
+    cache.e_order_count.push(cache.sheet.next_order - order_before);
+    cache.e_dropped.push(dropped);
+    cache.e_skipped.push(cache.sheet.skipped_decls - skipped_before);
+    cache.e_errors.push(cache.sheet.parse_errors - errors_before);
+    cache.e_unknown.push(unknown);
+    cache.e_invalid.push(invalid);
+    cache.e_imp_first.push(imp_before);
+    cache.e_imp_count.push(cache.sheet.imports.len() - imp_before);
+    return entry;
+}
+
+// Visit one bucket chain: media/bloom/selector checks, then fold
+// the rule's declarations into the element's winners once per
+// segment that uses the rule's entry.
+fn sty_visit_chain(
+    head: i32,
+    cs: &mut ComputedStyles,
+    cache: &StyleCache,
+    doc: &Document,
+    node: i32,
+    tag: &String,
+    classes: &Vec<String>,
+    id_attr: &String,
+    pbase: i32,
+    bl: &Vec<i32>,
+    rule_active: &mut Vec<i32>,
+    ent_first_use: &Vec<i32>,
+    seg_next: &Vec<i32>,
+    seg_base: &Vec<i32>,
+    vw: f64,
+    vh: f64,
+    best_key: &mut Vec<i64>,
+    best_val: &mut Vec<String>,
+    has: &mut Vec<i32>,
+    cust_w_names: &mut Vec<String>,
+    cust_w_vals: &mut Vec<String>,
+    cust_w_keys: &mut Vec<i64>,
+    cust_w_idx: &mut HashMap<String, i32>,
+) {
+    let mut r = head;
+    while r >= 0 {
+        let rule = r;
+        r = cache.idx_next[r];
+        // Rightmost-compound key reject before full matching.
+        let key_kind = cache.sheet.rule_key_kind[rule];
+        let mut key_ok = true;
+        if key_kind == 1 {
+            key_ok = cache.sheet.rule_key_name[rule] == tag.clone();
+        } else if key_kind == 2 {
+            key_ok = false;
+            let mut ci = 0;
+            while ci < classes.len() {
+                if classes[ci] == cache.sheet.rule_key_name[rule] {
+                    key_ok = true;
+                }
+                ci += 1;
+            }
+        } else if key_kind == 3 {
+            key_ok = cache.sheet.rule_key_name[rule] == id_attr.clone() && id_attr.len() > 0;
+        }
+        if !key_ok {
+            continue;
+        }
+        let e = cache.rule_entry[rule];
+        let first_use = ent_first_use[e];
+        if first_use < 0 {
+            continue;
+        }
+        if rule_active[rule] < 0 {
+            if css_media_matches(&cache.sheet, rule, vw, vh) {
+                rule_active[rule] = 1;
+            } else {
+                rule_active[rule] = 0;
+            }
+        }
+        if rule_active[rule] == 0 {
+            continue;
+        }
+        let ac = cache.anc_count[rule];
+        if ac > 0 {
+            if pbase < 0 {
+                continue;
+            }
+            let af = cache.anc_first[rule];
+            let mut ai = 0;
+            let mut ok = true;
+            while ai < ac && ok {
+                if !sty_bloom_has(bl, pbase, cache.anc_hash[af + ai]) {
+                    ok = false;
+                }
+                ai += 1;
+            }
+            if !ok {
+                continue;
+            }
+        }
+        if !css_matches(&cache.sheet, rule, doc, node) {
+            continue;
+        }
+        let origin = cache.sheet.rule_origin[rule];
+        let spec_a = cache.sheet.rule_spec_a[rule];
+        let spec_b = cache.sheet.rule_spec_b[rule];
+        let spec_c = cache.sheet.rule_spec_c[rule];
+        let local = cache.sheet.rule_order[rule] - cache.e_order_first[e];
+        let mut u = first_use;
+        while u >= 0 {
+            cs.matched_rule_hits += 1;
+            let order = seg_base[u] + local;
+            let mut d = 0;
+            while d < cache.sheet.rule_decl_count[rule] {
+                let di = cache.sheet.rule_decl_first[rule] + d;
+                let important = cache.sheet.decl_important[di];
+                let key = sty_cascade_key(sty_tier(origin, important, 0), spec_a, spec_b, spec_c, order);
+                let pid = cache.decl_pid[di];
+                if pid >= 0 {
+                    if cache.decl_ok[di] == 1 && key >= best_key[pid] {
+                        best_key[pid] = key;
+                        best_val[pid] = cache.sheet.decl_value[di].clone();
+                        has[pid] = 1;
+                    }
+                } else if pid == -2 {
+                    sty_consider_custom(&mut *cust_w_names, &mut *cust_w_vals, &mut *cust_w_keys, &mut *cust_w_idx, &cache.sheet.decl_prop[di].clone(), &cache.sheet.decl_value[di].clone(), key);
+                }
+                d += 1;
+            }
+            u = seg_next[u];
+        }
+    }
+}
+
 // Cascade key: tier, then specificity (capped at 255 each), then
 // source order — packed so plain i64 comparison orders candidates.
 fn sty_cascade_key(tier: i64, spec_a: i32, spec_b: i32, spec_c: i32, order: i32) -> i64 {
@@ -1549,10 +1908,12 @@ fn sty_resolve_element(
     doc: &Document,
     node: i32,
     parent: i32,
-    sheet: &Stylesheet,
-    rule_active: &Vec<i32>,
-    decl_pid: &Vec<i32>,
-    decl_ok: &Vec<i32>,
+    cache: &StyleCache,
+    bl: &mut Vec<i32>,
+    rule_active: &mut Vec<i32>,
+    ent_first_use: &Vec<i32>,
+    seg_next: &Vec<i32>,
+    seg_base: &Vec<i32>,
     vw: f64,
     vh: f64,
     root_fs: f64,
@@ -1692,54 +2053,11 @@ fn sty_resolve_element(
     let classes = css_split_tokens(&class_attr);
     let id_attr = dom_get_attr(doc, node, "id");
 
-    let mut rule = 0;
-    while rule < sheet.rule_sel_first.len() {
-        if rule_active[rule] == 1 {
-            // Rightmost-compound key reject before full matching.
-            let key_kind = sheet.rule_key_kind[rule];
-            let mut key_ok = true;
-            if key_kind == 1 {
-                key_ok = sheet.rule_key_name[rule] == tag;
-            } else if key_kind == 2 {
-                key_ok = false;
-                let mut ci = 0;
-                while ci < classes.len() {
-                    if classes[ci] == sheet.rule_key_name[rule] {
-                        key_ok = true;
-                    }
-                    ci += 1;
-                }
-            } else if key_kind == 3 {
-                key_ok = sheet.rule_key_name[rule] == id_attr && id_attr.len() > 0;
-            }
-            if key_ok && css_matches(sheet, rule, doc, node) {
-                cs.matched_rule_hits += 1;
-                let origin = sheet.rule_origin[rule];
-                let spec_a = sheet.rule_spec_a[rule];
-                let spec_b = sheet.rule_spec_b[rule];
-                let spec_c = sheet.rule_spec_c[rule];
-                let order = sheet.rule_order[rule];
-                let mut d = 0;
-                while d < sheet.rule_decl_count[rule] {
-                    let di = sheet.rule_decl_first[rule] + d;
-                    let important = sheet.decl_important[di];
-                    let key = sty_cascade_key(sty_tier(origin, important, 0), spec_a, spec_b, spec_c, order);
-                    let pid = decl_pid[di];
-                    if pid >= 0 {
-                        if decl_ok[di] == 1 && key >= best_key[pid] {
-                            best_key[pid] = key;
-                            best_val[pid] = sheet.decl_value[di].clone();
-                            has[pid] = 1;
-                        }
-                    } else if css_starts_with(&sheet.decl_prop[di].clone(), "--") {
-                        sty_consider_custom(&mut cust_w_names, &mut cust_w_vals, &mut cust_w_keys, &mut cust_w_idx, &sheet.decl_prop[di].clone(), &sheet.decl_value[di].clone(), key);
-                    }
-                    d += 1;
-                }
-            }
-        }
-        rule += 1;
-    }
+    // ponytail: 1a scans the single all-rules chain (key reject only).
+    let pbase = -1;
+    let bl: Vec<i32> = Vec::new();
+    sty_visit_chain(cache.idx_any, &mut *cs, cache, doc, node, &tag, &classes, &id_attr, pbase, &bl, &mut *rule_active, ent_first_use, seg_next, seg_base, vw, vh,
+        &mut best_key, &mut best_val, &mut has, &mut cust_w_names, &mut cust_w_vals, &mut cust_w_keys, &mut cust_w_idx);
 
     // Inline style attribute.
     if dom_has_attr(doc, node, "style") {
@@ -2385,8 +2703,28 @@ fn sty_copy_parent(cs: &mut ComputedStyles, node: i32, parent: i32) {
 pub fn sty_compute_sheets(doc: &Document, sheet_nodes: &Vec<i32>,
                           sheet_css: &Vec<String>, extra_css: &str,
                           vw: f64, vh: f64) -> ComputedStyles {
-    let mut sheet = css_new_sheet();
-    css_parse_into(&mut sheet, &sty_ua_css(), 0);
+    let mut cache = sty_cache_new();
+    return sty_compute_cached(doc, sheet_nodes, sheet_css, extra_css, vw, vh, &mut cache);
+}
+
+// As sty_compute_sheets, reusing parsed sheets (and their rule
+// index) from `cache` across calls; the caller keeps the cache
+// with the page so re-renders only re-run the cascade.
+pub fn sty_compute_cached(doc: &Document, sheet_nodes: &Vec<i32>,
+                          sheet_css: &Vec<String>, extra_css: &str,
+                          vw: f64, vh: f64,
+                          cache: &mut StyleCache) -> ComputedStyles {
+    if cache.e_len.len() > 64 {
+        *cache = sty_cache_new();
+    }
+    // Sheets of this pass in cascade order: (entry, order base).
+    let mut seg_entry: Vec<i32> = Vec::new();
+    let mut seg_base: Vec<i32> = Vec::new();
+    let mut next_base = 0;
+    let ua = sty_cache_entry(&mut *cache, 0, &sty_ua_css());
+    seg_entry.push(ua);
+    seg_base.push(next_base);
+    next_base += cache.e_order_count[ua];
     let mut external = 0;
     // Document order over the connected tree (Stage 5b: JS may
     // have inserted/moved/detached style and link elements, so
@@ -2402,7 +2740,10 @@ pub fn sty_compute_sheets(doc: &Document, sheet_nodes: &Vec<i32>,
             let media_ok = media_attr.len() == 0 || css_token_contains(&media_attr, "screen") || css_token_contains(&media_attr, "all") || css_find(&media_attr, "print", 0) < 0;
             if type_ok && media_ok {
                 let text = dom_text_content(doc, i);
-                css_parse_into(&mut sheet, &text, 1);
+                let e = sty_cache_entry(&mut *cache, 1, &text);
+                seg_entry.push(e);
+                seg_base.push(next_base);
+                next_base += cache.e_order_count[e];
             }
         }
         if doc.names[i].clone() == "link" {
@@ -2412,7 +2753,10 @@ pub fn sty_compute_sheets(doc: &Document, sheet_nodes: &Vec<i32>,
                 let mut si = 0;
                 while si < sheet_nodes.len() {
                     if sheet_nodes[si] == i {
-                        css_parse_into(&mut sheet, &sheet_css[si].clone(), 1);
+                        let e = sty_cache_entry(&mut *cache, 1, &sheet_css[si]);
+                        seg_entry.push(e);
+                        seg_base.push(next_base);
+                        next_base += cache.e_order_count[e];
                         break;
                     }
                     si += 1;
@@ -2422,63 +2766,73 @@ pub fn sty_compute_sheets(doc: &Document, sheet_nodes: &Vec<i32>,
         oi += 1;
     }
     if extra_css.len() > 0 {
-        css_parse_into(&mut sheet, extra_css, 1);
+        let e = sty_cache_entry(&mut *cache, 1, extra_css);
+        seg_entry.push(e);
+        seg_base.push(next_base);
+        next_base += cache.e_order_count[e];
     }
 
-    // Precompute per-declaration property id + validity, and
-    // per-rule media activity, once for the whole document.
-    let mut decl_pid: Vec<i32> = Vec::new();
-    let mut decl_ok: Vec<i32> = Vec::new();
+    // Per-entry use lists (entry -> its segments), per-rule lazy
+    // media activity (-1 unknown) and the document's statistics.
+    let mut ent_first_use: Vec<i32> = Vec::new();
+    let mut e = 0;
+    while e < cache.e_len.len() {
+        ent_first_use.push(-1);
+        e += 1;
+    }
+    let mut seg_next: Vec<i32> = Vec::new();
+    let mut rule_count = 0;
+    let mut decl_count = 0;
+    let mut dropped = 0;
+    let mut skipped = 0;
+    let mut errors = 0;
     let mut unknown = 0;
     let mut invalid = 0;
-    let mut d = 0;
-    while d < sheet.decl_prop.len() {
-        let prop = sheet.decl_prop[d].clone();
-        if css_starts_with(&prop, "--") {
-            decl_pid.push(-2);
-            decl_ok.push(1);
-        } else {
-            let pid = sty_prop_id(&prop);
-            decl_pid.push(pid);
-            if pid < 0 {
-                unknown += 1;
-                decl_ok.push(0);
-            } else if sty_value_ok(pid, &sheet.decl_value[d].clone()) {
-                decl_ok.push(1);
-            } else {
-                invalid += 1;
-                decl_ok.push(0);
-            }
+    let mut imports: Vec<String> = Vec::new();
+    let mut s = 0;
+    while s < seg_entry.len() {
+        let en = seg_entry[s];
+        seg_next.push(ent_first_use[en]);
+        ent_first_use[en] = s;
+        rule_count += cache.e_rule_count[en];
+        decl_count += cache.e_decl_count[en];
+        dropped += cache.e_dropped[en];
+        skipped += cache.e_skipped[en];
+        errors += cache.e_errors[en];
+        unknown += cache.e_unknown[en];
+        invalid += cache.e_invalid[en];
+        let mut imp = 0;
+        while imp < cache.e_imp_count[en] {
+            imports.push(cache.sheet.imports[cache.e_imp_first[en] + imp].clone());
+            imp += 1;
         }
-        d += 1;
+        s += 1;
     }
     let mut rule_active: Vec<i32> = Vec::new();
-    let mut dropped = 0;
     let mut r = 0;
-    while r < sheet.rule_sel_first.len() {
-        if sheet.rule_dropped[r] == 1 {
-            dropped += 1;
-            rule_active.push(0);
-        } else if css_media_matches(&sheet, r, vw, vh) {
-            rule_active.push(1);
-        } else {
-            rule_active.push(0);
-        }
+    while r < cache.sheet.rule_sel_first.len() {
+        rule_active.push(-1);
         r += 1;
+    }
+    let mut bl: Vec<i32> = Vec::new();
+    let mut bi = 0;
+    while bi < doc.kinds.len() * STY_BW {
+        bl.push(0);
+        bi += 1;
     }
 
     let mut cs = sty_new(doc.kinds.len(), vw, vh);
-    cs.rule_count = sheet.rule_sel_first.len();
-    cs.decl_count = sheet.decl_prop.len();
+    cs.rule_count = rule_count;
+    cs.decl_count = decl_count;
     cs.dropped_rules = dropped;
-    cs.skipped_decls = sheet.skipped_decls;
-    cs.parse_errors = sheet.parse_errors;
+    cs.skipped_decls = skipped;
+    cs.parse_errors = errors;
     cs.unknown_decls = unknown;
     cs.invalid_decls = invalid;
     cs.external_sheet_count = external;
     let mut imp = 0;
-    while imp < sheet.imports.len() {
-        cs.imports.push(sheet.imports[imp].clone());
+    while imp < imports.len() {
+        cs.imports.push(imports[imp].clone());
         imp += 1;
     }
 
@@ -2497,7 +2851,7 @@ pub fn sty_compute_sheets(doc: &Document, sheet_nodes: &Vec<i32>,
         let parent = doc.parents[node];
         if doc.kinds[node] == 2 {
             elements += 1;
-            let fs = sty_resolve_element(&mut cs, doc, node, parent, &sheet, &rule_active, &decl_pid, &decl_ok, vw, vh, root_fs);
+            let fs = sty_resolve_element(&mut cs, doc, node, parent, &*cache, &mut bl, &mut rule_active, &ent_first_use, &seg_next, &seg_base, vw, vh, root_fs);
             if node == doc.html {
                 root_fs = fs;
             }

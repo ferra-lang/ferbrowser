@@ -1152,8 +1152,7 @@ pub fn web_ensure_layout(vm: &mut JsVm) {
     }
     let vw = vm.host.vw;
     let vh = vm.host.vh;
-    let cs = sty_compute_sheets(&vm.host.doc, &vm.host.sheet_nodes,
-                                &vm.host.sheet_css, "", vw, vh);
+    let cs = web_host_compute_style(&mut vm.host, vw, vh);
     web_host_set_lay_cs(&mut vm.host, cs);
     let lay = lay_document(&vm.host.doc, &vm.host.lay_cs,
                            &vm.host.font, vw, vh);

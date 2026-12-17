@@ -54,6 +54,9 @@ pub struct WebHost {
     // getComputedStyle; invalidated by mutation_count.
     lay_valid: i32,          // mutation_count at compute, -1 none
     lay_cs: ComputedStyles,
+    // Parsed stylesheets + rule index, reused by every cascade of
+    // this page (render, getComputedStyle, layout queries).
+    style_cache: StyleCache,
     lay: Layout,
     font: Font,
     font_loaded: i32,
@@ -317,6 +320,7 @@ pub fn web_host_new() -> WebHost {
         scripts_failed: 0, scripts_skipped: 0,
         fetch_count: 0, mutation_count: 0, lay_valid: -1,
         lay_cs: sty_compute(&dom_new(), 1280.0, 800.0),
+        style_cache: sty_cache_new(),
         lay: lay_new(1, 1280.0, 800.0),
         font: fnt_blank(), font_loaded: 0,
         proto_event_target: -1,
@@ -560,6 +564,26 @@ pub fn web_host_set_lay(host: &mut WebHost, value: Layout) {
     host.lay = value;
 }
 
+pub fn web_host_set_style_cache(host: &mut WebHost,
+                               value: StyleCache) {
+    host.style_cache = value;
+}
+
+// Cascade over the host's live DOM and loader sheets, reusing the
+// parsed-sheet cache kept on the host.
+pub fn web_host_compute_style(host: &mut WebHost, vw: f64,
+                              vh: f64) -> ComputedStyles {
+    return sty_compute_cached(&host.doc, &host.sheet_nodes,
+                              &host.sheet_css, "", vw, vh,
+                              &mut host.style_cache);
+}
+
+
+// Through &mut JsVm so writes to the host cache persist when the
+// caller only holds the page (see web_render_png_vm).
+pub fn web_page_style(vm: &mut JsVm, vw: f64, vh: f64) -> ComputedStyles {
+    return web_host_compute_style(&mut vm.host, vw, vh);
+}
 
 // Vec column writes also go through &mut WebHost: pushing
 // through vm.host.<vec> writes the length/capacity into a
@@ -5493,6 +5517,7 @@ pub fn web_page_load_client(client_in: HttpClient, raw_url: &str,
         web_host_push_string(&mut vm.host, 2, loaded.sheet_css[sn].clone());
         sn += 1;
     }
+    web_host_set_style_cache(&mut vm.host, loaded.style_cache);
     web_host_set_client(&mut vm.host, client);
     web_install(&mut vm, &final_url, vw, vh);
     if load_error.len() == 0 {
@@ -5534,10 +5559,8 @@ pub fn web_render_png_vm(vm: &mut JsVm, images: &Images,
         web_host_set_font(&mut vm.host, fnt_load());
         web_host_set_i32(&mut vm.host, 11, 1);
     }
-    let cs = sty_compute_sheets(&vm.host.doc,
-                                &vm.host.sheet_nodes,
-                                &vm.host.sheet_css, "",
-                                vw as f64, vh as f64);
+    let cs = web_host_compute_style(&mut vm.host, vw as f64,
+                                    vh as f64);
     let lay = lay_document_images(&vm.host.doc, &cs,
                                   &vm.host.font,
                                   vw as f64, vh as f64,
@@ -5584,15 +5607,12 @@ pub fn web_page_title(page: &WebPage) -> String {
 // partial moves make a returned struct of arenas unusable).
 // Returns (canvas colour, page height px). The embedder
 // rasters dl itself (pai_raster_packed_images + page.images).
-pub fn web_page_render_parts(page: &WebPage, font: &Font,
+pub fn web_page_render_parts(page: &mut WebPage, font: &Font,
                              vw: f64, vh: f64,
                              cs: &mut ComputedStyles,
                              lay: &mut Layout,
                              dl: &mut DisplayList) -> (i64, i32) {
-    *cs = sty_compute_sheets(&page.vm.host.doc,
-                             &page.vm.host.sheet_nodes,
-                             &page.vm.host.sheet_css, "",
-                             vw, vh);
+    *cs = web_page_style(&mut page.vm, vw, vh);
     *lay = lay_document_images(&page.vm.host.doc, &*cs, font,
                                vw, vh, &page.images);
     *dl = pai_build(&page.vm.host.doc, &*cs, &*lay);

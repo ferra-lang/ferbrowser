@@ -845,7 +845,7 @@ fn sh_render_active(
 ) {
     let t = sh.active;
     let (canvas, page_h) = ferbrowser::webhost::web_page_render_parts(
-        &page.wp,
+        &mut page.wp,
         font,
         sh.vp_w as f64,
         sh.vp_h as f64,
