@@ -152,6 +152,7 @@ struct Shell {
     pending_h: i32,
     pending_since: i64,
     ca_pem: String, // Windows ROOT store as PEM ("" = core default)
+    t0: i64,        // process start (ms), for timestamped log lines
 }
 
 fn sh_page_blank(vp_w: i32, vp_h: i32) -> Page {
@@ -261,7 +262,18 @@ fn sh_shell_new(api: win32::WinApi) -> Shell {
         pending_h: 0,
         pending_since: 0,
         ca_pem: ca_pem,
+        t0: std::time::unix_now_millis(),
     };
+}
+
+// Timestamped log line (ms since process start); the
+// load/paint/scroll timings in the README come from these.
+fn sh_log_t(sh: &Shell, label: &str) {
+    println!(
+        "ferbrowser: t={} {}",
+        std::time::unix_now_millis() - sh.t0,
+        label,
+    );
 }
 
 fn sh_starts_with(s: &str, prefix: &str) -> bool {
@@ -942,6 +954,7 @@ fn sh_navigate_inner(
     sh_compose(&mut *sh, &*page, font);
     sh_blit(&mut *sh);
     *page = sh_page_blank(sh.vp_w, sh.vp_h);
+    sh_log_t(&*sh, "load-start");
     let mut final_url = url.clone();
     let mut base_status = String::from("");
     if sh_starts_with(&url, "http://") || sh_starts_with(&url, "https://") {
@@ -1005,6 +1018,7 @@ fn sh_navigate_inner(
             PUMP_MS,
         );
     }
+    sh_log_t(&*sh, "load-done");
     let t = sh.active;
     sh.tab_url[t] = final_url.clone();
     sh.tab_scroll[t] = 0;
@@ -1167,7 +1181,13 @@ fn sh_scroll_to(
     }
     if v != sh.tab_scroll[sh.active] {
         sh.tab_scroll[sh.active] = v;
+        let t_raster = std::time::unix_now_millis();
         sh_raster(&*sh, &mut *page, font, v);
+        println!(
+            "ferbrowser: scroll y={} raster_ms={}",
+            v,
+            std::time::unix_now_millis() - t_raster,
+        );
         sh.dirty = true;
     }
 }
@@ -2315,6 +2335,7 @@ fn main() {
     println!("ferbrowser: first page loaded, entering message loop");
     sh_compose(&mut sh, &page, &font);
     sh_blit(&mut sh);
+    sh_log_t(&sh, "first-paint");
     sh.dirty = false;
 
     while !sh.quit {
@@ -2417,8 +2438,13 @@ fn main() {
             }
         }
         if sh.dirty {
+            let t_frame = std::time::unix_now_millis();
             sh_compose(&mut sh, &page, &font);
             sh_blit(&mut sh);
+            println!(
+                "ferbrowser: frame_ms={}",
+                std::time::unix_now_millis() - t_frame,
+            );
             sh.dirty = false;
             sh_update_window_title(&mut sh);
         }
