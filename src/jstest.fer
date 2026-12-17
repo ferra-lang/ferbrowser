@@ -85,6 +85,7 @@ fn jst_corpus_core() {
     jst_add(&mut s, &mut e, "function tag(parts, v) { return parts.join('|') + ':' + v; } tag`x${5}y`", "x|y:5");
     jst_add(&mut s, &mut e, "'Hello'.toLowerCase() + 'hello'.toUpperCase()", "helloHELLO");
     jst_add(&mut s, &mut e, "'  pad  '.trim().padStart(6, '*')", "***pad");
+    jst_add(&mut s, &mut e, "(function(){ var f = x => x + 1; var g = y /* c */ => y * 2; var async = 3; var h = async x => x; var o = {if: 1, in: 2}; var \\u00e9t\\u00e9 = 5; var a = 1; a **= 3; a ??= 9; a >>>= 0; return [f(1), g(2), async, typeof h, o.if + o.in, \\u00e9t\\u00e9, a, 2 ** 3, a === 1 ? 'y' : 'n'].join(); })()", "2,4,3,function,3,5,1,8,y");
     jst_add(&mut s, &mut e, "'abcabc'.indexOf('bc', 2) + '/' + 'abc'.repeat(2)", "4/abcabc");
     jst_add(&mut s, &mut e, "'a,b,,c'.split(',').length", "4");
     jst_add(&mut s, &mut e, "'hello world'.replace('o', '0') + '/' + 'aaa'.replaceAll('a', 'b')", "hell0 world/bbb");

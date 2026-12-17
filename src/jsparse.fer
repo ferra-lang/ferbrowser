@@ -307,51 +307,71 @@ pub fn jsp_scan_escape(p: &mut JsParser, buf: &mut Vec<u8>, in_template: bool) {
     let _ = in_template;
     buf.push(c as u8);
 }
+// Keywords grouped by first byte: most identifiers (lowercase,
+// non-keyword) fail after one compare instead of ~36.
 pub fn jsp_keyword(s: &str) -> i32 {
-    if s == "var" { return TK_VAR; }
-    if s == "let" { return TK_LET; }
-    if s == "const" { return TK_CONST; }
-    if s == "function" { return TK_FUNCTION; }
-    if s == "return" { return TK_RETURN; }
-    if s == "if" { return TK_IF; }
-    if s == "else" { return TK_ELSE; }
-    if s == "while" { return TK_WHILE; }
-    if s == "do" { return TK_DO; }
-    if s == "for" { return TK_FOR; }
-    if s == "switch" { return TK_SWITCH; }
-    if s == "case" { return TK_CASE; }
-    if s == "default" { return TK_DEFAULT; }
-    if s == "break" { return TK_BREAK; }
-    if s == "continue" { return TK_CONTINUE; }
-    if s == "try" { return TK_TRY; }
-    if s == "catch" { return TK_CATCH; }
-    if s == "finally" { return TK_FINALLY; }
-    if s == "throw" { return TK_THROW; }
-    if s == "new" { return TK_NEW; }
-    if s == "delete" { return TK_DELETE; }
-    if s == "typeof" { return TK_TYPEOF; }
-    if s == "void" { return TK_VOID; }
-    if s == "in" { return TK_IN; }
-    if s == "instanceof" { return TK_INSTANCEOF; }
-    if s == "class" { return TK_CLASS; }
-    if s == "extends" { return TK_EXTENDS; }
-    if s == "super" { return TK_SUPER; }
-    if s == "this" { return TK_THIS; }
-    if s == "true" { return TK_TRUE; }
-    if s == "false" { return TK_FALSE; }
-    if s == "null" { return TK_NULL; }
-    if s == "with" { return TK_WITH; }
-    if s == "debugger" { return TK_DEBUGGER; }
-    if s == "import" { return TK_IMPORT; }
-    if s == "export" { return TK_EXPORT; }
+    let n = s.len();
+    if n < 2 || n > 10 { return TK_IDENT; }
+    let c = s[0] as i32;
+    if c == 118 {
+        if s == "var" { return TK_VAR; }
+        if s == "void" { return TK_VOID; }
+    } else if c == 108 {
+        if s == "let" { return TK_LET; }
+    } else if c == 99 {
+        if s == "const" { return TK_CONST; }
+        if s == "case" { return TK_CASE; }
+        if s == "continue" { return TK_CONTINUE; }
+        if s == "catch" { return TK_CATCH; }
+        if s == "class" { return TK_CLASS; }
+    } else if c == 102 {
+        if s == "function" { return TK_FUNCTION; }
+        if s == "for" { return TK_FOR; }
+        if s == "finally" { return TK_FINALLY; }
+        if s == "false" { return TK_FALSE; }
+    } else if c == 114 {
+        if s == "return" { return TK_RETURN; }
+    } else if c == 105 {
+        if s == "if" { return TK_IF; }
+        if s == "in" { return TK_IN; }
+        if s == "instanceof" { return TK_INSTANCEOF; }
+        if s == "import" { return TK_IMPORT; }
+    } else if c == 101 {
+        if s == "else" { return TK_ELSE; }
+        if s == "extends" { return TK_EXTENDS; }
+        if s == "export" { return TK_EXPORT; }
+    } else if c == 119 {
+        if s == "while" { return TK_WHILE; }
+        if s == "with" { return TK_WITH; }
+    } else if c == 100 {
+        if s == "do" { return TK_DO; }
+        if s == "default" { return TK_DEFAULT; }
+        if s == "delete" { return TK_DELETE; }
+        if s == "debugger" { return TK_DEBUGGER; }
+    } else if c == 115 {
+        if s == "switch" { return TK_SWITCH; }
+        if s == "super" { return TK_SUPER; }
+    } else if c == 98 {
+        if s == "break" { return TK_BREAK; }
+    } else if c == 116 {
+        if s == "try" { return TK_TRY; }
+        if s == "throw" { return TK_THROW; }
+        if s == "typeof" { return TK_TYPEOF; }
+        if s == "this" { return TK_THIS; }
+        if s == "true" { return TK_TRUE; }
+    } else if c == 110 {
+        if s == "new" { return TK_NEW; }
+        if s == "null" { return TK_NULL; }
+    }
     return TK_IDENT;
 }
 
 pub fn jsp_advance(p: &mut JsParser) {
     p.prev_tok = p.tok;
     p.tok_newline = false;
-    p.tok_text = String::from("");
-    p.tok_text2 = String::from("");
+    // Heap alloc per assignment (~100 ns): only reset when set.
+    if p.tok_text.len() > 0 { p.tok_text = String::from(""); }
+    if p.tok_text2.len() > 0 { p.tok_text2 = String::from(""); }
     // Skip whitespace and comments.
     let mut scanning = true;
     while scanning {
@@ -422,8 +442,9 @@ pub fn jsp_advance(p: &mut JsParser) {
         }
         // Identifier with escapes: re-scan if backslash present
         // (rare; handled by raw text compare failing keywords).
-        p.tok_text = byt_substr(&p.src, start, p.pos);
-        p.tok = jsp_keyword(&p.tok_text.clone());
+        let word = byt_substr(&p.src, start, p.pos);
+        p.tok = jsp_keyword(&word);
+        p.tok_text = word;
         return;
     }
     if c == 92 && jsp_peek(&*p, 1) == 117 {
@@ -611,6 +632,11 @@ pub fn jsp_scan_punct(p: &mut JsParser) {
     let c1 = jsp_peek(&*p, 1);
     let c2 = jsp_peek(&*p, 2);
     let c3 = jsp_peek(&*p, 3);
+    // Every operator longer than one char has second char in this
+    // set; ( ) , ; { } [ ] : ~ ! etc. skip ~35 failed compares.
+    let multi = c1 == 61 || c1 == 62 || c1 == 60 || c1 == 38 || c1 == 124
+        || c1 == 42 || c1 == 43 || c1 == 45 || c1 == 63 || c1 == 46;
+    if multi {
     // Four-char.
     if c == 62 && c1 == 62 && c2 == 62 && c3 == 61 {
         p.pos += 4; p.tok = TK_USHR_ASSIGN; return;
@@ -649,6 +675,7 @@ pub fn jsp_scan_punct(p: &mut JsParser) {
     if c == 38 && c1 == 61 { p.pos += 2; p.tok = TK_AND_ASSIGN; return; }
     if c == 124 && c1 == 61 { p.pos += 2; p.tok = TK_OR_ASSIGN; return; }
     if c == 94 && c1 == 61 { p.pos += 2; p.tok = TK_XOR_ASSIGN; return; }
+    }
     // One-char.
     p.pos += 1;
     if c == 40 { p.tok = TK_LPAREN; }
@@ -853,7 +880,7 @@ pub fn jsp_stmt_inner(vm: &mut JsVm, p: &mut JsParser) -> i32 {
         jsp_advance(&mut *p);
         let mut label = -1;
         if p.tok == TK_IDENT && !p.tok_newline {
-            label = js_intern(&mut *vm, &p.tok_text.clone());
+            label = js_intern(&mut *vm, &p.tok_text);
             jsp_advance(&mut *p);
         }
         jsp_semi(&mut *p);
@@ -973,7 +1000,7 @@ pub fn jsp_binding_name(vm: &mut JsVm, p: &mut JsParser) -> i32 {
         jsp_advance(&mut *p);
         return -1;
     }
-    let id = js_intern(&mut *vm, &p.tok_text.clone());
+    let id = js_intern(&mut *vm, &p.tok_text);
     jsp_advance(&mut *p);
     return id;
 }
@@ -989,7 +1016,7 @@ pub fn jsp_module_specifier(vm: &mut JsVm, p: &mut JsParser) -> i32 {
         jsp_err(&mut *p, "Module specifier must be a string literal");
         return -1;
     }
-    let id = js_intern(&mut *vm, &p.tok_text.clone());
+    let id = js_intern(&mut *vm, &p.tok_text);
     jsp_advance(&mut *p);
     return id;
 }
@@ -1424,7 +1451,7 @@ pub fn jsp_pattern(vm: &mut JsVm, p: &mut JsParser) -> i32 {
 pub fn jsp_pattern_ex(vm: &mut JsVm, p: &mut JsParser, allow_default: bool) -> i32 {
     let mut pat = -1;
     if p.tok == TK_IDENT || p.tok == TK_LET || p.tok == TK_YIELD_IDENT_SENTINEL {
-        let nid = js_intern(&mut *vm, &p.tok_text.clone());
+        let nid = js_intern(&mut *vm, &p.tok_text);
         pat = js_ast(&mut *vm, JS_A_PAT_IDENT, -1, -1, -1, -1, nid, 0.0, 0);
         jsp_advance(&mut *p);
     } else if p.tok == TK_LBRACKET {
@@ -1467,7 +1494,7 @@ pub fn jsp_pattern_ex(vm: &mut JsVm, p: &mut JsParser, allow_default: bool) -> i
                 jsp_expect(&mut *p, TK_RBRACKET, "']'");
                 computed = 1;
             } else if p.tok == TK_STR || p.tok == TK_NUM {
-                key_name = js_intern(&mut *vm, &p.tok_text.clone());
+                key_name = js_intern(&mut *vm, &p.tok_text);
                 jsp_advance(&mut *p);
             } else {
                 key_name = js_intern(&mut *vm, &jsp_prop_name_text(&*p));
@@ -1582,7 +1609,7 @@ pub fn jsp_function(vm: &mut JsVm, p: &mut JsParser, is_decl: bool, is_async: bo
     }
     let mut name = -1;
     if p.tok == TK_IDENT {
-        name = js_intern(&mut *vm, &p.tok_text.clone());
+        name = js_intern(&mut *vm, &p.tok_text);
         jsp_advance(&mut *p);
     } else if is_decl {
         jsp_err(&mut *p, "Function declaration requires a name");
@@ -1616,7 +1643,7 @@ pub fn jsp_class(vm: &mut JsVm, p: &mut JsParser, is_decl: bool) -> i32 {
     jsp_advance(&mut *p); // class
     let mut name = -1;
     if p.tok == TK_IDENT {
-        name = js_intern(&mut *vm, &p.tok_text.clone());
+        name = js_intern(&mut *vm, &p.tok_text);
         jsp_advance(&mut *p);
     } else if is_decl && p.tok != TK_EXTENDS {
         jsp_err(&mut *p, "Class declaration requires a name");
@@ -1795,7 +1822,21 @@ pub fn jsp_assign_expr(vm: &mut JsVm, p: &mut JsParser) -> i32 {
 pub fn jsp_assign_inner(vm: &mut JsVm, p: &mut JsParser) -> i32 {
     // Arrow functions: ident =>, async ident =>, (params) =>,
     // async (params) =>.
-    if p.tok == TK_IDENT {
+    // Raw peek past a plain identifier: only `=` (=>), `/` (comment),
+    // a line break or non-ASCII can start an arrow/async form. Otherwise
+    // skip jsp_save/relex (5 heap allocs per identifier-led expression).
+    let mut maybe = true;
+    if p.tok == TK_IDENT && p.tok_text != "async" {
+        let mut q = p.pos;
+        while q < p.src.len() && ((p.src[q] as i32) == 32 || (p.src[q] as i32) == 9) { q += 1; }
+        if q < p.src.len() {
+            let nb = p.src[q] as i32;
+            if nb != 61 && nb != 47 && nb != 10 && nb != 13 && nb != 11 && nb != 12 && nb < 128 {
+                maybe = false;
+            }
+        }
+    }
+    if maybe && p.tok == TK_IDENT {
         let saved = jsp_save(&*p);
         let name_text = p.tok_text.clone();
         let is_async_kw = name_text == "async";
@@ -2248,7 +2289,7 @@ pub fn jsp_primary(vm: &mut JsVm, p: &mut JsParser) -> i32 {
             }
             jsp_restore(&mut *p, &saved);
         }
-        let name = js_intern(&mut *vm, &p.tok_text.clone());
+        let name = js_intern(&mut *vm, &p.tok_text);
         jsp_advance(&mut *p);
         return js_ast(&mut *vm, JS_A_IDENT, -1, -1, -1, -1, name, 0.0, 0);
     }
@@ -2390,7 +2431,7 @@ pub fn jsp_object_prop(vm: &mut JsVm, p: &mut JsParser) -> i32 {
         jsp_expect(&mut *p, TK_RBRACKET, "']'");
         flags += 1;
     } else if p.tok == TK_STR {
-        key_name = js_intern(&mut *vm, &p.tok_text.clone());
+        key_name = js_intern(&mut *vm, &p.tok_text);
         jsp_advance(&mut *p);
     } else if p.tok == TK_NUM {
         key_name = js_intern(&mut *vm, &js_num_to_string(p.tok_num));

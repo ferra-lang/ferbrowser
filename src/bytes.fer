@@ -119,11 +119,22 @@ pub fn byt_to_string(buf: &Vec<u8>) -> String {
 pub fn byt_substr(s: &str, start: i32, end: i32) -> String {
     let mut buf: Vec<u8> = Vec::new();
     let mut i = start;
+    let mut ascii = true;
+    if end > start { buf.reserve(end - start); }
     while i < end && i < s.len() {
-        buf.push(s[i] as u8);
+        let b = s[i] as i32;
+        if b >= 128 { ascii = false; }
+        buf.push(b as u8);
         i += 1;
     }
-    return byt_to_string(&buf);
+    // Pure ASCII needs no validation/repair pass (identifiers).
+    if !ascii {
+        return byt_to_string(&buf);
+    }
+    match String::from_utf8(buf) {
+        Ok(r) => { return r; }
+        Err(e) => { return String::from(""); },
+    }
 }
 
 // ASCII-lowercased copy of s[start..end] (tag/attribute names).
