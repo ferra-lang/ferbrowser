@@ -125,7 +125,7 @@ struct H2Frame {
 
 // Per-request exchange state, threaded through the frame
 // pump (also while request DATA is still being sent).
-struct H2Exchange {
+pub struct H2Exchange {
     stream_id: i32,
     status: i32,
     names: Vec<String>,
@@ -687,6 +687,14 @@ fn h2_pump_one(conn: &mut H2Conn, exch: &mut H2Exchange) {
         }
         return;
     }
+    h2_handle_frame(&mut *conn, &frame, &mut *exch);
+}
+
+// Handle one already-read frame for `exch` (the exchange the
+// frame belongs to, or a control exchange with stream_id 0
+// for connection-level frames).
+fn h2_handle_frame(conn: &mut H2Conn, frame: &H2Frame,
+                   exch: &mut H2Exchange) {
     // The server's first frame must be SETTINGS
     // (RFC 9113 Section 3.4).
     if conn.settings_seen == 0 && frame.ftype != H2_SETTINGS {
@@ -873,7 +881,7 @@ fn h2_pump_one(conn: &mut H2Conn, exch: &mut H2Exchange) {
     if frame.ftype == H2_HEADERS {
         // Assemble the full header block first.
         let (fok, frag, end_stream) =
-            h2_headers_fragment(&frame);
+            h2_headers_fragment(frame);
         if fok == 0 {
             h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
             exch.error = String::from(
@@ -1252,6 +1260,416 @@ pub fn h2_request(conn: &mut H2Conn, names: &Vec<String>,
     return H2Response {
         ok: 1, error: String::from(""), retry: 0,
         status: status, names: names,
+        values: values, body: body,
+    };
+}
+
+// ---- multiplexed GETs (several streams in flight on one
+// connection, one thread) ----
+
+fn h2_exch_new(stream_id: i32, is_head: i32,
+               max_body: i32) -> H2Exchange {
+    let en: Vec<String> = Vec::new();
+    let ev: Vec<String> = Vec::new();
+    let eb: Vec<u8> = Vec::new();
+    return H2Exchange {
+        stream_id: stream_id, status: 0, names: en, values: ev,
+        body: eb, headers_done: 0, end_stream: 0,
+        error: String::from(""), retry: 0, got_any_frame: 0,
+        content_length: -1, stream_replenish: 0,
+        is_head: is_head, max_body: max_body,
+    };
+}
+
+// Send one body-less request (HEADERS [+ CONTINUATION],
+// END_STREAM) and return its exchange without reading
+// anything. exch.error is set (with retry 1 = never sent,
+// 2 = write failed) when it could not be sent.
+pub fn h2_exch_begin(conn: &mut H2Conn, names: &Vec<String>,
+                     values: &Vec<String>,
+                     never_index: &Vec<i32>, is_head: i32,
+                     max_body: i32) -> H2Exchange {
+    let mut exch = h2_exch_new(0, is_head, max_body);
+    let unusable = conn.dead == 1 || conn.goaway == 1 ||
+                   conn.next_stream_id > 2147483645;
+    if unusable {
+        exch.error = String::from("http2: connection unusable");
+        exch.retry = 1;
+    } else {
+        exch.stream_id = conn.next_stream_id;
+        conn.next_stream_id += 2;
+    }
+    let block = hpk_encode(&mut conn.enc, names, values,
+                           never_index);
+    let mut offset = 0;
+    let mut first = 1;
+    loop {
+        if unusable {
+            break;
+        }
+        let remaining = block.len() - offset;
+        let chunk = if remaining > conn.peer_max_frame {
+            conn.peer_max_frame
+        } else {
+            remaining
+        };
+        let mut payload: Vec<u8> = Vec::new();
+        let mut k = 0;
+        while k < chunk {
+            payload.push(block[offset + k]);
+            k += 1;
+        }
+        offset += chunk;
+        let last = offset >= block.len();
+        let mut flags = 0;
+        if last {
+            flags = flags | H2_FLAG_END_HEADERS;
+        }
+        if first == 1 {
+            flags = flags | H2_FLAG_END_STREAM;
+        }
+        let ftype = if first == 1 { H2_HEADERS } else { H2_CONTINUATION };
+        if h2_send_frame(&mut *conn, ftype, flags, exch.stream_id,
+                         &payload) == 0 {
+            exch.error = String::from("http2: write failed");
+            exch.retry = 2;
+            break;
+        }
+        first = 0;
+        if last {
+            break;
+        }
+    }
+    return exch;
+}
+
+// Fixed batch of 8 concurrent exchanges (Ferra has no
+// Vec of structs, so they are named slots).
+pub const H2_BATCH_MAX: i32 = 8;
+
+pub struct H2Batch {
+    n: i32,
+    e0: H2Exchange,
+    e1: H2Exchange,
+    e2: H2Exchange,
+    e3: H2Exchange,
+    e4: H2Exchange,
+    e5: H2Exchange,
+    e6: H2Exchange,
+    e7: H2Exchange,
+}
+
+pub fn h2_batch_new() -> H2Batch {
+    return H2Batch {
+        n: 0,
+        e0: h2_exch_new(0, 0, 0),
+        e1: h2_exch_new(0, 0, 0),
+        e2: h2_exch_new(0, 0, 0),
+        e3: h2_exch_new(0, 0, 0),
+        e4: h2_exch_new(0, 0, 0),
+        e5: h2_exch_new(0, 0, 0),
+        e6: h2_exch_new(0, 0, 0),
+        e7: h2_exch_new(0, 0, 0),
+    };
+}
+
+fn h2_exch_pending(exch: &H2Exchange) -> bool {
+    return exch.end_stream == 0 && exch.error.len() == 0;
+}
+
+fn h2b_sid(b: &H2Batch, i: i32) -> i32 {
+    if i == 0 {
+        return b.e0.stream_id;
+    } else if i == 1 {
+        return b.e1.stream_id;
+    } else if i == 2 {
+        return b.e2.stream_id;
+    } else if i == 3 {
+        return b.e3.stream_id;
+    } else if i == 4 {
+        return b.e4.stream_id;
+    } else if i == 5 {
+        return b.e5.stream_id;
+    } else if i == 6 {
+        return b.e6.stream_id;
+    } else if i == 7 {
+        return b.e7.stream_id;
+    }
+    return -1;
+}
+
+fn h2b_pending(b: &H2Batch, i: i32) -> bool {
+    if i >= b.n {
+        return false;
+    }
+    if i == 0 {
+        return h2_exch_pending(&b.e0);
+    } else if i == 1 {
+        return h2_exch_pending(&b.e1);
+    } else if i == 2 {
+        return h2_exch_pending(&b.e2);
+    } else if i == 3 {
+        return h2_exch_pending(&b.e3);
+    } else if i == 4 {
+        return h2_exch_pending(&b.e4);
+    } else if i == 5 {
+        return h2_exch_pending(&b.e5);
+    } else if i == 6 {
+        return h2_exch_pending(&b.e6);
+    } else if i == 7 {
+        return h2_exch_pending(&b.e7);
+    }
+    return false;
+}
+
+fn h2b_got_any(b: &H2Batch, i: i32) -> i32 {
+    if i == 0 {
+        return b.e0.got_any_frame;
+    } else if i == 1 {
+        return b.e1.got_any_frame;
+    } else if i == 2 {
+        return b.e2.got_any_frame;
+    } else if i == 3 {
+        return b.e3.got_any_frame;
+    } else if i == 4 {
+        return b.e4.got_any_frame;
+    } else if i == 5 {
+        return b.e5.got_any_frame;
+    } else if i == 6 {
+        return b.e6.got_any_frame;
+    } else if i == 7 {
+        return b.e7.got_any_frame;
+    }
+    return 0;
+}
+
+fn h2b_fail(b: &mut H2Batch, i: i32, msg: &str, retry: i32) {
+    if i == 0 {
+        b.e0.error = String::from(msg);
+        b.e0.retry = retry;
+    } else if i == 1 {
+        b.e1.error = String::from(msg);
+        b.e1.retry = retry;
+    } else if i == 2 {
+        b.e2.error = String::from(msg);
+        b.e2.retry = retry;
+    } else if i == 3 {
+        b.e3.error = String::from(msg);
+        b.e3.retry = retry;
+    } else if i == 4 {
+        b.e4.error = String::from(msg);
+        b.e4.retry = retry;
+    } else if i == 5 {
+        b.e5.error = String::from(msg);
+        b.e5.retry = retry;
+    } else if i == 6 {
+        b.e6.error = String::from(msg);
+        b.e6.retry = retry;
+    } else if i == 7 {
+        b.e7.error = String::from(msg);
+        b.e7.retry = retry;
+    }
+}
+
+fn h2b_handle(conn: &mut H2Conn, frame: &H2Frame,
+              b: &mut H2Batch, i: i32) {
+    if i == 0 {
+        h2_handle_frame(&mut *conn, frame, &mut b.e0);
+    } else if i == 1 {
+        h2_handle_frame(&mut *conn, frame, &mut b.e1);
+    } else if i == 2 {
+        h2_handle_frame(&mut *conn, frame, &mut b.e2);
+    } else if i == 3 {
+        h2_handle_frame(&mut *conn, frame, &mut b.e3);
+    } else if i == 4 {
+        h2_handle_frame(&mut *conn, frame, &mut b.e4);
+    } else if i == 5 {
+        h2_handle_frame(&mut *conn, frame, &mut b.e5);
+    } else if i == 6 {
+        h2_handle_frame(&mut *conn, frame, &mut b.e6);
+    } else if i == 7 {
+        h2_handle_frame(&mut *conn, frame, &mut b.e7);
+    }
+}
+
+// Slot i takes a freshly begun exchange.
+pub fn h2_batch_begin(conn: &mut H2Conn, b: &mut H2Batch, i: i32,
+                      names: &Vec<String>, values: &Vec<String>,
+                      never_index: &Vec<i32>, max_body: i32) {
+    let ex = h2_exch_begin(&mut *conn, names, values, never_index,
+                           0, max_body);
+    if i == 0 {
+        b.e0 = ex;
+    } else if i == 1 {
+        b.e1 = ex;
+    } else if i == 2 {
+        b.e2 = ex;
+    } else if i == 3 {
+        b.e3 = ex;
+    } else if i == 4 {
+        b.e4 = ex;
+    } else if i == 5 {
+        b.e5 = ex;
+    } else if i == 6 {
+        b.e6 = ex;
+    } else if i == 7 {
+        b.e7 = ex;
+    }
+    if i + 1 > b.n {
+        b.n = i + 1;
+    }
+}
+
+// Fail every exchange still waiting (connection-level
+// error): retry 1 when the server did not process it
+// (GOAWAY), 2 when nothing arrived for it, else 3.
+fn h2b_fail_pending(conn: &H2Conn, b: &mut H2Batch, msg: &str,
+                    retry_in: i32) {
+    let mut i = 0;
+    while i < b.n {
+        if h2b_pending(&*b, i) {
+            let mut r = retry_in;
+            if r == 0 {
+                r = if h2b_got_any(&*b, i) == 0 { 2 } else { 3 };
+            }
+            if conn.goaway == 1 &&
+               h2b_sid(&*b, i) > conn.goaway_last_stream {
+                r = 1;
+            }
+            h2b_fail(&mut *b, i, msg, r);
+        }
+        i += 1;
+    }
+}
+
+// Read frames until every exchange has finished (or
+// failed), dispatching each to its stream.
+pub fn h2_pump_batch(conn: &mut H2Conn, b: &mut H2Batch) {
+    let mut ctl = h2_exch_new(0, 0, 0);
+    loop {
+        let mut pending = 0;
+        let mut i = 0;
+        while i < b.n {
+            if h2b_pending(&*b, i) {
+                pending += 1;
+            }
+            i += 1;
+        }
+        if pending == 0 {
+            break;
+        }
+        let frame = h2_read_frame(&mut *conn);
+        if frame.ok == 0 {
+            conn.dead = 1;
+            let emsg = frame.error.clone();
+            h2b_fail_pending(&*conn, &mut *b, &emsg, 0);
+            break;
+        }
+        let mut k = -1;
+        i = 0;
+        while i < b.n {
+            if h2b_sid(&*b, i) == frame.stream_id {
+                k = i;
+                break;
+            }
+            i += 1;
+        }
+        if k >= 0 {
+            h2b_handle(&mut *conn, &frame, &mut *b, k);
+        } else {
+            ctl.error = String::from("");
+            h2_handle_frame(&mut *conn, &frame, &mut ctl);
+            if ctl.error.len() > 0 {
+                conn.dead = 1;
+                let cmsg = ctl.error.clone();
+                h2b_fail_pending(&*conn, &mut *b, &cmsg, 3);
+                break;
+            }
+        }
+        if conn.goaway == 1 {
+            i = 0;
+            while i < b.n {
+                if h2b_pending(&*b, i) &&
+                   h2b_sid(&*b, i) > conn.goaway_last_stream {
+                    h2b_fail(&mut *b, i,
+                             "http2: GOAWAY before stream processed", 1);
+                }
+                i += 1;
+            }
+        }
+        if conn.dead == 1 {
+            h2b_fail_pending(&*conn, &mut *b,
+                             "http2: connection closed", 0);
+            break;
+        }
+    }
+    conn.last_used_ms = std::time::unix_now_millis();
+    if conn.dead == 0 && conn.conn_replenish > 0 {
+        let inc = conn.conn_replenish;
+        conn.conn_replenish = 0;
+        h2_send_window_update(&mut *conn, 0, inc);
+    }
+}
+
+pub fn h2_batch_response(conn: &mut H2Conn, b: &H2Batch,
+                         i: i32) -> H2Response {
+    if i == 0 {
+        return h2_exch_response(&mut *conn, &b.e0);
+    } else if i == 1 {
+        return h2_exch_response(&mut *conn, &b.e1);
+    } else if i == 2 {
+        return h2_exch_response(&mut *conn, &b.e2);
+    } else if i == 3 {
+        return h2_exch_response(&mut *conn, &b.e3);
+    } else if i == 4 {
+        return h2_exch_response(&mut *conn, &b.e4);
+    } else if i == 5 {
+        return h2_exch_response(&mut *conn, &b.e5);
+    } else if i == 6 {
+        return h2_exch_response(&mut *conn, &b.e6);
+    } else if i == 7 {
+        return h2_exch_response(&mut *conn, &b.e7);
+    }
+    return h2_response_err("http2: bad slot", 3);
+}
+
+// Shape a finished exchange as an H2Response (shared tail
+// of h2_request).
+pub fn h2_exch_response(conn: &mut H2Conn,
+                        exch: &H2Exchange) -> H2Response {
+    if exch.error.len() > 0 {
+        let mut resp = h2_response_err(&exch.error.clone(),
+                                       exch.retry);
+        resp.status = exch.status;
+        return resp;
+    }
+    if exch.end_stream == 0 {
+        return h2_response_err("http2: no response", 3);
+    }
+    if exch.content_length >= 0 && exch.is_head == 0 &&
+       exch.status != 204 && exch.status != 304 &&
+       exch.body.len() != exch.content_length {
+        return h2_response_err(
+            "http2: content-length mismatch", 3);
+    }
+    conn.requests_done += 1;
+    let mut names: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    let mut ni = 0;
+    while ni < exch.names.len() {
+        names.push(exch.names[ni].clone());
+        values.push(exch.values[ni].clone());
+        ni += 1;
+    }
+    let mut body: Vec<u8> = Vec::new();
+    let mut bi = 0;
+    while bi < exch.body.len() {
+        body.push(exch.body[bi]);
+        bi += 1;
+    }
+    return H2Response {
+        ok: 1, error: String::from(""), retry: 0,
+        status: exch.status, names: names,
         values: values, body: body,
     };
 }

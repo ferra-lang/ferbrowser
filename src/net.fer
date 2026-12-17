@@ -969,9 +969,17 @@ pub struct HttpClient {
     image_cap: i32,
     css_cap: i32,
     img_cap: i32,
+    // Prefetched (not yet consumed) raw responses, filled by
+    // net_prefetch over one multiplexed HTTP/2 connection and
+    // taken by net_fetch_url when the same request context
+    // asks for the same URL. pf_keys[i] <-> the other pf_* vectors.
+    pf_keys: Vec<String>,
+    pf_slots: PfSlots,
 }
 
 pub fn net_client_new() -> HttpClient {
+    let pf_k: Vec<String> = Vec::new();
+    let pfx_slots = pfs_new();
     let hn: Vec<String> = Vec::new();
     let hv: Vec<String> = Vec::new();
     let (h2_tx, h2_rx): (Sender<TcpStream>,
@@ -1014,6 +1022,7 @@ pub fn net_client_new() -> HttpClient {
         h2_pool_queue: h2_queue,
         body_cap: 0, sheet_cap: 0, image_cap: 0,
         css_cap: 0, img_cap: 0,
+        pf_keys: pf_k, pf_slots: pfx_slots,
     };
     // Persistent cookies/cache are opt-in via the profile
     // directory so tests and one-off fetches stay hermetic.
@@ -1047,6 +1056,8 @@ pub fn net_client_clear_context(client: &mut HttpClient) {
 // in its host slot from construction, and the browser host
 // replaces it with net_client_new() when a page actually loads.
 pub fn net_client_blank() -> HttpClient {
+    let pf_k: Vec<String> = Vec::new();
+    let pfx_slots = pfs_new();
     let hn: Vec<String> = Vec::new();
     let hv: Vec<String> = Vec::new();
     let (h2_tx, h2_rx): (Sender<TcpStream>,
@@ -1085,6 +1096,7 @@ pub fn net_client_blank() -> HttpClient {
         h2_pool_queue: h2_queue,
         body_cap: 0, sheet_cap: 0, image_cap: 0,
         css_cap: 0, img_cap: 0,
+        pf_keys: pf_k, pf_slots: pfx_slots,
     };
 }
 
@@ -1692,6 +1704,10 @@ fn net_h2_exchange(client: &mut HttpClient,
     let h2resp = h2_request(&mut *conn, &h.names, &h.values,
                             &h.never, &body, is_head,
                             net_body_cap(&*client));
+    return net_h2_shape(url, &h2resp);
+}
+
+fn net_h2_shape(url: &Url, h2resp: &H2Response) -> HttpResponse {
     let mut resp = net_blank_response();
     resp.final_url = url_to_string(url);
     resp.alpn = String::from("h2");
@@ -2225,6 +2241,527 @@ pub fn net_fetch(client: &mut HttpClient, raw_url: &str) -> HttpResponse {
     return resp;
 }
 
+// ---- prefetch: many GETs in flight on one HTTP/2 connection ----
+//
+// net_prefetch sends up to NET_PF_BATCH requests per origin as
+// separate streams of the pooled (or freshly opened) h2
+// connection and reads the responses interleaved, on this
+// thread. Results wait in client.pf_*; net_fetch_url consumes
+// one when the same URL is requested in the same request
+// context, so redirects, cookies, gzip, cache and CORS checks
+// all run exactly as for a normal fetch, in the caller's order.
+// Anything unusual (proxy, no h2, error, non-GET context)
+// simply leaves the URL to the sequential path.
+// ponytail: Cookie headers are taken from the jar at send time
+// (cookies set by an earlier prefetched response are not sent
+// on its siblings); stream concurrency assumes the server
+// allows >= NET_PF_BATCH (REFUSED_STREAM falls back).
+
+fn net_pf_key(client: &HttpClient, url_str: &str) -> String {
+    return format!("{}|{}|{}|{}|{}|{}", client.req_dest.clone(),
+                   client.req_mode.clone(), client.req_no_cookies,
+                   client.req_referer.clone(),
+                   client.req_origin.clone(), url_str);
+}
+
+fn net_pf_eligible(client: &HttpClient) -> bool {
+    return client.h2_enabled == 1 && client.req_body.len() == 0 &&
+           client.req_hnames.len() == 0 &&
+           (client.req_method.len() == 0 ||
+            client.req_method.clone() == "GET");
+}
+
+fn net_pf_find(client: &HttpClient, url_str: &str) -> i32 {
+    if client.pf_keys.len() == 0 || !net_pf_eligible(client) {
+        return -1;
+    }
+    let key = net_pf_key(client, url_str);
+    let mut i = 0;
+    while i < client.pf_keys.len() {
+        if client.pf_keys[i].clone() == key {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+const NET_PF_SLOTS: i32 = 32;
+
+// Fixed table of prefetched raw responses (Ferra has no Vec of
+// structs). A segfault with a shared byte pool in HttpClient was
+// avoided by keeping each body inside its own HttpResponse.
+pub struct PfSlots {
+    s0: HttpResponse,
+    s1: HttpResponse,
+    s2: HttpResponse,
+    s3: HttpResponse,
+    s4: HttpResponse,
+    s5: HttpResponse,
+    s6: HttpResponse,
+    s7: HttpResponse,
+    s8: HttpResponse,
+    s9: HttpResponse,
+    s10: HttpResponse,
+    s11: HttpResponse,
+    s12: HttpResponse,
+    s13: HttpResponse,
+    s14: HttpResponse,
+    s15: HttpResponse,
+    s16: HttpResponse,
+    s17: HttpResponse,
+    s18: HttpResponse,
+    s19: HttpResponse,
+    s20: HttpResponse,
+    s21: HttpResponse,
+    s22: HttpResponse,
+    s23: HttpResponse,
+    s24: HttpResponse,
+    s25: HttpResponse,
+    s26: HttpResponse,
+    s27: HttpResponse,
+    s28: HttpResponse,
+    s29: HttpResponse,
+    s30: HttpResponse,
+    s31: HttpResponse,
+}
+
+fn pfs_new() -> PfSlots {
+    return PfSlots {
+        s0: net_blank_response(),
+        s1: net_blank_response(),
+        s2: net_blank_response(),
+        s3: net_blank_response(),
+        s4: net_blank_response(),
+        s5: net_blank_response(),
+        s6: net_blank_response(),
+        s7: net_blank_response(),
+        s8: net_blank_response(),
+        s9: net_blank_response(),
+        s10: net_blank_response(),
+        s11: net_blank_response(),
+        s12: net_blank_response(),
+        s13: net_blank_response(),
+        s14: net_blank_response(),
+        s15: net_blank_response(),
+        s16: net_blank_response(),
+        s17: net_blank_response(),
+        s18: net_blank_response(),
+        s19: net_blank_response(),
+        s20: net_blank_response(),
+        s21: net_blank_response(),
+        s22: net_blank_response(),
+        s23: net_blank_response(),
+        s24: net_blank_response(),
+        s25: net_blank_response(),
+        s26: net_blank_response(),
+        s27: net_blank_response(),
+        s28: net_blank_response(),
+        s29: net_blank_response(),
+        s30: net_blank_response(),
+        s31: net_blank_response(),
+    };
+}
+
+fn pfs_get(p: &PfSlots, i: i32) -> HttpResponse {
+    if i == 0 {
+        return net_clone_response(&p.s0);
+    } else if i == 1 {
+        return net_clone_response(&p.s1);
+    } else if i == 2 {
+        return net_clone_response(&p.s2);
+    } else if i == 3 {
+        return net_clone_response(&p.s3);
+    } else if i == 4 {
+        return net_clone_response(&p.s4);
+    } else if i == 5 {
+        return net_clone_response(&p.s5);
+    } else if i == 6 {
+        return net_clone_response(&p.s6);
+    } else if i == 7 {
+        return net_clone_response(&p.s7);
+    } else if i == 8 {
+        return net_clone_response(&p.s8);
+    } else if i == 9 {
+        return net_clone_response(&p.s9);
+    } else if i == 10 {
+        return net_clone_response(&p.s10);
+    } else if i == 11 {
+        return net_clone_response(&p.s11);
+    } else if i == 12 {
+        return net_clone_response(&p.s12);
+    } else if i == 13 {
+        return net_clone_response(&p.s13);
+    } else if i == 14 {
+        return net_clone_response(&p.s14);
+    } else if i == 15 {
+        return net_clone_response(&p.s15);
+    } else if i == 16 {
+        return net_clone_response(&p.s16);
+    } else if i == 17 {
+        return net_clone_response(&p.s17);
+    } else if i == 18 {
+        return net_clone_response(&p.s18);
+    } else if i == 19 {
+        return net_clone_response(&p.s19);
+    } else if i == 20 {
+        return net_clone_response(&p.s20);
+    } else if i == 21 {
+        return net_clone_response(&p.s21);
+    } else if i == 22 {
+        return net_clone_response(&p.s22);
+    } else if i == 23 {
+        return net_clone_response(&p.s23);
+    } else if i == 24 {
+        return net_clone_response(&p.s24);
+    } else if i == 25 {
+        return net_clone_response(&p.s25);
+    } else if i == 26 {
+        return net_clone_response(&p.s26);
+    } else if i == 27 {
+        return net_clone_response(&p.s27);
+    } else if i == 28 {
+        return net_clone_response(&p.s28);
+    } else if i == 29 {
+        return net_clone_response(&p.s29);
+    } else if i == 30 {
+        return net_clone_response(&p.s30);
+    } else if i == 31 {
+        return net_clone_response(&p.s31);
+    }
+    return net_blank_response();
+}
+
+fn pfs_set(p: &mut PfSlots, i: i32, r: &HttpResponse) {
+    if i == 0 {
+        p.s0 = net_clone_response(r);
+    } else if i == 1 {
+        p.s1 = net_clone_response(r);
+    } else if i == 2 {
+        p.s2 = net_clone_response(r);
+    } else if i == 3 {
+        p.s3 = net_clone_response(r);
+    } else if i == 4 {
+        p.s4 = net_clone_response(r);
+    } else if i == 5 {
+        p.s5 = net_clone_response(r);
+    } else if i == 6 {
+        p.s6 = net_clone_response(r);
+    } else if i == 7 {
+        p.s7 = net_clone_response(r);
+    } else if i == 8 {
+        p.s8 = net_clone_response(r);
+    } else if i == 9 {
+        p.s9 = net_clone_response(r);
+    } else if i == 10 {
+        p.s10 = net_clone_response(r);
+    } else if i == 11 {
+        p.s11 = net_clone_response(r);
+    } else if i == 12 {
+        p.s12 = net_clone_response(r);
+    } else if i == 13 {
+        p.s13 = net_clone_response(r);
+    } else if i == 14 {
+        p.s14 = net_clone_response(r);
+    } else if i == 15 {
+        p.s15 = net_clone_response(r);
+    } else if i == 16 {
+        p.s16 = net_clone_response(r);
+    } else if i == 17 {
+        p.s17 = net_clone_response(r);
+    } else if i == 18 {
+        p.s18 = net_clone_response(r);
+    } else if i == 19 {
+        p.s19 = net_clone_response(r);
+    } else if i == 20 {
+        p.s20 = net_clone_response(r);
+    } else if i == 21 {
+        p.s21 = net_clone_response(r);
+    } else if i == 22 {
+        p.s22 = net_clone_response(r);
+    } else if i == 23 {
+        p.s23 = net_clone_response(r);
+    } else if i == 24 {
+        p.s24 = net_clone_response(r);
+    } else if i == 25 {
+        p.s25 = net_clone_response(r);
+    } else if i == 26 {
+        p.s26 = net_clone_response(r);
+    } else if i == 27 {
+        p.s27 = net_clone_response(r);
+    } else if i == 28 {
+        p.s28 = net_clone_response(r);
+    } else if i == 29 {
+        p.s29 = net_clone_response(r);
+    } else if i == 30 {
+        p.s30 = net_clone_response(r);
+    } else if i == 31 {
+        p.s31 = net_clone_response(r);
+    }
+}
+
+// Take a stored raw response and tombstone its entry (key ""
+// never matches; the slot is reused by the next store).
+fn net_pf_take(client: &mut HttpClient, idx: i32) -> HttpResponse {
+    let resp = pfs_get(&client.pf_slots, idx);
+    client.pf_keys[idx] = String::from("");
+    return resp;
+}
+
+pub fn net_prefetch_clear(client: &mut HttpClient) {
+    client.pf_keys.truncate(0);
+}
+
+fn net_pf_store(client: &mut HttpClient, url_str: &str,
+                resp: &HttpResponse) {
+    let key = net_pf_key(&*client, url_str);
+    let mut slot = -1;
+    let mut i = 0;
+    while i < client.pf_keys.len() {
+        if client.pf_keys[i].len() == 0 {
+            slot = i;
+            break;
+        }
+        i += 1;
+    }
+    if slot < 0 {
+        if client.pf_keys.len() >= NET_PF_SLOTS {
+            return;
+        }
+        client.pf_keys.push(key);
+        slot = client.pf_keys.len() - 1;
+    } else {
+        client.pf_keys[slot] = key;
+    }
+    pfs_set(&mut client.pf_slots, slot, resp);
+}
+
+// Send urls[from..] (at most H2_BATCH_MAX) as streams on an
+// open connection, pump them together, store every usable
+// response. Returns how many requests were attempted.
+fn net_h2_exchange_multi(client: &mut HttpClient, conn: &mut H2Conn,
+                         urls: &Vec<String>, from: i32) -> i32 {
+    let mut batch = h2_batch_new();
+    let mut n = urls.len() - from;
+    if n > H2_BATCH_MAX {
+        n = H2_BATCH_MAX;
+    }
+    let mut i = 0;
+    while i < n {
+        let u = url_parse(&urls[from + i]);
+        let h = net_build_h2_headers(&*client, &u, "", "");
+        h2_batch_begin(&mut *conn, &mut batch, i, &h.names, &h.values,
+                       &h.never, net_body_cap(&*client));
+        i += 1;
+    }
+    h2_pump_batch(&mut *conn, &mut batch);
+    i = 0;
+    while i < n {
+        let h2resp = h2_batch_response(&mut *conn, &batch, i);
+        if h2resp.ok == 1 {
+            let u = url_parse(&urls[from + i]);
+            let resp = net_h2_shape(&u, &h2resp);
+            net_pf_store(&mut *client, &urls[from + i], &resp);
+        }
+        i += 1;
+    }
+    return n;
+}
+
+// Pooled-connection candidate for a multi exchange; mirrors
+// net_h2_pool_try_one (-2 = rotated/closed, keep looking).
+fn net_h2_pool_try_multi(client: &mut HttpClient, urls: &Vec<String>,
+                         from: i32, origin: &str, stream: TcpStream,
+                         idx: i32, now: i64) -> i32 {
+    let mut result = -2;
+    let slot = net_h2_slot_mut(&mut *client, idx);
+    let valid = slot.valid;
+    let slot_origin = slot.origin.clone();
+    let goaway = slot.goaway;
+    let idle_ms = now - slot.last_used_ms;
+    let mut conn = h2_conn_from_slot(&*slot, stream);
+    let mut pool_it = 0;
+    if valid == 0 || goaway == 1 ||
+       idle_ms > NET_H2_POOL_IDLE_MS {
+        h2_conn_close(&mut conn);
+    } else if slot_origin != origin {
+        pool_it = 1;
+    } else {
+        result = net_h2_exchange_multi(&mut *client, &mut conn,
+                                       urls, from);
+        if conn.dead == 0 && conn.goaway == 0 {
+            pool_it = 1;
+        } else {
+            h2_conn_close(&mut conn);
+        }
+    }
+    let slot2 = net_h2_slot_mut(&mut *client, idx);
+    let tcp = h2_conn_into_slot(conn, slot2);
+    if pool_it == 1 {
+        client.h2_pool_tx.send(tcp);
+        client.h2_pool_queue.push(idx);
+    } else {
+        let slot3 = net_h2_slot_mut(&mut *client, idx);
+        slot3.valid = 0;
+        slot3.origin = String::from("");
+        let _ = tcp;
+    }
+    return result;
+}
+
+// -1 = no pooled connection for the origin; else the number
+// of requests attempted on it.
+fn net_h2_pool_multi(client: &mut HttpClient, urls: &Vec<String>,
+                     from: i32) -> i32 {
+    let u0 = url_parse(&urls[from]);
+    let origin = net_h2_origin(&u0);
+    let now = std::time::unix_now_millis();
+    let mut rotations = client.h2_pool_queue.len();
+    while rotations > 0 {
+        rotations -= 1;
+        let stream = match client.h2_pool_rx.try_recv() {
+            Some(v) => v,
+            None => {
+                client.h2_pool_queue.truncate(0);
+                return -1;
+            }
+        };
+        let idx = net_h2_queue_shift(&mut *client);
+        if idx < 0 {
+            continue;
+        }
+        let n = net_h2_pool_try_multi(&mut *client, urls, from,
+                                      &origin, stream, idx, now);
+        if n != -2 {
+            return n;
+        }
+    }
+    return -1;
+}
+
+// All of `group` share one origin.
+fn net_prefetch_origin(client: &mut HttpClient, group: &Vec<String>) {
+    let mut from = 0;
+    while from < group.len() {
+        let mut n = net_h2_pool_multi(&mut *client, group, from);
+        if n == -1 {
+            // No live connection: let the first request open
+            // (and pool) one the normal way, then multiplex
+            // the rest.
+            let u = url_parse(&group[from]);
+            net_trace(&format!("fetch-start {}", group[from].clone()));
+            let first = net_fetch_once(&mut *client, &u, "", "");
+            net_trace(&format!("fetch-done {} status={} bytes={}",
+                               group[from].clone(),
+                               first.status, first.body.len()));
+            if first.status > 0 && first.h2_retry == 0 {
+                net_pf_store(&mut *client, &group[from], &first);
+            }
+            if first.alpn.clone() != "h2" {
+                return;
+            }
+            from += 1;
+            if from >= group.len() {
+                return;
+            }
+            n = net_h2_pool_multi(&mut *client, group, from);
+            if n == -1 {
+                return;
+            }
+        }
+        from += n;
+    }
+}
+
+fn net_pf_origin_of(u: &str) -> String {
+    return net_h2_origin(&url_parse(u));
+}
+
+// Prefetch GET urls in the caller's current request context.
+pub fn net_prefetch(client: &mut HttpClient, urls: &Vec<String>) {
+    if !net_pf_eligible(&*client) || client.proxy_https.len() > 0 {
+        return;
+    }
+    let mut cand: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < urls.len() {
+        let u = url_parse(&urls[i]);
+        let s = url_to_string(&u);
+        if u.valid == 1 && u.scheme.clone() == "https" &&
+           net_cache_find(&client.cache, &s) < 0 &&
+           net_pf_find(&*client, &s) < 0 {
+            let mut dup = false;
+            let mut k = 0;
+            while k < cand.len() {
+                if cand[k].clone() == s {
+                    dup = true;
+                }
+                k += 1;
+            }
+            if !dup {
+                cand.push(s);
+            }
+        }
+        i += 1;
+    }
+    net_trace(&format!("prefetch-start n={}", cand.len()));
+    let mut used: Vec<i32> = Vec::new();
+    i = 0;
+    while i < cand.len() {
+        used.push(0);
+        i += 1;
+    }
+    i = 0;
+    while i < cand.len() {
+        if used[i] == 0 {
+            let origin = net_pf_origin_of(&cand[i]);
+            let mut group: Vec<String> = Vec::new();
+            let mut k = i;
+            while k < cand.len() {
+                if used[k] == 0 && net_pf_origin_of(&cand[k]) == origin {
+                    used[k] = 1;
+                    group.push(cand[k].clone());
+                }
+                k += 1;
+            }
+            net_prefetch_origin(&mut *client, &group);
+        }
+        i += 1;
+    }
+    net_trace("prefetch-done");
+}
+
+#[test]
+fn net_prefetch_store_take() {
+    let mut client = net_client_new();
+    let mut r = net_blank_response();
+    r.status = 200;
+    r.alpn = String::from("h2");
+    r.header_names.push(String::from("content-type"));
+    r.header_values.push(String::from("text/css"));
+    r.body.push(0);
+    r.body.push(255);
+    r.body.push(10);
+    net_pf_store(&mut client, "https://a.test/x.css", &r);
+    assert_eq!(net_pf_find(&client, "https://a.test/y.css"), -1);
+    let idx = net_pf_find(&client, "https://a.test/x.css");
+    assert!(idx >= 0);
+    let t = net_pf_take(&mut client, idx);
+    assert_eq!(t.status, 200);
+    assert_eq!(t.body.len(), 3);
+    assert_eq!(t.body[1], 255);
+    assert_eq!(t.header_values[0].clone(), "text/css");
+    // Taken once only; the slot is reused by the next store.
+    assert_eq!(net_pf_find(&client, "https://a.test/x.css"), -1);
+    net_pf_store(&mut client, "https://a.test/z.css", &r);
+    assert_eq!(net_pf_find(&client, "https://a.test/z.css"), 0);
+    // A different request context never matches.
+    client.req_dest = String::from("image");
+    assert_eq!(net_pf_find(&client, "https://a.test/z.css"), -1);
+    net_prefetch_clear(&mut client);
+    assert_eq!(net_pf_find(&client, "https://a.test/z.css"), -1);
+}
+
 pub fn net_fetch_url(client: &mut HttpClient, start: &Url) -> HttpResponse {
     let mut url = url_clone(start);
     let mut redirects = 0;
@@ -2262,8 +2799,18 @@ pub fn net_fetch_url(client: &mut HttpClient, start: &Url) -> HttpResponse {
                 last_modified = client.cache.last_modified[cache_idx].clone();
             }
         }
-        net_trace(&format!("fetch-start {}", url_str.clone()));
-        let mut resp = net_fetch_once(&mut *client, &url, &etag, &last_modified);
+        let pf_idx = if cache_idx < 0 {
+            net_pf_find(&*client, &url_str)
+        } else {
+            -1
+        };
+        let mut resp = if pf_idx >= 0 {
+            net_trace(&format!("prefetch-hit {}", url_str.clone()));
+            net_pf_take(&mut *client, pf_idx)
+        } else {
+            net_trace(&format!("fetch-start {}", url_str.clone()));
+            net_fetch_once(&mut *client, &url, &etag, &last_modified)
+        };
         net_trace(&format!("fetch-done {} status={} bytes={}", url_str.clone(), resp.status, resp.body.len()));
         resp.redirects = redirects;
         if resp.status == 0 {

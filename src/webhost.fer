@@ -5696,6 +5696,8 @@ pub fn web_page_load_finish(page: &mut WebPage, pump_budget_ms: i32) {
         sets.push(dom_get_attr(&page.vm.host.doc, imgs[k], "srcset"));
         k += 1;
     }
+    lod_prefetch_images(&mut page.vm.host.client, &page.vm.host.doc,
+                        &base, &page_url);
     let mut stats: Vec<i32> = Vec::new();
     stats.push(0);
     stats.push(0);

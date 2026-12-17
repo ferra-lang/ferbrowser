@@ -231,6 +231,23 @@ fn lod_fetch_css(client: &mut HttpClient, url: &Url, depth: i32,
     return out;
 }
 
+// <link> that loads a stylesheet (same filter for the
+// prefetch pass and the ordered fetch loop).
+fn lod_sheet_candidate(doc: &Document, node: i32) -> bool {
+    let rel = css_lower(&dom_get_attr(doc, node, "rel"));
+    let href = dom_get_attr(doc, node, "href");
+    let type_attr = css_lower(&dom_get_attr(doc, node, "type"));
+    let media_attr = css_lower(&dom_get_attr(doc, node, "media"));
+    let type_ok = type_attr.len() == 0 || type_attr == "text/css";
+    let media_ok = media_attr.len() == 0 ||
+        css_token_contains(&media_attr, "screen") ||
+        css_token_contains(&media_attr, "all") ||
+        css_find(&media_attr, "print", 0) < 0;
+    return css_token_contains(&rel, "stylesheet") &&
+           !css_token_contains(&rel, "alternate") &&
+           href.len() > 0 && type_ok && media_ok;
+}
+
 // Pick an image URL from srcset: largest width descriptor
 // not exceeding 1600, else the first candidate. "" if none.
 fn lod_srcset_pick(srcset: &str) -> String {
@@ -336,17 +353,48 @@ pub fn lod_base_url(doc: &Document, final_url: &str) -> Url {
 
 // Fetch + decode one <img> into images. stats = [fetched, decoded,
 // failed, bytes, mixed-blocked]; the caller enforces the caps.
-pub fn lod_image_one(client: &mut HttpClient, base: &Url,
-                     page_url: &str, node: i32, src_in: &str,
-                     srcset: &str, images: &mut Images,
-                     stats: &mut Vec<i32>) {
-    let mut src = src_in.clone();
+fn lod_pick_src(src_in: &str, srcset: &str) -> String {
+    let mut src = String::from(src_in);
     if srcset.len() > 0 {
         let picked = lod_srcset_pick(srcset);
         if picked.len() > 0 {
             src = picked;
         }
     }
+    return src;
+}
+
+// Prefetch the <img> sources lod_image_one will ask for,
+// multiplexed per origin (the later ordered fetches then take
+// them from the client's prefetch table).
+pub fn lod_prefetch_images(client: &mut HttpClient, doc: &Document,
+                           base: &Url, page_url: &str) {
+    let mut urls: Vec<String> = Vec::new();
+    let imgs = dom_by_tag(doc, "img");
+    let mut ii = 0;
+    while ii < imgs.len() && ii < lod_image_cap(&*client) {
+        let src = lod_pick_src(&dom_get_attr(doc, imgs[ii], "src"),
+                               &dom_get_attr(doc, imgs[ii], "srcset"));
+        if src.len() > 0 {
+            let u = url_resolve(base, &src);
+            if u.valid == 1 {
+                urls.push(url_to_string(&u));
+            }
+        }
+        ii += 1;
+    }
+    net_client_set_context(&mut *client, page_url,
+                           &cmp_origin(page_url), "image",
+                           "no-cors", 0, 1);
+    net_prefetch(&mut *client, &urls);
+    net_client_clear_context(&mut *client);
+}
+
+pub fn lod_image_one(client: &mut HttpClient, base: &Url,
+                     page_url: &str, node: i32, src_in: &str,
+                     srcset: &str, images: &mut Images,
+                     stats: &mut Vec<i32>) {
+    let src = lod_pick_src(src_in, srcset);
     if src.len() == 0 {
         return;
     }
@@ -478,23 +526,33 @@ pub fn lod_load_opts(client: &mut HttpClient, raw_url: &str,
         stats.push(0);
         stats.push(0);
         let links = dom_by_tag(&doc, "link");
+        // Prefetch every candidate sheet on one connection per
+        // origin; the loop below still fetches (takes) them in
+        // document order.
+        let mut pf_urls: Vec<String> = Vec::new();
+        let mut pi = 0;
+        while pi < links.len() && pi < lod_sheet_cap(&*client) {
+            if lod_sheet_candidate(&doc, links[pi]) {
+                let pu = url_resolve(&base,
+                    &dom_get_attr(&doc, links[pi], "href"));
+                if pu.valid == 1 {
+                    pf_urls.push(url_to_string(&pu));
+                }
+            }
+            pi += 1;
+        }
+        net_client_set_context(&mut *client, &resp.final_url.clone(),
+                               &cmp_origin(&resp.final_url.clone()),
+                               "style", "no-cors", 0, 1);
+        net_prefetch(&mut *client, &pf_urls);
+        net_client_clear_context(&mut *client);
         let mut li = 0;
         while li < links.len() &&
               stats[0] + stats[1] < lod_sheet_cap(&*client) &&
               stats[2] < lod_css_cap(&*client) {
             let node = links[li];
-            let rel = css_lower(&dom_get_attr(&doc, node, "rel"));
             let href = dom_get_attr(&doc, node, "href");
-            let type_attr = css_lower(&dom_get_attr(&doc, node, "type"));
-            let media_attr = css_lower(&dom_get_attr(&doc, node, "media"));
-            let type_ok = type_attr.len() == 0 || type_attr == "text/css";
-            let media_ok = media_attr.len() == 0 ||
-                css_token_contains(&media_attr, "screen") ||
-                css_token_contains(&media_attr, "all") ||
-                css_find(&media_attr, "print", 0) < 0;
-            if css_token_contains(&rel, "stylesheet") &&
-               !css_token_contains(&rel, "alternate") &&
-               href.len() > 0 && type_ok && media_ok {
+            if lod_sheet_candidate(&doc, node) {
                 let sheet_url = url_resolve(&base, &href);
                 if sheet_url.valid == 1 &&
                    (sheet_url.scheme.clone() == "http" ||
@@ -524,6 +582,8 @@ pub fn lod_load_opts(client: &mut HttpClient, raw_url: &str,
         // Images.
         let mut images = img_arena_new();
         if with_images {
+            lod_prefetch_images(&mut *client, &doc, &base,
+                                &resp.final_url.clone());
             let mut istats: Vec<i32> = Vec::new();
             istats.push(0);
             istats.push(0);
@@ -549,6 +609,7 @@ pub fn lod_load_opts(client: &mut HttpClient, raw_url: &str,
             page.img_bytes = istats[3];
             page.mixed_blocked += istats[4];
         }
+        net_prefetch_clear(&mut *client);
         net_trace("images-done");
         page.sheet_nodes = sheet_nodes;
         page.sheet_css = sheet_css;
