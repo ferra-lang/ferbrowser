@@ -149,6 +149,22 @@ pub struct ComputedStyles {
     border_radius: Vec<f64>,
     text_indent: Vec<f64>,
     text_indent_pct: Vec<f64>,
+    // Grid (batch-media): track lists / placement / areas are
+    // kept as specified strings; layout parses them against the
+    // container size (fr/%/auto resolution needs it). "" = none.
+    grid_template_columns: Vec<String>,
+    grid_template_rows: Vec<String>,
+    grid_auto_columns: Vec<String>,
+    grid_auto_rows: Vec<String>,
+    grid_template_areas: Vec<String>,
+    grid_column_start: Vec<String>,
+    grid_column_end: Vec<String>,
+    grid_row_start: Vec<String>,
+    grid_row_end: Vec<String>,
+    grid_area: Vec<String>,
+    grid_auto_flow: Vec<String>,
+    justify_items: Vec<i32>, // align-items codes
+    justify_self: Vec<i32>,  // align-self codes
     cust_first: Vec<i32>,
     cust_count: Vec<i32>,
     cust_names: Vec<String>,
@@ -237,11 +253,24 @@ fn sty_prop_id(prop: &str) -> i32 {
     if prop == "align-content" { return 64; }
     if prop == "border-radius" { return 65; }
     if prop == "text-indent" { return 66; }
+    if prop == "grid-template-columns" { return 67; }
+    if prop == "grid-template-rows" { return 68; }
+    if prop == "grid-auto-columns" { return 69; }
+    if prop == "grid-auto-rows" { return 70; }
+    if prop == "grid-template-areas" { return 71; }
+    if prop == "grid-column-start" { return 72; }
+    if prop == "grid-column-end" { return 73; }
+    if prop == "grid-row-start" { return 74; }
+    if prop == "grid-row-end" { return 75; }
+    if prop == "grid-area" { return 76; }
+    if prop == "grid-auto-flow" { return 77; }
+    if prop == "justify-items" { return 78; }
+    if prop == "justify-self" { return 79; }
     return -1;
 }
 
 fn sty_prop_count() -> i32 {
-    return 67;
+    return 80;
 }
 
 fn sty_is_inherited(pid: i32) -> bool {
@@ -415,11 +444,12 @@ fn sty_enum_code(pid: i32, value: &str) -> i32 {
         if v == "normal" || v == "stretch" { return 6; }
         return -1;
     }
-    if pid == 55 || pid == 56 {
-        // align-items: 0 stretch, 1 start, 2 end, 3 center, 4 baseline
-        // align-self: 0 auto, then 1..5 = stretch/start/end/center/baseline
-        let base = if pid == 56 { 1 } else { 0 };
-        if pid == 56 && v == "auto" { return 0; }
+    if pid == 55 || pid == 56 || pid == 78 || pid == 79 {
+        // align/justify-items: 0 stretch, 1 start, 2 end,
+        // 3 center, 4 baseline. align/justify-self: 0 auto,
+        // then 1..5 = stretch/start/end/center/baseline.
+        let base = if pid == 56 || pid == 79 { 1 } else { 0 };
+        if (pid == 56 || pid == 79) && v == "auto" { return 0; }
         if v == "stretch" || v == "normal" { return base; }
         if v == "flex-start" || v == "start" || v == "self-start" { return base + 1; }
         if v == "flex-end" || v == "end" || v == "self-end" { return base + 2; }
@@ -587,6 +617,9 @@ fn sty_value_ok(pid: i32, value: &str) -> bool {
         }
         let l = css_parse_length(&v, 16.0, 16.0, 0.0, 0.0);
         return l.kind == 1 || l.kind == 2;
+    }
+    if pid >= 67 && pid <= 77 {
+        return true; // grid track/placement strings; layout parses
     }
     if pid == 62 || pid == 63 {
         if pid == 63 && low == "auto" {
@@ -939,6 +972,20 @@ fn sty_font_family_or(vals: &Vec<String>, has: &Vec<i32>, parent_family: &str) -
     return byt_to_string(&buf);
 }
 
+// String-valued property (grid track lists and friends):
+// inherit/initial keywords honoured, else the specified text.
+fn sty_string_or(vals: &Vec<String>, has: &Vec<i32>, pid: i32,
+                 parent_value: &str) -> String {
+    let mode = sty_keyword_mode(vals, has, pid);
+    if mode == 1 {
+        return String::from(parent_value);
+    }
+    if mode == 2 {
+        return String::from("");
+    }
+    return css_trim(&vals[pid].clone());
+}
+
 // The UA stylesheet: HTML rendering defaults, subset. Parsed by
 // our own CSS parser at origin 0, so it exercises the same path
 // as author CSS. Values follow the WHATWG rendering section.
@@ -1233,7 +1280,7 @@ fn sty_new(n: i32, vw: f64, vh: f64) -> ComputedStyles {
     while i_flex_wrap < n { c_flex_wrap.push(0); i_flex_wrap += 1; }
     let mut c_justify_content: Vec<i32> = Vec::new();
     let mut i_justify_content = 0;
-    while i_justify_content < n { c_justify_content.push(0); i_justify_content += 1; }
+    while i_justify_content < n { c_justify_content.push(6); i_justify_content += 1; }
     let mut c_align_items: Vec<i32> = Vec::new();
     let mut i_align_items = 0;
     while i_align_items < n { c_align_items.push(0); i_align_items += 1; }
@@ -1282,6 +1329,45 @@ fn sty_new(n: i32, vw: f64, vh: f64) -> ComputedStyles {
     let mut c_text_indent_pct: Vec<f64> = Vec::new();
     let mut i_text_indent_pct = 0;
     while i_text_indent_pct < n { c_text_indent_pct.push(0.0); i_text_indent_pct += 1; }
+    let mut c_grid_template_columns: Vec<String> = Vec::new();
+    let mut i_gtc = 0;
+    while i_gtc < n { c_grid_template_columns.push(String::from("")); i_gtc += 1; }
+    let mut c_grid_template_rows: Vec<String> = Vec::new();
+    let mut i_gtr = 0;
+    while i_gtr < n { c_grid_template_rows.push(String::from("")); i_gtr += 1; }
+    let mut c_grid_auto_columns: Vec<String> = Vec::new();
+    let mut i_gac = 0;
+    while i_gac < n { c_grid_auto_columns.push(String::from("")); i_gac += 1; }
+    let mut c_grid_auto_rows: Vec<String> = Vec::new();
+    let mut i_gar = 0;
+    while i_gar < n { c_grid_auto_rows.push(String::from("")); i_gar += 1; }
+    let mut c_grid_template_areas: Vec<String> = Vec::new();
+    let mut i_gta = 0;
+    while i_gta < n { c_grid_template_areas.push(String::from("")); i_gta += 1; }
+    let mut c_grid_column_start: Vec<String> = Vec::new();
+    let mut i_gcs = 0;
+    while i_gcs < n { c_grid_column_start.push(String::from("")); i_gcs += 1; }
+    let mut c_grid_column_end: Vec<String> = Vec::new();
+    let mut i_gce = 0;
+    while i_gce < n { c_grid_column_end.push(String::from("")); i_gce += 1; }
+    let mut c_grid_row_start: Vec<String> = Vec::new();
+    let mut i_grs = 0;
+    while i_grs < n { c_grid_row_start.push(String::from("")); i_grs += 1; }
+    let mut c_grid_row_end: Vec<String> = Vec::new();
+    let mut i_gre = 0;
+    while i_gre < n { c_grid_row_end.push(String::from("")); i_gre += 1; }
+    let mut c_grid_area: Vec<String> = Vec::new();
+    let mut i_ga = 0;
+    while i_ga < n { c_grid_area.push(String::from("")); i_ga += 1; }
+    let mut c_grid_auto_flow: Vec<String> = Vec::new();
+    let mut i_gaf = 0;
+    while i_gaf < n { c_grid_auto_flow.push(String::from("")); i_gaf += 1; }
+    let mut c_justify_items: Vec<i32> = Vec::new();
+    let mut i_ji = 0;
+    while i_ji < n { c_justify_items.push(0); i_ji += 1; }
+    let mut c_justify_self: Vec<i32> = Vec::new();
+    let mut i_js = 0;
+    while i_js < n { c_justify_self.push(0); i_js += 1; }
     let mut c_cust_first: Vec<i32> = Vec::new();
     let mut i_cust_first = 0;
     while i_cust_first < n { c_cust_first.push(-1); i_cust_first += 1; }
@@ -1390,6 +1476,19 @@ fn sty_new(n: i32, vw: f64, vh: f64) -> ComputedStyles {
         border_radius: c_border_radius,
         text_indent: c_text_indent,
         text_indent_pct: c_text_indent_pct,
+        grid_template_columns: c_grid_template_columns,
+        grid_template_rows: c_grid_template_rows,
+        grid_auto_columns: c_grid_auto_columns,
+        grid_auto_rows: c_grid_auto_rows,
+        grid_template_areas: c_grid_template_areas,
+        grid_column_start: c_grid_column_start,
+        grid_column_end: c_grid_column_end,
+        grid_row_start: c_grid_row_start,
+        grid_row_end: c_grid_row_end,
+        grid_area: c_grid_area,
+        grid_auto_flow: c_grid_auto_flow,
+        justify_items: c_justify_items,
+        justify_self: c_justify_self,
         cust_first: c_cust_first,
         cust_count: c_cust_count,
         cust_names: cust_names,
@@ -1537,7 +1636,7 @@ fn sty_resolve_element(
     let p_offset_left_auto = if parent >= 0 { cs.offset_left_auto[parent] } else { 1 };
     let p_flex_direction = if parent >= 0 { cs.flex_direction[parent] } else { 0 };
     let p_flex_wrap = if parent >= 0 { cs.flex_wrap[parent] } else { 0 };
-    let p_justify_content = if parent >= 0 { cs.justify_content[parent] } else { 0 };
+    let p_justify_content = if parent >= 0 { cs.justify_content[parent] } else { 6 };
     let p_align_items = if parent >= 0 { cs.align_items[parent] } else { 0 };
     let p_align_self = if parent >= 0 { cs.align_self[parent] } else { 0 };
     let p_align_content = if parent >= 0 { cs.align_content[parent] } else { 6 };
@@ -1554,6 +1653,19 @@ fn sty_resolve_element(
     let p_border_radius = if parent >= 0 { cs.border_radius[parent] } else { 0.0 };
     let p_text_indent = if parent >= 0 { cs.text_indent[parent] } else { 0.0 };
     let p_text_indent_pct = if parent >= 0 { cs.text_indent_pct[parent] } else { 0.0 };
+    let p_grid_template_columns = if parent >= 0 { cs.grid_template_columns[parent].clone() } else { String::from("") };
+    let p_grid_template_rows = if parent >= 0 { cs.grid_template_rows[parent].clone() } else { String::from("") };
+    let p_grid_auto_columns = if parent >= 0 { cs.grid_auto_columns[parent].clone() } else { String::from("") };
+    let p_grid_auto_rows = if parent >= 0 { cs.grid_auto_rows[parent].clone() } else { String::from("") };
+    let p_grid_template_areas = if parent >= 0 { cs.grid_template_areas[parent].clone() } else { String::from("") };
+    let p_grid_column_start = if parent >= 0 { cs.grid_column_start[parent].clone() } else { String::from("") };
+    let p_grid_column_end = if parent >= 0 { cs.grid_column_end[parent].clone() } else { String::from("") };
+    let p_grid_row_start = if parent >= 0 { cs.grid_row_start[parent].clone() } else { String::from("") };
+    let p_grid_row_end = if parent >= 0 { cs.grid_row_end[parent].clone() } else { String::from("") };
+    let p_grid_area = if parent >= 0 { cs.grid_area[parent].clone() } else { String::from("") };
+    let p_grid_auto_flow = if parent >= 0 { cs.grid_auto_flow[parent].clone() } else { String::from("") };
+    let p_justify_items = if parent >= 0 { cs.justify_items[parent] } else { 0 };
+    let p_justify_self = if parent >= 0 { cs.justify_self[parent] } else { 0 };
     let p_cust_first = if parent >= 0 { cs.cust_first[parent] } else { -1 };
     let p_cust_count = if parent >= 0 { cs.cust_count[parent] } else { 0 };
     let nprops = sty_prop_count();
@@ -1995,7 +2107,7 @@ fn sty_resolve_element(
     // Stage 3 additions: offsets, flex, gap, order, radius, indent.
     let flex_direction = sty_enum_or(&vals, &has, 52, 0, p_flex_direction, 0);
     let flex_wrap = sty_enum_or(&vals, &has, 53, 0, p_flex_wrap, 0);
-    let justify_content = sty_enum_or(&vals, &has, 54, 0, p_justify_content, 0);
+    let justify_content = sty_enum_or(&vals, &has, 54, 0, p_justify_content, 6);
     let align_items = sty_enum_or(&vals, &has, 55, 0, p_align_items, 0);
     let align_self = sty_enum_or(&vals, &has, 56, 0, p_align_self, 0);
     let align_content = sty_enum_or(&vals, &has, 64, 0, p_align_content, 6);
@@ -2102,6 +2214,31 @@ fn sty_resolve_element(
     cs.border_radius[node] = border_radius;
     cs.text_indent[node] = text_indent;
     cs.text_indent_pct[node] = text_indent_pct;
+    cs.grid_template_columns[node] =
+        sty_string_or(&vals, &has, 67, &p_grid_template_columns);
+    cs.grid_template_rows[node] =
+        sty_string_or(&vals, &has, 68, &p_grid_template_rows);
+    cs.grid_auto_columns[node] =
+        sty_string_or(&vals, &has, 69, &p_grid_auto_columns);
+    cs.grid_auto_rows[node] =
+        sty_string_or(&vals, &has, 70, &p_grid_auto_rows);
+    cs.grid_template_areas[node] =
+        sty_string_or(&vals, &has, 71, &p_grid_template_areas);
+    cs.grid_column_start[node] =
+        sty_string_or(&vals, &has, 72, &p_grid_column_start);
+    cs.grid_column_end[node] =
+        sty_string_or(&vals, &has, 73, &p_grid_column_end);
+    cs.grid_row_start[node] =
+        sty_string_or(&vals, &has, 74, &p_grid_row_start);
+    cs.grid_row_end[node] =
+        sty_string_or(&vals, &has, 75, &p_grid_row_end);
+    cs.grid_area[node] = sty_string_or(&vals, &has, 76, &p_grid_area);
+    cs.grid_auto_flow[node] =
+        sty_string_or(&vals, &has, 77, &p_grid_auto_flow);
+    cs.justify_items[node] =
+        sty_enum_or(&vals, &has, 78, 0, p_justify_items, 0);
+    cs.justify_self[node] =
+        sty_enum_or(&vals, &has, 79, 0, p_justify_self, 0);
     return font_size;
 }
 
@@ -2223,6 +2360,19 @@ fn sty_copy_parent(cs: &mut ComputedStyles, node: i32, parent: i32) {
     cs.border_radius[node] = cs.border_radius[parent];
     cs.text_indent[node] = cs.text_indent[parent];
     cs.text_indent_pct[node] = cs.text_indent_pct[parent];
+    cs.grid_template_columns[node] = cs.grid_template_columns[parent].clone();
+    cs.grid_template_rows[node] = cs.grid_template_rows[parent].clone();
+    cs.grid_auto_columns[node] = cs.grid_auto_columns[parent].clone();
+    cs.grid_auto_rows[node] = cs.grid_auto_rows[parent].clone();
+    cs.grid_template_areas[node] = cs.grid_template_areas[parent].clone();
+    cs.grid_column_start[node] = cs.grid_column_start[parent].clone();
+    cs.grid_column_end[node] = cs.grid_column_end[parent].clone();
+    cs.grid_row_start[node] = cs.grid_row_start[parent].clone();
+    cs.grid_row_end[node] = cs.grid_row_end[parent].clone();
+    cs.grid_area[node] = cs.grid_area[parent].clone();
+    cs.grid_auto_flow[node] = cs.grid_auto_flow[parent].clone();
+    cs.justify_items[node] = cs.justify_items[parent];
+    cs.justify_self[node] = cs.justify_self[parent];
     cs.display[node] = 0;
     cs.cust_first[node] = cs.cust_first[parent];
     cs.cust_count[node] = cs.cust_count[parent];

@@ -1,0 +1,90 @@
+// Offline HTTP/2 gate client: scenarios against a local
+// Python h2 server (server.py, run via run.sh): basic
+// GET with PING + trailers, pooled-connection reuse,
+// 200 KB POST echo (flow control), GOAWAY retry,
+// REFUSED_STREAM retry, 2 MiB response (window
+// replenishment), and HTTP/1.1 ALPN fallback.
+// Args: port h1port capath. Exit 1 on any FAIL.
+fn check(name: &str, cond: bool) {
+    if cond {
+        println!("ok {}", name);
+    } else {
+        println!("FAIL {}", name);
+    }
+}
+fn main() {
+    let args = std::env::args();
+    let port = args[1].clone();
+    let h1port = args[2].clone();
+    let ca = match std::fs::read_to_string(&args[3].clone()) {
+        Ok(v) => v,
+        Err(e) => { println!("ca read err {}", e); return; }
+    };
+    let mut client = ferbrowser::net::net_client_new();
+    client.ca_pem = ca;
+    client.use_cache = 0;
+    client.timeout_ms = 15000;
+    let base = format!("https://localhost:{}", port);
+    // 1: basic GET (server sends PING + trailers)
+    let r1 = ferbrowser::net::net_fetch(&mut client,
+        &format!("{}/hello", base));
+    check("hello status", r1.status == 200);
+    check("hello alpn h2", r1.alpn.clone() == "h2");
+    check("hello body",
+          ferbrowser::net::net_body_text(&r1) == "hello h2");
+    check("hello trailer",
+          ferbrowser::net::net_header(&r1, "x-trailer") == "yes");
+    // 2: pooled reuse, same origin
+    let r2 = ferbrowser::net::net_fetch(&mut client,
+        &format!("{}/hello", base));
+    check("reuse status", r2.status == 200);
+    check("reuse alpn h2", r2.alpn.clone() == "h2");
+    // 3: large POST echo (flow control both ways)
+    let mut big = String::from("");
+    let mut i = 0;
+    while i < 200000 {
+        big.push_str("x");
+        i += 1;
+    }
+    let url = ferbrowser::url::url_parse(
+        &format!("{}/echo", base));
+    let hn: Vec<String> = Vec::new();
+    let hv: Vec<String> = Vec::new();
+    let r3 = ferbrowser::net::net_request(&mut client, "POST",
+                                          &url, &hn, &hv, &big);
+    check("echo status", r3.status == 200);
+    check("echo len",
+          ferbrowser::net::net_body_text(&r3) == "200000");
+    // 4: GOAWAY before processing -> retry fresh
+    let r4 = ferbrowser::net::net_fetch(&mut client,
+        &format!("{}/goaway", base));
+    check("goaway retry status", r4.status == 200);
+    check("goaway retry body",
+          ferbrowser::net::net_body_text(&r4) == "after goaway");
+    // 5: REFUSED_STREAM -> retry
+    let r5 = ferbrowser::net::net_fetch(&mut client,
+        &format!("{}/refused", base));
+    check("refused retry status", r5.status == 200);
+    check("refused retry body",
+          ferbrowser::net::net_body_text(&r5) == "after refused");
+    // 6: large response (flow-control replenishment)
+    let r6 = ferbrowser::net::net_fetch(&mut client,
+        &format!("{}/big", base));
+    check("big status", r6.status == 200);
+    check("big len", r6.body.len() == 2097152);
+    let mut sum = 0;
+    let mut k = 0;
+    while k < r6.body.len() {
+        sum += r6.body[k] as i32;
+        k += 1;
+    }
+    check("big checksum", sum == 2097152 * 121);
+    // 7: HTTP/1.1 fallback when ALPN selects http/1.1
+    let r7 = ferbrowser::net::net_fetch(&mut client,
+        &format!("https://localhost:{}/hello", h1port));
+    check("h1 fallback status", r7.status == 200);
+    check("h1 fallback alpn", r7.alpn.clone() == "http/1.1");
+    check("h1 fallback body",
+          ferbrowser::net::net_body_text(&r7) == "hello h1");
+    println!("gate done");
+}

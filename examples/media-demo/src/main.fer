@@ -1,0 +1,202 @@
+// media-demo — batch-media gate example: CSS grid, JPEG and
+// SVG rendering screenshots.
+//
+// Usage:
+//   media-demo decode <image-file> <out.png>
+//       Decode one image (PNG/GIF/BMP/JPEG/SVG) via img_decode,
+//       write it as PNG over white, print dimensions, format,
+//       mean colour and a few sample pixels.
+//   media-demo render <page.html> <out.png> [width] [height]
+//       Render a page; <img src="local-file"> subresources are
+//       read from disk relative to the page and decoded, so
+//       JPEG/SVG photos and inline <svg> show in the shot.
+
+fn parse_int(s: &str, fallback: i32) -> i32 {
+    let mut v = 0;
+    let mut i = 0;
+    let mut any = false;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c < 48 || c > 57 {
+            return fallback;
+        }
+        v = v * 10 + (c - 48);
+        any = true;
+        i += 1;
+    }
+    if !any {
+        return fallback;
+    }
+    return v;
+}
+
+fn read_bytes(path: &str) -> Vec<u8> {
+    match std::fs::read_bytes(path) {
+        Ok(b) => {
+            return b;
+        }
+        Err(e) => {
+            eprintln!("cannot read {}: {}", path, e);
+            let empty: Vec<u8> = Vec::new();
+            return empty;
+        },
+    }
+}
+
+fn write_bytes(path: &str, bytes: &Vec<u8>) {
+    match std::fs::write_bytes(path, bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("cannot write {}: {}", path, e);
+            let _ = std::process::exit(1);
+        },
+    }
+}
+
+fn decode_mode(path: &str, out: &str) {
+    let data = read_bytes(path);
+    let img = ferbrowser::image::img_decode(&data);
+    if img.error.len() > 0 {
+        eprintln!("decode failed: {}", img.error);
+        let _ = std::process::exit(1);
+    }
+    println!("file:   {}", path);
+    println!("format: {}", img.format);
+    println!("size:   {}x{}", img.w, img.h);
+    let mut rgb: Vec<u8> = Vec::new();
+    rgb.reserve(img.w * img.h * 3);
+    let mut sr = 0;
+    let mut sg = 0;
+    let mut sb = 0;
+    let mut i = 0;
+    while i < img.w * img.h {
+        let a = img.rgba[i * 4 + 3] as i32;
+        let r = ((img.rgba[i * 4] as i32) * a + 255 * (255 - a)) / 255;
+        let g = ((img.rgba[i * 4 + 1] as i32) * a + 255 * (255 - a)) / 255;
+        let b = ((img.rgba[i * 4 + 2] as i32) * a + 255 * (255 - a)) / 255;
+        rgb.push(r as u8);
+        rgb.push(g as u8);
+        rgb.push(b as u8);
+        sr += r;
+        sg += g;
+        sb += b;
+        i += 1;
+    }
+    let n = img.w * img.h;
+    println!("mean:   {} {} {}", sr / n, sg / n, sb / n);
+    // Sample pixels: corners, centre, quarter points.
+    let pts_x = [0, img.w / 2, img.w - 1, img.w / 4, 3 * img.w / 4];
+    let pts_y = [0, img.h / 2, img.h - 1, img.h / 4, 3 * img.h / 4];
+    let mut k = 0;
+    while k < 5 {
+        let o = (pts_y[k] * img.w + pts_x[k]) * 4;
+        println!("px {},{}: {} {} {} {}",
+                 pts_x[k], pts_y[k],
+                 img.rgba[o] as i32, img.rgba[o + 1] as i32,
+                 img.rgba[o + 2] as i32, img.rgba[o + 3] as i32);
+        k += 1;
+    }
+    let png = ferbrowser::png::png_encode_rgb(img.w, img.h, &rgb);
+    write_bytes(out, &png);
+    println!("png:    {} ({} bytes)", out, png.len());
+}
+
+fn dir_of(path: &str) -> String {
+    let mut last = -1;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] as i32 == 47 {
+            last = i;
+        }
+        i += 1;
+    }
+    if last < 0 {
+        return String::from("");
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut j = 0;
+    while j <= last {
+        buf.push(path[j] as u8);
+        j += 1;
+    }
+    return ferbrowser::bytes::byt_to_string(&buf);
+}
+
+fn render_mode(path: &str, out: &str, vw: i32, vh: i32) {
+    let html = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cannot read {}: {}", path, e);
+            let _ = std::process::exit(1);
+            String::from("")
+        },
+    };
+    let doc = ferbrowser::parser::html_parse(&html);
+    let cs = ferbrowser::style::sty_compute(&doc, vw as f64, vh as f64);
+    // Load local <img> files relative to the page.
+    let mut images = ferbrowser::image::img_arena_new();
+    let base = dir_of(path);
+    let imgs = ferbrowser::dom::dom_by_tag(&doc, "img");
+    let mut i = 0;
+    while i < imgs.len() {
+        let src = ferbrowser::dom::dom_get_attr(&doc, imgs[i], "src");
+        if src.len() > 0 {
+            let mut full: Vec<u8> = Vec::new();
+            ferbrowser::bytes::byt_push_str(&mut full, &base);
+            ferbrowser::bytes::byt_push_str(&mut full, &src);
+            let full_path = ferbrowser::bytes::byt_to_string(&full);
+            let data = read_bytes(&full_path);
+            if data.len() > 0 {
+                let decoded = ferbrowser::image::img_decode(&data);
+                if decoded.error.len() == 0 {
+                    println!("img {}: {} {}x{}",
+                             src, decoded.format, decoded.w, decoded.h);
+                    ferbrowser::image::img_arena_add(
+                        &mut images, imgs[i], &decoded);
+                } else {
+                    eprintln!("img {} failed: {}", src, decoded.error);
+                }
+            }
+        }
+        i += 1;
+    }
+    let font = ferbrowser::font::fnt_load();
+    let lay = ferbrowser::layout::lay_document_images(
+        &doc, &cs, &font, vw as f64, vh as f64, &images);
+    let png = ferbrowser::paint::pai_render_png_images(
+        &doc, &cs, &font, &lay, vw, vh, 0.0, &images);
+    write_bytes(out, &png);
+    println!("file:   {}", path);
+    println!("title:  {}", ferbrowser::dom::dom_title(&doc));
+    println!("boxes:  {} live",
+             ferbrowser::layout::lay_live_box_count(&lay));
+    println!("page height: {}px",
+             ferbrowser::style::sty_f64_string(lay.page_height));
+    println!("png:    {} ({} bytes, {}x{})", out, png.len(), vw, vh);
+}
+
+fn main() {
+    let args = std::env::args();
+    if args.len() < 4 {
+        eprintln!("usage: media-demo decode <image> <out.png>");
+        eprintln!("       media-demo render <page.html> <out.png> [w] [h]");
+        let _ = std::process::exit(2);
+    }
+    let mode = args[1].clone();
+    if mode == "decode" {
+        decode_mode(&args[2].clone(), &args[3].clone());
+    } else if mode == "render" {
+        let mut vw = 1000;
+        let mut vh = 700;
+        if args.len() > 4 {
+            vw = parse_int(&args[4].clone(), 1000);
+        }
+        if args.len() > 5 {
+            vh = parse_int(&args[5].clone(), 700);
+        }
+        render_mode(&args[2].clone(), &args[3].clone(), vw, vh);
+    } else {
+        eprintln!("unknown mode {}", mode);
+        let _ = std::process::exit(2);
+    }
+}

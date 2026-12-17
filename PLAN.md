@@ -196,11 +196,17 @@ known gaps, local commit (push only on Dat's order).
    1280×800. Ferra v4.10.0 stdlib batch landed first (String
    capacity/amortized push, Vec ops + `sort_by`, string
    slicing, LICM stale-struct fix; both compilers,
-   byte-identical re-bootstrap). Allocation churn is the
+   byte-identical re-bootstrap). Allocation churn was the
    pacing item: ~710 MB RSS per HTTPS handshake before
    `crypto`/`tls` fixes, ~150 MB after; Wikipedia load
-   peaks ~3 GB. Next networking work: connection pooling,
-   then HTTP/2 + Brotli in the compatibility layer.
+   peaked ~3 GB. Allocator v2 (2026-12-16, Ferra
+   `docs/design/ALLOC-V2.md`: exact size-class free lists +
+   quarantine ring in every emitter) bounds retained peak:
+   offline Wikipedia fixture 756.0 -> 169.2 MiB (same
+   method, PNG byte-identical), live Wikipedia 302.7 MiB.
+   Connection pooling is still open (one connection per
+   request, repeated TLS handshakes) — HTTP/2 worker scope,
+   then Brotli in the compatibility layer.
 5. **JS:** script fixtures mutate the DOM and the re-serialized
    HTML / re-rendered PNG is the gate; a small JS test corpus
    with pass counts reported honestly. Engine core must be
@@ -286,16 +292,26 @@ known gaps, local commit (push only on Dat's order).
    (example fixture rendering in the shell, verified).
    Gate status 2026-12-16: 24 checks PASS (boot/setup/login,
    home render + pixel probes, link click, example fixture,
-   back, forward, new tab), then the shell panics on about
+   back, forward, new tab), then the shell panicked on about
    the sixth navigation: per-render allocation churn under
-   the 56 MiB heap cap + allocator quarantine exhausts the
+   the 56 MiB heap cap + allocator quarantine exhausted the
    heap (packed raster `pai_raster_packed` halved churn and
    got back/forward/new-tab passing; smaller quarantine
-   rings corrupt via use-after-drop reuse). Plain HTTP is
-   implemented but not yet gate-proven because the panic
-   lands on the HTTP step; file/HTTPS-error/close likewise
-   unproven in QEMU. Fixing churn (arena reuse across
-   renders, or safe allocator reuse) is the pacing item.
+   rings corrupt via use-after-drop reuse). Allocator v2
+   (above) is the churn fix: freestanding programs now carry
+   exact size-class free lists behind the quarantine ring
+   with an 8 MiB byte cap, so recycling happens inside the
+   heap cap; FerOS `tools/patch-alloc.py` only sizes heap/
+   ring for such output. Gate re-run in the memory batch
+   did not complete: under four-worker host contention the
+   desktop setup screen/sign-in steps timed out repeatedly
+   (shell start measured 108 s vs the old 60 s wait, since
+   raised; setup typing lost during Argon2id), so the
+   navigation count past the old panic point and the
+   HTTP/file/HTTPS-error/close steps remain unproven in
+   QEMU until a quiet-host gate run. No allocator panic was
+   observed in the partial runs (boot/shell/setup-screen
+   PASS).
    Next shell work: vendor JS engine + webhost (needs heap
    headroom work), HTTPS via amalgamated tls/crypto, external
    CSS/images, desktop launcher entry.
@@ -323,13 +339,14 @@ known gaps, local commit (push only on Dat's order).
    for the human to solve, never auto-solved, no
    fingerprint spoofing; real-site corpus
    (`examples/corpus`, `scripts/corpus.sh`, results in
-   `docs/CORPUS.md`, document-level probe). HTTP/2 is
-   documented design only (`docs/HTTP2.md`): ALPN stays
-   exactly `http/1.1` until pooling + HPACK + frame layer
-   pass their own gate. Remaining in this layer: HTTP/2,
+   `docs/CORPUS.md`, document-level probe). HTTP/2 landed
+   2026-12-16 after v0.6.0 (`docs/HTTP2.md`): ALPN
+   `h2,http/1.1`, HPACK, flow control, per-origin pooling,
+   corpus 9 loads / 1 challenged / 0 errors. Remaining in
+   this layer: parallel h2 streams (needs poll readiness),
    Brotli, Web API completeness for real pages, CSP/
    SameSite/public-suffix list, and wiring Stage 7 into
-   the FerOS shell (blocked on its heap-churn panic).
+   the FerOS shell (heap-churn panic addressed by allocator v2; gate re-run pending a quiet host).
 
 ## Honest modern-web milestones
 

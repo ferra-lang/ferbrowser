@@ -1,0 +1,2411 @@
+// ferbrowser — Windows desktop shell for FerBrowser,
+// in pure Ferra (no C, no FFI; see src/win32.fer for how
+// the Win32 API is bootstrapped from the PE import
+// directory and called through one asm! block).
+//
+// The window procedure is DefWindowProcA itself: no
+// callback ever enters Ferra code (a Ferra fn expects
+// the internal SysV-ish register assignment, Win64
+// would pass rcx/rdx/r8/r9). Instead the shell polls
+// PeekMessageA, handles the messages it cares about
+// (paint, mouse, wheel, keys, chars, size, close)
+// itself, and dispatches the rest to DefWindowProcA.
+// Painting blits a software XRGB framebuffer with
+// SetDIBitsToDevice, outside WM_PAINT when content
+// changes and inside it (after ValidateRect) when
+// Windows asks for a repaint.
+//
+// Chrome (tab strip, toolbar, address bar, status bar,
+// scrollbar) is drawn into the same framebuffer as the
+// page raster, with text from the FerBrowser Inter
+// atlas. One live page at a time, like the FerOS shell:
+// switching tabs reloads, so JS state does not survive
+// a switch. Page loads block the UI (the core loader
+// is synchronous); the status bar shows "Loading..."
+// and repaints before the load starts.
+//
+// Usage: ferbrowser [url]   (default https://example.com/)
+
+mod win32;
+
+const TAB_H: i32 = 34;
+
+const TOOL_H: i32 = 44;
+
+const CHROME_H: i32 = 78; // TAB_H + TOOL_H
+const STATUS_H: i32 = 22;
+
+const SCROLL_W: i32 = 12;
+
+const MAX_TABS: i32 = 8;
+
+const MAX_HIST: i32 = 32;
+
+const PUMP_MS: i32 = 1500;
+
+// Win32 constants.
+const WS_OVERLAPPEDWINDOW: i64 = 13565952; // 0xCF0000
+const CW_USEDEFAULT: i64 = -2147483648i64;
+
+const SW_SHOWNORMAL: i64 = 1;
+
+const PM_REMOVE: i64 = 1;
+
+const IDC_ARROW: i64 = 32512;
+
+const IDC_HAND: i64 = 32649;
+
+const DIB_RGB_COLORS: i64 = 0;
+
+const WM_DESTROY: i64 = 2; // 0x2
+const WM_SIZE: i64 = 5; // 0x5
+const WM_PAINT: i64 = 15; // 0xF
+const WM_CLOSE: i64 = 16; // 0x10
+const WM_ERASEBKGND: i64 = 20; // 0x14
+const WM_SETCURSOR: i64 = 32; // 0x20
+const WM_KEYDOWN: i64 = 256; // 0x100
+const WM_CHAR: i64 = 258; // 0x102
+const WM_SYSKEYDOWN: i64 = 260; // 0x104
+const WM_MOUSEMOVE: i64 = 512; // 0x200
+const WM_LBUTTONDOWN: i64 = 513; // 0x201
+const WM_MOUSEWHEEL: i64 = 522; // 0x20A
+const VK_BACK: i64 = 8; // 0x8
+const VK_RETURN: i64 = 13; // 0xD
+const VK_ESCAPE: i64 = 27; // 0x1B
+const VK_SPACE: i64 = 32; // 0x20
+const VK_PRIOR: i64 = 33; // PageUp
+const VK_NEXT: i64 = 34; // PageDown
+const VK_END: i64 = 35; // 0x23
+const VK_HOME: i64 = 36; // 0x24
+const VK_LEFT: i64 = 37; // 0x25
+const VK_UP: i64 = 38; // 0x26
+const VK_RIGHT: i64 = 39; // 0x27
+const VK_DOWN: i64 = 40; // 0x28
+const VK_F5: i64 = 116; // 0x74
+const VK_CONTROL: i64 = 17; // 0x11
+
+// Chrome colours, packed XRGB.
+const COL_CHROME: i64 = 14607338; // 0xDEE3EA
+const COL_CHROME_EDGE: i64 = 12174031; // 0xB9C2CF
+const COL_TAB: i64 = 13358046; // 0xCBD3DE
+const COL_TAB_ACTIVE: i64 = 16054009; // 0xF4F6F9
+const COL_TOOLBAR: i64 = 16054009; // 0xF4F6F9
+const COL_TEXT: i64 = 1779509; // 0x1B2735
+const COL_DIM: i64 = 7043209; // 0x6B7889
+const COL_ACCENT: i64 = 11749919; // 0xB34A1F
+const COL_FIELD: i64 = 16777215; // 0xFFFFFF
+const COL_FIELD_EDGE: i64 = 11450822; // 0xAEB9C6
+const COL_SELECT: i64 = 12441586; // 0xBDD7F2
+const COL_BUTTON: i64 = 15199474; // 0xE7ECF2
+const COL_SCROLL_TRACK: i64 = 14936303; // 0xE3E8EF
+const COL_SCROLL_THUMB: i64 = 11122374; // 0xA9B6C6
+const COL_STATUS: i64 = 15330803; // 0xE9EDF3
+
+struct Page {
+    wp: ferbrowser::webhost::WebPage,
+    cs: ferbrowser::style::ComputedStyles,
+    lay: ferbrowser::layout::Layout,
+    dl: ferbrowser::paint::DisplayList,
+    canvas: i64,
+    page_h: i32,
+    px: Vec<u32>, // cached viewport raster, vp_w x vp_h XRGB
+    mutations: i32,
+}
+
+struct Shell {
+    api: win32::WinApi,
+    hwnd: i64,
+    cursor_arrow: i64,
+    cursor_hand: i64,
+    win_w: i32,
+    win_h: i32,
+    vp_w: i32,
+    vp_h: i32,
+    // Tabs + per-tab history (flat MAX_TABS * MAX_HIST).
+    tab_url: Vec<String>,
+    tab_title: Vec<String>,
+    tab_scroll: Vec<i32>,
+    tab_count: i32,
+    active: i32,
+    hist: Vec<String>,
+    hist_len: Vec<i32>,
+    hist_pos: Vec<i32>,
+    addr: String,
+    addr_focus: bool,
+    addr_select_all: bool,
+    status: String,
+    hover_href: String,
+    last_title: String,
+    // Packed buffers (see win32.fer header).
+    fb: Vec<i64>,
+    fb_w: i32,
+    fb_h: i32,
+    scratch: Vec<i64>,
+    msg: Vec<i64>,
+    bmi: Vec<i64>,
+    dirty: bool,
+    quit: bool,
+    caret_on: bool,
+    last_hover_tick: i64,
+    last_pump_tick: i64,
+    pending_w: i32,
+    pending_h: i32,
+    pending_since: i64,
+}
+
+fn sh_page_blank(vp_w: i32, vp_h: i32) -> Page {
+    let wp = ferbrowser::webhost::web_page_from_html(
+        "",
+        "about:blank",
+        vp_w as f64,
+        vp_h as f64,
+        0,
+    );
+    let doc = ferbrowser::parser::html_parse("");
+    let cs = ferbrowser::style::sty_compute(
+        &doc,
+        vp_w as f64,
+        vp_h as f64,
+    );
+    let lay = ferbrowser::layout::lay_new(
+        doc.kinds.len(),
+        vp_w as f64,
+        vp_h as f64,
+    );
+    let dl = ferbrowser::paint::pai_build(&doc, &cs, &lay);
+    let px: Vec<u32> = Vec::new();
+    return Page {
+        wp: wp,
+        cs: cs,
+        lay: lay,
+        dl: dl,
+        canvas: ferbrowser::css::css_pack_color(255, 255, 255, 255),
+        page_h: vp_h,
+        px: px,
+        mutations: -1,
+    };
+}
+
+fn sh_shell_new(api: win32::WinApi) -> Shell {
+    let mut tab_url: Vec<String> = Vec::new();
+    let mut tab_title: Vec<String> = Vec::new();
+    let mut tab_scroll: Vec<i32> = Vec::new();
+    let mut hist: Vec<String> = Vec::new();
+    let mut hist_len: Vec<i32> = Vec::new();
+    let mut hist_pos: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < MAX_TABS {
+        tab_url.push(String::from("about:home"));
+        tab_title.push(String::from("New Tab"));
+        tab_scroll.push(0);
+        hist_len.push(0);
+        hist_pos.push(-1);
+        i += 1;
+    }
+    i = 0;
+    while i < MAX_TABS * MAX_HIST {
+        hist.push(String::from(""));
+        i += 1;
+    }
+    return Shell {
+        api: api,
+        hwnd: 0,
+        cursor_arrow: 0,
+        cursor_hand: 0,
+        win_w: 1280,
+        win_h: 860,
+        vp_w: 1268,
+        vp_h: 760,
+        tab_url: tab_url,
+        tab_title: tab_title,
+        tab_scroll: tab_scroll,
+        tab_count: 1,
+        active: 0,
+        hist: hist,
+        hist_len: hist_len,
+        hist_pos: hist_pos,
+        addr: String::from("about:home"),
+        addr_focus: false,
+        addr_select_all: false,
+        status: String::from("Ready"),
+        hover_href: String::from(""),
+        last_title: String::from(""),
+        fb: win32::win_words_new(8),
+        fb_w: 0,
+        fb_h: 0,
+        scratch: win32::win_words_new(4096),
+        msg: win32::win_words_new(64),
+        bmi: win32::win_words_new(64),
+        dirty: true,
+        quit: false,
+        caret_on: true,
+        last_hover_tick: 0,
+        last_pump_tick: 0,
+        pending_w: 0,
+        pending_h: 0,
+        pending_since: 0,
+    };
+}
+
+fn sh_starts_with(s: &str, prefix: &str) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if (s[i] as i32) != (prefix[i] as i32) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn sh_i32_string(v: i32) -> String {
+    return format!("{}", v);
+}
+
+fn sh_clamp(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    return v;
+}
+
+// ---- framebuffer drawing ------------------------------------------
+// fb holds fb_w * fb_h XRGB pixels packed two per i64
+// word, row-major, top row first (BITMAPINFO height is
+// negative: top-down DIB).
+
+fn sh_fb_resize(sh: &mut Shell, w: i32, h: i32) {
+    if w == sh.fb_w && h == sh.fb_h && sh.fb.len() > 1 {
+        return;
+    }
+    sh.fb = win32::win_words_new(w * h * 4);
+    sh.fb_w = w;
+    sh.fb_h = h;
+}
+
+fn sh_px(sh: &mut Shell, x: i32, y: i32, colour: i64) {
+    if x < 0 || y < 0 || x >= sh.fb_w || y >= sh.fb_h {
+        return;
+    }
+    let idx = y * sh.fb_w + x;
+    let word = idx / 2;
+    if idx % 2 == 0 {
+        sh.fb[word] = (sh.fb[word] & -4294967296i64) | (colour & 4294967295i64);
+    } else {
+        sh.fb[word] = (sh.fb[word] & 4294967295i64) | ((colour & 4294967295i64) << 32);
+    }
+}
+
+fn sh_blend_px(
+    sh: &mut Shell,
+    x: i32,
+    y: i32,
+    colour: i64,
+    alpha: i32,
+) {
+    if x < 0 || y < 0 || x >= sh.fb_w || y >= sh.fb_h || alpha <= 0 {
+        return;
+    }
+    if alpha >= 255 {
+        sh_px(&mut *sh, x, y, colour);
+        return;
+    }
+    let idx = y * sh.fb_w + x;
+    let word = sh.fb[idx / 2];
+    let cur = if idx % 2 == 0 {
+        word & 4294967295i64
+    } else {
+        (word >> 32) & 4294967295i64
+    };
+    let r = (((colour >> 16) & 255) * (alpha as i64) + ((cur >> 16) & 255) * ((255 - alpha) as i64)) / 255;
+    let g = (((colour >> 8) & 255) * (alpha as i64) + ((cur >> 8) & 255) * ((255 - alpha) as i64)) / 255;
+    let b = ((colour & 255) * (alpha as i64) + (cur & 255) * ((255 - alpha) as i64)) / 255;
+    sh_px(&mut *sh, x, y, (r << 16) | (g << 8) | b);
+}
+
+fn sh_fill_rect(
+    sh: &mut Shell,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    colour: i64,
+) {
+    let x0 = sh_clamp(x, 0, sh.fb_w);
+    let y0 = sh_clamp(y, 0, sh.fb_h);
+    let x1 = sh_clamp(x + w, 0, sh.fb_w);
+    let y1 = sh_clamp(y + h, 0, sh.fb_h);
+    let pair = (colour & 4294967295i64) | ((colour & 4294967295i64) << 32);
+    let mut py = y0;
+    while py < y1 {
+        let row = py * sh.fb_w;
+        let mut px = x0;
+        // Word-aligned fast path: two pixels per store.
+        if (row + px) % 2 == 1 && px < x1 {
+            sh_px(&mut *sh, px, py, colour);
+            px += 1;
+        }
+        while px + 1 < x1 {
+            sh.fb[(row + px) / 2] = pair;
+            px += 2;
+        }
+        if px < x1 {
+            sh_px(&mut *sh, px, py, colour);
+        }
+        py += 1;
+    }
+}
+
+fn sh_rect(
+    sh: &mut Shell,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    colour: i64,
+) {
+    sh_fill_rect(&mut *sh, x, y, w, 1, colour);
+    sh_fill_rect(&mut *sh, x, y + h - 1, w, 1, colour);
+    sh_fill_rect(&mut *sh, x, y, 1, h, colour);
+    sh_fill_rect(&mut *sh, x + w - 1, y, 1, h, colour);
+}
+
+fn sh_line(
+    sh: &mut Shell,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    colour: i64,
+) {
+    let mut dx = x1 - x0;
+    if dx < 0 {
+        dx = 0 - dx;
+    }
+    let mut dy = y1 - y0;
+    if dy < 0 {
+        dy = 0 - dy;
+    }
+    let steps = if dx > dy {
+        dx
+    } else {
+        dy
+    };
+    if steps == 0 {
+        sh_px(&mut *sh, x0, y0, colour);
+        return;
+    }
+    let mut i = 0;
+    while i <= steps {
+        let x = x0 + (x1 - x0) * i / steps;
+        let y = y0 + (y1 - y0) * i / steps;
+        sh_px(&mut *sh, x, y, colour);
+        sh_px(&mut *sh, x, y + 1, colour);
+        i += 1;
+    }
+}
+
+fn sh_text_w(
+    font: &ferbrowser::font::Font,
+    s: &str,
+    size: f64,
+    weight: i32,
+) -> i32 {
+    return ferbrowser::font::fnt_measure(
+        font,
+        s,
+        size,
+        weight,
+        0,
+    ) as i32;
+}
+
+fn sh_metric(
+    font: &ferbrowser::font::Font,
+    bold: bool,
+    idx: i32,
+) -> i32 {
+    if bold {
+        return font.semi_metrics[idx] as i32;
+    }
+    return font.reg_metrics[idx] as i32;
+}
+
+// Draw text with baseline at y; returns pen width.
+// Glyph bitmaps come from the FerBrowser Inter atlas
+// (13px em, metrics layout as in paint.fer pai_glyph),
+// nearest-neighbour scaled.
+fn sh_text(
+    sh: &mut Shell,
+    font: &ferbrowser::font::Font,
+    x: i32,
+    baseline: i32,
+    s: &str,
+    size: f64,
+    weight: i32,
+    colour: i64,
+) -> i32 {
+    let bold = ferbrowser::font::fnt_is_bold(weight);
+    let scale = size / 13.0;
+    let mut pen = x as f64;
+    let mut i = 0;
+    while i < s.len() {
+        let packed = ferbrowser::font::fnt_utf8_at(s, i);
+        let cp = packed / 8;
+        i += packed % 8;
+        let g = ferbrowser::font::fnt_glyph(
+            font,
+            if cp == 160 {
+                32
+            } else {
+                cp
+            },
+        );
+        let base = g * 7;
+        let bx = sh_metric(font, bold, base + 1) - 8;
+        let by = sh_metric(font, bold, base + 2) - 32;
+        let gw = sh_metric(font, bold, base + 3);
+        let gh = sh_metric(font, bold, base + 4);
+        let off = sh_metric(font, bold, base + 5) + sh_metric(font, bold, base + 6) * 256;
+        if gw > 0 && gh > 0 {
+            let dx = pen + (bx as f64) * scale;
+            let dy = (baseline as f64) + (by as f64) * scale;
+            let dw = (gw as f64) * scale;
+            let dh = (gh as f64) * scale;
+            let x0 = dx as i32;
+            let y0 = dy as i32;
+            let x1 = (dx + dw) as i32 + 1;
+            let y1 = (dy + dh) as i32 + 1;
+            let mut py = y0;
+            while py < y1 {
+                let sy = (((py as f64) + 0.5 - dy) / scale) as i32;
+                if sy >= 0 && sy < gh {
+                    let mut px = x0;
+                    while px < x1 {
+                        let sx = (((px as f64) + 0.5 - dx) / scale) as i32;
+                        if sx >= 0 && sx < gw {
+                            let a = if bold {
+                                font.semi_alpha[off + sy * gw + sx] as i32
+                            } else {
+                                font.reg_alpha[off + sy * gw + sx] as i32
+                            };
+                            if a > 0 {
+                                sh_blend_px(
+                                    &mut *sh,
+                                    px,
+                                    py,
+                                    colour,
+                                    a,
+                                );
+                            }
+                        }
+                        px += 1;
+                    }
+                }
+                py += 1;
+            }
+        }
+        pen += ferbrowser::font::fnt_advance(
+            font,
+            cp,
+            size,
+            weight,
+            0,
+        );
+    }
+    return (pen as i32) - x;
+}
+
+// Truncate s with ".." to fit max_w pixels.
+fn sh_fit(
+    font: &ferbrowser::font::Font,
+    s: &str,
+    size: f64,
+    weight: i32,
+    max_w: i32,
+) -> String {
+    if sh_text_w(font, s, size, weight) <= max_w {
+        return s.clone();
+    }
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let packed = ferbrowser::font::fnt_utf8_at(s, i);
+        let n = packed % 8;
+        let mut cand = out.clone();
+        cand.push_str(&ferbrowser::bytes::byt_substr(s, i, i + n));
+        if sh_text_w(font, &cand, size, weight) > max_w - 12 {
+            break;
+        }
+        out = cand;
+        i += n;
+    }
+    out.push_str("..");
+    return out;
+}
+
+// Tail of s that fits max_w (address bar shows the end
+// of a long URL while typing).
+fn sh_tail_fit(
+    font: &ferbrowser::font::Font,
+    s: &str,
+    size: f64,
+    weight: i32,
+    max_w: i32,
+) -> String {
+    if sh_text_w(font, s, size, weight) <= max_w {
+        return s.clone();
+    }
+    let mut start = 0;
+    while start < s.len() {
+        let packed = ferbrowser::font::fnt_utf8_at(s, start);
+        start += packed % 8;
+        let tail = ferbrowser::bytes::byt_substr(s, start, s.len());
+        if sh_text_w(font, &tail, size, weight) <= max_w {
+            return tail;
+        }
+    }
+    return String::from("");
+}
+
+// ---- built-in pages + address handling ----------------------------
+
+fn sh_escape_html(s: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 38 {
+            out.push_str("&amp;");
+        } else if c == 60 {
+            out.push_str("&lt;");
+        } else if c == 62 {
+            out.push_str("&gt;");
+        } else {
+            out.push_str(&ferbrowser::bytes::byt_substr(s, i, i + 1));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn sh_home_html() -> String {
+    return "" + "<!doctype html><html><head><title>FerBrowser Home</title><style>" + "body{font:16px/1.55 sans-serif;margin:0;background:#eef2f7;color:#16283d}" + "main{max-width:640px;margin:48px auto;background:#fff;padding:36px 44px;" + "border:1px solid #c9d4e2;border-radius:10px}" + "h1{font-size:30px;margin:0 0 8px}" + "a{color:#b34a1f}li{margin:8px 0}code{background:#eef2f7;padding:1px 5px}" + "</style></head><body><main>" + "<h1>FerBrowser</h1>" + "<p>A web browser core in pure Ferra, running on Windows " + "with no C and no FFI: the shell resolves the Win32 API " + "from the PE import directory and calls it through " + "inline assembly.</p>" + "<p>Type an address above, for example " + "<code>https://example.com/</code>. Ctrl+T opens a tab, " + "Ctrl+L focuses the address bar, PageUp/PageDown scroll.</p>" + "<ul>" + "<li><a href=\"https://example.com/\">example.com</a></li>" + "<li><a href=\"about:about\">About this build</a></li>" + "</ul>" + "</main></body></html>";
+}
+
+fn sh_about_html() -> String {
+    return "" + "<!doctype html><html><head><title>About FerBrowser</title><style>" + "body{font:16px/1.6 sans-serif;margin:0;background:#eef2f7;color:#16283d}" + "main{max-width:640px;margin:40px auto;background:#fff;padding:32px 44px;" + "border:1px solid #c9d4e2;border-radius:10px}" + "a{color:#b34a1f}</style></head><body><main>" + "<h1>About FerBrowser (Windows shell)</h1>" + "<p>Works here: tabs, per-tab history, address bar, " + "link clicks, scrolling, local files, HTTP and HTTPS " + "with external CSS/images, and page JavaScript " + "(DOM, events, timers, fetch/XHR).</p>" + "<p>Honest limits: one live page at a time (switching " + "tabs reloads), page loads block the UI, no downloads, " + "no persistent profile/cookies, no text selection or " + "form typing into pages yet.</p>" + "<p><a href=\"about:home\">Home</a></p>" + "</main></body></html>";
+}
+
+fn sh_error_html(title: &str, detail: &str) -> String {
+    let mut html = String::from(
+        "<!doctype html><html><head><title>",
+    );
+    html.push_str(&sh_escape_html(title));
+    html.push_str(
+        "</title><style>" + "body{font:16px/1.55 sans-serif;margin:0;background:#f7eeee;color:#3d1620}" + "main{max-width:600px;margin:56px auto;background:#fff;padding:32px 40px;" + "border:1px solid #e2c9c9;border-radius:10px}" + "a{color:#b34a1f}</style></head><body><main><h1>",
+    );
+    html.push_str(&sh_escape_html(title));
+    html.push_str("</h1><p>");
+    html.push_str(&sh_escape_html(detail));
+    html.push_str(
+        "</p><p><a href=\"about:home\">Home</a></p>" + "</main></body></html>",
+    );
+    return html;
+}
+
+struct FetchRes {
+    ok: bool,
+    url: String,
+    html: String,
+    status: String,
+}
+
+// Resolve address-bar / link input to a loadable URL.
+fn sh_normalize_input(input: &str) -> String {
+    let s = ferbrowser::css::css_trim(input);
+    if s.len() == 0 {
+        return String::from("about:home");
+    }
+    if ferbrowser::css::css_find(
+        &s,
+        "://",
+        0,
+    ) > 0 || sh_starts_with(
+        &s,
+        "about:",
+    ) || sh_starts_with(&s, "data:") || sh_starts_with(&s, "file:") {
+        return s.clone();
+    }
+    // Windows path C:\dir\page.html or C:/dir/page.html.
+    if s.len() >= 3 && (s[1] as i32) == 58 && ((s[2] as i32) == 92 || (s[2] as i32) == 47) {
+        let mut out = String::from("file:///");
+        let mut i = 0;
+        while i < s.len() {
+            if (s[i] as i32) == 92 {
+                out.push_str("/");
+            } else {
+                out.push_str(
+                    &ferbrowser::bytes::byt_substr(&s, i, i + 1),
+                );
+            }
+            i += 1;
+        }
+        return out;
+    }
+    if (s[0] as i32) == 47 {
+        let mut out = String::from("file://");
+        out.push_str(&s);
+        return out;
+    }
+    // Bare host/path: assume HTTPS.
+    let mut out = String::from("https://");
+    out.push_str(&s);
+    return out;
+}
+
+// about:/file:/data: documents (http/https go through
+// the core loader in sh_navigate).
+fn sh_fetch_local(url: &str) -> FetchRes {
+    if url == "about:home" || url == "about:blank" {
+        return FetchRes {
+            ok: true,
+            url: url.clone(),
+            html: sh_home_html(),
+            status: String::from("built-in page"),
+        };
+    }
+    if url == "about:about" {
+        return FetchRes {
+            ok: true,
+            url: url.clone(),
+            html: sh_about_html(),
+            status: String::from("built-in page"),
+        };
+    }
+    if sh_starts_with(url, "about:") {
+        return FetchRes {
+            ok: false,
+            url: url.clone(),
+            html: sh_error_html(
+                "Unknown about: page",
+                "This build has about:home, about:blank and about:about.",
+            ),
+            status: String::from("unknown about: page"),
+        };
+    }
+    if sh_starts_with(url, "file://") {
+        let mut path = ferbrowser::bytes::byt_substr(
+            url,
+            7,
+            url.len(),
+        );
+        // file:///C:/x.html -> C:/x.html
+        if path.len() >= 3 && (path[0] as i32) == 47 && (path[2] as i32) == 58 {
+            path = ferbrowser::bytes::byt_substr(
+                &path,
+                1,
+                path.len(),
+            );
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(html) => {
+                return FetchRes {
+                    ok: true,
+                    url: url.clone(),
+                    html: html,
+                    status: String::from("local file"),
+                };
+            },
+            Err(e) => {
+                let mut detail = String::from("Could not read ");
+                detail.push_str(&path);
+                detail.push_str(": ");
+                detail.push_str(&e);
+                return FetchRes {
+                    ok: false,
+                    url: url.clone(),
+                    html: sh_error_html("File not found", &detail),
+                    status: String::from("file not found"),
+                };
+            },
+        }
+    }
+    if sh_starts_with(url, "data:text/html") {
+        let comma = ferbrowser::css::css_find(url, ",", 0);
+        if comma >= 0 {
+            let enc = ferbrowser::bytes::byt_substr(
+                url,
+                comma + 1,
+                url.len(),
+            );
+            let bytes = ferbrowser::url::url_percent_decode(&enc);
+            return FetchRes {
+                ok: true,
+                url: url.clone(),
+                html: ferbrowser::bytes::byt_to_string(&bytes),
+                status: String::from("data: URL"),
+            };
+        }
+    }
+    let mut detail = String::from("Unsupported address: ");
+    detail.push_str(url);
+    return FetchRes {
+        ok: false,
+        url: url.clone(),
+        html: sh_error_html("Unsupported address", &detail),
+        status: String::from("unsupported scheme"),
+    };
+}
+
+// ---- rendering + navigation ---------------------------------------
+
+fn sh_raster(
+    sh: &Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    scroll: i32,
+) {
+    let empty: Vec<u32> = Vec::new();
+    page.px = empty;
+    page.px = ferbrowser::paint::pai_raster_packed_images(
+        &page.wp.vm.host.doc,
+        &page.cs,
+        font,
+        &page.dl,
+        sh.vp_w,
+        sh.vp_h,
+        scroll as f64,
+        page.canvas,
+        &page.wp.images,
+    );
+}
+
+// Cascade/layout/paint the live page's current DOM and
+// raster the viewport at the active tab's scroll.
+fn sh_render_active(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+) {
+    let t = sh.active;
+    let (canvas, page_h) = ferbrowser::webhost::web_page_render_parts(
+        &page.wp,
+        font,
+        sh.vp_w as f64,
+        sh.vp_h as f64,
+        &mut page.cs,
+        &mut page.lay,
+        &mut page.dl,
+    );
+    page.canvas = canvas;
+    page.page_h = page_h;
+    page.mutations = ferbrowser::webhost::web_page_mutations(&page.wp);
+    let title = ferbrowser::webhost::web_page_title(&page.wp);
+    if title.len() > 0 {
+        sh.tab_title[t] = title;
+    } else {
+        sh.tab_title[t] = sh.tab_url[t].clone();
+    }
+    let max_scroll = page.page_h - sh.vp_h;
+    if sh.tab_scroll[t] > max_scroll {
+        sh.tab_scroll[t] = max_scroll;
+    }
+    if sh.tab_scroll[t] < 0 {
+        sh.tab_scroll[t] = 0;
+    }
+    sh_raster(&*sh, &mut *page, font, sh.tab_scroll[t]);
+    sh.dirty = true;
+}
+
+fn sh_load_status(page: &Page, base: &str) -> String {
+    let mut st = base.clone();
+    if page.wp.css_fetched + page.wp.css_failed > 0 {
+        st.push_str(" - css ");
+        st.push_str(&sh_i32_string(page.wp.css_fetched));
+        st.push_str("/");
+        st.push_str(
+            &sh_i32_string(
+                page.wp.css_fetched + page.wp.css_failed,
+            ),
+        );
+    }
+    if page.wp.img_fetched + page.wp.img_failed > 0 {
+        st.push_str(" - img ");
+        st.push_str(&sh_i32_string(page.wp.img_decoded));
+        st.push_str("/");
+        st.push_str(
+            &sh_i32_string(
+                page.wp.img_fetched + page.wp.img_failed,
+            ),
+        );
+    }
+    st.push_str(" - js ");
+    st.push_str(&sh_i32_string(page.wp.vm.host.scripts_run));
+    st.push_str(" run");
+    if page.wp.vm.host.scripts_failed > 0 {
+        st.push_str(", ");
+        st.push_str(
+            &sh_i32_string(
+                page.wp.vm.host.scripts_failed,
+            ),
+        );
+        st.push_str(" failed");
+    }
+    if page.wp.challenge.len() > 0 {
+        st.push_str(" - challenge page (solve it here)");
+    }
+    if page.wp.mixed_blocked > 0 {
+        st.push_str(" - mixed content blocked ");
+        st.push_str(&sh_i32_string(page.wp.mixed_blocked));
+    }
+    return st;
+}
+
+fn sh_print_console(page: &mut Page) {
+    let lines = ferbrowser::webhost::web_page_console_drain(&mut page.wp);
+    let mut i = 0;
+    while i < lines.len() {
+        println!("ferbrowser: console: {}", lines[i].clone());
+        i += 1;
+    }
+}
+
+fn sh_hist_push(sh: &mut Shell, url: &str) {
+    let t = sh.active;
+    if sh.hist_pos[t] < sh.hist_len[t] - 1 {
+        sh.hist_len[t] = sh.hist_pos[t] + 1;
+    }
+    if sh.hist_len[t] >= MAX_HIST {
+        let mut i = 0;
+        while i < MAX_HIST - 1 {
+            sh.hist[t * MAX_HIST + i] = sh.hist[t * MAX_HIST + i + 1].clone();
+            i += 1;
+        }
+        sh.hist_len[t] = MAX_HIST - 1;
+    }
+    let at = sh.hist_len[t];
+    sh.hist[t * MAX_HIST + at] = url.clone();
+    sh.hist_len[t] = at + 1;
+    sh.hist_pos[t] = at;
+}
+
+fn sh_navigate(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    raw_url: &str,
+    push: bool,
+) {
+    sh_navigate_inner(&mut *sh, &mut *page, font, raw_url, push, 0);
+}
+
+fn sh_navigate_inner(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    raw_url: &str,
+    push: bool,
+    depth: i32,
+) {
+    let url = sh_normalize_input(raw_url);
+    println!("ferbrowser: load {}", url);
+    sh.status = String::from("Loading ");
+    sh.status.push_str(&url);
+    sh.status.push_str(" ...");
+    sh.dirty = true;
+    // Repaint the chrome with the loading status before
+    // the synchronous load blocks the message loop.
+    sh_compose(&mut *sh, &*page, font);
+    sh_blit(&mut *sh);
+    *page = sh_page_blank(sh.vp_w, sh.vp_h);
+    let mut final_url = url.clone();
+    let mut base_status = String::from("");
+    if sh_starts_with(&url, "http://") || sh_starts_with(&url, "https://") {
+        page.wp = ferbrowser::webhost::web_page_load(
+            &url,
+            sh.vp_w as f64,
+            sh.vp_h as f64,
+            PUMP_MS,
+        );
+        if page.wp.error.len() > 0 {
+            println!(
+                "ferbrowser: load error {}",
+                page.wp.error.clone(),
+            );
+            let detail = page.wp.error.clone();
+            let html = sh_error_html("Could not load page", &detail);
+            page.wp = ferbrowser::webhost::web_page_from_html(
+                &html,
+                &url,
+                sh.vp_w as f64,
+                sh.vp_h as f64,
+                0,
+            );
+            base_status = detail;
+        } else {
+            if page.wp.final_url.len() > 0 {
+                final_url = page.wp.final_url.clone();
+            }
+            if sh_starts_with(&final_url, "https://") {
+                base_status = String::from("HTTPS ");
+            } else {
+                base_status = String::from("HTTP ");
+            }
+            base_status.push_str(&sh_i32_string(page.wp.status));
+            if page.wp.alpn.len() > 0 {
+                base_status.push_str(" - ALPN ");
+                base_status.push_str(&page.wp.alpn.clone());
+            }
+            if page.wp.redirects > 0 {
+                base_status.push_str(" - ");
+                base_status.push_str(
+                    &sh_i32_string(page.wp.redirects),
+                );
+                base_status.push_str(" redirects");
+            }
+        }
+    } else {
+        let r = sh_fetch_local(&url);
+        if r.url.len() > 0 {
+            final_url = r.url.clone();
+        }
+        base_status = r.status.clone();
+        page.wp = ferbrowser::webhost::web_page_from_html(
+            &r.html,
+            &final_url,
+            sh.vp_w as f64,
+            sh.vp_h as f64,
+            PUMP_MS,
+        );
+    }
+    let t = sh.active;
+    sh.tab_url[t] = final_url.clone();
+    sh.tab_scroll[t] = 0;
+    if push {
+        sh_hist_push(&mut *sh, &final_url);
+    }
+    sh.addr = final_url.clone();
+    sh.addr_focus = false;
+    sh.addr_select_all = false;
+    sh.hover_href = String::from("");
+    sh_render_active(&mut *sh, &mut *page, font);
+    sh.status = sh_load_status(&*page, &base_status);
+    println!(
+        "ferbrowser: navigate {} title={}",
+        final_url,
+        sh.tab_title[t].clone(),
+    );
+    sh_print_console(&mut *page);
+    sh_update_window_title(&mut *sh);
+    // Page-requested navigation (location assignment,
+    // meta refresh) recorded by the core.
+    let nav = ferbrowser::webhost::web_page_take_nav_url(
+        &mut page.wp,
+    );
+    if nav.len() > 0 && depth < 5 {
+        sh_navigate_inner(
+            &mut *sh,
+            &mut *page,
+            font,
+            &nav,
+            true,
+            depth + 1,
+        );
+    }
+}
+
+fn sh_go_back(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+) {
+    let t = sh.active;
+    if sh.hist_pos[t] <= 0 {
+        sh.status = String::from("No earlier page in this tab");
+        sh.dirty = true;
+        return;
+    }
+    sh.hist_pos[t] -= 1;
+    let url = sh.hist[t * MAX_HIST + sh.hist_pos[t]].clone();
+    sh_navigate(&mut *sh, &mut *page, font, &url, false);
+}
+
+fn sh_go_forward(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+) {
+    let t = sh.active;
+    if sh.hist_pos[t] >= sh.hist_len[t] - 1 {
+        sh.status = String::from("No later page in this tab");
+        sh.dirty = true;
+        return;
+    }
+    sh.hist_pos[t] += 1;
+    let url = sh.hist[t * MAX_HIST + sh.hist_pos[t]].clone();
+    sh_navigate(&mut *sh, &mut *page, font, &url, false);
+}
+
+fn sh_new_tab(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    url: &str,
+) {
+    if sh.tab_count >= MAX_TABS {
+        sh.status = String::from("Tab limit reached (8)");
+        sh.dirty = true;
+        return;
+    }
+    let t = sh.tab_count;
+    sh.tab_count += 1;
+    sh.active = t;
+    sh.hist_len[t] = 0;
+    sh.hist_pos[t] = -1;
+    sh.tab_scroll[t] = 0;
+    sh_navigate(&mut *sh, &mut *page, font, url, true);
+}
+
+// Returns false when the last tab closed (app exits).
+fn sh_close_tab(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    idx: i32,
+) -> bool {
+    if sh.tab_count <= 1 {
+        return false;
+    }
+    let closing_active = idx == sh.active;
+    let mut i = idx;
+    while i < sh.tab_count - 1 {
+        sh.tab_url[i] = sh.tab_url[i + 1].clone();
+        sh.tab_title[i] = sh.tab_title[i + 1].clone();
+        sh.tab_scroll[i] = sh.tab_scroll[i + 1];
+        sh.hist_len[i] = sh.hist_len[i + 1];
+        sh.hist_pos[i] = sh.hist_pos[i + 1];
+        let mut j = 0;
+        while j < MAX_HIST {
+            sh.hist[i * MAX_HIST + j] = sh.hist[(i + 1) * MAX_HIST + j].clone();
+            j += 1;
+        }
+        i += 1;
+    }
+    sh.tab_count -= 1;
+    if sh.active >= sh.tab_count {
+        sh.active = sh.tab_count - 1;
+    } else if idx < sh.active {
+        sh.active -= 1;
+    }
+    sh.dirty = true;
+    if closing_active {
+        // One live page: the newly active tab reloads.
+        let url = sh.tab_url[sh.active].clone();
+        sh.addr = url.clone();
+        sh_navigate(&mut *sh, &mut *page, font, &url, false);
+    }
+    return true;
+}
+
+fn sh_switch_tab(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    idx: i32,
+) {
+    if idx < 0 || idx >= sh.tab_count || idx == sh.active {
+        return;
+    }
+    sh.active = idx;
+    sh.addr = sh.tab_url[idx].clone();
+    sh.addr_focus = false;
+    // One live page: switching reloads (JS state resets).
+    let url = sh.tab_url[idx].clone();
+    sh_navigate(&mut *sh, &mut *page, font, &url, false);
+}
+
+fn sh_scroll_to(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    y: i32,
+) {
+    let max_scroll = page.page_h - sh.vp_h;
+    let mut v = y;
+    if v > max_scroll {
+        v = max_scroll;
+    }
+    if v < 0 {
+        v = 0;
+    }
+    if v != sh.tab_scroll[sh.active] {
+        sh.tab_scroll[sh.active] = v;
+        sh_raster(&*sh, &mut *page, font, v);
+        sh.dirty = true;
+    }
+}
+
+// ---- hit testing + link clicks ------------------------------------
+
+fn sh_element_ancestor(page: &Page, node: i32) -> i32 {
+    let mut n = node;
+    let mut depth = 0;
+    while n >= 0 && depth < 64 {
+        if ferbrowser::webhost::web_page_node_kind(&page.wp, n) == 2 {
+            return n;
+        }
+        n = ferbrowser::webhost::web_page_node_parent(&page.wp, n);
+        depth += 1;
+    }
+    return -1;
+}
+
+// DOM element under viewport point (x, y), or -1. Text
+// runs first (inline content), then the smallest
+// containing box.
+fn sh_node_at(page: &Page, x: i32, y: i32, scroll: i32) -> i32 {
+    let doc_y = (y + scroll) as f64;
+    let fx = x as f64;
+    let mut r = 0;
+    while r < page.lay.run_node.len() {
+        let node = page.lay.run_node[r];
+        if node >= 0 && node < page.cs.font_size.len() {
+            let fs = page.cs.font_size[node];
+            if fx >= page.lay.run_x[r] && fx <= page.lay.run_x[r] + page.lay.run_w[r] && doc_y >= page.lay.run_y[r] - fs && doc_y <= page.lay.run_y[r] + fs * 0.35 {
+                let el = sh_element_ancestor(page, node);
+                if el >= 0 {
+                    return el;
+                }
+            }
+        }
+        r += 1;
+    }
+    let mut best = -1;
+    let mut best_area = 0.0;
+    let mut b = 0;
+    while b < page.lay.node.len() {
+        if page.lay.kind[b] != 9 {
+            let node = page.lay.node[b];
+            if node >= 0 && fx >= page.lay.x[b] && fx <= page.lay.x[b] + page.lay.w[b] && doc_y >= page.lay.y[b] && doc_y <= page.lay.y[b] + page.lay.h[b] {
+                let area = page.lay.w[b] * page.lay.h[b];
+                if best < 0 || area < best_area {
+                    let el = sh_element_ancestor(page, node);
+                    if el >= 0 {
+                        best = el;
+                        best_area = area;
+                    }
+                }
+            }
+        }
+        b += 1;
+    }
+    return best;
+}
+
+fn sh_ancestor_href(page: &Page, node: i32) -> String {
+    let mut n = node;
+    let mut depth = 0;
+    while n >= 0 && depth < 64 {
+        if ferbrowser::webhost::web_page_node_name(&page.wp, n) == "a" {
+            let href = ferbrowser::webhost::web_page_node_attr(
+                &page.wp,
+                n,
+                "href",
+            );
+            if href.len() > 0 {
+                return href;
+            }
+        }
+        n = ferbrowser::webhost::web_page_node_parent(&page.wp, n);
+        depth += 1;
+    }
+    return String::from("");
+}
+
+fn sh_link_at(sh: &Shell, page: &Page, x: i32, y: i32) -> String {
+    let node = sh_node_at(page, x, y, sh.tab_scroll[sh.active]);
+    if node < 0 {
+        return String::from("");
+    }
+    return sh_ancestor_href(page, node);
+}
+
+fn sh_follow_link(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    href: &str,
+) {
+    if sh_starts_with(href, "#") {
+        sh.status = String::from(
+            "In-page anchor (not scrolled yet)",
+        );
+        sh.dirty = true;
+        return;
+    }
+    // Absolute-scheme hrefs navigate directly (url_resolve
+    // mangles about:about against an about: base).
+    let colon = ferbrowser::css::css_find(href, ":", 0);
+    let slash = ferbrowser::css::css_find(href, "/", 0);
+    if colon > 0 && (slash < 0 || colon < slash) {
+        sh_navigate(&mut *sh, &mut *page, font, href, true);
+        return;
+    }
+    let base = ferbrowser::url::url_parse(
+        &sh.tab_url[sh.active].clone(),
+    );
+    if base.valid == 1 {
+        let resolved = ferbrowser::url::url_resolve(&base, href);
+        if resolved.valid == 1 {
+            let target = ferbrowser::url::url_to_string(&resolved);
+            sh_navigate(&mut *sh, &mut *page, font, &target, true);
+            return;
+        }
+    }
+    sh_navigate(&mut *sh, &mut *page, font, href, true);
+}
+
+// Viewport click: dispatch into the page first (JS
+// listeners, activation behaviour); a resulting
+// navigation request is performed by the shell. Links
+// the core did not turn into a navigation fall back to
+// sh_follow_link.
+fn sh_viewport_click(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    x: i32,
+    y: i32,
+) {
+    let node = sh_node_at(
+        &*page,
+        x,
+        y,
+        sh.tab_scroll[sh.active],
+    );
+    if node < 0 {
+        return;
+    }
+    let href = sh_ancestor_href(&*page, node);
+    ferbrowser::webhost::web_page_click(&mut page.wp, node);
+    sh_print_console(&mut *page);
+    let nav = ferbrowser::webhost::web_page_take_nav_url(
+        &mut page.wp,
+    );
+    if nav.len() > 0 {
+        let colon = ferbrowser::css::css_find(&href, ":", 0);
+        let slash = ferbrowser::css::css_find(&href, "/", 0);
+        if href.len() > 0 && colon > 0 && (slash < 0 || colon < slash) && !sh_starts_with(
+            &href,
+            "http:",
+        ) && !sh_starts_with(&href, "https:") {
+            sh_follow_link(&mut *sh, &mut *page, font, &href);
+            return;
+        }
+        sh_navigate(&mut *sh, &mut *page, font, &nav, true);
+        return;
+    }
+    let page_mutations = page.mutations;
+    if ferbrowser::webhost::web_page_mutations(&page.wp) != page_mutations {
+        sh_render_active(&mut *sh, &mut *page, font);
+        sh.status = sh_load_status(
+            &*page,
+            "JavaScript updated the page",
+        );
+        return;
+    }
+    if href.len() > 0 {
+        sh_follow_link(&mut *sh, &mut *page, font, &href);
+    }
+}
+
+// ---- chrome composition -------------------------------------------
+
+fn sh_tab_w(sh: &Shell) -> i32 {
+    let avail = sh.win_w - 12 - 36;
+    let w = avail / sh.tab_count - 4;
+    return sh_clamp(w, 84, 190);
+}
+
+fn sh_compose(
+    sh: &mut Shell,
+    page: &Page,
+    font: &ferbrowser::font::Font,
+) {
+    sh_fb_resize(&mut *sh, sh.win_w, sh.win_h);
+    sh_fill_rect(&mut *sh, 0, 0, sh.win_w, sh.win_h, COL_CHROME);
+    // Tab strip.
+    let tab_w = sh_tab_w(&*sh);
+    let mut i = 0;
+    while i < sh.tab_count {
+        let x = 6 + i * (tab_w + 4);
+        let bg = if i == sh.active {
+            COL_TAB_ACTIVE
+        } else {
+            COL_TAB
+        };
+        sh_fill_rect(&mut *sh, x, 5, tab_w, TAB_H - 5, bg);
+        sh_rect(
+            &mut *sh,
+            x,
+            5,
+            tab_w,
+            TAB_H - 5,
+            COL_CHROME_EDGE,
+        );
+        let label = sh_fit(
+            font,
+            &sh.tab_title[i].clone(),
+            13.0,
+            400,
+            tab_w - 34,
+        );
+        let _w = sh_text(
+            &mut *sh,
+            font,
+            x + 10,
+            24,
+            &label,
+            13.0,
+            400,
+            COL_TEXT,
+        );
+        let _x = sh_text(
+            &mut *sh,
+            font,
+            x + tab_w - 18,
+            24,
+            "x",
+            13.0,
+            400,
+            COL_DIM,
+        );
+        i += 1;
+    }
+    if sh.tab_count < MAX_TABS {
+        let x = 6 + sh.tab_count * (tab_w + 4);
+        sh_fill_rect(&mut *sh, x, 5, 28, TAB_H - 5, COL_TAB);
+        sh_rect(&mut *sh, x, 5, 28, TAB_H - 5, COL_CHROME_EDGE);
+        let _p = sh_text(
+            &mut *sh,
+            font,
+            x + 9,
+            25,
+            "+",
+            16.0,
+            400,
+            COL_TEXT,
+        );
+    }
+    // Toolbar.
+    sh_fill_rect(
+        &mut *sh,
+        0,
+        TAB_H,
+        sh.win_w,
+        TOOL_H,
+        COL_TOOLBAR,
+    );
+    sh_fill_rect(
+        &mut *sh,
+        0,
+        CHROME_H - 1,
+        sh.win_w,
+        1,
+        COL_CHROME_EDGE,
+    );
+    let t = sh.active;
+    let can_back = sh.hist_pos[t] > 0;
+    let can_fwd = sh.hist_pos[t] < sh.hist_len[t] - 1;
+    let by = TAB_H + 6;
+    let mut b = 0;
+    while b < 4 {
+        let x = 8 + b * 40;
+        sh_fill_rect(&mut *sh, x, by, 36, 32, COL_BUTTON);
+        sh_rect(&mut *sh, x, by, 36, 32, COL_FIELD_EDGE);
+        b += 1;
+    }
+    let back_col = if can_back {
+        COL_TEXT
+    } else {
+        COL_DIM
+    };
+    let fwd_col = if can_fwd {
+        COL_TEXT
+    } else {
+        COL_DIM
+    };
+    // Back / forward chevrons.
+    sh_line(&mut *sh, 30, by + 8, 20, by + 16, back_col);
+    sh_line(&mut *sh, 20, by + 16, 30, by + 24, back_col);
+    sh_line(&mut *sh, 58, by + 8, 68, by + 16, fwd_col);
+    sh_line(&mut *sh, 68, by + 16, 58, by + 24, fwd_col);
+    // Reload: octagon arc + arrowhead.
+    let cx = 106;
+    let cy = by + 16;
+    sh_line(&mut *sh, cx - 3, cy - 9, cx + 5, cy - 9, COL_TEXT);
+    sh_line(&mut *sh, cx + 5, cy - 9, cx + 9, cy - 4, COL_TEXT);
+    sh_line(&mut *sh, cx + 9, cy - 4, cx + 9, cy + 5, COL_TEXT);
+    sh_line(&mut *sh, cx + 9, cy + 5, cx + 4, cy + 9, COL_TEXT);
+    sh_line(&mut *sh, cx + 4, cy + 9, cx - 5, cy + 9, COL_TEXT);
+    sh_line(&mut *sh, cx - 5, cy + 9, cx - 9, cy + 4, COL_TEXT);
+    sh_line(&mut *sh, cx - 9, cy + 4, cx - 9, cy - 5, COL_TEXT);
+    sh_line(&mut *sh, cx - 9, cy - 5, cx - 3, cy - 9, COL_TEXT);
+    sh_line(&mut *sh, cx - 3, cy - 13, cx - 3, cy - 5, COL_TEXT);
+    sh_line(&mut *sh, cx - 7, cy - 9, cx + 1, cy - 9, COL_TEXT);
+    // Home: roof + walls.
+    let hx = 146;
+    sh_line(&mut *sh, hx - 10, cy + 1, hx, cy - 9, COL_TEXT);
+    sh_line(&mut *sh, hx, cy - 9, hx + 10, cy + 1, COL_TEXT);
+    sh_rect(&mut *sh, hx - 7, cy, 14, 10, COL_TEXT);
+    // Address bar.
+    let addr_x = 172;
+    let addr_w = sh.win_w - addr_x - 12;
+    sh_fill_rect(&mut *sh, addr_x, by, addr_w, 32, COL_FIELD);
+    let edge = if sh.addr_focus {
+        COL_ACCENT
+    } else {
+        COL_FIELD_EDGE
+    };
+    sh_rect(&mut *sh, addr_x, by, addr_w, 32, edge);
+    let shown = sh_tail_fit(
+        font,
+        &sh.addr.clone(),
+        14.0,
+        400,
+        addr_w - 20,
+    );
+    if sh.addr_focus && sh.addr_select_all {
+        let tw = sh_text_w(font, &shown, 14.0, 400);
+        sh_fill_rect(
+            &mut *sh,
+            addr_x + 8,
+            by + 5,
+            tw + 4,
+            22,
+            COL_SELECT,
+        );
+    }
+    let tw = sh_text(
+        &mut *sh,
+        font,
+        addr_x + 10,
+        by + 21,
+        &shown,
+        14.0,
+        400,
+        COL_TEXT,
+    );
+    if sh.addr_focus && !sh.addr_select_all && sh.caret_on {
+        sh_fill_rect(
+            &mut *sh,
+            addr_x + 11 + tw,
+            by + 6,
+            2,
+            20,
+            COL_TEXT,
+        );
+    }
+    // Page raster.
+    if page.px.len() >= sh.vp_w * sh.vp_h {
+        let mut y = 0;
+        while y < sh.vp_h {
+            let row_start = (CHROME_H + y) * sh.fb_w;
+            let src_row = y * sh.vp_w;
+            let mut x = 0;
+            if (row_start + x) % 2 == 1 && x < sh.vp_w {
+                sh_px(
+                    &mut *sh,
+                    x,
+                    CHROME_H + y,
+                    page.px[src_row + x] as i64,
+                );
+                x += 1;
+            }
+            while x + 1 < sh.vp_w {
+                let c0 = page.px[src_row + x] as i64;
+                let c1 = page.px[src_row + x + 1] as i64;
+                sh.fb[(row_start + x) / 2] = (c0 & 4294967295i64) | ((c1 & 4294967295i64) << 32);
+                x += 2;
+            }
+            if x < sh.vp_w {
+                sh_px(
+                    &mut *sh,
+                    x,
+                    CHROME_H + y,
+                    page.px[src_row + x] as i64,
+                );
+            }
+            y += 1;
+        }
+    } else {
+        sh_fill_rect(
+            &mut *sh,
+            0,
+            CHROME_H,
+            sh.vp_w,
+            sh.vp_h,
+            16777215,
+        );
+    }
+    // Scrollbar.
+    let sb_x = sh.win_w - SCROLL_W;
+    sh_fill_rect(
+        &mut *sh,
+        sb_x,
+        CHROME_H,
+        SCROLL_W,
+        sh.vp_h,
+        COL_SCROLL_TRACK,
+    );
+    if page.page_h > sh.vp_h {
+        let mut thumb_h = sh.vp_h * sh.vp_h / page.page_h;
+        if thumb_h < 24 {
+            thumb_h = 24;
+        }
+        let max_scroll = page.page_h - sh.vp_h;
+        let thumb_y = CHROME_H + (sh.vp_h - thumb_h) * sh.tab_scroll[t] / max_scroll;
+        sh_fill_rect(
+            &mut *sh,
+            sb_x + 2,
+            thumb_y,
+            SCROLL_W - 4,
+            thumb_h,
+            COL_SCROLL_THUMB,
+        );
+    }
+    // Status bar.
+    let status_y = sh.win_h - STATUS_H;
+    sh_fill_rect(
+        &mut *sh,
+        0,
+        status_y,
+        sh.win_w,
+        STATUS_H,
+        COL_STATUS,
+    );
+    sh_fill_rect(
+        &mut *sh,
+        0,
+        status_y,
+        sh.win_w,
+        1,
+        COL_CHROME_EDGE,
+    );
+    let status_text = if sh.hover_href.len() > 0 {
+        sh.hover_href.clone()
+    } else {
+        sh.status.clone()
+    };
+    let fitted = sh_fit(
+        font,
+        &status_text,
+        12.0,
+        400,
+        sh.win_w - 140,
+    );
+    let _s = sh_text(
+        &mut *sh,
+        font,
+        10,
+        status_y + 15,
+        &fitted,
+        12.0,
+        400,
+        COL_TEXT,
+    );
+    if page.page_h > sh.vp_h {
+        let pct = sh.tab_scroll[t] * 100 / (page.page_h - sh.vp_h);
+        let mut right = sh_i32_string(pct);
+        right.push_str("%");
+        let rw = sh_text_w(font, &right, 12.0, 400);
+        let _r = sh_text(
+            &mut *sh,
+            font,
+            sh.win_w - 10 - rw,
+            status_y + 15,
+            &right,
+            12.0,
+            400,
+            COL_DIM,
+        );
+    }
+}
+
+// Blit the framebuffer to the window client area.
+fn sh_blit(sh: &mut Shell) {
+    if sh.hwnd == 0 || sh.fb_w <= 0 || sh.fb_h <= 0 {
+        return;
+    }
+    let fb_w = sh.fb_w;
+    let fb_h = sh.fb_h;
+    win32::win_words_zero(&mut sh.bmi);
+    win32::win_words_poke32(&mut sh.bmi, 0, 40);
+    win32::win_words_poke32(&mut sh.bmi, 4, fb_w);
+    win32::win_words_poke32(&mut sh.bmi, 8, -fb_h);
+    // biPlanes = 1, biBitCount = 32.
+    win32::win_words_poke32(&mut sh.bmi, 12, 1 + 32 * 65536);
+    win32::win_words_poke32(&mut sh.bmi, 16, 0);
+    win32::win_words_poke32(
+        &mut sh.bmi,
+        20,
+        fb_w * fb_h * 4,
+    );
+    let bmi_addr = win32::win_words_addr(&mut sh.bmi);
+    let fb_addr = win32::win_words_addr(&mut sh.fb);
+    let hdc = win32::win_call1(sh.api.get_dc, sh.hwnd);
+    if hdc == 0 {
+        return;
+    }
+    let mut args: Vec<i64> = Vec::new();
+    args.push(hdc);
+    args.push(0);
+    args.push(0);
+    args.push(sh.fb_w as i64);
+    args.push(sh.fb_h as i64);
+    args.push(0);
+    args.push(0);
+    args.push(0);
+    args.push(sh.fb_h as i64);
+    args.push(fb_addr);
+    args.push(bmi_addr);
+    args.push(DIB_RGB_COLORS);
+    let _lines = win32::win_call(
+        sh.api.set_dibits_to_device,
+        &args,
+    );
+    let _rel = win32::win_call2(sh.api.release_dc, sh.hwnd, hdc);
+}
+
+fn sh_update_window_title(sh: &mut Shell) {
+    if sh.hwnd == 0 {
+        return;
+    }
+    let mut title = sh.tab_title[sh.active].clone();
+    if title.len() == 0 {
+        title = String::from("FerBrowser");
+    } else {
+        title.push_str(" - FerBrowser");
+    }
+    if title == sh.last_title {
+        return;
+    }
+    sh.last_title = title.clone();
+    // SetWindowTextA takes an ANSI string; non-ASCII
+    // bytes pass through as-is (documented limit).
+    if title.len() > 400 {
+        let mut cut = 400;
+        while cut > 0 && (title[cut] as i32) >= 128 && (title[cut] as i32) < 192 {
+            cut -= 1;
+        }
+        title = ferbrowser::bytes::byt_substr(&title, 0, cut);
+    }
+    let addr = win32::win_words_put_cstr(
+        &mut sh.scratch,
+        1024,
+        &title,
+    );
+    let _ok = win32::win_call2(
+        sh.api.set_window_text,
+        sh.hwnd,
+        addr,
+    );
+}
+
+// ---- window creation ------------------------------------------------
+
+fn sh_create_window(sh: &mut Shell) -> bool {
+    if sh.api.set_process_dpi_aware != 0 {
+        let _dpi = win32::win_call0(sh.api.set_process_dpi_aware);
+    }
+    let hinstance = win32::win_call1(sh.api.get_module_handle, 0);
+    sh.cursor_arrow = win32::win_call2(
+        sh.api.load_cursor,
+        0,
+        IDC_ARROW,
+    );
+    sh.cursor_hand = win32::win_call2(
+        sh.api.load_cursor,
+        0,
+        IDC_HAND,
+    );
+    // Class name lives at scratch+0 for the class
+    // lifetime; window title at scratch+512.
+    let class_name = win32::win_words_put_cstr(
+        &mut sh.scratch,
+        0,
+        "FerBrowserWindowClass",
+    );
+    let title = win32::win_words_put_cstr(
+        &mut sh.scratch,
+        512,
+        "FerBrowser",
+    );
+    // WNDCLASSEXA at scratch+2048 (80 bytes).
+    let wc = 2048;
+    let mut i = 0;
+    while i < 80 {
+        win32::win_words_poke32(&mut sh.scratch, wc + i, 0);
+        i += 4;
+    }
+    win32::win_words_poke32(&mut sh.scratch, wc, 80);
+    win32::win_words_poke32(&mut sh.scratch, wc + 4, 3);
+    let def_window_proc = sh.api.def_window_proc;
+    win32::win_words_poke64(
+        &mut sh.scratch,
+        wc + 8,
+        def_window_proc,
+    );
+    win32::win_words_poke64(
+        &mut sh.scratch,
+        wc + 24,
+        hinstance,
+    );
+    let cursor_arrow = sh.cursor_arrow;
+    win32::win_words_poke64(
+        &mut sh.scratch,
+        wc + 40,
+        cursor_arrow,
+    );
+    win32::win_words_poke64(
+        &mut sh.scratch,
+        wc + 64,
+        class_name,
+    );
+    let wc_addr = win32::win_words_addr(&mut sh.scratch) + (wc as i64);
+    let atom = win32::win_call1(sh.api.register_class_ex, wc_addr);
+    if atom == 0 {
+        println!("ferbrowser: RegisterClassExA failed");
+        return false;
+    }
+    let mut args: Vec<i64> = Vec::new();
+    args.push(0); // dwExStyle
+    args.push(class_name);
+    args.push(title);
+    args.push(WS_OVERLAPPEDWINDOW);
+    args.push(CW_USEDEFAULT);
+    args.push(CW_USEDEFAULT);
+    args.push(1280);
+    args.push(860);
+    args.push(0); // hWndParent
+    args.push(0); // hMenu
+    args.push(hinstance);
+    args.push(0); // lpParam
+    sh.hwnd = win32::win_call(sh.api.create_window_ex, &args);
+    if sh.hwnd == 0 {
+        println!("ferbrowser: CreateWindowExA failed");
+        return false;
+    }
+    let _show = win32::win_call2(
+        sh.api.show_window,
+        sh.hwnd,
+        SW_SHOWNORMAL,
+    );
+    let _upd = win32::win_call1(sh.api.update_window, sh.hwnd);
+    let _focus = win32::win_call1(sh.api.set_focus, sh.hwnd);
+    // Actual client size (frame metrics vary).
+    let rect_addr = win32::win_words_addr(&mut sh.scratch) + 2200;
+    let ok = win32::win_call2(
+        sh.api.get_client_rect,
+        sh.hwnd,
+        rect_addr,
+    );
+    if ok != 0 {
+        let right = win32::win_words_peek32(&mut sh.scratch, 2208);
+        let bottom = win32::win_words_peek32(&mut sh.scratch, 2212);
+        if right > 200 && bottom > 200 {
+            sh.win_w = right as i32;
+            sh.win_h = bottom as i32;
+        }
+    }
+    sh.vp_w = sh.win_w - SCROLL_W;
+    sh.vp_h = sh.win_h - CHROME_H - STATUS_H;
+    if sh.vp_w < 50 {
+        sh.vp_w = 50;
+    }
+    if sh.vp_h < 50 {
+        sh.vp_h = 50;
+    }
+    return true;
+}
+
+fn sh_apply_resize(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    w: i32,
+    h: i32,
+) {
+    if w <= 0 || h <= 0 || (w == sh.win_w && h == sh.win_h) {
+        return;
+    }
+    sh.win_w = w;
+    sh.win_h = h;
+    sh.vp_w = w - SCROLL_W;
+    sh.vp_h = h - CHROME_H - STATUS_H;
+    if sh.vp_w < 50 {
+        sh.vp_w = 50;
+    }
+    if sh.vp_h < 50 {
+        sh.vp_h = 50;
+    }
+    sh_render_active(&mut *sh, &mut *page, font);
+}
+
+// ---- input ----------------------------------------------------------
+
+fn sh_focus_addr(sh: &mut Shell) {
+    sh.addr_focus = true;
+    sh.addr_select_all = true;
+    sh.caret_on = true;
+    sh.dirty = true;
+}
+
+// Returns false when the app should exit (last tab
+// closed from the tab strip).
+fn sh_on_click(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    x: i32,
+    y: i32,
+) -> bool {
+    let _focus = win32::win_call1(sh.api.set_focus, sh.hwnd);
+    if y < TAB_H {
+        let tab_w = sh_tab_w(&*sh);
+        let mut i = 0;
+        while i < sh.tab_count {
+            let tx = 6 + i * (tab_w + 4);
+            if x >= tx && x < tx + tab_w {
+                if x >= tx + tab_w - 22 {
+                    return sh_close_tab(
+                        &mut *sh,
+                        &mut *page,
+                        font,
+                        i,
+                    );
+                }
+                sh_switch_tab(&mut *sh, &mut *page, font, i);
+                return true;
+            }
+            i += 1;
+        }
+        let px = 6 + sh.tab_count * (tab_w + 4);
+        if x >= px && x < px + 28 && sh.tab_count < MAX_TABS {
+            sh_new_tab(&mut *sh, &mut *page, font, "about:home");
+        }
+        return true;
+    }
+    if y < CHROME_H {
+        let by = TAB_H + 6;
+        if y >= by && y < by + 32 {
+            if x >= 8 && x < 44 {
+                sh_go_back(&mut *sh, &mut *page, font);
+                return true;
+            }
+            if x >= 48 && x < 84 {
+                sh_go_forward(&mut *sh, &mut *page, font);
+                return true;
+            }
+            if x >= 88 && x < 124 {
+                let url = sh.tab_url[sh.active].clone();
+                sh_navigate(
+                    &mut *sh,
+                    &mut *page,
+                    font,
+                    &url,
+                    false,
+                );
+                return true;
+            }
+            if x >= 128 && x < 164 {
+                sh_navigate(
+                    &mut *sh,
+                    &mut *page,
+                    font,
+                    "about:home",
+                    true,
+                );
+                return true;
+            }
+            if x >= 172 && x < sh.win_w - 12 {
+                sh_focus_addr(&mut *sh);
+                return true;
+            }
+        }
+        return true;
+    }
+    // Viewport / scrollbar / status.
+    if sh.addr_focus {
+        sh.addr_focus = false;
+        sh.addr_select_all = false;
+        sh.addr = sh.tab_url[sh.active].clone();
+        sh.dirty = true;
+    }
+    if y >= CHROME_H && y < sh.win_h - STATUS_H {
+        if x >= sh.win_w - SCROLL_W {
+            // Scrollbar: page toward the click.
+            if page.page_h > sh.vp_h {
+                let max_scroll = page.page_h - sh.vp_h;
+                let mut thumb_h = sh.vp_h * sh.vp_h / page.page_h;
+                if thumb_h < 24 {
+                    thumb_h = 24;
+                }
+                let thumb_y = CHROME_H + (sh.vp_h - thumb_h) * sh.tab_scroll[sh.active] / max_scroll;
+                if y < thumb_y {
+                    sh_scroll_to(
+                        &mut *sh,
+                        &mut *page,
+                        font,
+                        sh.tab_scroll[sh.active] - sh.vp_h + 48,
+                    );
+                } else if y > thumb_y + thumb_h {
+                    sh_scroll_to(
+                        &mut *sh,
+                        &mut *page,
+                        font,
+                        sh.tab_scroll[sh.active] + sh.vp_h - 48,
+                    );
+                }
+            }
+            return true;
+        }
+        sh_viewport_click(
+            &mut *sh,
+            &mut *page,
+            font,
+            x,
+            y - CHROME_H,
+        );
+    }
+    return true;
+}
+
+fn sh_on_key(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    vk: i64,
+    sys: bool,
+) -> bool {
+    let ctrl_state = win32::win_call1(
+        sh.api.get_key_state,
+        VK_CONTROL,
+    );
+    let ctrl = (ctrl_state & 32768) != 0;
+    if ctrl && vk == 84 {
+        // Ctrl+T
+        sh_new_tab(&mut *sh, &mut *page, font, "about:home");
+        return true;
+    }
+    if ctrl && vk == 87 {
+        // Ctrl+W
+        return sh_close_tab(
+            &mut *sh,
+            &mut *page,
+            font,
+            sh.active,
+        );
+    }
+    if ctrl && vk == 76 {
+        // Ctrl+L
+        sh_focus_addr(&mut *sh);
+        return true;
+    }
+    if ctrl && vk == 82 {
+        // Ctrl+R
+        let url = sh.tab_url[sh.active].clone();
+        sh_navigate(&mut *sh, &mut *page, font, &url, false);
+        return true;
+    }
+    if sys && vk == VK_LEFT {
+        sh_go_back(&mut *sh, &mut *page, font);
+        return true;
+    }
+    if sys && vk == VK_RIGHT {
+        sh_go_forward(&mut *sh, &mut *page, font);
+        return true;
+    }
+    if sh.addr_focus {
+        if vk == VK_RETURN {
+            let target = sh.addr.clone();
+            sh_navigate(&mut *sh, &mut *page, font, &target, true);
+        } else if vk == VK_ESCAPE {
+            sh.addr_focus = false;
+            sh.addr_select_all = false;
+            sh.addr = sh.tab_url[sh.active].clone();
+            sh.dirty = true;
+        }
+        return true;
+    }
+    let scroll = sh.tab_scroll[sh.active];
+    if vk == VK_NEXT || vk == VK_SPACE {
+        sh_scroll_to(
+            &mut *sh,
+            &mut *page,
+            font,
+            scroll + sh.vp_h - 48,
+        );
+    } else if vk == VK_PRIOR {
+        sh_scroll_to(
+            &mut *sh,
+            &mut *page,
+            font,
+            scroll - sh.vp_h + 48,
+        );
+    } else if vk == VK_DOWN {
+        sh_scroll_to(&mut *sh, &mut *page, font, scroll + 48);
+    } else if vk == VK_UP {
+        sh_scroll_to(&mut *sh, &mut *page, font, scroll - 48);
+    } else if vk == VK_HOME {
+        sh_scroll_to(&mut *sh, &mut *page, font, 0);
+    } else if vk == VK_END {
+        sh_scroll_to(&mut *sh, &mut *page, font, page.page_h);
+    } else if vk == VK_F5 {
+        let url = sh.tab_url[sh.active].clone();
+        sh_navigate(&mut *sh, &mut *page, font, &url, false);
+    }
+    return true;
+}
+
+fn sh_addr_backspace(sh: &mut Shell) {
+    if sh.addr_select_all {
+        sh.addr = String::from("");
+        sh.addr_select_all = false;
+        return;
+    }
+    let mut n = sh.addr.len();
+    if n == 0 {
+        return;
+    }
+    // Drop UTF-8 continuation bytes, then the lead byte.
+    while n > 0 {
+        let c = sh.addr[n - 1] as i32;
+        n -= 1;
+        if c < 128 || c >= 192 {
+            break;
+        }
+    }
+    sh.addr = ferbrowser::bytes::byt_substr(&sh.addr, 0, n);
+}
+
+fn sh_on_char(sh: &mut Shell, ch: i64) {
+    if !sh.addr_focus {
+        return;
+    }
+    if ch == 1 {
+        // Ctrl+A
+        sh.addr_select_all = true;
+        sh.dirty = true;
+        return;
+    }
+    if ch == 8 {
+        sh_addr_backspace(&mut *sh);
+        sh.caret_on = true;
+        sh.dirty = true;
+        return;
+    }
+    if ch < 32 || ch == 127 {
+        return;
+    }
+    if ch >= 55296 && ch <= 57343 {
+        // UTF-16 surrogate half: not supported in the
+        // address bar (documented limit).
+        return;
+    }
+    if sh.addr_select_all {
+        sh.addr = String::from("");
+        sh.addr_select_all = false;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    ferbrowser::bytes::byt_push_cp(&mut buf, ch as i32);
+    sh.addr.push_str(&ferbrowser::bytes::byt_to_string(&buf));
+    sh.caret_on = true;
+    sh.dirty = true;
+}
+
+// Handle one message; returns true when handled (do
+// not dispatch to DefWindowProcA). Returns false from
+// the app's perspective via sh.quit for close paths.
+fn sh_handle_message(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    message: i64,
+    wparam: i64,
+    lparam: i64,
+) -> bool {
+    if message == WM_CLOSE || message == WM_DESTROY {
+        sh.quit = true;
+        return true;
+    }
+    if message == WM_PAINT {
+        let _v = win32::win_call2(
+            sh.api.validate_rect,
+            sh.hwnd,
+            0,
+        );
+        sh.dirty = true;
+        return true;
+    }
+    if message == WM_ERASEBKGND {
+        // We paint every pixel ourselves.
+        return true;
+    }
+    if message == WM_SETCURSOR {
+        let cursor = if sh.hover_href.len() > 0 {
+            sh.cursor_hand
+        } else {
+            sh.cursor_arrow
+        };
+        if cursor != 0 {
+            let _c = win32::win_call1(sh.api.set_cursor, cursor);
+        }
+        return true;
+    }
+    if message == WM_SIZE {
+        let w = win32::win_lo_word(lparam);
+        let h = win32::win_hi_word(lparam);
+        if w > 0 && h > 0 && (w != sh.win_w || h != sh.win_h) {
+            // Debounce: relayout once the drag settles
+            // (applied in the main loop).
+            sh.pending_w = w;
+            sh.pending_h = h;
+            sh.pending_since = win32::win_call0(
+                sh.api.get_tick_count64,
+            );
+        }
+        return true;
+    }
+    if message == WM_LBUTTONDOWN {
+        let x = win32::win_lo_word(lparam);
+        let y = win32::win_hi_word(lparam);
+        if !sh_on_click(&mut *sh, &mut *page, font, x, y) {
+            sh.quit = true;
+        }
+        return true;
+    }
+    if message == WM_MOUSEMOVE {
+        let x = win32::win_lo_word(lparam);
+        let y = win32::win_hi_word(lparam);
+        let tick = win32::win_call0(sh.api.get_tick_count64);
+        if tick - sh.last_hover_tick >= 40 {
+            sh.last_hover_tick = tick;
+            let mut href = String::from("");
+            if y >= CHROME_H && y < sh.win_h - STATUS_H && x >= 0 && x < sh.vp_w {
+                href = sh_link_at(
+                    &*sh,
+                    &*page,
+                    x,
+                    y - CHROME_H,
+                );
+            }
+            if href != sh.hover_href {
+                sh.hover_href = href;
+                sh.dirty = true;
+                let cursor = if sh.hover_href.len() > 0 {
+                    sh.cursor_hand
+                } else {
+                    sh.cursor_arrow
+                };
+                if cursor != 0 {
+                    let _c = win32::win_call1(
+                        sh.api.set_cursor,
+                        cursor,
+                    );
+                }
+            }
+        }
+        return true;
+    }
+    if message == WM_MOUSEWHEEL {
+        let delta = win32::win_hi_word(wparam);
+        let scroll = sh.tab_scroll[sh.active];
+        sh_scroll_to(
+            &mut *sh,
+            &mut *page,
+            font,
+            scroll - delta * 72 / 120,
+        );
+        return true;
+    }
+    if message == WM_KEYDOWN {
+        if !sh_on_key(&mut *sh, &mut *page, font, wparam, false) {
+            sh.quit = true;
+        }
+        return true;
+    }
+    if message == WM_SYSKEYDOWN {
+        if !sh_on_key(&mut *sh, &mut *page, font, wparam, true) {
+            sh.quit = true;
+        }
+        return true;
+    }
+    if message == WM_CHAR {
+        sh_on_char(&mut *sh, wparam);
+        return true;
+    }
+    return false;
+}
+
+// ---- main -----------------------------------------------------------
+
+fn main() {
+    // First line out: if the console build shows nothing
+    // at all, the crash is before main (runtime/entry);
+    // each step after this names where it stopped.
+    println!("ferbrowser: start");
+    let args = std::env::args();
+    let mut start_url = String::from("https://example.com/");
+    if args.len() > 1 {
+        start_url = args[1].clone();
+    }
+    println!("ferbrowser: bootstrap Win32");
+    let api = win32::win_bootstrap();
+    if api.error.len() > 0 {
+        eprintln!(
+            "ferbrowser: Win32 bootstrap failed: {}",
+            api.error.clone(),
+        );
+        return;
+    }
+    println!(
+        "ferbrowser: Win32 bootstrap ok (own image {}, kernel module {})",
+        api.own_base,
+        api.kernel_base,
+    );
+    println!("ferbrowser: load font");
+    let font = ferbrowser::font::fnt_load();
+    let mut sh = sh_shell_new(api);
+    println!("ferbrowser: create window");
+    if !sh_create_window(&mut sh) {
+        return;
+    }
+    println!("ferbrowser: window created");
+    let mut page = sh_page_blank(sh.vp_w, sh.vp_h);
+    println!("ferbrowser: first navigate");
+    sh_navigate(&mut sh, &mut page, &font, &start_url, true);
+    println!("ferbrowser: first page loaded, entering message loop");
+    sh_compose(&mut sh, &page, &font);
+    sh_blit(&mut sh);
+    sh.dirty = false;
+
+    while !sh.quit {
+        let mut drained = false;
+        loop {
+            let msg_addr = win32::win_words_addr(&mut sh.msg);
+            let got = win32::win_call4(
+                sh.api.peek_message,
+                msg_addr,
+                0,
+                0,
+                PM_REMOVE,
+            );
+            if got == 0 {
+                break;
+            }
+            drained = true;
+            let message = win32::win_words_peek32(&mut sh.msg, 8);
+            let wparam = win32::win_words_peek64(&mut sh.msg, 16);
+            let lparam = win32::win_words_peek64(&mut sh.msg, 24);
+            if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
+                // Generates WM_CHAR for text input.
+                let _t = win32::win_call1(
+                    sh.api.translate_message,
+                    msg_addr,
+                );
+            }
+            let handled = sh_handle_message(
+                &mut sh,
+                &mut page,
+                &font,
+                message,
+                wparam,
+                lparam,
+            );
+            if !handled {
+                let _d = win32::win_call1(
+                    sh.api.dispatch_message,
+                    msg_addr,
+                );
+            }
+            if sh.quit {
+                break;
+            }
+        }
+        if sh.quit {
+            break;
+        }
+        let tick = win32::win_call0(sh.api.get_tick_count64);
+        if sh.pending_w > 0 && tick - sh.pending_since >= 90 {
+            let w = sh.pending_w;
+            let h = sh.pending_h;
+            sh.pending_w = 0;
+            sh.pending_h = 0;
+            sh_apply_resize(&mut sh, &mut page, &font, w, h);
+        }
+        if sh.addr_focus {
+            let on = (tick / 530) % 2 == 0;
+            if on != sh.caret_on {
+                sh.caret_on = on;
+                sh.dirty = true;
+            }
+        }
+        if tick - sh.last_pump_tick >= 100 {
+            sh.last_pump_tick = tick;
+            if ferbrowser::webhost::web_page_pending_timers(
+                &page.wp,
+            ) > 0 {
+                let page_mutations = page.mutations;
+                let _ran = ferbrowser::webhost::web_page_pump(
+                    &mut page.wp,
+                    5,
+                );
+                sh_print_console(&mut page);
+                let nav = ferbrowser::webhost::web_page_take_nav_url(
+                    &mut page.wp,
+                );
+                let mutations_now = ferbrowser::webhost::web_page_mutations(
+                    &page.wp,
+                );
+                if nav.len() > 0 {
+                    let target = nav.clone();
+                    sh_navigate(
+                        &mut sh,
+                        &mut page,
+                        &font,
+                        &target,
+                        true,
+                    );
+                } else if mutations_now != page_mutations {
+                    sh_render_active(&mut sh, &mut page, &font);
+                    sh.status = sh_load_status(
+                        &page,
+                        "JavaScript updated the page",
+                    );
+                    sh_update_window_title(&mut sh);
+                }
+            }
+        }
+        if sh.dirty {
+            sh_compose(&mut sh, &page, &font);
+            sh_blit(&mut sh);
+            sh.dirty = false;
+            sh_update_window_title(&mut sh);
+        }
+        if !drained {
+            let _s = win32::win_call1(sh.api.sleep, 8);
+        }
+    }
+    if sh.hwnd != 0 {
+        let _d = win32::win_call1(sh.api.destroy_window, sh.hwnd);
+    }
+    println!("ferbrowser: exit");
+}

@@ -71,7 +71,7 @@ pub fn js_set_var(vm: &mut JsVm, env: i32, name: i32, v: &JsVal, strict: bool) -
             js_throw_ref(&mut *vm, &msg);
             return false;
         }
-        let g = vm.global_obj;
+        let g = js_current_global_obj(&mut *vm);
         return js_set(&mut *vm, g, name, v, false);
     }
     let obj = vm.en_obj[e];
@@ -100,7 +100,8 @@ pub fn js_this(vm: &mut JsVm, env: i32) -> JsVal {
         }
         e = vm.en_parent[e];
     }
-    return js_objv(vm.global_obj);
+    let g = js_current_global_obj(&mut *vm);
+    return js_objv(g);
 }
 pub fn js_env_home(vm: &mut JsVm, env: i32) -> i32 {
     let mut e = env;
@@ -120,11 +121,30 @@ pub fn js_env_super_ctor(vm: &mut JsVm, env: i32) -> i32 {
     }
     return -1;
 }
+// A realm global environment (main or worker): no parent,
+// var-env flag. Worker globals are separate envs in the same
+// VM (cooperative realms), so global-scope rules key off
+// this instead of only the main global_env.
+pub fn js_is_global_env(vm: &JsVm, env: i32) -> bool {
+    return env >= 0 && vm.en_parent[env] < 0 &&
+           (vm.en_flags[env] & 2) != 0;
+}
+// Global object of the realm currently executing (worker
+// realm when current_realm > 0 and the web host installed
+// one; otherwise the main global object).
+pub fn js_current_global_obj(vm: &mut JsVm) -> i32 {
+    if vm.current_realm > 0 {
+        return web_realm_global_obj(&mut *vm, vm.current_realm);
+    }
+    return vm.global_obj;
+}
 pub fn js_env_strict(vm: &mut JsVm, env: i32) -> bool {
     let mut e = env;
     while e >= 0 {
         if (vm.en_flags[e] & 4) != 0 { return true; }
-        if e == vm.global_env { return vm.strict_depth > 0; }
+        if js_is_global_env(&*vm, e) {
+            return vm.strict_depth > 0;
+        }
         if (vm.en_flags[e] & 2) != 0 { return false; }
         e = vm.en_parent[e];
     }
@@ -133,7 +153,8 @@ pub fn js_env_strict(vm: &mut JsVm, env: i32) -> bool {
 pub fn js_var_env(vm: &mut JsVm, env: i32) -> i32 {
     let mut e = env;
     while e >= 0 {
-        if (vm.en_flags[e] & 2) != 0 || e == vm.global_env {
+        if (vm.en_flags[e] & 2) != 0 || (vm.en_flags[e] & 32) != 0 ||
+           e == vm.global_env {
             return e;
         }
         e = vm.en_parent[e];
@@ -145,7 +166,7 @@ pub fn js_declare_var(vm: &mut JsVm, env: i32, name: i32) {
     let obj = vm.en_obj[ve];
     if js_prop_find(&*vm, obj, name) < 0 {
         let undef = js_undef();
-        let flags = if ve == vm.global_env { JS_P_W | JS_P_E } else { JS_P_DEF };
+        let flags = if js_is_global_env(&*vm, ve) { JS_P_W | JS_P_E } else { JS_P_DEF };
         js_prop_define(&mut *vm, obj, name, &undef, flags);
     }
 }
@@ -207,6 +228,10 @@ pub fn js_hoist_vars(vm: &mut JsVm, stmt: i32, env: i32) {
 }
 pub fn js_hoist_vars_stmt(vm: &mut JsVm, s: i32, env: i32) {
     if s < 0 { return; }
+    if vm.a_kind[s] == JS_A_EXPORT && (vm.a_flags[s] & (32 | 2)) != 0 {
+        js_hoist_vars_stmt(&mut *vm, vm.a_a[s], env);
+        return;
+    }
     let kind = vm.a_kind[s];
     if kind == JS_A_VARDECL && vm.a_c[s] == 0 {
         let mut d = vm.a_a[s];
@@ -256,10 +281,15 @@ pub fn js_hoist_vars_stmt(vm: &mut JsVm, s: i32, env: i32) {
 pub fn js_block_predeclare(vm: &mut JsVm, stmt: i32, env: i32) {
     let mut s = stmt;
     while s >= 0 {
-        let kind = vm.a_kind[s];
-        if kind == JS_A_VARDECL && vm.a_c[s] != 0 {
-            let is_const = vm.a_c[s] == 2;
-            let mut d = vm.a_a[s];
+        let mut stmt_node = s;
+        if vm.a_kind[s] == JS_A_EXPORT &&
+           (vm.a_flags[s] & (32 | 2)) != 0 {
+            stmt_node = vm.a_a[s];
+        }
+        let kind = vm.a_kind[stmt_node];
+        if kind == JS_A_VARDECL && vm.a_c[stmt_node] != 0 {
+            let is_const = vm.a_c[stmt_node] == 2;
+            let mut d = vm.a_a[stmt_node];
             while d >= 0 {
                 let mut names: Vec<i32> = Vec::new();
                 js_pattern_names(&mut *vm, vm.a_a[d], &mut names);
@@ -271,13 +301,23 @@ pub fn js_block_predeclare(vm: &mut JsVm, stmt: i32, env: i32) {
                 d = vm.a_next[d];
             }
         } else if kind == JS_A_CLASSDECL {
-            js_declare_lexical(&mut *vm, env, vm.a_str[s], false);
+            if vm.a_str[stmt_node] >= 0 {
+                js_declare_lexical(&mut *vm, env,
+                                   vm.a_str[stmt_node], false);
+            }
         } else if kind == JS_A_FUNCDECL {
-            let f = js_make_function(&mut *vm, vm.a_a[s], env, -1, -1);
+            let f = js_make_function(&mut *vm, vm.a_a[stmt_node],
+                                     env, -1, -1);
             let fv = js_objv(f);
             let obj = vm.en_obj[env];
-            let flags = if env == vm.global_env { JS_P_W | JS_P_E } else { JS_P_DEF };
-            js_prop_define(&mut *vm, obj, vm.a_str[s], &fv, flags);
+            let flags = if js_is_global_env(&*vm, env) { JS_P_W | JS_P_E } else { JS_P_DEF };
+            // Anonymous export default function binds *default*.
+            let bind_name = if vm.a_str[stmt_node] >= 0 {
+                vm.a_str[stmt_node]
+            } else {
+                js_intern(&mut *vm, "*default*")
+            };
+            js_prop_define(&mut *vm, obj, bind_name, &fv, flags);
         }
         s = vm.a_next[s];
     }
@@ -366,7 +406,7 @@ pub fn js_bind_pattern(vm: &mut JsVm, pat: i32, value: &JsVal, env: i32, decl_ki
         if decl_kind == 0 {
             let ve = js_var_env(&mut *vm, env);
             let obj = vm.en_obj[ve];
-            let flags = if ve == vm.global_env { JS_P_W | JS_P_E } else { JS_P_DEF };
+            let flags = if js_is_global_env(&*vm, ve) { JS_P_W | JS_P_E } else { JS_P_DEF };
             js_prop_define(&mut *vm, obj, vm.a_str[pat], value, flags);
         } else {
             js_init_binding(&mut *vm, env, vm.a_str[pat], value);
@@ -830,6 +870,13 @@ pub fn js_call(vm: &mut JsVm, f: &JsVal, this_v: &JsVal, base: i32, argc: i32, n
         return js_undef();
     }
     let ok = vm.o_kind[f.o];
+    if ok == JS_O_PROXY {
+        if new_target >= 0 {
+            return js_proxy_construct(&mut *vm, f.o, base, argc,
+                                      new_target);
+        }
+        return js_proxy_apply(&mut *vm, f.o, this_v, base, argc);
+    }
     if ok == JS_O_BOUND {
         let target = js_objv(vm.o_fn[f.o]);
         let bound_this = JsVal { k: vm.o_box_k[f.o], n: vm.o_box_n[f.o], o: vm.o_box_o[f.o] };
@@ -926,7 +973,8 @@ pub fn js_call_user(vm: &mut JsVm, fn_obj: i32, this_v: &JsVal, base: i32, argc:
         }
     } else if !strict {
         if this_val.k == 0 || this_val.k == 1 {
-            this_val = js_objv(vm.global_obj);
+            let g = js_current_global_obj(&mut *vm);
+            this_val = js_objv(g);
         } else if this_val.k != 5 {
             this_val = js_box_primitive(&mut *vm, &this_val);
         }
@@ -1239,7 +1287,11 @@ pub fn js_run_microtasks(vm: &mut JsVm) {
         let e = vm.mq[vm.mq_head];
         vm.mq_head += 1;
         let kind = vm.e_aux2[e];
-        if kind == 3 {
+        if kind == 4 {
+            // Dynamic import job: e_aux = dyn index, promise
+            // in triple 3.
+            js_module_run_dynamic(&mut *vm, vm.e_aux[e], vm.e_o3[e]);
+        } else if kind == 3 {
             // queueMicrotask callback in triple 1.
             let cb = JsVal { k: vm.e_k1[e], n: vm.e_n1[e], o: vm.e_o1[e] };
             let undef = js_undef();
@@ -1360,8 +1412,37 @@ pub fn js_exec_stmt(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
     js_step(&mut *vm);
     if vm.flow == JS_F_THROW { return js_undef(); }
     let kind = vm.a_kind[node];
-    if kind == JS_A_EMPTY || kind == JS_A_FUNCDECL {
+    if kind == JS_A_EMPTY || kind == JS_A_FUNCDECL ||
+       kind == JS_A_IMPORT {
         return js_undef();
+    }
+    if kind == JS_A_EXPORT {
+        let flags = vm.a_flags[node];
+        if (flags & 1) != 0 {
+            // export default <expr>
+            let v = js_eval(&mut *vm, vm.a_a[node], env);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            if v.k == 5 {
+                let def = js_intern(&mut *vm, "default");
+                js_set_fn_name(&mut *vm, v.o, def);
+            }
+            let local = js_intern(&mut *vm, "*default*");
+            js_init_binding(&mut *vm, env, local, &v);
+            return js_undef();
+        }
+        if (flags & (32 | 2)) != 0 {
+            let decl = vm.a_a[node];
+            if vm.a_kind[decl] == JS_A_CLASSDECL &&
+               vm.a_str[decl] < 0 {
+                let v = js_make_class(&mut *vm, vm.a_a[decl], env);
+                if vm.flow == JS_F_THROW { return js_undef(); }
+                let local = js_intern(&mut *vm, "*default*");
+                js_init_binding(&mut *vm, env, local, &v);
+                return js_undef();
+            }
+            return js_exec_stmt(&mut *vm, decl, env);
+        }
+        return js_undef(); // export list / star: link-time only
     }
     if kind == JS_A_EXPRSTMT {
         return js_eval(&mut *vm, vm.a_a[node], env);
@@ -2057,18 +2138,33 @@ pub fn js_eval(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
         return js_undef();
     }
     if kind == JS_A_IMPORT_META {
-        let obj = js_plain(&mut *vm);
-        return js_objv(obj);
+        return js_module_meta(&mut *vm, env);
     }
     if kind == JS_A_IMPORT_CALL {
-        let _spec = js_eval(&mut *vm, vm.a_a[node], env);
-        if vm.flow == JS_F_THROW { return js_undef(); }
-        let p = js_promise_new(&mut *vm);
-        js_throw_type(&mut *vm, "Dynamic import needs a host module loader (Stage 5b)");
-        let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
-        vm.flow = JS_F_NORMAL;
-        js_promise_reject(&mut *vm, p, &ev);
-        return js_objv(p);
+        let spec = js_eval(&mut *vm, vm.a_a[node], env);
+        if vm.flow == JS_F_THROW {
+            // import() never throws synchronously: a throwing
+            // specifier expression rejects the promise.
+            let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
+            vm.flow = JS_F_NORMAL;
+            let p = js_promise_new(&mut *vm);
+            js_promise_reject(&mut *vm, p, &ev);
+            return js_objv(p);
+        }
+        let mut options = js_undef();
+        if vm.a_b[node] >= 0 {
+            options = js_eval(&mut *vm, vm.a_b[node], env);
+            if vm.flow == JS_F_THROW {
+                let ev = JsVal { k: vm.comp_k, n: vm.comp_n,
+                                 o: vm.comp_o };
+                vm.flow = JS_F_NORMAL;
+                let p = js_promise_new(&mut *vm);
+                js_promise_reject(&mut *vm, p, &ev);
+                return js_objv(p);
+            }
+        }
+        return js_module_dynamic_import(&mut *vm, &spec, &options,
+                                        env);
     }
     if kind == JS_A_TAGGED {
         let tag_node = vm.a_a[node];
@@ -2307,8 +2403,9 @@ pub fn js_eval_unary(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
                 return js_undef();
             }
             let e = js_env_lookup(&mut *vm, env, vm.a_str[operand]);
-            if e == vm.global_env {
-                return js_bool(js_delete(&mut *vm, vm.global_obj, vm.a_str[operand], false));
+            if js_is_global_env(&*vm, e) {
+                let g = vm.en_obj[e];
+                return js_bool(js_delete(&mut *vm, g, vm.a_str[operand], false));
             }
             return js_bool(e < 0);
         }
@@ -2419,11 +2516,12 @@ pub fn js_instanceof(vm: &mut JsVm, a: &JsVal, b: &JsVal) -> bool {
         js_throw_type(&mut *vm, "Function has non-object prototype in instanceof check");
         return false;
     }
-    let mut cur = vm.o_proto[a.o];
+    let mut cur_v = js_obj_get_prototype_of(&mut *vm, a.o);
     let mut depth = 0;
-    while cur >= 0 && depth < 1000 {
-        if cur == proto.o { return true; }
-        cur = vm.o_proto[cur];
+    while cur_v.k == 5 && depth < 1000 {
+        if cur_v.o == proto.o { return true; }
+        cur_v = js_obj_get_prototype_of(&mut *vm, cur_v.o);
+        if vm.flow == JS_F_THROW { return false; }
         depth += 1;
     }
     return false;

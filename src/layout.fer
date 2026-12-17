@@ -25,8 +25,10 @@
 // 2px, no border-collapse); floats with line-box intrusion and
 // clear; relative/absolute/fixed positioning (sticky as
 // relative); display none/contents, visibility, overflow
-// clipping (paint), list markers. Grid containers fall back to
-// block layout (documented gap).
+// clipping (paint), list markers; grid (templates with
+// fr/%/auto/minmax/repeat, areas, explicit + auto placement,
+// spans, gap, item/content alignment — see the grid section
+// for the subset limits).
 //
 // Recursion follows DOM depth with a hard cap (200): deeper
 // subtrees lay out as empty, so hostile nesting cannot overflow
@@ -654,6 +656,26 @@ fn lay_intrinsic_size(lay: &Layout, doc: &Document, cs: &ComputedStyles, font: &
         }
         if w < 0.0 { w = 0.0; }
         if h < 0.0 { h = 0.0; }
+    } else if tag == "svg" {
+        // viewBox aspect ratio; one missing dimension derives
+        // from the other, both missing is the 300x150 default.
+        let vb = css_split_ws(&dom_get_attr(doc, node, "viewbox"));
+        let mut ratio = 0.0;
+        if vb.len() >= 4 {
+            let vw = css_parse_number(&vb[2].clone());
+            let vh = css_parse_number(&vb[3].clone());
+            if vw.ok == 1 && vh.ok == 1 && vw.value > 0.0 && vh.value > 0.0 {
+                ratio = vw.value / vh.value;
+            }
+        }
+        if w < 0.0 && h < 0.0 {
+            w = 300.0;
+            h = if ratio > 0.0 { 300.0 / ratio } else { 150.0 };
+        } else if w >= 0.0 && h < 0.0 {
+            h = if ratio > 0.0 { w / ratio } else { 150.0 };
+        } else if h >= 0.0 && w < 0.0 {
+            w = if ratio > 0.0 { h * ratio } else { 300.0 };
+        }
     } else {
         if w < 0.0 { w = 300.0; }
         if h < 0.0 { h = 150.0; }
@@ -713,6 +735,56 @@ fn lay_pref_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &
             result = sum;
         } else if d == 5 {
             result = lay_pref_table_width(&mut *lay, doc, cs, font, node, depth);
+        } else if d == 9 || d == 11 {
+            // Grid: fixed tracks at face value, auto/fr tracks
+            // at the widest item assigned to them by document
+            // order (approximation of placement), plus gaps.
+            let tracks = lay_grid_parse_tracks(
+                &cs.grid_template_columns[node].clone(),
+                cs.font_size[node], lay.viewport_w, lay.viewport_h,
+                -1.0, cs.column_gap[node]);
+            let mut col_best: Vec<f64> = Vec::new();
+            let mut item_count = 0;
+            let mut child = doc.first_child[node];
+            while child >= 0 {
+                if doc.kinds[child] == 2 && cs.display[child] != 2 &&
+                   cs.position[child] != 2 && cs.position[child] != 3 {
+                    let ce = lay_edges(cs, child, 0.0);
+                    let item = lay_pref_width(&mut *lay, doc, cs, font, child, depth + 1)
+                        + ce.pl + ce.pr + ce.bl + ce.br + ce.ml + ce.mr;
+                    if tracks.kind.len() > 0 {
+                        let col = item_count % tracks.kind.len();
+                        while col_best.len() <= col {
+                            col_best.push(0.0);
+                        }
+                        if item > col_best[col] {
+                            col_best[col] = item;
+                        }
+                    } else if item > result {
+                        result = item;
+                    }
+                    item_count += 1;
+                }
+                child = doc.next_sibling[child];
+            }
+            if tracks.kind.len() > 0 {
+                let mut ti = 0;
+                while ti < tracks.kind.len() {
+                    let content = if ti < col_best.len() { col_best[ti] } else { 0.0 };
+                    result += lay_grid_track_base(&tracks, ti, -1.0,
+                                                  &col_best);
+                    if content > 0.0 && tracks.kind[ti] == 4 &&
+                       tracks.max_kind[ti] == 0 &&
+                       content > tracks.max_val[ti] {
+                        result -= content - tracks.max_val[ti];
+                    }
+                    ti += 1;
+                }
+                if tracks.kind.len() > 1 {
+                    result += cs.column_gap[node] *
+                        ((tracks.kind.len() - 1) as f64);
+                }
+            }
         } else {
             // Block container: widest block child or inline group.
             let mut best = 0.0;
@@ -1800,9 +1872,27 @@ fn lay_block(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
              border_y: f64, mode: i32, forced_cw: f64, forced_ch: f64,
              float_floor: i32, cb_box: i32, depth: i32) -> i32 {
     let d = cs.display[node];
+    if lay_is_replaced(doc, node) {
+        // Replaced elements (img, svg, form controls) never lay
+        // out children, even as flex/grid items or block boxes.
+        let forced = if mode == 2 { forced_cw } else { -1.0 };
+        let ibox = lay_atomic_box(&mut *lay, doc, cs, font, node,
+                                  cb_w, cb_h, parent_box,
+                                  float_floor, cb_box, depth, forced);
+        if forced_ch >= 0.0 {
+            let e = lay_edges(cs, node, cb_w);
+            lay.ch[ibox] = forced_ch;
+            lay.h[ibox] = forced_ch + e.pt + e.pb + e.bt + e.bb;
+        }
+        lay_shift_box(&mut *lay, ibox, cb_x + lay.ml[ibox], border_y);
+        lay.flow_bottom[ibox] = border_y + lay.h[ibox];
+        return ibox;
+    }
     let mut kind = 0;
-    if d == 8 || d == 10 || d == 11 {
+    if d == 8 || d == 10 {
         kind = 2;
+    } else if d == 9 || d == 11 {
+        kind = 7;
     } else if d == 5 {
         kind = 3;
     } else if d == 7 {
@@ -1859,6 +1949,10 @@ fn lay_block(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
         content_h = lay_table(&mut *lay, doc, cs, font, box_id, node, cx, cy, cw,
                               definite_ch, child_floor, child_cb, depth);
         flow_has = 1;
+    } else if kind == 7 {
+        content_h = lay_grid(&mut *lay, doc, cs, font, box_id, node, cx, cy, cw,
+                             definite_ch, child_floor, child_cb, depth);
+        flow_has = 1;
     } else {
         let collapse_top = if !bfc && e.bt == 0.0 && e.pt == 0.0 && (d == 1 || d == 4) { 1 } else { 0 };
         let collapse_bottom = if !bfc && e.bb == 0.0 && e.pb == 0.0 && (d == 1 || d == 4) && definite_ch < 0.0 { 1 } else { 0 };
@@ -1882,7 +1976,7 @@ fn lay_block(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
             lay.eff_mb[box_id] = mb;
         }
     }
-    if kind == 2 || kind == 3 {
+    if kind == 2 || kind == 3 || kind == 7 {
         lay.eff_mt[box_id] = mt;
         lay.eff_mb[box_id] = mb;
     }
@@ -2537,6 +2631,1413 @@ fn lay_flex_base_main(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, fon
     return lay_clamp_cw(cs, node, cw, e, pref);
 }
 
+// ---- grid ----
+// CSS Grid subset: grid-template-columns/rows (px/%/fr/auto/
+// min-content/max-content, minmax(), repeat() incl.
+// auto-fill/auto-fit counts, line names skipped),
+// grid-auto-columns/rows, grid-template-areas + grid-area,
+// grid-column/row start/end (line numbers incl. negative,
+// span), grid-auto-flow row/column + dense, gap, order,
+// justify/align-items/self/content, auto margins. Track
+// sizing: fixed/% first, content contributions for auto and
+// fr tracks (fr minimum is the content size, as if
+// minmax(auto, Nfr) unless minmax says otherwise), fr shares
+// of the leftover, stretch of auto tracks under
+// justify/align-content normal/stretch, then content
+// distribution. Gaps: not subgrid/masonry, named-line
+// placement, baseline alignment, auto-fit empty-track
+// collapsing, or min-content (distinct from max-content)
+// sizing; % heights of items resolve only when the row size
+// is definite without content.
+
+struct GridTracks {
+    kind: Vec<i32>, // 0 fixed, 1 pct, 2 fr, 3 auto, 4 minmax
+    val: Vec<f64>,  // px / pct / fr weight
+    min_kind: Vec<i32>, // minmax: 0 px, 1 pct, 3 auto
+    min_val: Vec<f64>,
+    max_kind: Vec<i32>, // minmax: 0 px, 1 pct, 2 fr, 3 auto
+    max_val: Vec<f64>,
+}
+
+fn lay_grid_tracks_new() -> GridTracks {
+    let a: Vec<i32> = Vec::new();
+    let b: Vec<f64> = Vec::new();
+    let c: Vec<i32> = Vec::new();
+    let d: Vec<f64> = Vec::new();
+    let e: Vec<i32> = Vec::new();
+    let f: Vec<f64> = Vec::new();
+    return GridTracks {
+        kind: a, val: b, min_kind: c, min_val: d,
+        max_kind: e, max_val: f,
+    };
+}
+
+fn lay_grid_track_push(t: &mut GridTracks, kind: i32, val: f64,
+                       min_kind: i32, min_val: f64,
+                       max_kind: i32, max_val: f64) {
+    t.kind.push(kind);
+    t.val.push(val);
+    t.min_kind.push(min_kind);
+    t.min_val.push(min_val);
+    t.max_kind.push(max_kind);
+    t.max_val.push(max_val);
+}
+
+// One track sizing function token -> (kind, val) in a 2-slot
+// vec, kind -1 invalid. Lengths resolve with the container
+// font/viewport; % stays symbolic.
+fn lay_grid_track_atom(tok: &str, font_size: f64, vw: f64, vh: f64) -> Vec<f64> {
+    let mut kind = -1.0;
+    let mut val = 0.0;
+    let t = css_lower(&css_trim(tok));
+    if t == "auto" || t == "min-content" || t == "max-content" {
+        kind = 3.0;
+    } else if css_ends_with(&t, "fr") {
+        let n = css_parse_number(&byt_substr(&t, 0, t.len() - 2));
+        if n.ok == 1 && n.value >= 0.0 {
+            kind = 2.0;
+            val = n.value;
+        }
+    } else {
+        let l = css_parse_length(&t, font_size, font_size, vw, vh);
+        if l.kind == 1 {
+            kind = 0.0;
+            val = lay_max(0.0, l.px);
+        } else if l.kind == 2 {
+            kind = 1.0;
+            val = lay_max(0.0, l.pct);
+        }
+    }
+    let mut out: Vec<f64> = Vec::new();
+    out.push(kind);
+    out.push(val);
+    return out;
+}
+
+// Split a track list on top-level whitespace (parens/brackets
+// keep their contents together).
+fn lay_grid_split_tracks(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut depth = 0;
+    let mut start = -1;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 40 || c == 91 {
+            depth += 1;
+        } else if c == 41 || c == 93 {
+            depth -= 1;
+        }
+        if byt_is_ws(c) && depth == 0 {
+            if start >= 0 {
+                out.push(byt_substr(s, start, i));
+                start = -1;
+            }
+        } else if start < 0 {
+            start = i;
+        }
+        i += 1;
+    }
+    if start >= 0 {
+        out.push(byt_substr(s, start, s.len()));
+    }
+    return out;
+}
+
+fn lay_grid_parse_tracks_into(t: &mut GridTracks, s: &str,
+                              font_size: f64, vw: f64, vh: f64,
+                              container: f64, gap: f64, depth: i32) {
+    if depth > 4 {
+        return;
+    }
+    let tokens = lay_grid_split_tracks(s);
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].clone();
+        let low = css_lower(&tok);
+        if css_starts_with(&low, "[") {
+            i += 1; // line names: skipped (placement by name unsupported)
+            continue;
+        }
+        if css_starts_with(&low, "repeat(") && css_ends_with(&low, ")") {
+            let inner = byt_substr(&tok, 7, tok.len() - 1);
+            let parts = css_split_top(&inner, 44);
+            if parts.len() >= 2 {
+                let count_s = css_lower(&css_trim(&parts[0].clone()));
+                // Rejoin the rest (track list may contain commas
+                // inside minmax()).
+                let mut rest_buf: Vec<u8> = Vec::new();
+                let mut pi = 1;
+                while pi < parts.len() {
+                    if pi > 1 {
+                        byt_push_str(&mut rest_buf, ",");
+                    }
+                    byt_push_str(&mut rest_buf, &parts[pi].clone());
+                    pi += 1;
+                }
+                let rest = byt_to_string(&rest_buf);
+                let mut count = 0;
+                if count_s == "auto-fill" || count_s == "auto-fit" {
+                    // Count from the smallest track in the list.
+                    let mut probe = lay_grid_tracks_new();
+                    lay_grid_parse_tracks_into(&mut probe, &rest,
+                                               font_size, vw, vh,
+                                               container, gap, depth + 1);
+                    let mut min_track = 0.0;
+                    let mut ti = 0;
+                    while ti < probe.kind.len() {
+                        let mut est = 0.0;
+                        if probe.kind[ti] == 0 {
+                            est = probe.val[ti];
+                        } else if probe.kind[ti] == 4 {
+                            if probe.min_kind[ti] == 0 {
+                                est = probe.min_val[ti];
+                            } else if probe.min_kind[ti] == 1 &&
+                                      container >= 0.0 {
+                                est = probe.min_val[ti] * container / 100.0;
+                            }
+                        }
+                        min_track += est;
+                        ti += 1;
+                    }
+                    if container >= 0.0 && min_track + gap > 0.0 {
+                        count = ((container + gap) /
+                                 (min_track + gap)).floor() as i32;
+                    }
+                    if count < 1 {
+                        count = 1;
+                    }
+                    if count > 1000 {
+                        count = 1000;
+                    }
+                } else {
+                    let n = css_parse_number(&count_s);
+                    if n.ok == 1 {
+                        count = n.value as i32;
+                    }
+                    if count < 0 {
+                        count = 0;
+                    }
+                    if count > 1000 {
+                        count = 1000;
+                    }
+                }
+                let mut rep = 0;
+                while rep < count {
+                    lay_grid_parse_tracks_into(&mut *t, &rest,
+                                               font_size, vw, vh,
+                                               container, gap, depth + 1);
+                    rep += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if css_starts_with(&low, "minmax(") && css_ends_with(&low, ")") {
+            let inner = byt_substr(&tok, 7, tok.len() - 1);
+            let parts = css_split_top(&inner, 44);
+            if parts.len() >= 2 {
+                let mn = lay_grid_track_atom(&parts[0].clone(),
+                                             font_size, vw, vh);
+                let mx = lay_grid_track_atom(&parts[1].clone(),
+                                             font_size, vw, vh);
+                // fr minimum is invalid: treated as auto.
+                let min_kind = if mn[0] == 2.0 { 3 } else { mn[0] as i32 };
+                if min_kind >= 0 && mx[0] >= 0.0 {
+                    lay_grid_track_push(&mut *t, 4, 0.0,
+                                        min_kind, mn[1],
+                                        mx[0] as i32, mx[1]);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if css_starts_with(&low, "fit-content(") && css_ends_with(&low, ")") {
+            let inner = byt_substr(&tok, 12, tok.len() - 1);
+            let mx = lay_grid_track_atom(&inner, font_size, vw, vh);
+            if mx[0] == 0.0 || mx[0] == 1.0 {
+                lay_grid_track_push(&mut *t, 4, 0.0, 3, 0.0,
+                                    mx[0] as i32, mx[1]);
+            } else {
+                lay_grid_track_push(&mut *t, 3, 0.0, 3, 0.0, 3, 0.0);
+            }
+            i += 1;
+            continue;
+        }
+        if low == "none" {
+            i += 1;
+            continue;
+        }
+        let atom = lay_grid_track_atom(&tok, font_size, vw, vh);
+        if atom[0] >= 0.0 {
+            lay_grid_track_push(&mut *t, atom[0] as i32, atom[1],
+                                3, 0.0, 3, 0.0);
+        }
+        i += 1;
+    }
+}
+
+fn lay_grid_parse_tracks(s: &str, font_size: f64, vw: f64, vh: f64,
+                         container: f64, gap: f64) -> GridTracks {
+    let mut t = lay_grid_tracks_new();
+    if css_trim(s).len() > 0 {
+        lay_grid_parse_tracks_into(&mut t, s, font_size, vw, vh,
+                                   container, gap, 0);
+    }
+    return t;
+}
+
+struct GridSized {
+    size: Vec<f64>,
+    offset: f64,    // first track start (content distribution)
+    gap_extra: f64, // added between tracks (space-*)
+}
+
+// Size one axis. content[i] is the content contribution of
+// track i (max item size placed in it). justify uses the
+// justify/align-content codes (6 = normal/stretch).
+fn lay_grid_size_axis(t: &GridTracks, container: f64, gap: f64,
+                      content: &Vec<f64>, justify: i32) -> GridSized {
+    let n = t.kind.len();
+    let mut size: Vec<f64> = Vec::new();
+    let mut fr_weight: Vec<f64> = Vec::new();
+    let mut stretchable: Vec<i32> = Vec::new();
+    let mut total_fr = 0.0;
+    let mut i = 0;
+    while i < n {
+        let c = if i < content.len() { content[i] } else { 0.0 };
+        let mut base = 0.0;
+        let mut fr = 0.0;
+        let mut stretch = 0;
+        if t.kind[i] == 0 {
+            base = t.val[i];
+        } else if t.kind[i] == 1 {
+            base = if container >= 0.0 {
+                t.val[i] * container / 100.0
+            } else {
+                c
+            };
+        } else if t.kind[i] == 2 {
+            base = c; // fr minimum is automatic (content)
+            fr = t.val[i];
+        } else if t.kind[i] == 3 {
+            base = c;
+            stretch = 1;
+        } else {
+            // minmax
+            let mut minv = c;
+            if t.min_kind[i] == 0 {
+                minv = t.min_val[i];
+            } else if t.min_kind[i] == 1 {
+                minv = if container >= 0.0 {
+                    t.min_val[i] * container / 100.0
+                } else {
+                    c
+                };
+            }
+            if t.max_kind[i] == 2 {
+                base = minv;
+                fr = t.max_val[i];
+            } else if t.max_kind[i] == 3 {
+                base = lay_max(minv, c);
+                stretch = 1;
+            } else {
+                let mut maxv = c;
+                if t.max_kind[i] == 0 {
+                    maxv = t.max_val[i];
+                } else if container >= 0.0 {
+                    maxv = t.max_val[i] * container / 100.0;
+                }
+                base = lay_max(minv, lay_min(c, maxv));
+                if maxv < minv {
+                    base = minv;
+                }
+            }
+        }
+        size.push(lay_max(0.0, base));
+        fr_weight.push(fr);
+        stretchable.push(stretch);
+        total_fr += fr;
+        i += 1;
+    }
+    let mut offset = 0.0;
+    let mut gap_extra = 0.0;
+    if container >= 0.0 && n > 0 {
+        let gaps = gap * ((n - 1) as f64);
+        let mut used = gaps;
+        let mut j = 0;
+        while j < n {
+            used += size[j];
+            j += 1;
+        }
+        let mut free = container - used;
+        if free < 0.0 && total_fr > 0.0 {
+            // fr tracks shrink below their content base when the
+            // grid overflows (their spec minimum is min-content,
+            // approximated here by proportional shrink to zero).
+            let mut remaining = -free;
+            let mut pass = 0;
+            while remaining > 0.5 && pass < 8 {
+                let mut weight = 0.0;
+                let mut k = 0;
+                while k < n {
+                    if fr_weight[k] > 0.0 && size[k] > 0.0 {
+                        weight += fr_weight[k];
+                    }
+                    k += 1;
+                }
+                if weight <= 0.0 {
+                    break;
+                }
+                let mut removed = 0.0;
+                let mut k2 = 0;
+                while k2 < n {
+                    if fr_weight[k2] > 0.0 && size[k2] > 0.0 {
+                        let cut = lay_min(size[k2],
+                            remaining * fr_weight[k2] / weight);
+                        size[k2] -= cut;
+                        removed += cut;
+                    }
+                    k2 += 1;
+                }
+                remaining -= removed;
+                if removed <= 0.0 {
+                    break;
+                }
+                pass += 1;
+            }
+            free = -remaining;
+        }
+        if free > 0.0 && total_fr > 0.0 {
+            let mut k = 0;
+            while k < n {
+                if fr_weight[k] > 0.0 {
+                    size[k] += free * fr_weight[k] / total_fr;
+                }
+                k += 1;
+            }
+            free = 0.0;
+        }
+        if free > 0.0 && justify == 6 {
+            let mut count = 0;
+            let mut k = 0;
+            while k < n {
+                if stretchable[k] == 1 {
+                    count += 1;
+                }
+                k += 1;
+            }
+            if count > 0 {
+                let mut k2 = 0;
+                while k2 < n {
+                    if stretchable[k2] == 1 {
+                        size[k2] += free / (count as f64);
+                    }
+                    k2 += 1;
+                }
+                free = 0.0;
+            }
+        }
+        if free != 0.0 {
+            if justify == 1 {
+                offset = free;
+            } else if justify == 2 {
+                offset = free / 2.0;
+            } else if free > 0.0 && justify == 3 && n > 1 {
+                gap_extra = free / ((n - 1) as f64);
+            } else if free > 0.0 && justify == 4 {
+                gap_extra = free / (n as f64);
+                offset = gap_extra / 2.0;
+            } else if free > 0.0 && justify == 5 {
+                gap_extra = free / ((n + 1) as f64);
+                offset = gap_extra;
+            }
+        }
+    }
+    return GridSized { size: size, offset: offset, gap_extra: gap_extra };
+}
+
+// Rough base size of a track before content distribution, for
+// multi-span deficit calculations.
+fn lay_grid_track_base(t: &GridTracks, i: i32, container: f64,
+                       content: &Vec<f64>) -> f64 {
+    let c = if i < content.len() { content[i] } else { 0.0 };
+    if t.kind[i] == 0 {
+        return t.val[i];
+    }
+    if t.kind[i] == 1 && container >= 0.0 {
+        return t.val[i] * container / 100.0;
+    }
+    if t.kind[i] == 4 && t.min_kind[i] == 0 {
+        return lay_max(t.min_val[i], c);
+    }
+    return c;
+}
+
+fn lay_grid_track_flexible(t: &GridTracks, i: i32) -> bool {
+    // Can this track absorb content growth?
+    return t.kind[i] == 2 || t.kind[i] == 3 ||
+        (t.kind[i] == 4 && (t.max_kind[i] == 2 || t.max_kind[i] == 3));
+}
+
+// Content contributions for one axis from placed items.
+// item_pos/item_span/item_size are per item (margin-box size
+// on this axis); returns per-track content sizes.
+fn lay_grid_content(t: &GridTracks, container: f64, gap: f64,
+                    item_pos: &Vec<i32>, item_span: &Vec<i32>,
+                    item_size: &Vec<f64>) -> Vec<f64> {
+    let n = t.kind.len();
+    let mut content: Vec<f64> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        content.push(0.0);
+        i += 1;
+    }
+    // Single-span items first.
+    let mut k = 0;
+    while k < item_pos.len() {
+        if item_span[k] == 1 {
+            let p = item_pos[k];
+            if p >= 0 && p < n && item_size[k] > content[p] {
+                content[p] = item_size[k];
+            }
+        }
+        k += 1;
+    }
+    // Multi-span in increasing span order: distribute any
+    // deficit equally over the flexible spanned tracks.
+    let mut order: Vec<i32> = Vec::new();
+    let mut m = 0;
+    while m < item_pos.len() {
+        if item_span[m] > 1 {
+            order.push(m);
+        }
+        m += 1;
+    }
+    let mut a = 1;
+    while a < order.len() {
+        let mut b = a;
+        while b > 0 && item_span[order[b]] < item_span[order[b - 1]] {
+            let tmp = order[b - 1];
+            order[b - 1] = order[b];
+            order[b] = tmp;
+            b -= 1;
+        }
+        a += 1;
+    }
+    let mut oi = 0;
+    while oi < order.len() {
+        let item = order[oi];
+        let p = item_pos[item];
+        let span = item_span[item];
+        let mut have = gap * ((span - 1) as f64);
+        let mut flex_count = 0;
+        let mut s = 0;
+        while s < span {
+            let track = p + s;
+            if track >= 0 && track < n {
+                have += lay_grid_track_base(t, track, container, &content);
+                if lay_grid_track_flexible(t, track) {
+                    flex_count += 1;
+                }
+            }
+            s += 1;
+        }
+        let deficit = item_size[item] - have;
+        if deficit > 0.0 && flex_count > 0 {
+            let mut s2 = 0;
+            while s2 < span {
+                let track = p + s2;
+                if track >= 0 && track < n &&
+                   lay_grid_track_flexible(t, track) {
+                    content[track] += deficit / (flex_count as f64);
+                }
+                s2 += 1;
+            }
+        }
+        oi += 1;
+    }
+    return content;
+}
+
+// Parse one placement value: returns [line, span] with line 0
+// = auto. Negative lines count from the explicit grid end.
+fn lay_grid_line_value(s: &str, explicit_tracks: i32) -> Vec<i32> {
+    let mut line = 0;
+    let mut span = 1;
+    let t = css_lower(&css_trim(s));
+    if t.len() > 0 && t != "auto" {
+        let parts = css_split_ws(&t);
+        if parts.len() >= 2 && parts[0].clone() == "span" {
+            let n = css_parse_number(&parts[1].clone());
+            if n.ok == 1 && n.value >= 1.0 {
+                span = n.value as i32;
+            }
+        } else if parts.len() >= 1 {
+            let n = css_parse_number(&parts[0].clone());
+            if n.ok == 1 && n.len == parts[0].len() {
+                let mut v = n.value as i32;
+                if v < 0 {
+                    v = explicit_tracks + 2 + v;
+                }
+                if v >= 1 {
+                    line = v;
+                }
+            } else if parts.len() >= 2 && parts[1].clone() == "span" {
+                // "<n> span" form; a named line alone is
+                // unsupported and stays auto (documented).
+                let n2 = css_parse_number(&parts[0].clone());
+                if n2.ok == 1 && n2.value >= 1.0 {
+                    span = n2.value as i32;
+                }
+            }
+        }
+    }
+    let mut out: Vec<i32> = Vec::new();
+    out.push(line);
+    out.push(span);
+    return out;
+}
+
+// Resolve start/end placement values to [pos, span], pos 0 =
+// auto (1-based line otherwise).
+fn lay_grid_resolve_axis(start_s: &str, end_s: &str,
+                         explicit_tracks: i32) -> Vec<i32> {
+    let start = lay_grid_line_value(start_s, explicit_tracks);
+    let end = lay_grid_line_value(end_s, explicit_tracks);
+    let mut pos = 0;
+    let mut span = start[1];
+    if start[0] > 0 && end[0] > 0 {
+        let mut a = start[0];
+        let mut b = end[0];
+        if b < a {
+            let tmp = a;
+            a = b;
+            b = tmp;
+        }
+        pos = a;
+        span = if b - a >= 1 { b - a } else { 1 };
+    } else if start[0] > 0 {
+        pos = start[0];
+        span = end[1];
+    } else if end[0] > 0 {
+        pos = end[0] - start[1];
+        if pos < 1 {
+            pos = 1;
+        }
+    }
+    let mut out: Vec<i32> = Vec::new();
+    out.push(pos);
+    out.push(if span >= 1 { span } else { 1 });
+    return out;
+}
+
+// grid-template-areas: name -> [row, col, rowspan, colspan]
+// (1-based), plus explicit dimensions in the last entry.
+struct GridAreas {
+    names: Vec<String>,
+    row: Vec<i32>,
+    col: Vec<i32>,
+    rowspan: Vec<i32>,
+    colspan: Vec<i32>,
+    rows: i32,
+    cols: i32,
+}
+
+fn lay_grid_parse_areas(s: &str) -> GridAreas {
+    let names: Vec<String> = Vec::new();
+    let row: Vec<i32> = Vec::new();
+    let col: Vec<i32> = Vec::new();
+    let rowspan: Vec<i32> = Vec::new();
+    let colspan: Vec<i32> = Vec::new();
+    let mut areas = GridAreas {
+        names: names, row: row, col: col,
+        rowspan: rowspan, colspan: colspan, rows: 0, cols: 0,
+    };
+    // Extract quoted row strings.
+    let mut i = 0;
+    let mut r = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 34 || c == 39 {
+            let close = css_find(s, if c == 34 { "\"" } else { "'" }, i + 1);
+            if close < 0 {
+                break;
+            }
+            let row_text = byt_substr(s, i + 1, close);
+            let cells = css_split_ws(&row_text);
+            if cells.len() > areas.cols {
+                areas.cols = cells.len();
+            }
+            let mut cc = 0;
+            while cc < cells.len() {
+                let name = cells[cc].clone();
+                if name != "." {
+                    let mut found = -1;
+                    let mut k = 0;
+                    while k < areas.names.len() {
+                        if areas.names[k].clone() == name {
+                            found = k;
+                        }
+                        k += 1;
+                    }
+                    if found < 0 {
+                        areas.names.push(name.clone());
+                        areas.row.push(r + 1);
+                        areas.col.push(cc + 1);
+                        areas.rowspan.push(1);
+                        areas.colspan.push(1);
+                    } else {
+                        if r + 1 - areas.row[found] + 1 > areas.rowspan[found] {
+                            areas.rowspan[found] =
+                                r + 1 - areas.row[found] + 1;
+                        }
+                        if cc + 1 - areas.col[found] + 1 > areas.colspan[found] {
+                            areas.colspan[found] =
+                                cc + 1 - areas.col[found] + 1;
+                        }
+                    }
+                }
+                cc += 1;
+            }
+            r += 1;
+            i = close + 1;
+        } else {
+            i += 1;
+        }
+    }
+    areas.rows = r;
+    return areas;
+}
+
+struct GridPlacement {
+    col: Vec<i32>, // 0-based
+    row: Vec<i32>,
+    cspan: Vec<i32>,
+    rspan: Vec<i32>,
+    cols: i32,
+    rows: i32,
+}
+
+// Auto-placement. def_col/def_row are 1-based lines or 0 for
+// auto; spans are >= 1. Row flow fills rows first; column
+// flow is the transpose. Dense rescans from the start.
+fn lay_grid_place(def_col: &Vec<i32>, def_row: &Vec<i32>,
+                  cspan: &Vec<i32>, rspan: &Vec<i32>,
+                  explicit_cols: i32, explicit_rows: i32,
+                  flow_column: bool, dense: bool) -> GridPlacement {
+    let n = def_col.len();
+    // Work in (primary, secondary) axes: primary is the axis
+    // the cursor advances along last (rows for row flow).
+    let mut def_p: Vec<i32> = Vec::new();
+    let mut def_s: Vec<i32> = Vec::new();
+    let mut span_p: Vec<i32> = Vec::new();
+    let mut span_s: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if flow_column {
+            def_p.push(def_col[i]);
+            def_s.push(def_row[i]);
+            span_p.push(cspan[i]);
+            span_s.push(rspan[i]);
+        } else {
+            def_p.push(def_row[i]);
+            def_s.push(def_col[i]);
+            span_p.push(rspan[i]);
+            span_s.push(cspan[i]);
+        }
+        i += 1;
+    }
+    let explicit_p = if flow_column { explicit_cols } else { explicit_rows };
+    let explicit_s = if flow_column { explicit_rows } else { explicit_cols };
+    let mut pos_p: Vec<i32> = Vec::new();
+    let mut pos_s: Vec<i32> = Vec::new();
+    let mut j = 0;
+    while j < n {
+        pos_p.push(-1);
+        pos_s.push(-1);
+        j += 1;
+    }
+    // Secondary-axis limit for auto-placement wrapping.
+    let mut limit_s = explicit_s;
+    let mut k = 0;
+    while k < n {
+        if def_s[k] > 0 && def_s[k] - 1 + span_s[k] > limit_s {
+            limit_s = def_s[k] - 1 + span_s[k];
+        }
+        if span_s[k] > limit_s {
+            limit_s = span_s[k];
+        }
+        k += 1;
+    }
+    if limit_s < 1 {
+        limit_s = 1;
+    }
+    // Occupancy, grown on demand (row-major over p x s with
+    // capacity tracking; rebuilt when the s capacity grows).
+    let mut cap_p = if explicit_p > 0 { explicit_p } else { 1 };
+    let mut cap_s = limit_s;
+    let mut occ: Vec<i32> = Vec::new();
+    let mut oi = 0;
+    while oi < cap_p * cap_s {
+        occ.push(0);
+        oi += 1;
+    }
+    // Phase 1: definite both axes. Phase 2: definite primary.
+    // Phase 3: the rest, in order, with the auto cursor.
+    let mut cursor_p = 0;
+    let mut cursor_s = 0;
+    let mut phase = 1;
+    while phase <= 3 {
+        let mut item = 0;
+        while item < n {
+            let in_phase = if phase == 1 {
+                def_p[item] > 0 && def_s[item] > 0
+            } else if phase == 2 {
+                def_p[item] > 0 && def_s[item] == 0
+            } else {
+                def_p[item] == 0
+            };
+            if in_phase {
+                let sp = span_p[item];
+                let ss = span_s[item];
+                let mut placed_p = -1;
+                let mut placed_s = -1;
+                if phase == 1 {
+                    placed_p = def_p[item] - 1;
+                    placed_s = def_s[item] - 1;
+                } else if phase == 2 {
+                    placed_p = def_p[item] - 1;
+                    let mut s = 0;
+                    while placed_s < 0 {
+                        if lay_grid_free(&occ, cap_p, cap_s,
+                                         placed_p, s, sp, ss) {
+                            placed_s = s;
+                        } else {
+                            s += 1;
+                        }
+                    }
+                } else {
+                    let mut p = if dense { 0 } else { cursor_p };
+                    let mut s = if dense { 0 } else { cursor_s };
+                    if def_s[item] > 0 {
+                        s = def_s[item] - 1;
+                        if !dense && s < cursor_s {
+                            p += 1;
+                        }
+                        while placed_p < 0 {
+                            if lay_grid_free(&occ, cap_p, cap_s,
+                                             p, s, sp, ss) {
+                                placed_p = p;
+                                placed_s = s;
+                            } else {
+                                p += 1;
+                            }
+                        }
+                    } else {
+                        while placed_p < 0 {
+                            if s + ss > limit_s {
+                                s = 0;
+                                p += 1;
+                                continue;
+                            }
+                            if lay_grid_free(&occ, cap_p, cap_s,
+                                             p, s, sp, ss) {
+                                placed_p = p;
+                                placed_s = s;
+                            } else {
+                                s += 1;
+                                if s >= limit_s {
+                                    s = 0;
+                                    p += 1;
+                                }
+                            }
+                        }
+                    }
+                    if !dense {
+                        cursor_p = placed_p;
+                        cursor_s = placed_s;
+                    }
+                }
+                pos_p[item] = placed_p;
+                pos_s[item] = placed_s;
+                // Grow occupancy and mark.
+                let need_p = placed_p + sp;
+                let need_s = placed_s + ss;
+                if need_p > cap_p || need_s > cap_s {
+                    let new_cap_p = if need_p > cap_p { need_p } else { cap_p };
+                    let new_cap_s = if need_s > cap_s { need_s } else { cap_s };
+                    let mut new_occ: Vec<i32> = Vec::new();
+                    let mut ni = 0;
+                    while ni < new_cap_p * new_cap_s {
+                        new_occ.push(0);
+                        ni += 1;
+                    }
+                    let mut pp = 0;
+                    while pp < cap_p {
+                        let mut ss2 = 0;
+                        while ss2 < cap_s {
+                            new_occ[pp * new_cap_s + ss2] =
+                                occ[pp * cap_s + ss2];
+                            ss2 += 1;
+                        }
+                        pp += 1;
+                    }
+                    occ = new_occ;
+                    cap_p = new_cap_p;
+                    cap_s = new_cap_s;
+                }
+                let mut pp = placed_p;
+                while pp < placed_p + sp {
+                    let mut ss2 = placed_s;
+                    while ss2 < placed_s + ss {
+                        occ[pp * cap_s + ss2] = 1;
+                        ss2 += 1;
+                    }
+                    pp += 1;
+                }
+            }
+            item += 1;
+        }
+        phase += 1;
+    }
+    let mut total_p = explicit_p;
+    let mut total_s = explicit_s;
+    let mut m = 0;
+    while m < n {
+        if pos_p[m] + span_p[m] > total_p {
+            total_p = pos_p[m] + span_p[m];
+        }
+        if pos_s[m] + span_s[m] > total_s {
+            total_s = pos_s[m] + span_s[m];
+        }
+        m += 1;
+    }
+    if total_p < 1 && n > 0 {
+        total_p = 1;
+    }
+    if total_s < 1 && n > 0 {
+        total_s = 1;
+    }
+    let mut col: Vec<i32> = Vec::new();
+    let mut row: Vec<i32> = Vec::new();
+    let mut cs_out: Vec<i32> = Vec::new();
+    let mut rs_out: Vec<i32> = Vec::new();
+    let mut q = 0;
+    while q < n {
+        if flow_column {
+            col.push(pos_p[q]);
+            row.push(pos_s[q]);
+            cs_out.push(span_p[q]);
+            rs_out.push(span_s[q]);
+        } else {
+            row.push(pos_p[q]);
+            col.push(pos_s[q]);
+            rs_out.push(span_p[q]);
+            cs_out.push(span_s[q]);
+        }
+        q += 1;
+    }
+    return GridPlacement {
+        col: col, row: row, cspan: cs_out, rspan: rs_out,
+        cols: if flow_column { total_p } else { total_s },
+        rows: if flow_column { total_s } else { total_p },
+    };
+}
+
+fn lay_grid_free(occ: &Vec<i32>, cap_p: i32, cap_s: i32,
+                 p: i32, s: i32, span_p: i32, span_s: i32) -> bool {
+    let mut pp = p;
+    while pp < p + span_p {
+        let mut ss = s;
+        while ss < s + span_s {
+            if pp < cap_p && ss < cap_s && occ[pp * cap_s + ss] != 0 {
+                return false;
+            }
+            ss += 1;
+        }
+        pp += 1;
+    }
+    return true;
+}
+
+// justify/align-self resolved against the container default:
+// 0 stretch, 1 start, 2 end, 3 center, 4 baseline (-> start
+// for grid items in this subset).
+fn lay_grid_align_self(self_code: i32, items_code: i32) -> i32 {
+    if self_code != 0 {
+        return self_code - 1;
+    }
+    return items_code;
+}
+
+fn lay_grid(lay: &mut Layout, doc: &Document, cs: &ComputedStyles,
+            font: &Font, box_id: i32, node: i32, cx: f64, cy: f64,
+            cw: f64, definite_ch: f64, float_floor: i32, cb_box: i32,
+            depth: i32) -> f64 {
+    let col_gap = lay_max(0.0, lay_res(cs.column_gap[node],
+                                       cs.column_gap_pct[node], cw));
+    let row_gap_base = if definite_ch >= 0.0 { definite_ch } else { 0.0 };
+    let row_gap = lay_max(0.0, lay_res(cs.row_gap[node],
+                                       cs.row_gap_pct[node], row_gap_base));
+    // Collect items (elements + anonymous text groups), like flex.
+    let kids = lay_expand_children(doc, cs, node, 0);
+    let mut item_node: Vec<i32> = Vec::new();
+    let mut item_kid_start: Vec<i32> = Vec::new();
+    let mut item_kid_count: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < kids.len() {
+        let child = kids[i];
+        if doc.kinds[child] == 2 && cs.display[child] == 2 {
+            i += 1;
+            continue;
+        }
+        if doc.kinds[child] == 2 &&
+           (cs.position[child] == 2 || cs.position[child] == 3) {
+            let fixed = if cs.position[child] == 3 { 1 } else { 0 };
+            lay_queue_abs(&mut *lay, child, cx, cy, cb_box, fixed, box_id);
+            i += 1;
+            continue;
+        }
+        if doc.kinds[child] == 2 {
+            item_node.push(child);
+            item_kid_start.push(i);
+            item_kid_count.push(1);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < kids.len() && doc.kinds[kids[i]] != 2 {
+            i += 1;
+        }
+        if lay_group_meaningful(doc, cs, &kids, start, i) {
+            item_node.push(-1);
+            item_kid_start.push(start);
+            item_kid_count.push(i - start);
+        }
+    }
+    let n_items = item_node.len();
+    if n_items == 0 {
+        return if definite_ch >= 0.0 { definite_ch } else { 0.0 };
+    }
+    // Order-modified document order.
+    let mut order_idx: Vec<i32> = Vec::new();
+    let mut oi = 0;
+    while oi < n_items {
+        order_idx.push(oi);
+        oi += 1;
+    }
+    let mut a = 1;
+    while a < n_items {
+        let mut b = a;
+        while b > 0 {
+            let prev = order_idx[b - 1];
+            let cur = order_idx[b];
+            let prev_ord = if item_node[prev] >= 0 {
+                cs.order[item_node[prev]]
+            } else {
+                0
+            };
+            let cur_ord = if item_node[cur] >= 0 {
+                cs.order[item_node[cur]]
+            } else {
+                0
+            };
+            if cur_ord < prev_ord {
+                order_idx[b - 1] = cur;
+                order_idx[b] = prev;
+                b -= 1;
+            } else {
+                break;
+            }
+        }
+        a += 1;
+    }
+    // Templates and areas.
+    let font_size = cs.font_size[node];
+    let mut col_tracks = lay_grid_parse_tracks(
+        &cs.grid_template_columns[node].clone(), font_size,
+        lay.viewport_w, lay.viewport_h, cw, col_gap);
+    let mut row_tracks = lay_grid_parse_tracks(
+        &cs.grid_template_rows[node].clone(), font_size,
+        lay.viewport_w, lay.viewport_h, definite_ch, row_gap);
+    let areas = lay_grid_parse_areas(&cs.grid_template_areas[node].clone());
+    let explicit_cols = lay_max(col_tracks.kind.len() as f64,
+                                areas.cols as f64) as i32;
+    let explicit_rows = lay_max(row_tracks.kind.len() as f64,
+                                areas.rows as f64) as i32;
+    // Per-item placement inputs, in order-modified order.
+    let mut def_col: Vec<i32> = Vec::new();
+    let mut def_row: Vec<i32> = Vec::new();
+    let mut cspan: Vec<i32> = Vec::new();
+    let mut rspan: Vec<i32> = Vec::new();
+    let mut ii = 0;
+    while ii < n_items {
+        let enode = item_node[order_idx[ii]];
+        let mut col = lay_grid_resolve_axis("", "", explicit_cols);
+        let mut row = lay_grid_resolve_axis("", "", explicit_rows);
+        if enode >= 0 {
+            col = lay_grid_resolve_axis(
+                &cs.grid_column_start[enode].clone(),
+                &cs.grid_column_end[enode].clone(), explicit_cols);
+            row = lay_grid_resolve_axis(
+                &cs.grid_row_start[enode].clone(),
+                &cs.grid_row_end[enode].clone(), explicit_rows);
+            let area = css_trim(&cs.grid_area[enode].clone());
+            if area.len() > 0 {
+                if css_find(&area, "/", 0) >= 0 {
+                    // row-start / col-start / row-end / col-end
+                    let parts = css_split_top(&area, 47);
+                    let rs = if parts.len() >= 1 { parts[0].clone() } else { String::from("") };
+                    let cs2 = if parts.len() >= 2 { parts[1].clone() } else { String::from("") };
+                    let re = if parts.len() >= 3 { parts[2].clone() } else { String::from("") };
+                    let ce = if parts.len() >= 4 { parts[3].clone() } else { String::from("") };
+                    row = lay_grid_resolve_axis(&rs, &re, explicit_rows);
+                    col = lay_grid_resolve_axis(&cs2, &ce, explicit_cols);
+                } else {
+                    // Named area fills axes left auto by longhands.
+                    let mut k = 0;
+                    while k < areas.names.len() {
+                        if areas.names[k].clone() == area {
+                            if row[0] == 0 {
+                                row[0] = areas.row[k];
+                                row[1] = areas.rowspan[k];
+                            }
+                            if col[0] == 0 {
+                                col[0] = areas.col[k];
+                                col[1] = areas.colspan[k];
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+            }
+        }
+        def_col.push(col[0]);
+        cspan.push(if col[1] >= 1 { col[1] } else { 1 });
+        def_row.push(row[0]);
+        rspan.push(if row[1] >= 1 { row[1] } else { 1 });
+        ii += 1;
+    }
+    let flow = css_lower(&cs.grid_auto_flow[node].clone());
+    let flow_column = css_find(&flow, "column", 0) >= 0;
+    let dense = css_find(&flow, "dense", 0) >= 0;
+    let placement = lay_grid_place(&def_col, &def_row, &cspan, &rspan,
+                                   explicit_cols, explicit_rows,
+                                   flow_column, dense);
+    // Extend track lists with implicit tracks.
+    let auto_cols = lay_grid_parse_tracks(
+        &cs.grid_auto_columns[node].clone(), font_size,
+        lay.viewport_w, lay.viewport_h, cw, col_gap);
+    let auto_rows = lay_grid_parse_tracks(
+        &cs.grid_auto_rows[node].clone(), font_size,
+        lay.viewport_w, lay.viewport_h, definite_ch, row_gap);
+    while col_tracks.kind.len() < placement.cols {
+        let idx = col_tracks.kind.len() - explicit_cols;
+        if auto_cols.kind.len() > 0 && idx >= 0 {
+            let src = idx % auto_cols.kind.len();
+            lay_grid_track_push(&mut col_tracks, auto_cols.kind[src],
+                                auto_cols.val[src], auto_cols.min_kind[src],
+                                auto_cols.min_val[src],
+                                auto_cols.max_kind[src],
+                                auto_cols.max_val[src]);
+        } else {
+            lay_grid_track_push(&mut col_tracks, 3, 0.0, 3, 0.0, 3, 0.0);
+        }
+    }
+    while row_tracks.kind.len() < placement.rows {
+        let idx = row_tracks.kind.len() - explicit_rows;
+        if auto_rows.kind.len() > 0 && idx >= 0 {
+            let src = idx % auto_rows.kind.len();
+            lay_grid_track_push(&mut row_tracks, auto_rows.kind[src],
+                                auto_rows.val[src], auto_rows.min_kind[src],
+                                auto_rows.min_val[src],
+                                auto_rows.max_kind[src],
+                                auto_rows.max_val[src]);
+        } else {
+            lay_grid_track_push(&mut row_tracks, 3, 0.0, 3, 0.0, 3, 0.0);
+        }
+    }
+    // Column content contributions from preferred widths.
+    let mut pref_w: Vec<f64> = Vec::new();
+    let mut k = 0;
+    while k < n_items {
+        let item = order_idx[k];
+        let enode = item_node[item];
+        let mut w = 0.0;
+        if enode < 0 {
+            let mut kk = item_kid_start[item];
+            while kk < item_kid_start[item] + item_kid_count[item] {
+                if doc.kinds[kids[kk]] == 3 {
+                    w += lay_pref_text_width(doc, cs, font, kids[kk]);
+                }
+                kk += 1;
+            }
+        } else {
+            let e = lay_edges(cs, enode, cw);
+            w = lay_pref_width(&mut *lay, doc, cs, font, enode, depth)
+                + e.pl + e.pr + e.bl + e.br
+                + (if e.ml_auto == 1 { 0.0 } else { e.ml })
+                + (if e.mr_auto == 1 { 0.0 } else { e.mr });
+        }
+        pref_w.push(w);
+        k += 1;
+    }
+    let col_content = lay_grid_content(&col_tracks, cw, col_gap,
+                                       &placement.col, &placement.cspan,
+                                       &pref_w);
+    let col_sized = lay_grid_size_axis(&col_tracks, cw, col_gap,
+                                       &col_content,
+                                       cs.justify_content[node]);
+    // Column start positions (relative to cx).
+    let mut col_x: Vec<f64> = Vec::new();
+    let mut acc = col_sized.offset;
+    let mut ci = 0;
+    while ci < col_sized.size.len() {
+        col_x.push(acc);
+        acc += col_sized.size[ci] + col_gap + col_sized.gap_extra;
+        ci += 1;
+    }
+    // If every row track is definite without content, row
+    // sizes are known before item layout (% heights resolve).
+    let mut rows_definite = definite_ch >= 0.0;
+    let mut rt = 0;
+    while rt < row_tracks.kind.len() {
+        if row_tracks.kind[rt] == 3 ||
+           (row_tracks.kind[rt] == 4 && row_tracks.max_kind[rt] == 3) {
+            rows_definite = false;
+        }
+        rt += 1;
+    }
+    let mut row_pre: Vec<f64> = Vec::new();
+    if rows_definite {
+        let mut zeros: Vec<f64> = Vec::new();
+        let mut zi = 0;
+        while zi < row_tracks.kind.len() {
+            zeros.push(0.0);
+            zi += 1;
+        }
+        let pre = lay_grid_size_axis(&row_tracks, definite_ch, row_gap,
+                                     &zeros, cs.align_content[node]);
+        row_pre = pre.size;
+    }
+    // Provisional item layout at the final column width.
+    let mut item_box: Vec<i32> = Vec::new();
+    let mut item_area_w: Vec<f64> = Vec::new();
+    let mut item_area_x: Vec<f64> = Vec::new();
+    let mut item_h: Vec<f64> = Vec::new(); // margin-box height
+    let mut m = 0;
+    while m < n_items {
+        let item = order_idx[m];
+        let enode = item_node[item];
+        let col = placement.col[m];
+        let span = placement.cspan[m];
+        let mut area_w = 0.0;
+        let mut s = 0;
+        while s < span {
+            area_w += col_sized.size[col + s];
+            if s > 0 {
+                area_w += col_gap + col_sized.gap_extra;
+            }
+            s += 1;
+        }
+        let area_x = col_x[col];
+        item_area_w.push(area_w);
+        item_area_x.push(area_x);
+        let mut cb_h = -1.0;
+        if rows_definite {
+            let mut ah = 0.0;
+            let mut s2 = 0;
+            while s2 < placement.rspan[m] {
+                ah += row_pre[placement.row[m] + s2];
+                if s2 > 0 {
+                    ah += row_gap;
+                }
+                s2 += 1;
+            }
+            cb_h = ah;
+        }
+        let mut ibox = -1;
+        if enode < 0 {
+            ibox = lay_new_box(&mut *lay, node, 1, box_id);
+            lay.x[ibox] = 0.0;
+            lay.y[ibox] = 0.0;
+            lay.cx[ibox] = 0.0;
+            lay.cy[ibox] = 0.0;
+            lay.cw[ibox] = area_w;
+            lay.w[ibox] = area_w;
+            let mut items = lay_items_new();
+            let mut state = FlatState {
+                space_w: -1.0, space_breakable: 1, bg: 0, deco: 0,
+                alpha: 1.0,
+            };
+            state.space_w = -1.0;
+            let mut kk = item_kid_start[item];
+            while kk < item_kid_start[item] + item_kid_count[item] {
+                lay_flatten(&mut *lay, doc, cs, font, kids[kk],
+                            &mut items, &mut state, ibox, area_w,
+                            cb_h, float_floor, cb_box, depth + 1);
+                kk += 1;
+            }
+            let height = lay_inline_lines(&mut *lay, doc, cs, font,
+                                          ibox, node, &mut items,
+                                          0.0, 0.0, area_w, float_floor);
+            lay.h[ibox] = height;
+            lay.ch[ibox] = height;
+            lay_finish_box(&mut *lay, ibox);
+        } else if lay_is_replaced(doc, enode) {
+            let justify = lay_grid_align_self(cs.justify_self[enode],
+                                              cs.justify_items[node]);
+            let e = lay_edges(cs, enode, area_w);
+            let mut forced = -1.0;
+            if justify == 0 && lay_spec_cw(cs, enode, area_w, &e) < 0.0 {
+                forced = lay_max(0.0, area_w - e.pl - e.pr - e.bl - e.br
+                    - (if e.ml_auto == 1 { 0.0 } else { e.ml })
+                    - (if e.mr_auto == 1 { 0.0 } else { e.mr }));
+            }
+            ibox = lay_atomic_box(&mut *lay, doc, cs, font, enode,
+                                  area_w, cb_h, box_id, float_floor,
+                                  cb_box, depth + 1, forced);
+        } else {
+            let justify = lay_grid_align_self(cs.justify_self[enode],
+                                              cs.justify_items[node]);
+            let e = lay_edges(cs, enode, area_w);
+            let extras = e.pl + e.pr + e.bl + e.br
+                + (if e.ml_auto == 1 { 0.0 } else { e.ml })
+                + (if e.mr_auto == 1 { 0.0 } else { e.mr });
+            let spec = lay_spec_cw(cs, enode, area_w, &e);
+            let mut forced = 0.0;
+            if spec >= 0.0 {
+                forced = lay_clamp_cw(cs, enode, area_w, &e, spec);
+            } else if justify == 0 {
+                forced = lay_clamp_cw(cs, enode, area_w, &e,
+                                      lay_max(0.0, area_w - extras));
+            } else {
+                let pref = lay_pref_width(&mut *lay, doc, cs, font,
+                                          enode, depth);
+                forced = lay_clamp_cw(cs, enode, area_w, &e,
+                    lay_min(pref, lay_max(0.0, area_w - extras)));
+            }
+            ibox = lay_block(&mut *lay, doc, cs, font, enode, box_id,
+                             0.0, area_w, cb_h, 0.0, 2, forced, -1.0,
+                             float_floor, cb_box, depth + 1);
+        }
+        item_box.push(ibox);
+        item_h.push(lay.mt[ibox] + lay.h[ibox] + lay.mb[ibox]);
+        m += 1;
+    }
+    // Row sizing from measured heights.
+    let row_content = lay_grid_content(&row_tracks, definite_ch, row_gap,
+                                       &placement.row, &placement.rspan,
+                                       &item_h);
+    let row_sized = lay_grid_size_axis(&row_tracks, definite_ch, row_gap,
+                                       &row_content,
+                                       cs.align_content[node]);
+    let mut row_y: Vec<f64> = Vec::new();
+    let mut racc = row_sized.offset;
+    let mut ri = 0;
+    while ri < row_sized.size.len() {
+        row_y.push(racc);
+        racc += row_sized.size[ri] + row_gap + row_sized.gap_extra;
+        ri += 1;
+    }
+    let total_h = if row_sized.size.len() > 0 {
+        racc - row_gap - row_sized.gap_extra
+    } else {
+        0.0
+    };
+    // Final placement: alignment within the grid area, auto
+    // margins absorb leftover, stretch adjusts the box.
+    let rtl = cs.direction[node] == 1;
+    let mut q = 0;
+    while q < n_items {
+        let item = order_idx[q];
+        let enode = item_node[item];
+        let ibox = item_box[q];
+        let area_w = item_area_w[q];
+        let mut area_x = cx + item_area_x[q];
+        if rtl {
+            area_x = cx + cw - item_area_x[q] - area_w;
+        }
+        let row = placement.row[q];
+        let mut area_h = 0.0;
+        let mut s = 0;
+        while s < placement.rspan[q] {
+            area_h += row_sized.size[row + s];
+            if s > 0 {
+                area_h += row_gap + row_sized.gap_extra;
+            }
+            s += 1;
+        }
+        let area_y = cy + row_y[row];
+        let margin_w = lay.ml[ibox] + lay.w[ibox] + lay.mr[ibox];
+        let margin_h = lay.mt[ibox] + lay.h[ibox] + lay.mb[ibox];
+        let mut justify = 1;
+        let mut align = 1;
+        if enode >= 0 {
+            justify = lay_grid_align_self(cs.justify_self[enode],
+                                          cs.justify_items[node]);
+            align = lay_grid_align_self(cs.align_self[enode],
+                                        cs.align_items[node]);
+        }
+        let mut off_x = 0.0;
+        let mut off_y = 0.0;
+        if enode >= 0 {
+            let e = lay_edges(cs, enode, area_w);
+            if e.ml_auto == 1 || e.mr_auto == 1 {
+                let leftover = area_w - margin_w;
+                if e.ml_auto == 1 && e.mr_auto == 1 {
+                    off_x = leftover / 2.0;
+                } else if e.ml_auto == 1 {
+                    off_x = leftover;
+                }
+            } else if justify == 2 {
+                off_x = area_w - margin_w;
+            } else if justify == 3 || justify == 4 {
+                off_x = (area_w - margin_w) / 2.0;
+            }
+            if e.mt_auto == 1 || e.mb_auto == 1 {
+                let leftover = area_h - margin_h;
+                if e.mt_auto == 1 && e.mb_auto == 1 {
+                    off_y = leftover / 2.0;
+                } else if e.mt_auto == 1 {
+                    off_y = leftover;
+                }
+            } else if align == 2 {
+                off_y = area_h - margin_h;
+            } else if align == 3 || align == 4 {
+                off_y = (area_h - margin_h) / 2.0;
+            }
+            // Stretch height (auto height only), like flex.
+            if align == 0 && e.mt_auto == 0 && e.mb_auto == 0 &&
+               !lay_is_replaced(doc, enode) &&
+               lay_spec_ch(cs, enode, area_h, &e) < 0.0 {
+                let target_h = lay_max(0.0,
+                    area_h - lay.mt[ibox] - lay.mb[ibox]);
+                lay.ch[ibox] = lay_max(0.0,
+                    target_h - e.pt - e.pb - e.bt - e.bb);
+                lay.h[ibox] = target_h;
+            }
+            if align == 0 && lay_is_replaced(doc, enode) &&
+               lay_spec_ch(cs, enode, area_h, &e) < 0.0 {
+                let target_h = lay_max(0.0,
+                    area_h - lay.mt[ibox] - lay.mb[ibox]);
+                lay.ch[ibox] = lay_max(0.0,
+                    target_h - e.pt - e.pb - e.bt - e.bb);
+                lay.h[ibox] = target_h;
+            }
+        }
+        let dx = (area_x + off_x + lay.ml[ibox]) - lay.x[ibox];
+        let dy = (area_y + off_y + lay.mt[ibox]) - lay.y[ibox];
+        lay_shift_box(&mut *lay, ibox, dx, dy);
+        q += 1;
+    }
+    if definite_ch >= 0.0 {
+        return definite_ch;
+    }
+    return lay_max(0.0, total_h);
+}
+
 // ---- tables ----
 // Basic auto table layout: column widths from specified cell
 // widths else max preferred cell width, scaled to fit; rows
@@ -3138,3 +4639,109 @@ fn lay_fixture_wikipedia() {
     assert!(lay.y[h1] > 100.0);
 }
 
+
+#[test]
+fn lay_grid_fr_px_gap_and_span() {
+    let doc = html_parse("<html><head><style>body{margin:0} .g{display:grid;width:620px;grid-template-columns:100px 1fr 2fr;gap:10px} .g div{height:30px} .wide{grid-column:span 2}</style></head><body><div class=g><div id=a></div><div id=b></div><div id=c></div><div id=d class=wide></div><div id=e></div></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let a = lay_box_for_node(&lay, dom_by_id(&doc, "a"));
+    let b = lay_box_for_node(&lay, dom_by_id(&doc, "b"));
+    let c = lay_box_for_node(&lay, dom_by_id(&doc, "c"));
+    let d = lay_box_for_node(&lay, dom_by_id(&doc, "d"));
+    let e = lay_box_for_node(&lay, dom_by_id(&doc, "e"));
+    // free = 620 - 100 - 2*10 = 500 -> 1fr = 166.67, 2fr = 333.33
+    assert!(lay_near(lay.x[a], 0.0) && lay_near(lay.w[a], 100.0));
+    assert!(lay_near(lay.x[b], 110.0) && lay_near(lay.w[b], 166.67));
+    assert!(lay_near(lay.x[c], 286.67) && lay_near(lay.w[c], 333.33));
+    // span 2 wraps to row 2, width 100 + 10 + 166.67
+    assert!(lay_near(lay.x[d], 0.0) && lay_near(lay.w[d], 276.67));
+    assert!(lay_near(lay.y[d], 40.0));
+    assert!(lay_near(lay.x[e], 286.67) && lay_near(lay.y[e], 40.0));
+}
+
+#[test]
+fn lay_grid_percent_auto_and_placement() {
+    let doc = html_parse("<html><head><style>body{margin:0} .g{display:grid;width:400px;grid-template-columns:25% auto 1fr} .g div{height:20px} #b{width:60px} #c{grid-column:3;grid-row:2} #d{grid-column:-2}</style></head><body><div class=g><div id=a></div><div id=b></div><div id=c></div><div id=d></div></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let a = lay_box_for_node(&lay, dom_by_id(&doc, "a"));
+    let b = lay_box_for_node(&lay, dom_by_id(&doc, "b"));
+    let c = lay_box_for_node(&lay, dom_by_id(&doc, "c"));
+    let d = lay_box_for_node(&lay, dom_by_id(&doc, "d"));
+    assert!(lay_near(lay.w[a], 100.0)); // 25% of 400
+    assert!(lay_near(lay.x[b], 100.0) && lay_near(lay.w[b], 60.0)); // auto track
+    // explicit placement row 2 col 3: x = 100+60, fr width 240
+    assert!(lay_near(lay.x[c], 160.0) && lay_near(lay.w[c], 240.0));
+    assert!(lay_near(lay.y[c], 20.0));
+    // negative line -2 = column 3, auto row fills row 1
+    assert!(lay_near(lay.x[d], 160.0) && lay_near(lay.y[d], 0.0));
+}
+
+#[test]
+fn lay_grid_template_areas() {
+    let doc = html_parse("<html><head><style>body{margin:0} .g{display:grid;width:300px;grid-template-columns:100px 1fr;grid-template-areas:'head head' 'side main';gap:10px} .g div{height:24px} #h{grid-area:head} #s{grid-area:side} #m{grid-area:main}</style></head><body><div class=g><div id=h></div><div id=s></div><div id=m></div></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let h = lay_box_for_node(&lay, dom_by_id(&doc, "h"));
+    let s = lay_box_for_node(&lay, dom_by_id(&doc, "s"));
+    let m = lay_box_for_node(&lay, dom_by_id(&doc, "m"));
+    assert!(lay_near(lay.x[h], 0.0) && lay_near(lay.w[h], 300.0));
+    assert!(lay_near(lay.x[s], 0.0) && lay_near(lay.w[s], 100.0));
+    assert!(lay_near(lay.y[s], 34.0));
+    assert!(lay_near(lay.x[m], 110.0) && lay_near(lay.w[m], 190.0));
+    assert!(lay_near(lay.y[m], 34.0));
+}
+
+#[test]
+fn lay_grid_rows_fr_and_align() {
+    let doc = html_parse("<html><head><style>body{margin:0} .g{display:grid;width:200px;height:300px;grid-template-columns:1fr 1fr;grid-template-rows:50px 1fr;align-items:end;justify-items:center} .g div{width:40px;height:20px}</style></head><body><div class=g><div id=a></div><div id=b></div><div id=c></div></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let a = lay_box_for_node(&lay, dom_by_id(&doc, "a"));
+    let c = lay_box_for_node(&lay, dom_by_id(&doc, "c"));
+    // centred in the 100px column, bottom of the 50px row
+    assert!(lay_near(lay.x[a], 30.0) && lay_near(lay.y[a], 30.0));
+    // second row is 250 tall: bottom-aligned at 50 + 250 - 20
+    assert!(lay_near(lay.y[c], 280.0));
+}
+
+#[test]
+fn lay_grid_repeat_auto_fill_minmax() {
+    let doc = html_parse("<html><head><style>body{margin:0} .g{display:grid;width:430px;grid-template-columns:repeat(auto-fill,minmax(100px,1fr));gap:10px} .g div{height:10px}</style></head><body><div class=g><div id=a></div><div id=b></div><div id=c></div><div id=d></div><div id=e></div></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let d = lay_box_for_node(&lay, dom_by_id(&doc, "d"));
+    let e = lay_box_for_node(&lay, dom_by_id(&doc, "e"));
+    // 4 columns of (430 - 30) / 4 = 100; fifth item wraps
+    assert!(lay_near(lay.x[d], 330.0) && lay_near(lay.w[d], 100.0));
+    assert!(lay_near(lay.x[e], 0.0) && lay_near(lay.y[e], 20.0));
+}
+
+#[test]
+fn lay_grid_inline_shrink_to_fit() {
+    let doc = html_parse("<html><head><style>body{margin:0} .g{display:inline-grid;grid-template-columns:50px 70px;gap:5px} .g div{height:12px}</style></head><body><div class=g><div id=a></div><div id=b></div></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let b = lay_box_for_node(&lay, dom_by_id(&doc, "b"));
+    assert!(lay_near(lay.x[b], 55.0) && lay_near(lay.w[b], 70.0));
+}
+
+#[test]
+fn lay_grid_column_flow() {
+    let doc = html_parse("<html><head><style>body{margin:0} .g{display:grid;width:300px;height:100px;grid-template-rows:50px 50px;grid-auto-flow:column;grid-auto-columns:80px} .g div{height:20px}</style></head><body><div class=g><div id=a></div><div id=b></div><div id=c></div></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let b = lay_box_for_node(&lay, dom_by_id(&doc, "b"));
+    let c = lay_box_for_node(&lay, dom_by_id(&doc, "c"));
+    assert!(lay_near(lay.x[b], 0.0) && lay_near(lay.y[b], 50.0));
+    assert!(lay_near(lay.x[c], 80.0) && lay_near(lay.y[c], 0.0));
+    assert!(lay_near(lay.w[c], 80.0));
+}

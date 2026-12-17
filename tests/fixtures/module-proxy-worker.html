@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FerBrowser: modules + Proxy + Worker</title>
+<style>
+  body { margin: 0; font-family: Inter, sans-serif; background: #101623; color: #e8edf7; }
+  main { width: 980px; margin: 48px auto; }
+  h1 { font-size: 40px; margin: 0 0 8px 0; }
+  .sub { color: #9fb0cc; font-size: 18px; margin-bottom: 32px; }
+  .cards { display: block; }
+  .card { background: #1a2338; border: 1px solid #2c3a5c; border-radius: 14px;
+          padding: 22px 26px; margin-bottom: 18px; }
+  .card h2 { margin: 0 0 8px 0; font-size: 15px; color: #7fd1ff;
+             text-transform: uppercase; letter-spacing: 2px; }
+  .card p { margin: 0; font-size: 24px; line-height: 1.45; }
+  .card .small { font-size: 16px; color: #9fb0cc; margin-top: 6px; }
+  #log { font-size: 16px; color: #b7c6e2; line-height: 1.7; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "greeter": "data:text/javascript,export const greeting = 'Hello from an ES module'; export function shout(s) { return s.toUpperCase(); }"
+} }
+</script>
+</head>
+<body>
+<main>
+  <h1>Modules + Proxy + Web Worker</h1>
+  <div class="sub">FerBrowser JS batch demo: import map, live module bindings, Proxy traps, cooperative worker realm.</div>
+  <div class="cards">
+    <section class="card">
+      <h2>ES module (import map)</h2>
+      <p id="module-out">waiting for module...</p>
+      <p class="small" id="module-small"></p>
+    </section>
+    <section class="card">
+      <h2>Proxy state</h2>
+      <p id="proxy-out">count = 0, status = idle</p>
+      <p class="small">Every write goes through a set trap that re-renders this card.</p>
+    </section>
+    <section class="card">
+      <h2>Web Worker (Blob + importScripts)</h2>
+      <p id="worker-out">waiting for worker...</p>
+      <p class="small" id="worker-small"></p>
+    </section>
+    <section class="card">
+      <h2>Log</h2>
+      <div id="log"></div>
+    </section>
+  </div>
+</main>
+<script type="module">
+import { greeting, shout } from 'greeter';
+
+const logEl = document.getElementById('log');
+function log(line) {
+  const div = document.createElement('div');
+  div.textContent = line;
+  logEl.appendChild(div);
+}
+
+document.getElementById('module-out').textContent = greeting;
+document.getElementById('module-small').textContent =
+  'shout("live bindings work") = ' + shout('live bindings work') +
+  ' | import.meta.url = ' + import.meta.url;
+log('module evaluated; bare specifier "greeter" resolved via import map');
+
+const proxyOut = document.getElementById('proxy-out');
+const state = new Proxy({ count: 0, status: 'idle' }, {
+  get(target, key, receiver) {
+    return Reflect.get(target, key, receiver);
+  },
+  set(target, key, value, receiver) {
+    const ok = Reflect.set(target, key, value, receiver);
+    proxyOut.textContent =
+      'count = ' + target.count + ', status = ' + target.status;
+    log('proxy set trap: ' + String(key) + ' = ' + String(value));
+    return ok;
+  }
+});
+state.status = 'module ready';
+state.count = 41;
+
+const workerSource = [
+  "importScripts('data:text/javascript,self.square = function (n) { return n * n; };');",
+  "onmessage = function (e) {",
+  "  var n = e.data.n;",
+  "  var sum = 0;",
+  "  for (var i = 1; i <= n; i++) { sum += i; }",
+  "  postMessage({ n: n, square: square(n), sum: sum,",
+  "                at: new Date(1700000000000),",
+  "                tags: new Set(['worker', 'structured-clone']),",
+  "                scope: typeof document + '/' + typeof window });",
+  "};"
+].join('\n');
+const workerUrl = URL.createObjectURL(
+  new Blob([workerSource], { type: 'text/javascript' }));
+const worker = new Worker(workerUrl, { name: 'demo-worker' });
+worker.onmessage = function (e) {
+  const d = e.data;
+  document.getElementById('worker-out').textContent =
+    'sum(1..' + d.n + ') = ' + d.sum + ', ' + d.n + '^2 = ' + d.square;
+  document.getElementById('worker-small').textContent =
+    'cloned Date: ' + d.at.toISOString() +
+    ' | cloned Set: ' + Array.from(d.tags).join(', ') +
+    ' | document/window in worker: ' + d.scope +
+    ' | origin: ' + e.origin;
+  state.count = d.sum;
+  state.status = 'worker replied';
+  log('worker message received (structured clone: Date + Set preserved)');
+  worker.terminate();
+};
+worker.onerror = function (e) {
+  document.getElementById('worker-out').textContent =
+    'worker error: ' + e.message;
+};
+state.status = 'worker running';
+worker.postMessage({ n: 100 });
+
+const dyn = await import(
+  'data:text/javascript,export const answer = 42;');
+log('dynamic import() resolved: answer = ' + dyn.answer);
+</script>
+</body>
+</html>

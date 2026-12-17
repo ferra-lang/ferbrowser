@@ -641,6 +641,9 @@ pub fn pai_raster_packed_images(doc: &Document, cs: &ComputedStyles,
             if img_idx >= 0 {
                 pai_image(&mut fb, cs, dl, item, x, y, images, img_idx,
                           clip_x, clip_y, clip_w, clip_h);
+            } else if doc.names[node].clone() == "svg" {
+                pai_inline_svg(&mut fb, doc, cs, dl, item, x, y,
+                               clip_x, clip_y, clip_w, clip_h);
             } else {
                 pai_placeholder(&mut fb, doc, cs, font, dl, item, x, y,
                                 clip_x, clip_y, clip_w, clip_h);
@@ -694,6 +697,61 @@ fn pai_marker_shape(fb: &mut Framebuffer, x: f64, baseline: f64, fs: f64,
                 }
             }
             px += 1;
+        }
+        py += 1;
+    }
+}
+
+// Inline <svg>: serialize the subtree back to markup and
+// rasterize it with the SVG renderer at the content-box size.
+// Presentation attributes, inline style, and <style> inside
+// the svg apply; external CSS rules targeting shapes do not
+// (fill/stroke are not computed-style properties).
+fn pai_inline_svg(fb: &mut Framebuffer, doc: &Document, cs: &ComputedStyles,
+                  dl: &DisplayList, item: i32, x: f64, y: f64,
+                  clip_x: f64, clip_y: f64, clip_w: f64, clip_h: f64) {
+    let node = dl.node[item];
+    let cx = x + cs.border_left_width[node] + cs.padding_left[node];
+    let cy = y + cs.border_top_width[node] + cs.padding_top[node];
+    let cw = dl.w[item] - cs.border_left_width[node] -
+        cs.border_right_width[node] - cs.padding_left[node] -
+        cs.padding_right[node];
+    let ch = dl.h[item] - cs.border_top_width[node] -
+        cs.border_bottom_width[node] - cs.padding_top[node] -
+        cs.padding_bottom[node];
+    if cw < 1.0 || ch < 1.0 {
+        return;
+    }
+    let markup = ser_serialize_node(doc, node);
+    let mut bytes: Vec<u8> = Vec::new();
+    byt_push_str(&mut bytes, &markup);
+    let img = svg_render(&bytes, cw.round() as i32,
+                         ch.round() as i32);
+    if img.error.len() > 0 || img.w <= 0 || img.h <= 0 {
+        return;
+    }
+    let alpha = dl.alpha[item];
+    let x0 = cx.round() as i32;
+    let y0 = cy.round() as i32;
+    let mut py = 0;
+    while py < img.h {
+        let dy = y0 + py;
+        if (dy as f64) >= clip_y && (dy as f64) < clip_y + clip_h {
+            let mut px = 0;
+            while px < img.w {
+                let dx = x0 + px;
+                if (dx as f64) >= clip_x && (dx as f64) < clip_x + clip_w {
+                    let at = (py * img.w + px) * 4;
+                    let a = ((img.rgba[at + 3] as f64) * alpha) as i32;
+                    if a > 0 {
+                        pai_blend(&mut *fb, dx, dy,
+                                  img.rgba[at] as i32,
+                                  img.rgba[at + 1] as i32,
+                                  img.rgba[at + 2] as i32, a);
+                    }
+                }
+                px += 1;
+            }
         }
         py += 1;
     }
@@ -874,4 +932,29 @@ fn pai_fixture_example_com_pixels() {
     let png = png_encode_rgb(1280, 800, &pixels);
     assert!(png_dimensions(&png) == 128000800i64);
     assert!(png.len() < 200000);
+}
+
+#[test]
+fn pai_inline_svg_and_grid_pixels() {
+    let doc = html_parse("<html><head><style>body{margin:0} .g{display:grid;grid-template-columns:60px 60px} .g div{height:40px;background:#0000ff}</style></head><body><svg width='80' height='60' viewBox='0 0 80 60'><rect width='80' height='60' fill='#ff0000'/></svg><div class=g><div></div><div></div></div></body></html>");
+    let cs = sty_compute(&doc, 400.0, 300.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 400.0, 300.0);
+    let dl = pai_build(&doc, &cs, &lay);
+    let canvas = pai_canvas_color(&doc, &cs);
+    let pixels = pai_raster(&doc, &cs, &font, &dl, 400, 300, 0.0, canvas);
+    // Inline svg paints red at its box.
+    let svg_at = (30 * 400 + 40) * 3;
+    assert_eq!(pixels[svg_at] as i32, 255);
+    assert_eq!(pixels[svg_at + 2] as i32, 0);
+    // Grid cells paint blue below the svg (y 60..100).
+    let cell1 = (80 * 400 + 30) * 3;
+    assert_eq!(pixels[cell1 + 2] as i32, 255);
+    assert_eq!(pixels[cell1] as i32, 0);
+    let cell2 = (80 * 400 + 90) * 3;
+    assert_eq!(pixels[cell2 + 2] as i32, 255);
+    // Right of the grid stays canvas white.
+    let outside = (80 * 400 + 200) * 3;
+    assert_eq!(pixels[outside] as i32, 255);
+    assert_eq!(pixels[outside + 2] as i32, 255);
 }

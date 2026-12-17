@@ -1,0 +1,1037 @@
+// jsproxy — Proxy + Reflect (ECMAScript) for the Stage 5a
+// engine core. A proxy is an object-arena row of kind
+// JS_O_PROXY with o_fn = target object id, o_env = handler
+// object id (both GC-marked, see js_collect) and o_flags
+// bit 256 = revoked. Every internal method that the engine
+// exposes (get/set/has/delete/ownKeys/defineProperty/
+// getOwnPropertyDescriptor/getPrototypeOf/setPrototypeOf/
+// isExtensible/preventExtensions/apply/construct) checks
+// for a proxy first and runs the corresponding handler trap,
+// forwarding to the target when the trap is absent.
+//
+// Trap invariants are enforced for the cases that protect
+// frozen/sealed targets (non-writable non-configurable data
+// properties, non-configurable own keys, non-extensible
+// targets); see docs/JS-MODULES-PROXY-WORKERS.md for the
+// honest subset. Native ids: 1800 Proxy, 1801
+// Proxy.revocable, 1802 revoke function, 1810..1822 Reflect.
+
+pub fn js_proxy_new(vm: &mut JsVm, target: i32, handler: i32) -> i32 {
+    let obj = js_obj_new(&mut *vm, JS_O_PROXY, vm.o_proto[target]);
+    vm.o_fn[obj] = target;
+    vm.o_env[obj] = handler;
+    return obj;
+}
+pub fn js_proxy_revoked(vm: &JsVm, obj: i32) -> bool {
+    return (vm.o_flags[obj] & 256) != 0;
+}
+// Throw the revoked-proxy TypeError; returns true when the
+// proxy is usable.
+pub fn js_proxy_check(vm: &mut JsVm, obj: i32, trap: &str) -> bool {
+    if js_proxy_revoked(&*vm, obj) {
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "Cannot perform '");
+        byt_push_str(&mut buf, trap);
+        byt_push_str(&mut buf, "' on a proxy that has been revoked");
+        let msg = byt_to_string(&buf);
+        js_throw_type(&mut *vm, &msg);
+        return false;
+    }
+    return true;
+}
+// Look up a trap on the handler. Returns undefined when the
+// trap is absent (undefined/null), throws when revoked or
+// when the trap is present but not callable.
+pub fn js_proxy_trap(vm: &mut JsVm, obj: i32, trap: &str) -> JsVal {
+    if !js_proxy_check(&mut *vm, obj, trap) {
+        return js_undef();
+    }
+    let handler = vm.o_env[obj];
+    let name = js_intern(&mut *vm, trap);
+    let t = js_get(&mut *vm, handler, name);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    if t.k == 0 || t.k == 1 { return js_undef(); }
+    if !js_is_callable(&*vm, &t) {
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "'");
+        byt_push_str(&mut buf, trap);
+        byt_push_str(&mut buf, "' on proxy: trap is not a function");
+        let msg = byt_to_string(&buf);
+        js_throw_type(&mut *vm, &msg);
+        return js_undef();
+    }
+    return t;
+}
+pub fn js_proxy_key_val(vm: &mut JsVm, name: i32) -> JsVal {
+    if js_is_sym_name(&*vm, name) {
+        return js_symv(js_sym_of_name(&*vm, name));
+    }
+    return js_strv(name);
+}
+pub fn js_call4(vm: &mut JsVm, cb: &JsVal, this_v: &JsVal,
+                a: &JsVal, b: &JsVal, c: &JsVal, d: &JsVal) -> JsVal {
+    let base = vm.arg_k.len();
+    js_arg_push(&mut *vm, a);
+    js_arg_push(&mut *vm, b);
+    js_arg_push(&mut *vm, c);
+    js_arg_push(&mut *vm, d);
+    let r = js_call(&mut *vm, cb, this_v, base, 4, -1);
+    vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
+    return r;
+}
+pub fn js_proxy_invariant(vm: &mut JsVm, trap: &str, why: &str) {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, "'");
+    byt_push_str(&mut buf, trap);
+    byt_push_str(&mut buf, "' on proxy: ");
+    byt_push_str(&mut buf, why);
+    let msg = byt_to_string(&buf);
+    js_throw_type(&mut *vm, &msg);
+}
+// Own descriptor of the target as (exists, configurable,
+// writable, is_accessor, has_getter, value). Read through
+// js_descriptor_object so a proxy target recurses into its
+// own getOwnPropertyDescriptor trap.
+pub struct JsDescInfo {
+    exists: bool,
+    configurable: bool,
+    writable: bool,
+    enumerable: bool,
+    is_accessor: bool,
+    has_getter: bool,
+    has_setter: bool,
+    value: JsVal,
+}
+pub fn js_desc_info(vm: &mut JsVm, obj: i32, name: i32) -> JsDescInfo {
+    let d = js_descriptor_object(&mut *vm, obj, name);
+    if d.k != 5 {
+        return JsDescInfo {
+            exists: false, configurable: false, writable: false,
+            enumerable: false, is_accessor: false,
+            has_getter: false, has_setter: false,
+            value: js_undef(),
+        };
+    }
+    let conf = js_get_named(&mut *vm, d.o, "configurable");
+    let en = js_get_named(&mut *vm, d.o, "enumerable");
+    let has_get = js_has_named(&mut *vm, d.o, "get");
+    let has_set = js_has_named(&mut *vm, d.o, "set");
+    let is_acc = has_get || has_set;
+    let mut writable = false;
+    let mut value = js_undef();
+    let mut has_getter = false;
+    let mut has_setter = false;
+    if is_acc {
+        let g = js_get_named(&mut *vm, d.o, "get");
+        has_getter = js_is_callable(&*vm, &g);
+        let s = js_get_named(&mut *vm, d.o, "set");
+        has_setter = js_is_callable(&*vm, &s);
+    } else {
+        let w = js_get_named(&mut *vm, d.o, "writable");
+        writable = js_to_bool(&*vm, &w);
+        value = js_get_named(&mut *vm, d.o, "value");
+    }
+    return JsDescInfo {
+        exists: true,
+        configurable: js_to_bool(&*vm, &conf),
+        writable: writable,
+        enumerable: js_to_bool(&*vm, &en),
+        is_accessor: is_acc,
+        has_getter: has_getter,
+        has_setter: has_setter,
+        value: value,
+    };
+}
+
+// ---- proxy internal methods -----------------------------------
+
+pub fn js_proxy_get(vm: &mut JsVm, obj: i32, name: i32,
+                    recv: &JsVal) -> JsVal {
+    let trap = js_proxy_trap(&mut *vm, obj, "get");
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    let target = vm.o_fn[obj];
+    if trap.k == 0 {
+        return js_get_recv(&mut *vm, target, name, recv);
+    }
+    let handler = js_objv(vm.o_env[obj]);
+    let tv = js_objv(target);
+    let kv = js_proxy_key_val(&mut *vm, name);
+    let r = js_call3(&mut *vm, &trap, &handler, &tv, &kv, recv);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    // Invariants protecting frozen target properties.
+    let info = js_desc_info(&mut *vm, target, name);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    if info.exists && !info.configurable {
+        if !info.is_accessor && !info.writable {
+            if !js_same_value(&*vm, &r, &info.value) {
+                js_proxy_invariant(&mut *vm, "get",
+                    "trap returned a different value for a non-writable, non-configurable data property");
+                return js_undef();
+            }
+        }
+        if info.is_accessor && !info.has_getter && r.k != 0 {
+            js_proxy_invariant(&mut *vm, "get",
+                "trap returned a value for a non-configurable accessor property without a getter");
+            return js_undef();
+        }
+    }
+    return r;
+}
+pub fn js_proxy_set(vm: &mut JsVm, obj: i32, name: i32,
+                    v: &JsVal, recv: &JsVal, strict: bool) -> bool {
+    let trap = js_proxy_trap(&mut *vm, obj, "set");
+    if vm.flow == JS_F_THROW { return false; }
+    let target = vm.o_fn[obj];
+    if trap.k == 0 {
+        return js_set_recv(&mut *vm, target, name, v, recv, strict);
+    }
+    let handler = js_objv(vm.o_env[obj]);
+    let tv = js_objv(target);
+    let kv = js_proxy_key_val(&mut *vm, name);
+    let r = js_call4(&mut *vm, &trap, &handler, &tv, &kv, v, recv);
+    if vm.flow == JS_F_THROW { return false; }
+    if !js_to_bool(&*vm, &r) {
+        if strict {
+            js_proxy_invariant(&mut *vm, "set",
+                "trap returned falsish for the property");
+        }
+        return false;
+    }
+    let info = js_desc_info(&mut *vm, target, name);
+    if vm.flow == JS_F_THROW { return false; }
+    if info.exists && !info.configurable {
+        if !info.is_accessor && !info.writable &&
+           !js_same_value(&*vm, v, &info.value) {
+            js_proxy_invariant(&mut *vm, "set",
+                "trap returned true for a non-writable, non-configurable data property with a different value");
+            return false;
+        }
+        if info.is_accessor && !info.has_setter {
+            js_proxy_invariant(&mut *vm, "set",
+                "trap returned true for a non-configurable accessor property without a setter");
+            return false;
+        }
+    }
+    return true;
+}
+pub fn js_proxy_has(vm: &mut JsVm, obj: i32, name: i32) -> bool {
+    let trap = js_proxy_trap(&mut *vm, obj, "has");
+    if vm.flow == JS_F_THROW { return false; }
+    let target = vm.o_fn[obj];
+    if trap.k == 0 {
+        return js_has(&mut *vm, target, name);
+    }
+    let handler = js_objv(vm.o_env[obj]);
+    let tv = js_objv(target);
+    let kv = js_proxy_key_val(&mut *vm, name);
+    let r = js_call2(&mut *vm, &trap, &handler, &tv, &kv);
+    if vm.flow == JS_F_THROW { return false; }
+    let result = js_to_bool(&*vm, &r);
+    if !result {
+        let info = js_desc_info(&mut *vm, target, name);
+        if info.exists && !info.configurable {
+            js_proxy_invariant(&mut *vm, "has",
+                "trap returned false for a non-configurable own property");
+            return false;
+        }
+        if info.exists && !js_obj_is_extensible(&mut *vm, target) {
+            js_proxy_invariant(&mut *vm, "has",
+                "trap returned false for an own property of a non-extensible target");
+            return false;
+        }
+    }
+    return result;
+}
+pub fn js_proxy_delete(vm: &mut JsVm, obj: i32, name: i32,
+                       strict: bool) -> bool {
+    let trap = js_proxy_trap(&mut *vm, obj, "deleteProperty");
+    if vm.flow == JS_F_THROW { return false; }
+    let target = vm.o_fn[obj];
+    if trap.k == 0 {
+        return js_delete(&mut *vm, target, name, strict);
+    }
+    let handler = js_objv(vm.o_env[obj]);
+    let tv = js_objv(target);
+    let kv = js_proxy_key_val(&mut *vm, name);
+    let r = js_call2(&mut *vm, &trap, &handler, &tv, &kv);
+    if vm.flow == JS_F_THROW { return false; }
+    if !js_to_bool(&*vm, &r) {
+        if strict {
+            js_proxy_invariant(&mut *vm, "deleteProperty",
+                "trap returned falsish for the property");
+        }
+        return false;
+    }
+    let info = js_desc_info(&mut *vm, target, name);
+    if info.exists && !info.configurable {
+        js_proxy_invariant(&mut *vm, "deleteProperty",
+            "trap returned true for a non-configurable own property");
+        return false;
+    }
+    if info.exists && !js_obj_is_extensible(&mut *vm, target) {
+        js_proxy_invariant(&mut *vm, "deleteProperty",
+            "trap returned true for an own property of a non-extensible target");
+        return false;
+    }
+    return true;
+}
+// Full own-key list (name ids) from the ownKeys trap, with
+// duplicate/type/invariant validation.
+pub fn js_proxy_own_key_list(vm: &mut JsVm, obj: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let trap = js_proxy_trap(&mut *vm, obj, "ownKeys");
+    if vm.flow == JS_F_THROW { return Vec::new(); }
+    let target = vm.o_fn[obj];
+    if trap.k == 0 {
+        return js_own_keys(&mut *vm, target, 2);
+    }
+    let handler = js_objv(vm.o_env[obj]);
+    let tv = js_objv(target);
+    let r = js_call1(&mut *vm, &trap, &handler, &tv);
+    if vm.flow == JS_F_THROW { return Vec::new(); }
+    if r.k != 5 {
+        js_proxy_invariant(&mut *vm, "ownKeys",
+            "trap result is not an object");
+        return Vec::new();
+    }
+    let len = js_array_length(&mut *vm, r.o);
+    let mut i = 0;
+    while i < len {
+        let item = js_get_index(&mut *vm, r.o, i);
+        if vm.flow == JS_F_THROW { return Vec::new(); }
+        if item.k != 4 && item.k != 6 {
+            js_proxy_invariant(&mut *vm, "ownKeys",
+                "trap result contains a key that is neither a string nor a symbol");
+            return Vec::new();
+        }
+        let name = js_to_prop_key(&mut *vm, &item);
+        let mut j = 0;
+        while j < out.len() {
+            if out[j] == name {
+                js_proxy_invariant(&mut *vm, "ownKeys",
+                    "trap result contains a duplicate key");
+                return Vec::new();
+            }
+            j += 1;
+        }
+        out.push(name);
+        i += 1;
+    }
+    // Invariants: every non-configurable own key of the target
+    // must be reported; a non-extensible target's key set must
+    // match exactly.
+    let target_keys = js_own_keys(&mut *vm, target, 2);
+    if vm.flow == JS_F_THROW { return Vec::new(); }
+    let extensible = js_obj_is_extensible(&mut *vm, target);
+    let mut t = 0;
+    while t < target_keys.len() {
+        let mut found = false;
+        let mut j = 0;
+        while j < out.len() {
+            if out[j] == target_keys[t] { found = true; }
+            j += 1;
+        }
+        if !found {
+            if !extensible {
+                js_proxy_invariant(&mut *vm, "ownKeys",
+                    "trap result omits a key of a non-extensible target");
+                return Vec::new();
+            }
+            let info = js_desc_info(&mut *vm, target, target_keys[t]);
+            if info.exists && !info.configurable {
+                js_proxy_invariant(&mut *vm, "ownKeys",
+                    "trap result omits a non-configurable own key");
+                return Vec::new();
+            }
+        }
+        t += 1;
+    }
+    if !extensible && out.len() != target_keys.len() {
+        js_proxy_invariant(&mut *vm, "ownKeys",
+            "trap result adds keys to a non-extensible target");
+        return Vec::new();
+    }
+    return out;
+}
+// js_own_keys modes: 0 enumerable strings, 1 all strings,
+// 2 all incl symbols, 3 enumerable incl symbols.
+pub fn js_proxy_own_keys(vm: &mut JsVm, obj: i32, mode: i32) -> Vec<i32> {
+    let all = js_proxy_own_key_list(&mut *vm, obj);
+    let mut out: Vec<i32> = Vec::new();
+    if vm.flow == JS_F_THROW { return Vec::new(); }
+    let mut i = 0;
+    while i < all.len() {
+        let name = all[i];
+        let is_sym = js_is_sym_name(&*vm, name);
+        let mut want = true;
+        if mode == 0 && is_sym { want = false; }
+        if mode == 1 && is_sym { want = false; }
+        if want && (mode == 0 || mode == 3) {
+            let info = js_desc_info(&mut *vm, obj, name);
+            if vm.flow == JS_F_THROW { return Vec::new(); }
+            if !info.exists || !info.enumerable { want = false; }
+        }
+        if want { out.push(name); }
+        i += 1;
+    }
+    return out;
+}
+pub fn js_proxy_descriptor(vm: &mut JsVm, obj: i32, name: i32) -> JsVal {
+    let trap = js_proxy_trap(&mut *vm, obj, "getOwnPropertyDescriptor");
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    let target = vm.o_fn[obj];
+    if trap.k == 0 {
+        return js_descriptor_object(&mut *vm, target, name);
+    }
+    let handler = js_objv(vm.o_env[obj]);
+    let tv = js_objv(target);
+    let kv = js_proxy_key_val(&mut *vm, name);
+    let r = js_call2(&mut *vm, &trap, &handler, &tv, &kv);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    if r.k != 0 && r.k != 5 {
+        js_proxy_invariant(&mut *vm, "getOwnPropertyDescriptor",
+            "trap result is neither an object nor undefined");
+        return js_undef();
+    }
+    let info = js_desc_info(&mut *vm, target, name);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    if r.k == 0 {
+        if info.exists && !info.configurable {
+            js_proxy_invariant(&mut *vm, "getOwnPropertyDescriptor",
+                "trap returned undefined for a non-configurable own property");
+            return js_undef();
+        }
+        if info.exists && !js_obj_is_extensible(&mut *vm, target) {
+            js_proxy_invariant(&mut *vm, "getOwnPropertyDescriptor",
+                "trap returned undefined for an own property of a non-extensible target");
+            return js_undef();
+        }
+        return js_undef();
+    }
+    if !info.exists && !js_obj_is_extensible(&mut *vm, target) {
+        js_proxy_invariant(&mut *vm, "getOwnPropertyDescriptor",
+            "trap reported a property on a non-extensible target that does not have it");
+        return js_undef();
+    }
+    // A reported non-configurable descriptor must really exist
+    // as non-configurable on the target.
+    let conf_v = js_get_named(&mut *vm, r.o, "configurable");
+    let has_conf = js_has_named(&mut *vm, r.o, "configurable");
+    if has_conf && !js_to_bool(&*vm, &conf_v) {
+        if !info.exists || info.configurable {
+            js_proxy_invariant(&mut *vm, "getOwnPropertyDescriptor",
+                "trap reported a non-configurable descriptor for a property that is absent or configurable on the target");
+            return js_undef();
+        }
+    }
+    // Complete the descriptor the way ToPropertyDescriptor +
+    // CompletePropertyDescriptor would for missing fields.
+    let d = js_plain(&mut *vm);
+    let has_get = js_has_named(&mut *vm, r.o, "get");
+    let has_set = js_has_named(&mut *vm, r.o, "set");
+    let is_acc = has_get || has_set;
+    if is_acc {
+        let g = js_get_named(&mut *vm, r.o, "get");
+        js_desc_set(&mut *vm, d, "get", &g);
+        let s = js_get_named(&mut *vm, r.o, "set");
+        js_desc_set(&mut *vm, d, "set", &s);
+    } else {
+        let v = js_get_named(&mut *vm, r.o, "value");
+        js_desc_set(&mut *vm, d, "value", &v);
+        let w = js_get_named(&mut *vm, r.o, "writable");
+        let wb = js_to_bool(&*vm, &w);
+        js_desc_set_bool(&mut *vm, d, "writable", wb);
+    }
+    let en = js_get_named(&mut *vm, r.o, "enumerable");
+    let enb = js_to_bool(&*vm, &en);
+    js_desc_set_bool(&mut *vm, d, "enumerable", enb);
+    let confb = js_to_bool(&*vm, &conf_v);
+    js_desc_set_bool(&mut *vm, d, "configurable", confb);
+    return js_objv(d);
+}
+pub fn js_proxy_define(vm: &mut JsVm, obj: i32, name: i32,
+                       desc: &JsVal) -> bool {
+    let trap = js_proxy_trap(&mut *vm, obj, "defineProperty");
+    if vm.flow == JS_F_THROW { return false; }
+    let target = vm.o_fn[obj];
+    if trap.k == 0 {
+        return js_define_property_impl(&mut *vm, target, name, desc);
+    }
+    if desc.k != 5 {
+        js_throw_type(&mut *vm, "Property description must be an object");
+        return false;
+    }
+    let handler = js_objv(vm.o_env[obj]);
+    let tv = js_objv(target);
+    let kv = js_proxy_key_val(&mut *vm, name);
+    let r = js_call3(&mut *vm, &trap, &handler, &tv, &kv, desc);
+    if vm.flow == JS_F_THROW { return false; }
+    if !js_to_bool(&*vm, &r) { return false; }
+    let info = js_desc_info(&mut *vm, target, name);
+    if vm.flow == JS_F_THROW { return false; }
+    if !info.exists && !js_obj_is_extensible(&mut *vm, target) {
+        js_proxy_invariant(&mut *vm, "defineProperty",
+            "trap returned true for adding a property to a non-extensible target");
+        return false;
+    }
+    let conf_v = js_get_named(&mut *vm, desc.o, "configurable");
+    let has_conf = js_has_named(&mut *vm, desc.o, "configurable");
+    if has_conf && !js_to_bool(&*vm, &conf_v) {
+        if !info.exists || info.configurable {
+            js_proxy_invariant(&mut *vm, "defineProperty",
+                "trap returned true for defining a non-configurable property that is absent or configurable on the target");
+            return false;
+        }
+    }
+    if info.exists && !info.configurable {
+        if has_conf && js_to_bool(&*vm, &conf_v) {
+            js_proxy_invariant(&mut *vm, "defineProperty",
+                "trap returned true for making a non-configurable property configurable");
+            return false;
+        }
+        let en_v = js_get_named(&mut *vm, desc.o, "enumerable");
+        let has_enum = js_has_named(&mut *vm, desc.o, "enumerable");
+        if has_enum && js_to_bool(&*vm, &en_v) != info.enumerable {
+            js_proxy_invariant(&mut *vm, "defineProperty",
+                "trap returned true for changing the enumerability of a non-configurable property");
+            return false;
+        }
+    }
+    return true;
+}
+pub fn js_proxy_get_proto(vm: &mut JsVm, obj: i32) -> JsVal {
+    let trap = js_proxy_trap(&mut *vm, obj, "getPrototypeOf");
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    let target = vm.o_fn[obj];
+    if trap.k == 0 {
+        return js_obj_get_prototype_of(&mut *vm, target);
+    }
+    let handler = js_objv(vm.o_env[obj]);
+    let tv = js_objv(target);
+    let r = js_call1(&mut *vm, &trap, &handler, &tv);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    if r.k != 5 && r.k != 1 {
+        js_proxy_invariant(&mut *vm, "getPrototypeOf",
+            "trap result is neither an object nor null");
+        return js_undef();
+    }
+    if !js_obj_is_extensible(&mut *vm, target) {
+        let real = js_obj_get_prototype_of(&mut *vm, target);
+        if !js_same_value(&*vm, &r, &real) {
+            js_proxy_invariant(&mut *vm, "getPrototypeOf",
+                "trap returned a different prototype for a non-extensible target");
+            return js_undef();
+        }
+    }
+    return r;
+}
+pub fn js_proxy_set_proto(vm: &mut JsVm, obj: i32,
+                          proto: &JsVal) -> bool {
+    let trap = js_proxy_trap(&mut *vm, obj, "setPrototypeOf");
+    if vm.flow == JS_F_THROW { return false; }
+    let target = vm.o_fn[obj];
+    if trap.k == 0 {
+        return js_obj_set_prototype_of(&mut *vm, target, proto);
+    }
+    let handler = js_objv(vm.o_env[obj]);
+    let tv = js_objv(target);
+    let r = js_call2(&mut *vm, &trap, &handler, &tv, proto);
+    if vm.flow == JS_F_THROW { return false; }
+    if !js_to_bool(&*vm, &r) { return false; }
+    if !js_obj_is_extensible(&mut *vm, target) {
+        let real = js_obj_get_prototype_of(&mut *vm, target);
+        if !js_same_value(&*vm, proto, &real) {
+            js_proxy_invariant(&mut *vm, "setPrototypeOf",
+                "trap returned true for changing the prototype of a non-extensible target");
+            return false;
+        }
+    }
+    return true;
+}
+pub fn js_proxy_is_extensible(vm: &mut JsVm, obj: i32) -> bool {
+    let trap = js_proxy_trap(&mut *vm, obj, "isExtensible");
+    if vm.flow == JS_F_THROW { return false; }
+    let target = vm.o_fn[obj];
+    let real = js_obj_is_extensible(&mut *vm, target);
+    if trap.k == 0 { return real; }
+    let handler = js_objv(vm.o_env[obj]);
+    let tv = js_objv(target);
+    let r = js_call1(&mut *vm, &trap, &handler, &tv);
+    if vm.flow == JS_F_THROW { return false; }
+    if js_to_bool(&*vm, &r) != real {
+        js_proxy_invariant(&mut *vm, "isExtensible",
+            "trap result does not match the target's extensibility");
+        return false;
+    }
+    return real;
+}
+pub fn js_proxy_prevent_ext(vm: &mut JsVm, obj: i32) -> bool {
+    let trap = js_proxy_trap(&mut *vm, obj, "preventExtensions");
+    if vm.flow == JS_F_THROW { return false; }
+    let target = vm.o_fn[obj];
+    if trap.k == 0 {
+        return js_obj_prevent_extensions(&mut *vm, target);
+    }
+    let handler = js_objv(vm.o_env[obj]);
+    let tv = js_objv(target);
+    let r = js_call1(&mut *vm, &trap, &handler, &tv);
+    if vm.flow == JS_F_THROW { return false; }
+    if !js_to_bool(&*vm, &r) { return false; }
+    if js_obj_is_extensible(&mut *vm, target) {
+        js_proxy_invariant(&mut *vm, "preventExtensions",
+            "trap returned true but the target is still extensible");
+        return false;
+    }
+    return true;
+}
+pub fn js_args_array(vm: &mut JsVm, base: i32, argc: i32) -> JsVal {
+    let arr = js_array_new(&mut *vm, argc);
+    let mut i = 0;
+    while i < argc {
+        let v = js_arg_at(&mut *vm, base, i, argc);
+        let name = js_index_name(&mut *vm, i);
+        js_prop_define(&mut *vm, arr, name, &v, JS_P_DEF);
+        i += 1;
+    }
+    return js_objv(arr);
+}
+pub fn js_proxy_apply(vm: &mut JsVm, obj: i32, this_v: &JsVal,
+                      base: i32, argc: i32) -> JsVal {
+    let trap = js_proxy_trap(&mut *vm, obj, "apply");
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    let target = vm.o_fn[obj];
+    if trap.k == 0 {
+        let tv = js_objv(target);
+        return js_call(&mut *vm, &tv, this_v, base, argc, -1);
+    }
+    let handler = js_objv(vm.o_env[obj]);
+    let tv = js_objv(target);
+    let args = js_args_array(&mut *vm, base, argc);
+    return js_call3(&mut *vm, &trap, &handler, &tv, this_v, &args);
+}
+pub fn js_proxy_construct(vm: &mut JsVm, obj: i32, base: i32,
+                          argc: i32, new_target: i32) -> JsVal {
+    let trap = js_proxy_trap(&mut *vm, obj, "construct");
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    let target = vm.o_fn[obj];
+    if trap.k == 0 {
+        let tv = js_objv(target);
+        let undef = js_undef();
+        return js_call(&mut *vm, &tv, &undef, base, argc, new_target);
+    }
+    let handler = js_objv(vm.o_env[obj]);
+    let tv = js_objv(target);
+    let args = js_args_array(&mut *vm, base, argc);
+    let nt = js_objv(new_target);
+    let r = js_call3(&mut *vm, &trap, &handler, &tv, &args, &nt);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    if r.k != 5 {
+        js_proxy_invariant(&mut *vm, "construct",
+            "trap result is not an object");
+        return js_undef();
+    }
+    return r;
+}
+
+// ---- generic object internal methods (proxy-aware) ------------
+
+pub fn js_obj_get_prototype_of(vm: &mut JsVm, obj: i32) -> JsVal {
+    if vm.o_kind[obj] == JS_O_PROXY {
+        return js_proxy_get_proto(&mut *vm, obj);
+    }
+    if vm.o_kind[obj] == JS_O_MODNS {
+        return js_null();
+    }
+    let proto = vm.o_proto[obj];
+    if proto < 0 { return js_null(); }
+    return js_objv(proto);
+}
+pub fn js_obj_set_prototype_of(vm: &mut JsVm, obj: i32,
+                               proto: &JsVal) -> bool {
+    if proto.k != 5 && proto.k != 1 {
+        js_throw_type(&mut *vm,
+            "Object prototype may only be an Object or null");
+        return false;
+    }
+    if vm.o_kind[obj] == JS_O_PROXY {
+        return js_proxy_set_proto(&mut *vm, obj, proto);
+    }
+    if vm.o_kind[obj] == JS_O_MODNS {
+        return proto.k == 1;
+    }
+    let current = vm.o_proto[obj];
+    let wanted = if proto.k == 5 { proto.o } else { -1 };
+    if wanted == current { return true; }
+    if (vm.o_flags[obj] & 1) == 0 { return false; }
+    // Cycle check.
+    let mut cur = wanted;
+    let mut depth = 0;
+    while cur >= 0 && depth < 1000 {
+        if cur == obj { return false; }
+        if vm.o_kind[cur] == JS_O_PROXY {
+            let p = js_proxy_get_proto(&mut *vm, cur);
+            if vm.flow == JS_F_THROW { return false; }
+            cur = if p.k == 5 { p.o } else { -1 };
+        } else {
+            cur = vm.o_proto[cur];
+        }
+        depth += 1;
+    }
+    vm.o_proto[obj] = wanted;
+    return true;
+}
+pub fn js_obj_is_extensible(vm: &mut JsVm, obj: i32) -> bool {
+    if vm.o_kind[obj] == JS_O_PROXY {
+        return js_proxy_is_extensible(&mut *vm, obj);
+    }
+    if vm.o_kind[obj] == JS_O_MODNS { return false; }
+    return (vm.o_flags[obj] & 1) != 0;
+}
+pub fn js_obj_prevent_extensions(vm: &mut JsVm, obj: i32) -> bool {
+    if vm.o_kind[obj] == JS_O_PROXY {
+        return js_proxy_prevent_ext(&mut *vm, obj);
+    }
+    if vm.o_kind[obj] == JS_O_MODNS { return true; }
+    vm.o_flags[obj] = vm.o_flags[obj] & (0 - 1 - 1);
+    return true;
+}
+// level: 1 = seal, 2 = freeze. Returns success.
+pub fn js_obj_set_integrity(vm: &mut JsVm, obj: i32, level: i32) -> bool {
+    if vm.o_kind[obj] == JS_O_PROXY || vm.o_kind[obj] == JS_O_MODNS {
+        if !js_obj_prevent_extensions(&mut *vm, obj) {
+            return false;
+        }
+        if vm.flow == JS_F_THROW { return false; }
+        let keys = js_own_keys(&mut *vm, obj, 2);
+        if vm.flow == JS_F_THROW { return false; }
+        let mut i = 0;
+        while i < keys.len() {
+            let info = js_desc_info(&mut *vm, obj, keys[i]);
+            if vm.flow == JS_F_THROW { return false; }
+            if info.exists {
+                let d = js_plain(&mut *vm);
+                js_desc_set_bool(&mut *vm, d, "configurable", false);
+                if level == 2 && !info.is_accessor {
+                    js_desc_set_bool(&mut *vm, d, "writable", false);
+                }
+                let dv = js_objv(d);
+                if !js_define_property_impl(&mut *vm, obj, keys[i], &dv) {
+                    return false;
+                }
+                if vm.flow == JS_F_THROW { return false; }
+            }
+            i += 1;
+        }
+        return true;
+    }
+    vm.o_flags[obj] = vm.o_flags[obj] & (0 - 1 - 1);
+    if level == 2 && vm.o_kind[obj] == JS_O_ARRAY {
+        vm.o_flags[obj] = vm.o_flags[obj] | 512; // length non-writable
+    }
+    if level == 2 {
+        vm.o_flags[obj] = vm.o_flags[obj] | 2;
+    } else {
+        vm.o_flags[obj] = vm.o_flags[obj] | 4;
+    }
+    let mut p = vm.o_first_prop[obj];
+    while p >= 0 {
+        vm.p_flags[p] = vm.p_flags[p] & (0 - 1 - JS_P_C);
+        if level == 2 && (vm.p_flags[p] & (JS_P_GET | JS_P_SET)) == 0 {
+            vm.p_flags[p] = vm.p_flags[p] & (0 - 1 - JS_P_W);
+        }
+        p = vm.p_next[p];
+    }
+    return true;
+}
+pub fn js_obj_test_integrity(vm: &mut JsVm, obj: i32, level: i32) -> bool {
+    if js_obj_is_extensible(&mut *vm, obj) { return false; }
+    if vm.flow == JS_F_THROW { return false; }
+    let keys = js_own_keys(&mut *vm, obj, 2);
+    if vm.flow == JS_F_THROW { return false; }
+    let mut i = 0;
+    while i < keys.len() {
+        let info = js_desc_info(&mut *vm, obj, keys[i]);
+        if vm.flow == JS_F_THROW { return false; }
+        if info.exists {
+            if info.configurable { return false; }
+            if level == 2 && !info.is_accessor && info.writable {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+// IsConstructor approximation: callable, not an arrow/async/
+// generator/method, and (for natives) carrying a prototype
+// property or a construct trap/target that qualifies.
+pub fn js_is_constructor(vm: &mut JsVm, v: &JsVal) -> bool {
+    if v.k != 5 { return false; }
+    let ok = vm.o_kind[v.o];
+    if ok == JS_O_PROXY {
+        if js_proxy_revoked(&*vm, v.o) { return false; }
+        let tv = js_objv(vm.o_fn[v.o]);
+        return js_is_constructor(&mut *vm, &tv);
+    }
+    if ok == JS_O_BOUND {
+        let tv = js_objv(vm.o_fn[v.o]);
+        return js_is_constructor(&mut *vm, &tv);
+    }
+    if ok == JS_O_FUNC {
+        if (vm.o_flags[v.o] & 32) != 0 { return false; } // arrow
+        if (vm.o_flags[v.o] & 64) != 0 { return false; } // async
+        let node = vm.o_fn[v.o];
+        if node >= 0 && (vm.a_flags[node] & 4) != 0 {
+            return false; // generator
+        }
+        if (vm.o_flags[v.o] & 16) != 0 { return true; } // class
+        let pn = vm.nm_prototype;
+        return js_has_own(&mut *vm, v.o, pn);
+    }
+    if ok == JS_O_NATIVE {
+        if vm.o_native[v.o] >= 100000 {
+            // Host constructors carry a prototype; host methods
+            // generally do not (TextEncoder-style exceptions are
+            // handled by js_construct, not Reflect).
+            let pn = vm.nm_prototype;
+            return js_has_own(&mut *vm, v.o, pn);
+        }
+        let pn = vm.nm_prototype;
+        return js_has_own(&mut *vm, v.o, pn);
+    }
+    return false;
+}
+
+// ---- install + natives ----------------------------------------
+
+pub fn js_install_proxy_reflect(vm: &mut JsVm) {
+    // Proxy: a constructor with no .prototype of its own.
+    let ctor = js_make_native(&mut *vm, "Proxy", 1800, 2);
+    vm.o_proto[ctor] = vm.proto_function;
+    vm.ctor_proxy = ctor;
+    js_define_native(&mut *vm, ctor, "revocable", 1801, 2);
+    let cv = js_objv(ctor);
+    js_global_define(&mut *vm, "Proxy", &cv, JS_P_W | JS_P_C);
+    // Reflect namespace object.
+    let reflect = js_plain(&mut *vm);
+    js_set_tag(&mut *vm, reflect, "Reflect");
+    js_define_native(&mut *vm, reflect, "apply", 1810, 3);
+    js_define_native(&mut *vm, reflect, "construct", 1811, 3);
+    js_define_native(&mut *vm, reflect, "get", 1812, 3);
+    js_define_native(&mut *vm, reflect, "set", 1813, 4);
+    js_define_native(&mut *vm, reflect, "has", 1814, 2);
+    js_define_native(&mut *vm, reflect, "deleteProperty", 1815, 2);
+    js_define_native(&mut *vm, reflect, "ownKeys", 1816, 1);
+    js_define_native(&mut *vm, reflect, "getOwnPropertyDescriptor", 1817, 2);
+    js_define_native(&mut *vm, reflect, "defineProperty", 1818, 3);
+    js_define_native(&mut *vm, reflect, "getPrototypeOf", 1819, 1);
+    js_define_native(&mut *vm, reflect, "setPrototypeOf", 1820, 2);
+    js_define_native(&mut *vm, reflect, "isExtensible", 1821, 1);
+    js_define_native(&mut *vm, reflect, "preventExtensions", 1822, 1);
+    let rv = js_objv(reflect);
+    js_global_define(&mut *vm, "Reflect", &rv, JS_P_W | JS_P_C);
+}
+pub fn js_proxy_make_checked(vm: &mut JsVm, base: i32, argc: i32) -> i32 {
+    let target = js_arg_at(&mut *vm, base, 0, argc);
+    let handler = js_arg_at(&mut *vm, base, 1, argc);
+    if target.k != 5 {
+        js_throw_type(&mut *vm, "Cannot create proxy with a non-object as target");
+        return -1;
+    }
+    if handler.k != 5 {
+        js_throw_type(&mut *vm, "Cannot create proxy with a non-object as handler");
+        return -1;
+    }
+    return js_proxy_new(&mut *vm, target.o, handler.o);
+}
+// CreateListFromArrayLike for Reflect.apply/construct.
+pub fn js_list_from_array_like(vm: &mut JsVm, v: &JsVal) -> i32 {
+    // Returns an array object id holding the list, or -1.
+    if v.k != 5 {
+        js_throw_type(&mut *vm, "CreateListFromArrayLike called on non-object");
+        return -1;
+    }
+    let len = js_array_length(&mut *vm, v.o);
+    if vm.flow == JS_F_THROW { return -1; }
+    let arr = js_array_new(&mut *vm, len);
+    let mut i = 0;
+    while i < len {
+        let item = js_get_index(&mut *vm, v.o, i);
+        if vm.flow == JS_F_THROW { return -1; }
+        let name = js_index_name(&mut *vm, i);
+        js_prop_define(&mut *vm, arr, name, &item, JS_P_DEF);
+        i += 1;
+    }
+    return arr;
+}
+pub fn js_nat_proxy_reflect(vm: &mut JsVm, id: i32, this_v: &JsVal,
+                            base: i32, argc: i32, new_target: i32,
+                            fn_obj: i32) -> JsVal {
+    let _ = this_v;
+    if id == 1800 {
+        if new_target < 0 {
+            js_throw_type(&mut *vm, "Constructor Proxy requires 'new'");
+            return js_undef();
+        }
+        let proxy = js_proxy_make_checked(&mut *vm, base, argc);
+        if proxy < 0 { return js_undef(); }
+        return js_objv(proxy);
+    }
+    if id == 1801 {
+        let proxy = js_proxy_make_checked(&mut *vm, base, argc);
+        if proxy < 0 { return js_undef(); }
+        let revoke = js_make_native(&mut *vm, "", 1802, 0);
+        vm.o_fn[revoke] = proxy;
+        let out = js_plain(&mut *vm);
+        let pv = js_objv(proxy);
+        js_desc_set(&mut *vm, out, "proxy", &pv);
+        let rv = js_objv(revoke);
+        js_desc_set(&mut *vm, out, "revoke", &rv);
+        return js_objv(out);
+    }
+    if id == 1802 {
+        let proxy = vm.o_fn[fn_obj];
+        if proxy >= 0 && vm.o_kind[proxy] == JS_O_PROXY {
+            vm.o_flags[proxy] = vm.o_flags[proxy] | 256;
+        }
+        return js_undef();
+    }
+    // Reflect.* — target must be an object (except apply/
+    // construct, which validate callability instead).
+    if id == 1810 {
+        let target = js_arg_at(&mut *vm, base, 0, argc);
+        if !js_is_callable(&*vm, &target) {
+            js_throw_type(&mut *vm, "Reflect.apply target is not callable");
+            return js_undef();
+        }
+        let this_arg = js_arg_at(&mut *vm, base, 1, argc);
+        let args = js_arg_at(&mut *vm, base, 2, argc);
+        let list = js_list_from_array_like(&mut *vm, &args);
+        if list < 0 { return js_undef(); }
+        let nbase = vm.arg_k.len();
+        let mut i = 0;
+        while i < vm.o_len[list] {
+            let v = js_get_index(&mut *vm, list, i);
+            js_arg_push(&mut *vm, &v);
+            i += 1;
+        }
+        let nargc = vm.arg_k.len() - nbase;
+        let r = js_call(&mut *vm, &target, &this_arg, nbase, nargc, -1);
+        vm.arg_k.truncate(nbase); vm.arg_n.truncate(nbase); vm.arg_o.truncate(nbase);
+        return r;
+    }
+    if id == 1811 {
+        let target = js_arg_at(&mut *vm, base, 0, argc);
+        if !js_is_constructor(&mut *vm, &target) {
+            js_throw_type(&mut *vm, "Reflect.construct target is not a constructor");
+            return js_undef();
+        }
+        let args = js_arg_at(&mut *vm, base, 1, argc);
+        let mut new_t = js_clone(&target);
+        if argc > 2 {
+            new_t = js_arg_at(&mut *vm, base, 2, argc);
+            if !js_is_constructor(&mut *vm, &new_t) {
+                js_throw_type(&mut *vm, "Reflect.construct newTarget is not a constructor");
+                return js_undef();
+            }
+        }
+        let list = js_list_from_array_like(&mut *vm, &args);
+        if list < 0 { return js_undef(); }
+        let nbase = vm.arg_k.len();
+        let mut i = 0;
+        while i < vm.o_len[list] {
+            let v = js_get_index(&mut *vm, list, i);
+            js_arg_push(&mut *vm, &v);
+            i += 1;
+        }
+        let nargc = vm.arg_k.len() - nbase;
+        let undef = js_undef();
+        let r = js_call(&mut *vm, &target, &undef, nbase, nargc, new_t.o);
+        vm.arg_k.truncate(nbase); vm.arg_n.truncate(nbase); vm.arg_o.truncate(nbase);
+        return r;
+    }
+    let target = js_arg_at(&mut *vm, base, 0, argc);
+    if target.k != 5 {
+        js_throw_type(&mut *vm, "Reflect target is not an object");
+        return js_undef();
+    }
+    if id == 1812 {
+        let key = js_arg_at(&mut *vm, base, 1, argc);
+        let name = js_to_prop_key(&mut *vm, &key);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let recv = if argc > 2 {
+            js_arg_at(&mut *vm, base, 2, argc)
+        } else {
+            js_clone(&target)
+        };
+        return js_get_recv(&mut *vm, target.o, name, &recv);
+    }
+    if id == 1813 {
+        let key = js_arg_at(&mut *vm, base, 1, argc);
+        let name = js_to_prop_key(&mut *vm, &key);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let value = js_arg_at(&mut *vm, base, 2, argc);
+        let recv = if argc > 3 {
+            js_arg_at(&mut *vm, base, 3, argc)
+        } else {
+            js_clone(&target)
+        };
+        let ok = js_set_recv(&mut *vm, target.o, name, &value, &recv, false);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        return js_bool(ok);
+    }
+    if id == 1814 {
+        let key = js_arg_at(&mut *vm, base, 1, argc);
+        let name = js_to_prop_key(&mut *vm, &key);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let r = js_has(&mut *vm, target.o, name);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        return js_bool(r);
+    }
+    if id == 1815 {
+        let key = js_arg_at(&mut *vm, base, 1, argc);
+        let name = js_to_prop_key(&mut *vm, &key);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let ok = js_delete(&mut *vm, target.o, name, false);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        return js_bool(ok);
+    }
+    if id == 1816 {
+        return js_keys_array(&mut *vm, target.o, 2);
+    }
+    if id == 1817 {
+        let key = js_arg_at(&mut *vm, base, 1, argc);
+        let name = js_to_prop_key(&mut *vm, &key);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        return js_descriptor_object(&mut *vm, target.o, name);
+    }
+    if id == 1818 {
+        let key = js_arg_at(&mut *vm, base, 1, argc);
+        let name = js_to_prop_key(&mut *vm, &key);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let desc = js_arg_at(&mut *vm, base, 2, argc);
+        let ok = js_define_property_impl(&mut *vm, target.o, name, &desc);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        return js_bool(ok);
+    }
+    if id == 1819 {
+        return js_obj_get_prototype_of(&mut *vm, target.o);
+    }
+    if id == 1820 {
+        let proto = js_arg_at(&mut *vm, base, 1, argc);
+        let ok = js_obj_set_prototype_of(&mut *vm, target.o, &proto);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        return js_bool(ok);
+    }
+    if id == 1821 {
+        let r = js_obj_is_extensible(&mut *vm, target.o);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        return js_bool(r);
+    }
+    if id == 1822 {
+        let ok = js_obj_prevent_extensions(&mut *vm, target.o);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        return js_bool(ok);
+    }
+    return js_undef();
+}

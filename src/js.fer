@@ -63,6 +63,8 @@ pub const JS_O_DATE: i32 = 9;    // o_num = epoch millis
 pub const JS_O_REGEXP: i32 = 10; // o_str = pattern, o_str2 = flags
 pub const JS_O_WEAKMAP: i32 = 11;
 pub const JS_O_WEAKSET: i32 = 12;
+pub const JS_O_PROXY: i32 = 13;  // o_fn = target, o_env = handler, o_flags 256 = revoked
+pub const JS_O_MODNS: i32 = 14;  // module namespace, o_fn = module index
 
 // Property flags.
 pub const JS_P_W: i32 = 1;   // writable
@@ -310,6 +312,44 @@ pub struct JsVm {
     // (listeners, timers, node wrappers) that GC must keep.
     host: WebHost,
     host_roots: Vec<i32>,
+    // Proxy constructor + module system state (jsproxy.fer /
+    // jsmodule.fer). Module registry columns are parallel
+    // Vecs keyed by module index; realm 0 = main/page realm,
+    // worker realms are >0 with separate module instances.
+    ctor_proxy: i32,
+    current_realm: i32,
+    mod_eval_depth: i32,
+    mod_base_url: String,
+    mod_url: Vec<String>,
+    mod_realm: Vec<i32>,
+    mod_env: Vec<i32>,
+    mod_ns: Vec<i32>,
+    mod_state: Vec<i32>,
+    mod_ast: Vec<i32>,
+    mod_meta: Vec<i32>,
+    mod_json: Vec<i32>,
+    mod_text: Vec<String>,
+    mod_err_k: Vec<i32>, mod_err_n: Vec<f64>, mod_err_o: Vec<i32>,
+    mod_exports_built: Vec<i32>,
+    mod_dep_owner: Vec<i32>,
+    mod_dep_target: Vec<i32>,
+    mod_dep_spec: Vec<i32>,
+    mod_dep_json: Vec<i32>,
+    exp_mod: Vec<i32>,
+    exp_name: Vec<i32>,
+    exp_kind: Vec<i32>,
+    exp_src_mod: Vec<i32>,
+    exp_src_name: Vec<i32>,
+    impbind_mod: Vec<i32>,
+    impbind_name: Vec<i32>,
+    modsrc_url: Vec<String>,
+    modsrc_text: Vec<String>,
+    imap_key: Vec<String>,
+    imap_val: Vec<String>,
+    dyn_spec: Vec<String>,
+    dyn_ref: Vec<String>,
+    dyn_realm: Vec<i32>,
+    dyn_json: Vec<i32>,
 }
 pub fn js_vm_new() -> JsVm {
     let sym_desc: Vec<i32> = Vec::new();
@@ -387,6 +427,38 @@ pub fn js_vm_new() -> JsVm {
     let intern: HashMap<String, i32> = HashMap::new();
     let console_buf: Vec<String> = Vec::new();
     let host_roots: Vec<i32> = Vec::new();
+    let mod_url: Vec<String> = Vec::new();
+    let mod_realm: Vec<i32> = Vec::new();
+    let mod_env: Vec<i32> = Vec::new();
+    let mod_ns: Vec<i32> = Vec::new();
+    let mod_state: Vec<i32> = Vec::new();
+    let mod_ast: Vec<i32> = Vec::new();
+    let mod_meta: Vec<i32> = Vec::new();
+    let mod_json: Vec<i32> = Vec::new();
+    let mod_text: Vec<String> = Vec::new();
+    let mod_err_k: Vec<i32> = Vec::new();
+    let mod_err_n: Vec<f64> = Vec::new();
+    let mod_err_o: Vec<i32> = Vec::new();
+    let mod_exports_built: Vec<i32> = Vec::new();
+    let mod_dep_owner: Vec<i32> = Vec::new();
+    let mod_dep_target: Vec<i32> = Vec::new();
+    let mod_dep_spec: Vec<i32> = Vec::new();
+    let mod_dep_json: Vec<i32> = Vec::new();
+    let exp_mod: Vec<i32> = Vec::new();
+    let exp_name: Vec<i32> = Vec::new();
+    let exp_kind: Vec<i32> = Vec::new();
+    let exp_src_mod: Vec<i32> = Vec::new();
+    let exp_src_name: Vec<i32> = Vec::new();
+    let impbind_mod: Vec<i32> = Vec::new();
+    let impbind_name: Vec<i32> = Vec::new();
+    let modsrc_url: Vec<String> = Vec::new();
+    let modsrc_text: Vec<String> = Vec::new();
+    let imap_key: Vec<String> = Vec::new();
+    let imap_val: Vec<String> = Vec::new();
+    let dyn_spec: Vec<String> = Vec::new();
+    let dyn_ref: Vec<String> = Vec::new();
+    let dyn_realm: Vec<i32> = Vec::new();
+    let dyn_json: Vec<i32> = Vec::new();
     return JsVm {
         sym_desc: sym_desc,
         sym_key: sym_key,
@@ -538,6 +610,26 @@ pub fn js_vm_new() -> JsVm {
         nm_global_this: -1,
         host: web_host_new(),
         host_roots: host_roots,
+        ctor_proxy: -1,
+        current_realm: 0,
+        mod_eval_depth: 0,
+        mod_base_url: String::from(""),
+        mod_url: mod_url, mod_realm: mod_realm, mod_env: mod_env,
+        mod_ns: mod_ns, mod_state: mod_state, mod_ast: mod_ast,
+        mod_meta: mod_meta, mod_json: mod_json, mod_text: mod_text,
+        mod_err_k: mod_err_k, mod_err_n: mod_err_n,
+        mod_err_o: mod_err_o,
+        mod_exports_built: mod_exports_built,
+        mod_dep_owner: mod_dep_owner,
+        mod_dep_target: mod_dep_target,
+        mod_dep_spec: mod_dep_spec, mod_dep_json: mod_dep_json,
+        exp_mod: exp_mod, exp_name: exp_name, exp_kind: exp_kind,
+        exp_src_mod: exp_src_mod, exp_src_name: exp_src_name,
+        impbind_mod: impbind_mod, impbind_name: impbind_name,
+        modsrc_url: modsrc_url, modsrc_text: modsrc_text,
+        imap_key: imap_key, imap_val: imap_val,
+        dyn_spec: dyn_spec, dyn_ref: dyn_ref,
+        dyn_realm: dyn_realm, dyn_json: dyn_json,
     };
 }
 
@@ -1048,8 +1140,7 @@ pub fn js_typeof(vm: &JsVm, v: &JsVal) -> String {
     if v.k == 3 { return String::from("number"); }
     if v.k == 4 { return String::from("string"); }
     if v.k == 6 { return String::from("symbol"); }
-    let ok = vm.o_kind[v.o];
-    if ok == JS_O_FUNC || ok == JS_O_NATIVE || ok == JS_O_BOUND {
+    if js_is_callable(vm, v) {
         return String::from("function");
     }
     return String::from("object");
@@ -1057,6 +1148,13 @@ pub fn js_typeof(vm: &JsVm, v: &JsVal) -> String {
 pub fn js_is_callable(vm: &JsVm, v: &JsVal) -> bool {
     if v.k != 5 { return false; }
     let ok = vm.o_kind[v.o];
+    if ok == JS_O_PROXY {
+        // Callable iff the target is (even when revoked).
+        let target = vm.o_fn[v.o];
+        if target < 0 { return false; }
+        let tv = js_objv(target);
+        return js_is_callable(vm, &tv);
+    }
     return ok == JS_O_FUNC || ok == JS_O_NATIVE || ok == JS_O_BOUND;
 }
 // ToPrimitive with hint: 0 default, 1 number, 2 string.
@@ -1295,6 +1393,12 @@ pub fn js_get(vm: &mut JsVm, obj: i32, name: i32) -> JsVal {
     return js_get_recv(&mut *vm, obj, name, &recv);
 }
 pub fn js_get_recv(vm: &mut JsVm, obj: i32, name: i32, recv: &JsVal) -> JsVal {
+    if vm.o_kind[obj] == JS_O_PROXY {
+        return js_proxy_get(&mut *vm, obj, name, recv);
+    }
+    if vm.o_kind[obj] == JS_O_MODNS {
+        return js_modns_get(&mut *vm, obj, name);
+    }
     let mut cur = obj;
     let mut depth = 0;
     while cur >= 0 && depth < 1000 {
@@ -1331,6 +1435,12 @@ pub fn js_get_recv(vm: &mut JsVm, obj: i32, name: i32, recv: &JsVal) -> JsVal {
                 if nm == "unicode" { return js_bool(js_regexp_has_flag(&mut *vm, cur, 117)); }
                 if nm == "hasIndices" { return js_bool(js_regexp_has_flag(&mut *vm, cur, 100)); }
             }
+        }
+        if cur != obj && vm.o_kind[cur] == JS_O_PROXY {
+            return js_proxy_get(&mut *vm, cur, name, recv);
+        }
+        if cur != obj && vm.o_kind[cur] == JS_O_MODNS {
+            return js_modns_get(&mut *vm, cur, name);
         }
         let p = js_prop_find(&*vm, cur, name);
         if p >= 0 {
@@ -1385,6 +1495,12 @@ pub fn js_get_value(vm: &mut JsVm, v: &JsVal, name: i32) -> JsVal {
     return js_undef();
 }
 pub fn js_has(vm: &mut JsVm, obj: i32, name: i32) -> bool {
+    if vm.o_kind[obj] == JS_O_PROXY {
+        return js_proxy_has(&mut *vm, obj, name);
+    }
+    if vm.o_kind[obj] == JS_O_MODNS {
+        return js_modns_has(&mut *vm, obj, name);
+    }
     let mut cur = obj;
     let mut depth = 0;
     while cur >= 0 && depth < 1000 {
@@ -1399,6 +1515,12 @@ pub fn js_has(vm: &mut JsVm, obj: i32, name: i32) -> bool {
                 }
             }
         }
+        if cur != obj && vm.o_kind[cur] == JS_O_PROXY {
+            return js_proxy_has(&mut *vm, cur, name);
+        }
+        if cur != obj && vm.o_kind[cur] == JS_O_MODNS {
+            return js_modns_has(&mut *vm, cur, name);
+        }
         if js_prop_find(&*vm, cur, name) >= 0 { return true; }
         cur = vm.o_proto[cur];
         depth += 1;
@@ -1406,6 +1528,13 @@ pub fn js_has(vm: &mut JsVm, obj: i32, name: i32) -> bool {
     return false;
 }
 pub fn js_has_own(vm: &mut JsVm, obj: i32, name: i32) -> bool {
+    if vm.o_kind[obj] == JS_O_PROXY {
+        let d = js_descriptor_object(&mut *vm, obj, name);
+        return d.k == 5;
+    }
+    if vm.o_kind[obj] == JS_O_MODNS {
+        return js_modns_has(&mut *vm, obj, name);
+    }
     if vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length { return true; }
     if vm.o_kind[obj] == JS_O_BOXED && vm.o_box_k[obj] == 4 {
         if name == vm.nm_length { return true; }
@@ -1424,7 +1553,29 @@ pub fn js_set(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, strict: bool) -> bo
     return js_set_recv(&mut *vm, obj, name, v, &recv, strict);
 }
 pub fn js_set_recv(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, recv: &JsVal, strict: bool) -> bool {
+    if vm.o_kind[obj] == JS_O_PROXY {
+        return js_proxy_set(&mut *vm, obj, name, v, recv, strict);
+    }
+    if vm.o_kind[obj] == JS_O_MODNS {
+        if strict {
+            js_throw_type(&mut *vm,
+                "Cannot assign to read only property of module namespace object");
+        }
+        return false;
+    }
+    if recv.k == 5 && recv.o != obj &&
+       vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length {
+        return js_set_on_receiver(&mut *vm, recv.o, name, v, strict);
+    }
     // Array length.
+    if vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length &&
+       (vm.o_flags[obj] & 512) != 0 {
+        if strict {
+            js_throw_type(&mut *vm,
+                "Cannot assign to read only property 'length'");
+        }
+        return false;
+    }
     if vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length {
         let num = js_to_number(&mut *vm, v);
         if vm.flow == JS_F_THROW { return false; }
@@ -1476,6 +1627,9 @@ pub fn js_set_recv(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, recv: &JsVal, 
             if strict { js_throw_type(&mut *vm, "Cannot assign to read only property"); }
             return false;
         }
+        if recv.k == 5 && recv.o != obj {
+            return js_set_on_receiver(&mut *vm, recv.o, name, v, strict);
+        }
         vm.p_k[own] = v.k; vm.p_n[own] = v.n; vm.p_o[own] = v.o;
         return true;
     }
@@ -1483,6 +1637,22 @@ pub fn js_set_recv(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, recv: &JsVal, 
     let mut cur = vm.o_proto[obj];
     let mut depth = 0;
     while cur >= 0 && depth < 1000 {
+        if vm.o_kind[cur] == JS_O_PROXY {
+            // Inherited [[Set]] through a proxy prototype:
+            // its trap (or forwarding) decides, with the
+            // original receiver.
+            return js_proxy_set(&mut *vm, cur, name, v, recv, strict);
+        }
+        if vm.o_kind[cur] == JS_O_MODNS {
+            if js_modns_has(&mut *vm, cur, name) {
+                if strict {
+                    js_throw_type(&mut *vm,
+                        "Cannot assign to read only property");
+                }
+                return false;
+            }
+            break;
+        }
         let p = js_prop_find(&*vm, cur, name);
         if p >= 0 {
             if (vm.p_flags[p] & JS_P_SET) != 0 {
@@ -1511,6 +1681,9 @@ pub fn js_set_recv(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, recv: &JsVal, 
         cur = vm.o_proto[cur];
         depth += 1;
     }
+    if recv.k == 5 && recv.o != obj {
+        return js_set_on_receiver(&mut *vm, recv.o, name, v, strict);
+    }
     if (vm.o_flags[obj] & 1) == 0 {
         if strict { js_throw_type(&mut *vm, "Cannot add property, object is not extensible"); }
         return false;
@@ -1519,6 +1692,55 @@ pub fn js_set_recv(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, recv: &JsVal, 
     if vm.o_kind[obj] == JS_O_ARRAY {
         let idx = js_array_index(&vm.strings[name].clone());
         if idx >= vm.o_len[obj] && idx >= 0 { vm.o_len[obj] = idx + 1; }
+    }
+    return true;
+}
+// OrdinarySetWithOwnDescriptor tail: create or update an own
+// data property on the receiver, honouring its descriptor,
+// extensibility, and (for proxies) its defineProperty trap.
+pub fn js_set_on_receiver(vm: &mut JsVm, recv: i32, name: i32,
+                          v: &JsVal, strict: bool) -> bool {
+    if vm.o_kind[recv] == JS_O_PROXY || vm.o_kind[recv] == JS_O_MODNS {
+        let desc = js_plain(&mut *vm);
+        js_desc_set(&mut *vm, desc, "value", v);
+        js_desc_set_bool(&mut *vm, desc, "writable", true);
+        js_desc_set_bool(&mut *vm, desc, "enumerable", true);
+        js_desc_set_bool(&mut *vm, desc, "configurable", true);
+        let desc_v = js_objv(desc);
+        let ok = js_define_property_impl(&mut *vm, recv, name, &desc_v);
+        if !ok && strict && vm.flow != JS_F_THROW {
+            js_throw_type(&mut *vm, "Cannot define property on receiver");
+        }
+        return ok;
+    }
+    let prop = js_prop_find(&*vm, recv, name);
+    if prop >= 0 {
+        if (vm.p_flags[prop] & (JS_P_GET | JS_P_SET)) != 0 ||
+           (vm.p_flags[prop] & JS_P_W) == 0 {
+            if strict {
+                js_throw_type(&mut *vm,
+                    "Cannot assign to read only property");
+            }
+            return false;
+        }
+        vm.p_k[prop] = v.k;
+        vm.p_n[prop] = v.n;
+        vm.p_o[prop] = v.o;
+        return true;
+    }
+    if (vm.o_flags[recv] & 1) == 0 {
+        if strict {
+            js_throw_type(&mut *vm,
+                "Cannot add property, object is not extensible");
+        }
+        return false;
+    }
+    js_prop_define(&mut *vm, recv, name, v, JS_P_DEF);
+    if vm.o_kind[recv] == JS_O_ARRAY {
+        let idx = js_array_index(&vm.strings[name].clone());
+        if idx >= vm.o_len[recv] && idx >= 0 {
+            vm.o_len[recv] = idx + 1;
+        }
     }
     return true;
 }
@@ -1543,6 +1765,17 @@ pub fn js_set_value(vm: &mut JsVm, v: &JsVal, name: i32, val: &JsVal, strict: bo
     return false;
 }
 pub fn js_delete(vm: &mut JsVm, obj: i32, name: i32, strict: bool) -> bool {
+    if vm.o_kind[obj] == JS_O_PROXY {
+        return js_proxy_delete(&mut *vm, obj, name, strict);
+    }
+    if vm.o_kind[obj] == JS_O_MODNS {
+        let exists = js_modns_has(&mut *vm, obj, name);
+        if exists && strict {
+            js_throw_type(&mut *vm,
+                "Cannot delete property of module namespace object");
+        }
+        return !exists;
+    }
     if vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length {
         if strict { js_throw_type(&mut *vm, "Cannot delete property 'length'"); }
         return false;
@@ -1558,6 +1791,12 @@ pub fn js_delete(vm: &mut JsVm, obj: i32, name: i32, strict: bool) -> bool {
 // 0 = enumerable strings, 1 = all strings, 2 = all incl symbols,
 // 3 = enumerable incl symbols (for spread/assign).
 pub fn js_own_keys(vm: &mut JsVm, obj: i32, mode: i32) -> Vec<i32> {
+    if vm.o_kind[obj] == JS_O_PROXY {
+        return js_proxy_own_keys(&mut *vm, obj, mode);
+    }
+    if vm.o_kind[obj] == JS_O_MODNS {
+        return js_modns_own_keys(&mut *vm, obj, mode);
+    }
     let mut idx_names: Vec<i32> = Vec::new();
     let mut idx_vals: Vec<i32> = Vec::new();
     let mut str_names: Vec<i32> = Vec::new();
@@ -1736,10 +1975,23 @@ pub fn js_collect(vm: &mut JsVm) {
         if vm.e_aux[e] >= 0 { js_gc_root_obj(&*vm, &mut stack, vm.e_aux[e]); }
         i += 1;
     }
+    i = 0;
+    while i < vm.mod_err_k.len() {
+        js_gc_root_val(&*vm, &mut stack, vm.mod_err_k[i], vm.mod_err_o[i]);
+        i += 1;
+    }
     if vm.global_env >= 0 { env_stack.push(vm.global_env); }
     if vm.decl_env >= 0 { env_stack.push(vm.decl_env); }
     i = 0;
     while i < vm.root_envs.len() { env_stack.push(vm.root_envs[i]); i += 1; }
+    // Module environments live as long as the module registry
+    // (namespace objects and live bindings read through them),
+    // even when no exported function captures the env.
+    i = 0;
+    while i < vm.mod_env.len() {
+        if vm.mod_env[i] >= 0 { env_stack.push(vm.mod_env[i]); }
+        i += 1;
+    }
     // Mark loop: objects push props/entries/env; envs push obj/parent.
     while stack.len() > 0 || env_stack.len() > 0 {
         while env_stack.len() > 0 {
@@ -1770,6 +2022,9 @@ pub fn js_collect(vm: &mut JsVm) {
             if vm.o_fn[obj] >= 0 && ok == JS_O_BOUND { stack.push(vm.o_fn[obj]); }
             if vm.o_env[obj] >= 0 { stack.push(vm.o_env[obj]); }
             js_gc_root_val(&*vm, &mut stack, vm.o_box_k[obj], vm.o_box_o[obj]);
+        } else if ok == JS_O_PROXY {
+            if vm.o_fn[obj] >= 0 { stack.push(vm.o_fn[obj]); }
+            if vm.o_env[obj] >= 0 { stack.push(vm.o_env[obj]); }
         } else if ok == JS_O_PROMISE || ok == JS_O_BOXED {
             js_gc_root_val(&*vm, &mut stack, vm.o_box_k[obj], vm.o_box_o[obj]);
         }
@@ -1862,6 +2117,7 @@ pub fn js_gc_registry(vm: &JsVm) -> Vec<i32> {
     v.push(vm.ctor_range_error); v.push(vm.ctor_ref_error);
     v.push(vm.ctor_syntax_error); v.push(vm.ctor_uri_error);
     v.push(vm.ctor_eval_error); v.push(vm.ctor_aggregate_error);
+    v.push(vm.ctor_proxy);
     return v;
 }
 pub fn js_live_objects(vm: &JsVm) -> i32 {

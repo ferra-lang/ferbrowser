@@ -1,0 +1,1085 @@
+// hpack — HPACK header compression (RFC 7541) for the
+// HTTP/2 client (src/http2.fer).
+//
+// Full codec: static table (Appendix A), dynamic table with
+// eviction, integer encoding (Section 5.1), string literals
+// with Huffman coding (Appendix B, 257 symbols incl. EOS),
+// indexed / literal-with-incremental-indexing /
+// literal-without-indexing / literal-never-indexed field
+// representations, and dynamic table size updates.
+//
+// Security caps (a hostile server must not exhaust the
+// FerOS heap): the decoder's dynamic table is bounded by
+// the size we advertise in SETTINGS_HEADER_TABLE_SIZE, a
+// size update above that bound is a decoding error, the
+// decoded header list size (sum of name+value+32, the
+// SETTINGS_MAX_HEADER_LIST_SIZE accounting) and the field
+// count are capped, string lengths are capped, integer
+// continuations are bounded, and Huffman strings containing
+// the EOS symbol or non-EOS-prefix padding are rejected.
+//
+// The Huffman tables are hex-encoded constants generated
+// from RFC 7541 Appendix B (same pattern as fontdata.fer);
+// each encoder/decoder decodes them once at construction.
+// Header names/values are byte strings here; HTTP/2 field
+// validation (lowercase names, pseudo-header rules) lives
+// in http2.fer.
+
+pub const HPK_DEFAULT_TABLE_SIZE: i32 = 4096;
+pub const HPK_MAX_HEADER_LIST: i32 = 65536;
+pub const HPK_MAX_FIELDS: i32 = 256;
+
+pub struct HpackEncoder {
+    // Dynamic table, oldest first; index 62 is the last
+    // element (most recently inserted).
+    dyn_names: Vec<String>,
+    dyn_values: Vec<String>,
+    dyn_size: i32,
+    max_size: i32,
+    // Pending dynamic table size update to emit at the
+    // start of the next header block (-1 = none). Set when
+    // the peer lowers SETTINGS_HEADER_TABLE_SIZE.
+    pending_update: i32,
+    huff_codes: Vec<i32>,
+    huff_lens: Vec<i32>,
+}
+
+pub struct HpackDecoder {
+    dyn_names: Vec<String>,
+    dyn_values: Vec<String>,
+    dyn_size: i32,
+    // Largest dynamic table the peer may use: the value we
+    // advertise in our SETTINGS.
+    max_size: i32,
+    // Current dynamic table capacity (peer may lower it
+    // with size updates, never raise it above max_size).
+    capacity: i32,
+    max_list: i32,
+    huff_codes: Vec<i32>,
+    huff_lens: Vec<i32>,
+    huff_sorted: Vec<i32>, // symbols sorted by (len, code)
+}
+
+pub struct HpackResult {
+    ok: i32, // 1 = decoded, 0 = error (see error)
+    error: String,
+    names: Vec<String>,
+    values: Vec<String>,
+}
+
+pub struct HpackBytes {
+    ok: i32,
+    error: String,
+    data: Vec<u8>,
+}
+
+// ---- Huffman tables (RFC 7541 Appendix B, hex) ----
+// codes: 257 x u32 big-endian; lens: 257 x u8;
+// sorted: 257 x u16 symbol ids ordered by (len, code)
+// for binary-search decoding.
+
+fn hpk_codes_hex() -> &str {
+    "00001ff8007fffd80fffffe20fffffe30fffffe40fffffe50fffffe60fffffe70fffffe800ffffea3ffffffc0fffffe90fffffea3ffffffd0fffffeb0fffffec0fffffed0fffffee0fffffef0ffffff00ffffff10ffffff23ffffffe0ffffff30ffffff40ffffff50ffffff60ffffff70ffffff80ffffff90ffffffa0ffffffb00000014000003f8000003f900000ffa00001ff900000015000000f8000007fa000003fa000003fb000000f9000007fb000000fa000000160000001700000018000000000000000100000002000000190000001a0000001b0000001c0000001d0000001e0000001f0000005c000000fb00007ffc0000002000000ffb000003fc00001ffa000000210000005d0000005e0000005f000000600000006100000062000000630000006400000065000000660000006700000068000000690000006a0000006b0000006c0000006d0000006e0000006f000000700000007100000072000000fc00000073000000fd00001ffb0007fff000001ffc00003ffc0000002200007ffd000000030000002300000004000000240000000500000025000000260000002700000006000000740000007500000028000000290000002a000000070000002b000000760000002c00000008000000090000002d0000007700000078000000790000007a0000007b00007ffe000007fc00003ffd00001ffd0ffffffc000fffe6003fffd2000fffe7000fffe8003fffd3003fffd4003fffd5007fffd9003fffd6007fffda007fffdb007fffdc007fffdd007fffde00ffffeb007fffdf00ffffec00ffffed003fffd7007fffe000ffffee007fffe1007fffe2007fffe3007fffe4001fffdc003fffd8007fffe5003fffd9007fffe6007fffe700ffffef003fffda001fffdd000fffe9003fffdb003fffdc007fffe8007fffe9001fffde007fffea003fffdd003fffde00fffff0001fffdf003fffdf007fffeb007fffec001fffe0001fffe1003fffe0001fffe2007fffed003fffe1007fffee007fffef000fffea003fffe2003fffe3003fffe4007ffff0003fffe5003fffe6007ffff103ffffe003ffffe1000fffeb0007fff1003fffe7007ffff2003fffe801ffffec03ffffe203ffffe303ffffe407ffffde07ffffdf03ffffe500fffff101ffffed0007fff2001fffe303ffffe607ffffe007ffffe103ffffe707ffffe200fffff2001fffe4001fffe503ffffe803ffffe90ffffffd07ffffe307ffffe407ffffe5000fffec00fffff3000fffed001fffe6003fffe9001fffe7001fffe8007ffff3003fffea003fffeb01ffffee01ffffef00fffff400fffff503ffffea007ffff403ffffeb07ffffe603ffffec03ffffed07ffffe707ffffe807ffffe907ffffea07ffffeb0ffffffe07ffffec07ffffed07ffffee07ffffef07fffff003ffffee3fffffff"
+}
+
+fn hpk_lens_hex() -> &str {
+    "0d171c1c1c1c1c1c1c181e1c1c1e1c1c1c1c1c1c1c1c1e1c1c1c1c1c1c1c1c1c060a0a0c0d06080b0a0a080b080606060505050606060606060607080f060c0a0d06070707070707070707070707070707070707070707070807080d130d0e060f05060506050606060507070606060506070605050607070707070f0b0e0d1c141614141616161716171717171718171818161718171717171516171617171816151416161717151716161815161717151516151716171714161616171616171a1a1413161716191a1a1a1b1b1a181913151a1b1b1a1b1815151a1a1c1b1b1b14181415161515171616191918181a171a1b1a1a1b1b1b1b1b1c1b1b1b1b1b1a1e"
+}
+
+fn hpk_sorted_hex() -> &str {
+    "0030003100320061006300650069006f0073007400200025002d002e002f0033003400350036003700380039003d0041005f00620064006600670068006c006d006e007000720075003a00420043004400450046004700480049004a004b004c004d004e004f005000510052005300540055005600570059006a006b00710076007700780079007a0026002a002c003b0058005a0021002200280029003f0027002b007c0023003e000000240040005b005d007e005e007d003c0060007b005c00c300d000800082008300a200b800c200e000e2009900a100a700ac00b000b100b300d100d800d900e300e500e6008100840085008600880092009a009c00a000a300a400a900aa00ad00b200b500b900ba00bb00bd00be00c400c600e400e800e9000100870089008a008b008c008d008f00930095009600970098009b009d009e00a500a600a800ae00af00b400b600b700bc00bf00c500e700ef0009008e009000910094009f00ab00ce00d700e100ec00ed00c700cf00ea00eb00c000c100c800c900ca00cd00d200d500da00db00ee00f000f200f300ff00cb00cc00d300d400d600dd00de00df00f100f400f500f600f700f800fa00fb00fc00fd00fe0002000300040005000600070008000b000c000e000f001000110012001300140015001700180019001a001b001c001d001e001f007f00dc00f9000a000d00160100"
+}
+
+fn hpk_hex_val(c: i32) -> i32 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    return 0;
+}
+
+fn hpk_decode_tables(codes: &mut Vec<i32>, lens: &mut Vec<i32>,
+                     sorted: &mut Vec<i32>) {
+    let ch = hpk_codes_hex();
+    let mut i = 0;
+    while i < 257 {
+        let mut v = 0;
+        let mut k = 0;
+        while k < 8 {
+            v = v * 16 + hpk_hex_val(ch[i * 8 + k] as i32);
+            k += 1;
+        }
+        codes.push(v);
+        i += 1;
+    }
+    let lh = hpk_lens_hex();
+    i = 0;
+    while i < 257 {
+        lens.push(hpk_hex_val(lh[i * 2] as i32) * 16 +
+                  hpk_hex_val(lh[i * 2 + 1] as i32));
+        i += 1;
+    }
+    let sh = hpk_sorted_hex();
+    i = 0;
+    while i < 257 {
+        let mut v = 0;
+        let mut k = 0;
+        while k < 4 {
+            v = v * 16 + hpk_hex_val(sh[i * 4 + k] as i32);
+            k += 1;
+        }
+        sorted.push(v);
+        i += 1;
+    }
+}
+
+pub fn hpk_encoder_new(max_size: i32) -> HpackEncoder {
+    let dn: Vec<String> = Vec::new();
+    let dv: Vec<String> = Vec::new();
+    let mut codes: Vec<i32> = Vec::new();
+    let mut lens: Vec<i32> = Vec::new();
+    let mut sorted: Vec<i32> = Vec::new();
+    hpk_decode_tables(&mut codes, &mut lens, &mut sorted);
+    return HpackEncoder {
+        dyn_names: dn, dyn_values: dv, dyn_size: 0,
+        max_size: max_size, pending_update: -1,
+        huff_codes: codes, huff_lens: lens,
+    };
+}
+
+pub fn hpk_decoder_new(max_size: i32, max_list: i32) -> HpackDecoder {
+    let dn: Vec<String> = Vec::new();
+    let dv: Vec<String> = Vec::new();
+    let mut codes: Vec<i32> = Vec::new();
+    let mut lens: Vec<i32> = Vec::new();
+    let mut sorted: Vec<i32> = Vec::new();
+    hpk_decode_tables(&mut codes, &mut lens, &mut sorted);
+    return HpackDecoder {
+        dyn_names: dn, dyn_values: dv, dyn_size: 0,
+        max_size: max_size, capacity: max_size,
+        max_list: max_list,
+        huff_codes: codes, huff_lens: lens,
+        huff_sorted: sorted,
+    };
+}
+
+// ---- static table (RFC 7541 Appendix A) ----
+
+pub fn hpk_static_name(idx: i32) -> String {
+    if idx == 1 { return String::from(":authority"); }
+    if idx == 2 { return String::from(":method"); }
+    if idx == 3 { return String::from(":method"); }
+    if idx == 4 { return String::from(":path"); }
+    if idx == 5 { return String::from(":path"); }
+    if idx == 6 { return String::from(":scheme"); }
+    if idx == 7 { return String::from(":scheme"); }
+    if idx == 8 { return String::from(":status"); }
+    if idx == 9 { return String::from(":status"); }
+    if idx == 10 { return String::from(":status"); }
+    if idx == 11 { return String::from(":status"); }
+    if idx == 12 { return String::from(":status"); }
+    if idx == 13 { return String::from(":status"); }
+    if idx == 14 { return String::from(":status"); }
+    if idx == 15 { return String::from("accept-charset"); }
+    if idx == 16 { return String::from("accept-encoding"); }
+    if idx == 17 { return String::from("accept-language"); }
+    if idx == 18 { return String::from("accept-ranges"); }
+    if idx == 19 { return String::from("accept"); }
+    if idx == 20 { return String::from("access-control-allow-origin"); }
+    if idx == 21 { return String::from("age"); }
+    if idx == 22 { return String::from("allow"); }
+    if idx == 23 { return String::from("authorization"); }
+    if idx == 24 { return String::from("cache-control"); }
+    if idx == 25 { return String::from("content-disposition"); }
+    if idx == 26 { return String::from("content-encoding"); }
+    if idx == 27 { return String::from("content-language"); }
+    if idx == 28 { return String::from("content-length"); }
+    if idx == 29 { return String::from("content-location"); }
+    if idx == 30 { return String::from("content-range"); }
+    if idx == 31 { return String::from("content-type"); }
+    if idx == 32 { return String::from("cookie"); }
+    if idx == 33 { return String::from("date"); }
+    if idx == 34 { return String::from("etag"); }
+    if idx == 35 { return String::from("expect"); }
+    if idx == 36 { return String::from("expires"); }
+    if idx == 37 { return String::from("from"); }
+    if idx == 38 { return String::from("host"); }
+    if idx == 39 { return String::from("if-match"); }
+    if idx == 40 { return String::from("if-modified-since"); }
+    if idx == 41 { return String::from("if-none-match"); }
+    if idx == 42 { return String::from("if-range"); }
+    if idx == 43 { return String::from("if-unmodified-since"); }
+    if idx == 44 { return String::from("last-modified"); }
+    if idx == 45 { return String::from("link"); }
+    if idx == 46 { return String::from("location"); }
+    if idx == 47 { return String::from("max-forwards"); }
+    if idx == 48 { return String::from("proxy-authenticate"); }
+    if idx == 49 { return String::from("proxy-authorization"); }
+    if idx == 50 { return String::from("range"); }
+    if idx == 51 { return String::from("referer"); }
+    if idx == 52 { return String::from("refresh"); }
+    if idx == 53 { return String::from("retry-after"); }
+    if idx == 54 { return String::from("server"); }
+    if idx == 55 { return String::from("set-cookie"); }
+    if idx == 56 { return String::from("strict-transport-security"); }
+    if idx == 57 { return String::from("transfer-encoding"); }
+    if idx == 58 { return String::from("user-agent"); }
+    if idx == 59 { return String::from("vary"); }
+    if idx == 60 { return String::from("via"); }
+    if idx == 61 { return String::from("www-authenticate"); }
+    return String::from("");
+}
+
+pub fn hpk_static_value(idx: i32) -> String {
+    if idx == 2 { return String::from("GET"); }
+    if idx == 3 { return String::from("POST"); }
+    if idx == 4 { return String::from("/"); }
+    if idx == 5 { return String::from("/index.html"); }
+    if idx == 6 { return String::from("http"); }
+    if idx == 7 { return String::from("https"); }
+    if idx == 8 { return String::from("200"); }
+    if idx == 9 { return String::from("204"); }
+    if idx == 10 { return String::from("206"); }
+    if idx == 11 { return String::from("304"); }
+    if idx == 12 { return String::from("400"); }
+    if idx == 13 { return String::from("404"); }
+    if idx == 14 { return String::from("500"); }
+    if idx == 16 { return String::from("gzip, deflate"); }
+    return String::from("");
+}
+
+// ---- integer encoding (RFC 7541 Section 5.1) ----
+
+// Append `value` with a `prefix_bits`-bit prefix whose
+// high bits are already set to `prefix_value` in the
+// first byte.
+pub fn hpk_int_encode(out: &mut Vec<u8>, prefix_bits: i32,
+                      prefix_value: i32, value: i32) {
+    let max_prefix = (1 << prefix_bits) - 1;
+    if value < max_prefix {
+        out.push((prefix_value | value) as u8);
+        return;
+    }
+    out.push((prefix_value | max_prefix) as u8);
+    let mut rest = value - max_prefix;
+    while rest >= 128 {
+        out.push(((rest % 128) + 128) as u8);
+        rest = rest / 128;
+    }
+    out.push(rest as u8);
+}
+
+// Decode an integer whose first byte is at block[pos]
+// (prefix already masked by caller via prefix_bits).
+// Returns (value, next_pos); value -1 = error.
+pub fn hpk_int_decode(block: &Vec<u8>, pos: i32,
+                      prefix_bits: i32) -> (i32, i32) {
+    if pos < 0 || pos >= block.len() {
+        return (-1, pos);
+    }
+    let max_prefix = (1 << prefix_bits) - 1;
+    let first = (block[pos] as i32) & max_prefix;
+    if first < max_prefix {
+        return (first, pos + 1);
+    }
+    let mut value: i64 = max_prefix as i64;
+    let mut shift = 0;
+    let mut p = pos + 1;
+    loop {
+        if p >= block.len() || shift > 28 {
+            return (-1, pos);
+        }
+        let b = block[p] as i32;
+        p += 1;
+        value += ((b & 127) as i64) << shift;
+        if value > 1073741824i64 {
+            return (-1, pos);
+        }
+        shift += 7;
+        if (b & 128) == 0 {
+            break;
+        }
+    }
+    return (value as i32, p);
+}
+
+// ---- Huffman coding (RFC 7541 Section 5.2) ----
+
+pub fn hpk_huffman_encode(enc: &HpackEncoder,
+                          data: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut acc: i64 = 0;
+    let mut nbits = 0;
+    let mut i = 0;
+    while i < data.len() {
+        let sym = data[i] as i32;
+        let code = enc.huff_codes[sym] as i64;
+        let len = enc.huff_lens[sym];
+        acc = (acc << len) | code;
+        nbits += len;
+        while nbits >= 8 {
+            nbits -= 8;
+            out.push(((acc >> nbits) & 255) as u8);
+        }
+        // Keep only the un-emitted low bits.
+        if nbits == 0 {
+            acc = 0;
+        } else {
+            acc = acc & ((1i64 << nbits) - 1);
+        }
+        i += 1;
+    }
+    if nbits > 0 {
+        // Pad with the EOS prefix: all ones.
+        let pad = 8 - nbits;
+        acc = (acc << pad) | ((1i64 << pad) - 1);
+        out.push((acc & 255) as u8);
+    }
+    return out;
+}
+
+// Look up (len, code) in the sorted symbol table.
+// Returns the symbol or -1.
+fn hpk_huffman_lookup(dec: &HpackDecoder, len: i32,
+                      code: i32) -> i32 {
+    let mut lo = 0;
+    let mut hi = 256;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let sym = dec.huff_sorted[mid];
+        let slen = dec.huff_lens[sym];
+        let scode = dec.huff_codes[sym];
+        if slen == len && scode == code {
+            return sym;
+        }
+        if slen < len || (slen == len && scode < code) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return -1;
+}
+
+pub fn hpk_huffman_decode(dec: &HpackDecoder,
+                          data: &Vec<u8>, start: i32,
+                          len: i32) -> HpackBytes {
+    let mut out: Vec<u8> = Vec::new();
+    let mut code = 0;
+    let mut clen = 0;
+    let mut i = 0;
+    while i < len {
+        let byte = data[start + i] as i32;
+        let mut bit = 7;
+        while bit >= 0 {
+            code = (code << 1) | ((byte >> bit) & 1);
+            clen += 1;
+            if clen > 30 {
+                return HpackBytes {
+                    ok: 0,
+                    error: String::from("huffman code too long"),
+                    data: Vec::new(),
+                };
+            }
+            let sym = hpk_huffman_lookup(dec, clen, code);
+            if sym >= 0 {
+                if sym == 256 {
+                    return HpackBytes {
+                        ok: 0,
+                        error: String::from(
+                            "huffman EOS in string"),
+                        data: Vec::new(),
+                    };
+                }
+                out.push(sym as u8);
+                code = 0;
+                clen = 0;
+            }
+            bit -= 1;
+        }
+        i += 1;
+    }
+    // Trailing bits must be EOS-prefix padding: fewer than
+    // 8 bits, all ones.
+    if clen >= 8 {
+        return HpackBytes {
+            ok: 0,
+            error: String::from("huffman padding too long"),
+            data: Vec::new(),
+        };
+    }
+    if clen > 0 && code != (1 << clen) - 1 {
+        return HpackBytes {
+            ok: 0,
+            error: String::from("huffman bad padding"),
+            data: Vec::new(),
+        };
+    }
+    return HpackBytes { ok: 1, error: String::from(""), data: out };
+}
+
+// ---- string literals ----
+
+fn hpk_string_encode(enc: &HpackEncoder, out: &mut Vec<u8>,
+                     s: &str) {
+    let mut raw: Vec<u8> = Vec::new();
+    byt_push_str(&mut raw, s);
+    let coded = hpk_huffman_encode(enc, &raw);
+    if coded.len() < raw.len() {
+        hpk_int_encode(&mut *out, 7, 128, coded.len());
+        let mut i = 0;
+        while i < coded.len() {
+            out.push(coded[i]);
+            i += 1;
+        }
+    } else {
+        hpk_int_encode(&mut *out, 7, 0, raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+}
+
+// Decode a string literal at block[pos].
+// Returns (ok, value, next_pos).
+fn hpk_string_decode(dec: &HpackDecoder, block: &Vec<u8>,
+                     pos: i32) -> (i32, String, i32) {
+    if pos < 0 || pos >= block.len() {
+        return (0, String::from(""), pos);
+    }
+    let huffman = (block[pos] as i32) & 128;
+    let (len, next) = hpk_int_decode(block, pos, 7);
+    if len < 0 || next + len > block.len() {
+        return (0, String::from(""), pos);
+    }
+    if len > HPK_MAX_HEADER_LIST {
+        return (0, String::from(""), pos);
+    }
+    if huffman != 0 {
+        let decoded = hpk_huffman_decode(dec, block, next, len);
+        if decoded.ok == 0 {
+            return (0, String::from(""), pos);
+        }
+        return (1, byt_to_string(&decoded.data), next + len);
+    }
+    let mut raw: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < len {
+        raw.push(block[next + i]);
+        i += 1;
+    }
+    return (1, byt_to_string(&raw), next + len);
+}
+
+// ---- dynamic table ----
+
+fn hpk_entry_size(name: &str, value: &str) -> i32 {
+    return name.len() + value.len() + 32;
+}
+
+// Evict oldest entries until dyn_size <= capacity.
+// Operates on parallel arrays passed by &mut (encoder and
+// decoder share the logic through this helper taking the
+// three fields; callers are one nesting level deep).
+fn hpk_evict(names: &mut Vec<String>, values: &mut Vec<String>,
+             size: i32, capacity: i32) -> i32 {
+    let mut cur = size;
+    while cur > capacity && names.len() > 0 {
+        cur -= hpk_entry_size(&names[0].clone(),
+                              &values[0].clone());
+        // Shift left (table is small: <= 4096/32 entries).
+        let mut i = 0;
+        while i + 1 < names.len() {
+            names[i] = names[i + 1].clone();
+            values[i] = values[i + 1].clone();
+            i += 1;
+        }
+        names.truncate(names.len() - 1);
+        values.truncate(values.len() - 1);
+    }
+    return cur;
+}
+
+fn hpk_dyn_insert(names: &mut Vec<String>,
+                  values: &mut Vec<String>, size: i32,
+                  capacity: i32, name: &str,
+                  value: &str) -> i32 {
+    let entry = hpk_entry_size(name, value);
+    let mut cur = hpk_evict(&mut *names, &mut *values, size,
+                            capacity - entry);
+    if entry > capacity {
+        // Entry larger than the whole table: table is
+        // emptied and the entry is not inserted
+        // (RFC 7541 Section 4.4).
+        return hpk_evict(&mut *names, &mut *values, cur, 0);
+    }
+    names.push(String::from(name));
+    values.push(String::from(value));
+    cur += entry;
+    return cur;
+}
+
+// Table lookup by HPACK index (1-based; 62+ = dynamic,
+// most recent first). Returns (ok, name, value).
+fn hpk_table_get(names: &Vec<String>, values: &Vec<String>,
+                 idx: i32) -> (i32, String, String) {
+    if idx >= 1 && idx <= 61 {
+        return (1, hpk_static_name(idx), hpk_static_value(idx));
+    }
+    let dyn_idx = idx - 62;
+    if dyn_idx >= 0 && dyn_idx < names.len() {
+        let pos = names.len() - 1 - dyn_idx;
+        return (1, names[pos].clone(), values[pos].clone());
+    }
+    return (0, String::from(""), String::from(""));
+}
+
+// ---- encoder ----
+
+// The peer lowered (or raised) its
+// SETTINGS_HEADER_TABLE_SIZE: clamp our dynamic table and
+// emit a size update at the start of the next block.
+pub fn hpk_encoder_set_max(enc: &mut HpackEncoder,
+                           max_size: i32) {
+    if max_size < 0 {
+        return;
+    }
+    if max_size != enc.max_size {
+        enc.max_size = max_size;
+        enc.pending_update = max_size;
+        let cur_size = enc.dyn_size;
+        enc.dyn_size = hpk_evict(&mut enc.dyn_names,
+                                 &mut enc.dyn_values,
+                                 cur_size, max_size);
+    }
+}
+
+// Encode one header block. `never_index[i] == 1` marks
+// sensitive fields (cookie, authorization) that must use
+// the never-indexed representation and never enter the
+// dynamic table. Exact table matches use the indexed
+// representation; name matches use literal incremental
+// indexing with a name index; new names are literal
+// incremental indexing with a literal name. Fields whose
+// entry would exceed the table size fall back to
+// literal-without-indexing so a huge cookie cannot flush
+// the table.
+pub fn hpk_encode(enc: &mut HpackEncoder,
+                  names: &Vec<String>, values: &Vec<String>,
+                  never_index: &Vec<i32>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if enc.pending_update >= 0 {
+        hpk_int_encode(&mut out, 5, 32, enc.pending_update);
+        enc.pending_update = -1;
+    }
+    let mut i = 0;
+    while i < names.len() && i < values.len() {
+        let name = names[i].clone();
+        let value = values[i].clone();
+        let sensitive = i < never_index.len() &&
+                        never_index[i] == 1;
+        // Search static + dynamic for exact / name match.
+        let mut exact = -1;
+        let mut name_idx = -1;
+        let total = 61 + enc.dyn_names.len();
+        let mut idx = 1;
+        while idx <= total {
+            let (ok, tn, tv) = hpk_table_get(&enc.dyn_names,
+                                             &enc.dyn_values,
+                                             idx);
+            if ok == 1 && tn == name {
+                if name_idx < 0 {
+                    name_idx = idx;
+                }
+                if tv == value {
+                    exact = idx;
+                    break;
+                }
+            }
+            idx += 1;
+        }
+        if exact > 0 && !sensitive {
+            hpk_int_encode(&mut out, 7, 128, exact);
+        } else if sensitive {
+            // Never indexed: 0001xxxx, 4-bit prefix.
+            if name_idx > 0 {
+                hpk_int_encode(&mut out, 4, 16, name_idx);
+            } else {
+                hpk_int_encode(&mut out, 4, 16, 0);
+                hpk_string_encode(&*enc, &mut out, &name);
+            }
+            hpk_string_encode(&*enc, &mut out, &value);
+        } else if hpk_entry_size(&name, &value) > enc.max_size {
+            // Too big to index: literal without indexing.
+            if name_idx > 0 {
+                hpk_int_encode(&mut out, 4, 0, name_idx);
+            } else {
+                hpk_int_encode(&mut out, 4, 0, 0);
+                hpk_string_encode(&*enc, &mut out, &name);
+            }
+            hpk_string_encode(&*enc, &mut out, &value);
+        } else {
+            // Literal with incremental indexing: 01xxxxxx.
+            if name_idx > 0 {
+                hpk_int_encode(&mut out, 6, 64, name_idx);
+            } else {
+                hpk_int_encode(&mut out, 6, 64, 0);
+                hpk_string_encode(&*enc, &mut out, &name);
+            }
+            hpk_string_encode(&*enc, &mut out, &value);
+            let cur_size = enc.dyn_size;
+            let cur_max = enc.max_size;
+            enc.dyn_size = hpk_dyn_insert(&mut enc.dyn_names,
+                                          &mut enc.dyn_values,
+                                          cur_size, cur_max,
+                                          &name, &value);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---- decoder ----
+
+fn hpk_result_err(msg: &str) -> HpackResult {
+    let n: Vec<String> = Vec::new();
+    let v: Vec<String> = Vec::new();
+    return HpackResult {
+        ok: 0, error: String::from(msg), names: n, values: v,
+    };
+}
+
+// Decode one header block, updating the dynamic table.
+// Any malformed representation is a hard error (the
+// caller treats it as an HTTP/2 COMPRESSION_ERROR
+// connection error, per RFC 9113 Section 4.3).
+pub fn hpk_decode(dec: &mut HpackDecoder,
+                  block: &Vec<u8>) -> HpackResult {
+    let mut names: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    let mut list_size = 0;
+    let mut pos = 0;
+    let mut seen_field = 0;
+    while pos < block.len() {
+        let b = block[pos] as i32;
+        let mut name = String::from("");
+        let mut value = String::from("");
+        if (b & 128) != 0 {
+            // Indexed field.
+            let (idx, next) = hpk_int_decode(block, pos, 7);
+            if idx <= 0 {
+                return hpk_result_err("hpack: bad index");
+            }
+            let (ok, tn, tv) = hpk_table_get(&dec.dyn_names,
+                                             &dec.dyn_values,
+                                             idx);
+            if ok == 0 {
+                return hpk_result_err(
+                    "hpack: index out of range");
+            }
+            name = tn;
+            value = tv;
+            pos = next;
+        } else if (b & 64) != 0 {
+            // Literal with incremental indexing.
+            let (idx, next) = hpk_int_decode(block, pos, 6);
+            if idx < 0 {
+                return hpk_result_err("hpack: bad index");
+            }
+            pos = next;
+            if idx == 0 {
+                let (ok, n, next2) =
+                    hpk_string_decode(&*dec, block, pos);
+                if ok == 0 {
+                    return hpk_result_err(
+                        "hpack: bad name string");
+                }
+                name = n;
+                pos = next2;
+            } else {
+                let (ok, tn, tv) =
+                    hpk_table_get(&dec.dyn_names,
+                                  &dec.dyn_values, idx);
+                if ok == 0 {
+                    return hpk_result_err(
+                        "hpack: index out of range");
+                }
+                name = tn;
+            }
+            let (ok, v, next3) =
+                hpk_string_decode(&*dec, block, pos);
+            if ok == 0 {
+                return hpk_result_err("hpack: bad value string");
+            }
+            value = v;
+            pos = next3;
+            let cur_size = dec.dyn_size;
+            let cur_cap = dec.capacity;
+            dec.dyn_size = hpk_dyn_insert(&mut dec.dyn_names,
+                                          &mut dec.dyn_values,
+                                          cur_size, cur_cap,
+                                          &name, &value);
+        } else if (b & 32) != 0 {
+            // Dynamic table size update: only at the start
+            // of a block, never above our advertised max.
+            if seen_field == 1 {
+                return hpk_result_err(
+                    "hpack: size update not at block start");
+            }
+            let (new_size, next) = hpk_int_decode(block, pos, 5);
+            if new_size < 0 || new_size > dec.max_size {
+                return hpk_result_err(
+                    "hpack: size update above maximum");
+            }
+            dec.capacity = new_size;
+            let cur_size = dec.dyn_size;
+            dec.dyn_size = hpk_evict(&mut dec.dyn_names,
+                                     &mut dec.dyn_values,
+                                     cur_size, new_size);
+            pos = next;
+            continue;
+        } else {
+            // Literal without indexing (0000xxxx) or never
+            // indexed (0001xxxx): same decoding, 4-bit
+            // prefix, never enters the dynamic table.
+            let (idx, next) = hpk_int_decode(block, pos, 4);
+            if idx < 0 {
+                return hpk_result_err("hpack: bad index");
+            }
+            pos = next;
+            if idx == 0 {
+                let (ok, n, next2) =
+                    hpk_string_decode(&*dec, block, pos);
+                if ok == 0 {
+                    return hpk_result_err(
+                        "hpack: bad name string");
+                }
+                name = n;
+                pos = next2;
+            } else {
+                let (ok, tn, tv) =
+                    hpk_table_get(&dec.dyn_names,
+                                  &dec.dyn_values, idx);
+                if ok == 0 {
+                    return hpk_result_err(
+                        "hpack: index out of range");
+                }
+                name = tn;
+            }
+            let (ok, v, next3) =
+                hpk_string_decode(&*dec, block, pos);
+            if ok == 0 {
+                return hpk_result_err("hpack: bad value string");
+            }
+            value = v;
+            pos = next3;
+        }
+        seen_field = 1;
+        list_size += hpk_entry_size(&name, &value);
+        if list_size > dec.max_list {
+            return hpk_result_err("hpack: header list too large");
+        }
+        names.push(name);
+        values.push(value);
+        if names.len() > HPK_MAX_FIELDS {
+            return hpk_result_err("hpack: too many fields");
+        }
+    }
+    return HpackResult {
+        ok: 1, error: String::from(""),
+        names: names, values: values,
+    };
+}
+
+// ---- tests: RFC 7541 Appendix C vectors ----
+
+fn hpk_test_bytes(hex: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i + 1 < hex.len() {
+        out.push((hpk_hex_val(hex[i] as i32) * 16 +
+                  hpk_hex_val(hex[i + 1] as i32)) as u8);
+        i += 2;
+    }
+    return out;
+}
+
+fn hpk_test_hex(data: &Vec<u8>) -> String {
+    let digits = "0123456789abcdef";
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let b = data[i] as i32;
+        buf.push(digits[b / 16] as u8);
+        buf.push(digits[b % 16] as u8);
+        i += 1;
+    }
+    return byt_to_string(&buf);
+}
+
+#[test]
+fn hpk_integer_coding() {
+    // RFC 7541 Section 5.1 examples: 10 with 5-bit prefix,
+    // 1337 with 5-bit prefix, 42 with 8-bit prefix.
+    let mut out: Vec<u8> = Vec::new();
+    hpk_int_encode(&mut out, 5, 0, 10);
+    assert_eq!(hpk_test_hex(&out), "0a");
+    let mut out2: Vec<u8> = Vec::new();
+    hpk_int_encode(&mut out2, 5, 0, 1337);
+    assert_eq!(hpk_test_hex(&out2), "1f9a0a");
+    let mut out3: Vec<u8> = Vec::new();
+    hpk_int_encode(&mut out3, 8, 0, 42);
+    assert_eq!(hpk_test_hex(&out3), "2a");
+    let block = hpk_test_bytes("1f9a0a");
+    let (v, next) = hpk_int_decode(&block, 0, 5);
+    assert_eq!(v, 1337);
+    assert_eq!(next, 3);
+    // Truncated continuation is an error, not a hang.
+    let bad = hpk_test_bytes("1f9a");
+    let (v2, next2) = hpk_int_decode(&bad, 0, 5);
+    assert_eq!(v2, -1);
+    assert_eq!(next2, 0);
+}
+
+#[test]
+fn hpk_rfc_c3_requests_no_huffman() {
+    // RFC 7541 Appendix C.3: three requests, one decoder,
+    // dynamic table evolves across blocks.
+    let mut dec = hpk_decoder_new(4096, 65536);
+    let r1 = hpk_decode(&mut dec, &hpk_test_bytes(
+        "828684410f7777772e6578616d706c652e636f6d"));
+    assert_eq!(r1.ok, 1);
+    assert_eq!(r1.names.len(), 4);
+    assert_eq!(r1.names[0].clone(), ":method");
+    assert_eq!(r1.values[0].clone(), "GET");
+    assert_eq!(r1.names[3].clone(), ":authority");
+    assert_eq!(r1.values[3].clone(), "www.example.com");
+    assert_eq!(dec.dyn_size, 57);
+    let r2 = hpk_decode(&mut dec, &hpk_test_bytes(
+        "828684be58086e6f2d6361636865"));
+    assert_eq!(r2.ok, 1);
+    assert_eq!(r2.names.len(), 5);
+    assert_eq!(r2.names[4].clone(), "cache-control");
+    assert_eq!(r2.values[4].clone(), "no-cache");
+    assert_eq!(dec.dyn_size, 110);
+    let r3 = hpk_decode(&mut dec, &hpk_test_bytes(
+        "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565"));
+    assert_eq!(r3.ok, 1);
+    assert_eq!(r3.values[1].clone(), "https");
+    assert_eq!(r3.values[2].clone(), "/index.html");
+    assert_eq!(r3.names[4].clone(), "custom-key");
+    assert_eq!(r3.values[4].clone(), "custom-value");
+    assert_eq!(dec.dyn_size, 164);
+}
+
+#[test]
+fn hpk_rfc_c4_requests_huffman() {
+    // RFC 7541 Appendix C.4: same requests, Huffman-coded.
+    let mut dec = hpk_decoder_new(4096, 65536);
+    let r1 = hpk_decode(&mut dec, &hpk_test_bytes(
+        "828684418cf1e3c2e5f23a6ba0ab90f4ff"));
+    assert_eq!(r1.ok, 1);
+    assert_eq!(r1.values[3].clone(), "www.example.com");
+    assert_eq!(dec.dyn_size, 57);
+    let r2 = hpk_decode(&mut dec, &hpk_test_bytes(
+        "828684be5886a8eb10649cbf"));
+    assert_eq!(r2.ok, 1);
+    assert_eq!(r2.values[4].clone(), "no-cache");
+    let r3 = hpk_decode(&mut dec, &hpk_test_bytes(
+        "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf"));
+    assert_eq!(r3.ok, 1);
+    assert_eq!(r3.names[4].clone(), "custom-key");
+    assert_eq!(r3.values[4].clone(), "custom-value");
+    assert_eq!(dec.dyn_size, 164);
+}
+
+#[test]
+fn hpk_rfc_c5_c6_responses() {
+    // RFC 7541 Appendix C.5 (no Huffman) and C.6
+    // (Huffman): three responses each on one connection,
+    // dynamic table capacity 256 (evictions included).
+    let mut dec = hpk_decoder_new(256, 65536);
+    let r1 = hpk_decode(&mut dec, &hpk_test_bytes(
+        "4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d"));
+    assert_eq!(r1.ok, 1);
+    assert_eq!(r1.names[0].clone(), ":status");
+    assert_eq!(r1.values[0].clone(), "302");
+    assert_eq!(r1.values[1].clone(), "private");
+    assert_eq!(r1.names[2].clone(), "date");
+    assert_eq!(r1.values[3].clone(),
+               "https://www.example.com");
+    assert_eq!(dec.dyn_size, 222);
+    let r2 = hpk_decode(&mut dec, &hpk_test_bytes(
+        "4803333037c1c0bf"));
+    assert_eq!(r2.ok, 1);
+    assert_eq!(r2.values[0].clone(), "307");
+    assert_eq!(r2.values[1].clone(), "private");
+    assert_eq!(r2.names[3].clone(), "location");
+    let r3 = hpk_decode(&mut dec, &hpk_test_bytes(
+        "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31"));
+    assert_eq!(r3.ok, 1);
+    assert_eq!(r3.names.len(), 6);
+    assert_eq!(r3.values[0].clone(), "200");
+    assert_eq!(r3.names[1].clone(), "cache-control");
+    assert_eq!(r3.values[2].clone(),
+               "Mon, 21 Oct 2013 20:13:22 GMT");
+    assert_eq!(r3.values[3].clone(),
+               "https://www.example.com");
+    assert_eq!(r3.names[4].clone(), "content-encoding");
+    assert_eq!(r3.values[4].clone(), "gzip");
+    assert_eq!(r3.names[5].clone(), "set-cookie");
+    assert_eq!(r3.values[5].clone(),
+               "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1");
+    // C.6: same three responses, Huffman-coded.
+    let mut dec2 = hpk_decoder_new(256, 65536);
+    let h1 = hpk_decode(&mut dec2, &hpk_test_bytes(
+        "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3"));
+    assert_eq!(h1.ok, 1);
+    assert_eq!(h1.values[0].clone(), "302");
+    assert_eq!(h1.values[2].clone(),
+               "Mon, 21 Oct 2013 20:13:21 GMT");
+    assert_eq!(h1.values[3].clone(),
+               "https://www.example.com");
+    assert_eq!(dec2.dyn_size, 222);
+    let h2 = hpk_decode(&mut dec2, &hpk_test_bytes(
+        "4883640effc1c0bf"));
+    assert_eq!(h2.ok, 1);
+    assert_eq!(h2.values[0].clone(), "307");
+    let h3 = hpk_decode(&mut dec2, &hpk_test_bytes(
+        "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007"));
+    assert_eq!(h3.ok, 1);
+    assert_eq!(h3.names.len(), 6);
+    assert_eq!(h3.values[0].clone(), "200");
+    assert_eq!(h3.values[4].clone(), "gzip");
+    assert_eq!(h3.values[5].clone(),
+               "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1");
+}
+
+#[test]
+fn hpk_huffman_round_trip_and_rejects() {
+    let mut enc = hpk_encoder_new(4096);
+    let mut dec = hpk_decoder_new(4096, 65536);
+    let mut raw: Vec<u8> = Vec::new();
+    byt_push_str(&mut raw,
+                 "www.example.com/index.html?q=hello world");
+    let coded = hpk_huffman_encode(&enc, &raw);
+    assert!(coded.len() < raw.len());
+    let back = hpk_huffman_decode(&dec, &coded, 0, coded.len());
+    assert_eq!(back.ok, 1);
+    assert_eq!(byt_to_string(&back.data),
+               "www.example.com/index.html?q=hello world");
+    // EOS symbol (30 one-bits) inside a string: rejected.
+    let eos = hpk_test_bytes("ffffffff");
+    let bad = hpk_huffman_decode(&dec, &eos, 0, eos.len());
+    assert_eq!(bad.ok, 0);
+    // Padding that is not all ones: rejected. "0" is
+    // 00000; one byte 0x00 leaves 3 zero padding bits,
+    // which decode as another "0" symbol then bad pad
+    // or a valid extra symbol — use 0x08: symbol 0
+    // (00000) + padding 000 -> not EOS prefix.
+    let pad = hpk_test_bytes("08");
+    let bad2 = hpk_huffman_decode(&dec, &pad, 0, pad.len());
+    assert_eq!(bad2.ok, 0);
+    let _ = enc.dyn_size;
+}
+
+#[test]
+fn hpk_encode_decode_round_trip() {
+    let mut enc = hpk_encoder_new(4096);
+    let mut dec = hpk_decoder_new(4096, 65536);
+    let mut names: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    let mut never: Vec<i32> = Vec::new();
+    names.push(String::from(":method"));
+    values.push(String::from("GET"));
+    never.push(0);
+    names.push(String::from(":scheme"));
+    values.push(String::from("https"));
+    never.push(0);
+    names.push(String::from(":path"));
+    values.push(String::from("/index.html"));
+    never.push(0);
+    names.push(String::from(":authority"));
+    values.push(String::from("www.example.com"));
+    never.push(0);
+    names.push(String::from("cookie"));
+    values.push(String::from("sid=secret-value"));
+    never.push(1);
+    names.push(String::from("user-agent"));
+    values.push(String::from("FerBrowser/0.6.0"));
+    never.push(0);
+    let block = hpk_encode(&mut enc, &names, &values, &never);
+    let r = hpk_decode(&mut dec, &block);
+    assert_eq!(r.ok, 1);
+    assert_eq!(r.names.len(), 6);
+    let mut i = 0;
+    while i < 6 {
+        assert_eq!(r.names[i].clone(), names[i].clone());
+        assert_eq!(r.values[i].clone(), values[i].clone());
+        i += 1;
+    }
+    // Cookie never entered either dynamic table.
+    let mut k = 0;
+    while k < enc.dyn_names.len() {
+        assert!(enc.dyn_names[k].clone() != "cookie");
+        k += 1;
+    }
+    k = 0;
+    while k < dec.dyn_names.len() {
+        assert!(dec.dyn_names[k].clone() != "cookie");
+        k += 1;
+    }
+    // Second encode reuses the dynamic table (smaller).
+    let block2 = hpk_encode(&mut enc, &names, &values, &never);
+    assert!(block2.len() < block.len());
+    let r2 = hpk_decode(&mut dec, &block2);
+    assert_eq!(r2.ok, 1);
+    assert_eq!(r2.values[3].clone(), "www.example.com");
+    // Peer lowers table size: next block starts with a
+    // size update and still decodes.
+    hpk_encoder_set_max(&mut enc, 128);
+    let block3 = hpk_encode(&mut enc, &names, &values, &never);
+    assert_eq!(block3[0] as i32 & 224, 32);
+    let r3 = hpk_decode(&mut dec, &block3);
+    assert_eq!(r3.ok, 1);
+    assert_eq!(r3.names.len(), 6);
+}
+
+#[test]
+fn hpk_decoder_rejects_hostile() {
+    let mut dec = hpk_decoder_new(4096, 65536);
+    // Index 0 and out-of-range index.
+    assert_eq!(hpk_decode(&mut dec,
+                          &hpk_test_bytes("80")).ok, 0);
+    assert_eq!(hpk_decode(&mut dec,
+                          &hpk_test_bytes("ff00")).ok, 0);
+    // Size update above advertised maximum (4096):
+    // 0x3f + varint for 8192-31.
+    let mut dec2 = hpk_decoder_new(256, 65536);
+    assert_eq!(hpk_decode(&mut dec2,
+                          &hpk_test_bytes("3fe11f")).ok, 0);
+    // Size update after a field.
+    let mut dec3 = hpk_decoder_new(4096, 65536);
+    assert_eq!(hpk_decode(&mut dec3,
+                          &hpk_test_bytes("8220")).ok, 0);
+    // Truncated string.
+    let mut dec4 = hpk_decoder_new(4096, 65536);
+    assert_eq!(hpk_decode(&mut dec4,
+                          &hpk_test_bytes("410f777777")).ok, 0);
+    // Header list cap.
+    let mut dec5 = hpk_decoder_new(4096, 64);
+    assert_eq!(hpk_decode(&mut dec5, &hpk_test_bytes(
+        "828684410f7777772e6578616d706c652e636f6d")).ok, 0);
+    // Eviction: tiny table keeps only the newest entry.
+    let mut dec6 = hpk_decoder_new(64, 65536);
+    let r = hpk_decode(&mut dec6, &hpk_test_bytes(
+        "4003616263036465664003676869036a6b6c"));
+    assert_eq!(r.ok, 1);
+    assert!(dec6.dyn_size <= 64);
+    assert_eq!(dec6.dyn_names.len(), 1);
+    assert_eq!(dec6.dyn_names[0].clone(), "ghi");
+}

@@ -1,0 +1,1591 @@
+// http2 — HTTP/2 client (RFC 9113) over the ecosystem tls
+// package, with HPACK (src/hpack.fer, RFC 7541).
+//
+// Scope: client only, TLS ALPN `h2` only (no cleartext h2c
+// upgrade — browsers do not use it). One synchronous
+// request at a time per connection: the loader and the
+// fetch/XHR host are synchronous, so multiplexing here
+// means connection reuse across sequential requests
+// (pooling in net.fer) plus correct handling of frames
+// interleaved with a response (SETTINGS, PING,
+// WINDOW_UPDATE, GOAWAY, RST_STREAM, CONTINUATION,
+// trailers, 1xx interim responses). Parallel streams on
+// one connection need the poll/event-loop work noted in
+// docs/HTTP2.md and are not claimed.
+//
+// Implemented: connection preface, SETTINGS exchange and
+// acknowledgement (with validation), PING acknowledgement,
+// flow control at connection and stream level in both
+// directions (1 MiB stream window, 16 MiB connection
+// window, replenished as DATA is consumed; request DATA
+// respects the peer's windows and MAX_FRAME_SIZE),
+// HEADERS/CONTINUATION splitting both ways, GOAWAY
+// (streams above last-stream-id are reported retryable:
+// the server did not process them), RST_STREAM
+// (REFUSED_STREAM likewise), server push declined via
+// SETTINGS_ENABLE_PUSH=0 (a PUSH_PROMISE is a connection
+// error), unknown frame types ignored, header validation
+// (single :status, pseudo-headers first, no
+// connection-specific fields, no uppercase field names,
+// Content-Length must match the DATA received).
+//
+// Not implemented (honest limits): server push (declined,
+// like modern browsers), stream prioritization (no
+// PRIORITY frames sent; received ones are ignored; the
+// RFC 9218 `priority` header is not sent either),
+// 103 Early Hints preload (interim responses are consumed
+// and discarded), parallel multiplexing (see above),
+// connection coalescing across origins (pool is keyed by
+// exact origin), Alt-Svc / HTTP/3.
+
+pub const H2_MAX_FRAME: i32 = 16384;
+pub const H2_INITIAL_WINDOW: i32 = 1048576; // 1 MiB stream
+pub const H2_CONN_WINDOW: i32 = 16777216; // 16 MiB connection
+const H2_MAX_HEADER_BLOCK: i32 = 262144;
+
+// Frame types (RFC 9113 Section 6).
+const H2_DATA: i32 = 0;
+const H2_HEADERS: i32 = 1;
+const H2_PRIORITY: i32 = 2;
+const H2_RST: i32 = 3;
+const H2_SETTINGS: i32 = 4;
+const H2_PUSH_PROMISE: i32 = 5;
+const H2_PING: i32 = 6;
+const H2_GOAWAY: i32 = 7;
+const H2_WINDOW_UPDATE: i32 = 8;
+const H2_CONTINUATION: i32 = 9;
+
+// Flags.
+const H2_FLAG_END_STREAM: i32 = 1;
+const H2_FLAG_ACK: i32 = 1;
+const H2_FLAG_END_HEADERS: i32 = 4;
+const H2_FLAG_PADDED: i32 = 8;
+const H2_FLAG_PRIORITY: i32 = 32;
+
+// Error codes (RFC 9113 Section 7).
+const H2_ERR_NO_ERROR: i32 = 0;
+const H2_ERR_PROTOCOL: i32 = 1;
+const H2_ERR_FLOW_CONTROL: i32 = 3;
+const H2_ERR_STREAM_CLOSED: i32 = 5;
+const H2_ERR_FRAME_SIZE: i32 = 6;
+const H2_ERR_REFUSED: i32 = 7;
+const H2_ERR_CANCEL: i32 = 8;
+const H2_ERR_COMPRESSION: i32 = 9;
+
+pub struct H2Conn {
+    stream: tls::TlsStream,
+    origin: String, // "https://host:port"
+    enc: HpackEncoder,
+    dec: HpackDecoder,
+    next_stream_id: i32,
+    read_buf: Vec<u8>,
+    // Peer settings (defaults until its SETTINGS arrives).
+    peer_max_frame: i32,
+    peer_initial_window: i32,
+    conn_send_window: i32,
+    stream_send_window: i32, // current exchange only
+    settings_seen: i32,
+    goaway: i32,
+    goaway_last_stream: i32,
+    dead: i32,
+    open_error: String,
+    last_used_ms: i64,
+    requests_done: i32,
+    // Consumed DATA bytes not yet returned to the peer
+    // with WINDOW_UPDATE (connection level persists
+    // across requests; stream level is per exchange).
+    conn_replenish: i32,
+}
+
+pub struct H2Response {
+    ok: i32, // 1 = response received (any status)
+    error: String,
+    // 0 = none, 1 = definitely not processed (safe to
+    // retry any method on a fresh connection: GOAWAY
+    // last-stream-id below ours, REFUSED_STREAM, or the
+    // request was never sent), 2 = connection died with
+    // no response bytes for this request (retry only
+    // idempotent methods; the classic stale pooled
+    // connection), 3 = fatal / processed-or-unknown.
+    retry: i32,
+    status: i32,
+    names: Vec<String>, // regular fields + trailers, lowercased
+    values: Vec<String>,
+    body: Vec<u8>,
+}
+
+struct H2Frame {
+    ok: i32,
+    error: String,
+    ftype: i32,
+    flags: i32,
+    stream_id: i32,
+    payload: Vec<u8>,
+}
+
+// Per-request exchange state, threaded through the frame
+// pump (also while request DATA is still being sent).
+struct H2Exchange {
+    stream_id: i32,
+    status: i32,
+    names: Vec<String>,
+    values: Vec<String>,
+    body: Vec<u8>,
+    headers_done: i32,
+    end_stream: i32,
+    error: String,
+    retry: i32,
+    got_any_frame: i32,
+    content_length: i32, // -1 = absent
+    stream_replenish: i32,
+    is_head: i32,
+    max_body: i32,
+}
+
+// ---- frame codec (pure, unit-tested) ----
+
+pub fn h2_frame_encode(ftype: i32, flags: i32, stream_id: i32,
+                       payload: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let len = payload.len();
+    out.push(((len >> 16) & 255) as u8);
+    out.push(((len >> 8) & 255) as u8);
+    out.push((len & 255) as u8);
+    out.push((ftype & 255) as u8);
+    out.push((flags & 255) as u8);
+    out.push(((stream_id >> 24) & 127) as u8);
+    out.push(((stream_id >> 16) & 255) as u8);
+    out.push(((stream_id >> 8) & 255) as u8);
+    out.push((stream_id & 255) as u8);
+    let mut i = 0;
+    while i < len {
+        out.push(payload[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Parse a frame header at buf[pos]. Returns
+// (payload_len, ftype, flags, stream_id), payload_len -1
+// when fewer than 9 bytes are available.
+pub fn h2_frame_header(buf: &Vec<u8>, pos: i32) -> (i32, i32, i32, i32) {
+    if pos < 0 || pos + 9 > buf.len() {
+        return (-1, 0, 0, 0);
+    }
+    let len = ((buf[pos] as i32) << 16) |
+              ((buf[pos + 1] as i32) << 8) |
+              (buf[pos + 2] as i32);
+    let ftype = buf[pos + 3] as i32;
+    let flags = buf[pos + 4] as i32;
+    let stream_id = (((buf[pos + 5] as i32) & 127) << 24) |
+                    ((buf[pos + 6] as i32) << 16) |
+                    ((buf[pos + 7] as i32) << 8) |
+                    (buf[pos + 8] as i32);
+    return (len, ftype, flags, stream_id);
+}
+
+fn h2_u32be(b: &Vec<u8>, pos: i32) -> i32 {
+    return ((b[pos] as i32) << 24) | ((b[pos + 1] as i32) << 16) |
+           ((b[pos + 2] as i32) << 8) | (b[pos + 3] as i32);
+}
+
+fn h2_push_u32(out: &mut Vec<u8>, v: i32) {
+    out.push(((v >> 24) & 255) as u8);
+    out.push(((v >> 16) & 255) as u8);
+    out.push(((v >> 8) & 255) as u8);
+    out.push((v & 255) as u8);
+}
+
+// Our SETTINGS payload: header table 4096, push disabled,
+// 100 concurrent (server-initiated streams are push, which
+// is off; the value is the conventional browser one),
+// 1 MiB initial window, 16 KiB max frame, 64 KiB header
+// list.
+pub fn h2_settings_payload() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let ids = [1, 2, 3, 4, 5, 6];
+    let vals = [4096, 0, 100, 1048576, 16384, 65536];
+    let mut i = 0;
+    while i < 6 {
+        out.push(((ids[i] >> 8) & 255) as u8);
+        out.push((ids[i] & 255) as u8);
+        h2_push_u32(&mut out, vals[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Validate + extract peer SETTINGS. Returns
+// (ok, header_table_size, initial_window, max_frame);
+// -1 = setting absent. Unknown ids are ignored
+// (RFC 9113 Section 6.5.2); invalid values are errors.
+pub fn h2_parse_settings(payload: &Vec<u8>) -> (i32, i32, i32, i32) {
+    if payload.len() % 6 != 0 {
+        return (0, -1, -1, -1);
+    }
+    let mut table = -1;
+    let mut window = -1;
+    let mut max_frame = -1;
+    let mut pos = 0;
+    while pos + 6 <= payload.len() {
+        let id = ((payload[pos] as i32) << 8) |
+                 (payload[pos + 1] as i32);
+        let value = h2_u32be(payload, pos + 2);
+        if id == 1 {
+            table = value;
+        } else if id == 2 {
+            if value != 0 && value != 1 {
+                return (0, -1, -1, -1);
+            }
+        } else if id == 4 {
+            // INITIAL_WINDOW_SIZE must be <= 2^31-1
+            // (Ferra ints are 64-bit slots, so the u32
+            // read does not wrap negative).
+            if value > 2147483647 {
+                return (0, -1, -1, -1);
+            }
+            window = value;
+        } else if id == 5 {
+            if value < 16384 || value > 16777215 {
+                return (0, -1, -1, -1);
+            }
+            max_frame = value;
+        }
+        pos += 6;
+    }
+    return (1, table, window, max_frame);
+}
+
+// ---- connection setup ----
+
+pub fn h2_conn_new(stream: tls::TlsStream,
+                   origin: &str) -> H2Conn {
+    let buf: Vec<u8> = Vec::new();
+    return H2Conn {
+        stream: stream,
+        origin: String::from(origin),
+        enc: hpk_encoder_new(HPK_DEFAULT_TABLE_SIZE),
+        dec: hpk_decoder_new(HPK_DEFAULT_TABLE_SIZE,
+                             HPK_MAX_HEADER_LIST),
+        next_stream_id: 1,
+        read_buf: buf,
+        peer_max_frame: 16384,
+        peer_initial_window: 65535,
+        conn_send_window: 65535,
+        stream_send_window: 65535,
+        settings_seen: 0,
+        goaway: 0,
+        goaway_last_stream: 0,
+        dead: 0,
+        open_error: String::from(""),
+        last_used_ms: std::time::unix_now_millis(),
+        requests_done: 0,
+        conn_replenish: 0,
+    };
+}
+
+// Send the client connection preface + our SETTINGS + a
+// connection-level WINDOW_UPDATE raising the peer's
+// connection send window to 16 MiB. The peer's SETTINGS
+// is consumed by the first request's frame pump (our
+// first HEADERS may legally precede it).
+pub fn h2_conn_open(conn: &mut H2Conn) -> i32 {
+    let mut out: Vec<u8> = Vec::new();
+    byt_push_str(&mut out, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    let settings = h2_frame_encode(H2_SETTINGS, 0, 0,
+                                   &h2_settings_payload());
+    let mut i = 0;
+    while i < settings.len() {
+        out.push(settings[i]);
+        i += 1;
+    }
+    let mut wu: Vec<u8> = Vec::new();
+    h2_push_u32(&mut wu, H2_CONN_WINDOW - 65535);
+    let wu_frame = h2_frame_encode(H2_WINDOW_UPDATE, 0, 0, &wu);
+    i = 0;
+    while i < wu_frame.len() {
+        out.push(wu_frame[i]);
+        i += 1;
+    }
+    match conn.stream.write(&out) {
+        Ok(()) => return 1,
+        Err(e) => {
+            conn.dead = 1;
+            conn.open_error = e;
+            return 0;
+        },
+    }
+}
+
+// Best-effort GOAWAY + TLS close. The connection must not
+// be reused afterwards.
+pub fn h2_conn_close(conn: &mut H2Conn) {
+    if conn.dead == 0 {
+        let mut payload: Vec<u8> = Vec::new();
+        let last = conn.next_stream_id - 2;
+        h2_push_u32(&mut payload,
+                    if last > 0 { last } else { 0 });
+        h2_push_u32(&mut payload, H2_ERR_NO_ERROR);
+        let frame = h2_frame_encode(H2_GOAWAY, 0, 0, &payload);
+        let _ = conn.stream.write(&frame);
+    }
+    conn.dead = 1;
+    let _ = conn.stream.close();
+}
+
+fn h2_send_frame(conn: &mut H2Conn, ftype: i32, flags: i32,
+                 stream_id: i32, payload: &Vec<u8>) -> i32 {
+    let frame = h2_frame_encode(ftype, flags, stream_id, payload);
+    match conn.stream.write(&frame) {
+        Ok(()) => return 1,
+        Err(_) => {
+            conn.dead = 1;
+            return 0;
+        },
+    }
+}
+
+fn h2_send_goaway(conn: &mut H2Conn, error_code: i32) {
+    let mut payload: Vec<u8> = Vec::new();
+    let last = conn.next_stream_id - 2;
+    h2_push_u32(&mut payload, if last > 0 { last } else { 0 });
+    h2_push_u32(&mut payload, error_code);
+    let _ = h2_send_frame(&mut *conn, H2_GOAWAY, 0, 0, &payload);
+    conn.dead = 1;
+}
+
+fn h2_send_rst(conn: &mut H2Conn, stream_id: i32,
+               error_code: i32) {
+    let mut payload: Vec<u8> = Vec::new();
+    h2_push_u32(&mut payload, error_code);
+    let _ = h2_send_frame(&mut *conn, H2_RST, 0, stream_id,
+                          &payload);
+}
+
+fn h2_send_window_update(conn: &mut H2Conn, stream_id: i32,
+                         increment: i32) {
+    if increment <= 0 {
+        return;
+    }
+    let mut payload: Vec<u8> = Vec::new();
+    h2_push_u32(&mut payload, increment & 2147483647);
+    let _ = h2_send_frame(&mut *conn, H2_WINDOW_UPDATE, 0,
+                          stream_id, &payload);
+}
+
+// ---- buffered frame reader ----
+
+fn h2_fill(conn: &mut H2Conn, need: i32) -> i32 {
+    // 1 = read_buf has >= need bytes, 0 = EOF/error.
+    while conn.read_buf.len() < need {
+        match conn.stream.read(65536) {
+            Ok(chunk) => {
+                if chunk.len() == 0 {
+                    return 0;
+                }
+                let mut i = 0;
+                while i < chunk.len() {
+                    conn.read_buf.push(chunk[i]);
+                    i += 1;
+                }
+            }
+            Err(_) => return 0,
+        }
+    }
+    return 1;
+}
+
+fn h2_read_frame(conn: &mut H2Conn) -> H2Frame {
+    let empty: Vec<u8> = Vec::new();
+    if h2_fill(&mut *conn, 9) == 0 {
+        return H2Frame {
+            ok: 0, error: String::from("connection closed"),
+            ftype: -1, flags: 0, stream_id: 0, payload: empty,
+        };
+    }
+    let (len, ftype, flags, stream_id) =
+        h2_frame_header(&conn.read_buf, 0);
+    if len > H2_MAX_FRAME {
+        // Peer exceeded our advertised MAX_FRAME_SIZE.
+        h2_send_goaway(&mut *conn, H2_ERR_FRAME_SIZE);
+        let empty2: Vec<u8> = Vec::new();
+        return H2Frame {
+            ok: 0,
+            error: String::from("http2: frame too large"),
+            ftype: -1, flags: 0, stream_id: 0, payload: empty2,
+        };
+    }
+    if h2_fill(&mut *conn, 9 + len) == 0 {
+        let empty3: Vec<u8> = Vec::new();
+        return H2Frame {
+            ok: 0,
+            error: String::from("connection closed mid-frame"),
+            ftype: -1, flags: 0, stream_id: 0, payload: empty3,
+        };
+    }
+    let mut payload: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < len {
+        payload.push(conn.read_buf[9 + i]);
+        i += 1;
+    }
+    // Drain consumed bytes (buffer holds at most a frame
+    // plus one TLS record of slack).
+    let mut rest: Vec<u8> = Vec::new();
+    i = 9 + len;
+    while i < conn.read_buf.len() {
+        rest.push(conn.read_buf[i]);
+        i += 1;
+    }
+    conn.read_buf = rest;
+    return H2Frame {
+        ok: 1, error: String::from(""), ftype: ftype,
+        flags: flags, stream_id: stream_id, payload: payload,
+    };
+}
+
+// ---- header block handling ----
+
+// Strip HEADERS padding/priority fields, returning the
+// header block fragment. (ok, fragment, end_stream)
+fn h2_headers_fragment(frame: &H2Frame) -> (i32, Vec<u8>, i32) {
+    let mut start = 0;
+    let mut end = frame.payload.len();
+    if (frame.flags & H2_FLAG_PADDED) != 0 {
+        if frame.payload.len() < 1 {
+            return (0, Vec::new(), 0);
+        }
+        let pad = frame.payload[0] as i32;
+        start = 1;
+        end -= pad;
+        if end < start {
+            return (0, Vec::new(), 0);
+        }
+    }
+    if (frame.flags & H2_FLAG_PRIORITY) != 0 {
+        start += 5;
+        if start > end {
+            return (0, Vec::new(), 0);
+        }
+    }
+    let mut frag: Vec<u8> = Vec::new();
+    let mut i = start;
+    while i < end {
+        frag.push(frame.payload[i]);
+        i += 1;
+    }
+    let end_stream = if (frame.flags & H2_FLAG_END_STREAM) != 0 {
+        1
+    } else {
+        0
+    };
+    return (1, frag, end_stream);
+}
+
+// Validate a decoded response header block and fold it
+// into the exchange. Interim 1xx blocks are consumed and
+// discarded (103 Early Hints included). Trailers (a block
+// after final headers) append regular fields.
+fn h2_apply_headers(exch: &mut H2Exchange,
+                    names: &Vec<String>,
+                    values: &Vec<String>,
+                    end_stream: i32) {
+    let mut status = -1;
+    let mut seen_regular = 0;
+    let mut i = 0;
+    while i < names.len() {
+        let name = names[i].clone();
+        let value = values[i].clone();
+        // Field names must be lowercase (RFC 9113 8.2.1).
+        let mut k = 0;
+        while k < name.len() {
+            let c = name[k] as i32;
+            if c >= 65 && c <= 90 {
+                exch.error = String::from(
+                    "http2: uppercase field name");
+                exch.retry = 3;
+                return;
+            }
+            k += 1;
+        }
+        if name.len() > 0 && (name[0] as i32) == 58 {
+            // Pseudo-header.
+            if seen_regular == 1 {
+                exch.error = String::from(
+                    "http2: pseudo-header after regular field");
+                exch.retry = 3;
+                return;
+            }
+            if name == ":status" {
+                if status >= 0 || exch.headers_done == 1 {
+                    exch.error = String::from(
+                        "http2: duplicate :status");
+                    exch.retry = 3;
+                    return;
+                }
+                status = h2_parse_status(&value);
+                if status < 0 {
+                    exch.error = String::from(
+                        "http2: bad :status");
+                    exch.retry = 3;
+                    return;
+                }
+            } else {
+                exch.error = String::from(
+                    "http2: unexpected pseudo-header");
+                exch.retry = 3;
+                return;
+            }
+        } else {
+            seen_regular = 1;
+            // Connection-specific fields are malformed in
+            // HTTP/2 (RFC 9113 Section 8.2.2). TE is only
+            // allowed with the value "trailers".
+            if name == "connection" || name == "keep-alive" ||
+               name == "proxy-connection" ||
+               name == "transfer-encoding" ||
+               name == "upgrade" || name == "host" {
+                exch.error = String::from(
+                    "http2: connection-specific field");
+                exch.retry = 3;
+                return;
+            }
+            if name == "te" && value != "trailers" {
+                exch.error = String::from("http2: bad te field");
+                exch.retry = 3;
+                return;
+            }
+            if exch.headers_done == 0 && status < 100 {
+                // Regular field before :status in a final
+                // block is caught by the missing-status
+                // check below; interim blocks carry no
+                // regular fields we keep.
+            }
+            if name == "content-length" &&
+               exch.headers_done == 0 {
+                let cl = h2_parse_content_length(&value);
+                if cl < 0 ||
+                   (exch.content_length >= 0 &&
+                    exch.content_length != cl) {
+                    exch.error = String::from(
+                        "http2: bad content-length");
+                    exch.retry = 3;
+                    return;
+                }
+                exch.content_length = cl;
+            }
+            exch.names.push(name);
+            exch.values.push(value);
+        }
+        i += 1;
+    }
+    if exch.headers_done == 0 {
+        if status < 0 {
+            exch.error = String::from("http2: missing :status");
+            exch.retry = 3;
+            return;
+        }
+        if status >= 100 && status < 200 {
+            if status == 101 {
+                exch.error = String::from(
+                    "http2: 101 not allowed");
+                exch.retry = 3;
+                return;
+            }
+            // Interim response: drop its regular fields
+            // (they were appended above; truncate back).
+            // Content-Length from an interim block must
+            // not stick either.
+            exch.content_length = -1;
+            // Fields appended by this block are the tail;
+            // count regular fields in it.
+            let mut regular = 0;
+            let mut j = 0;
+            while j < names.len() {
+                if names[j].len() == 0 ||
+                   (names[j][0] as i32) != 58 {
+                    regular += 1;
+                }
+                j += 1;
+            }
+            exch.names.truncate(exch.names.len() - regular);
+            exch.values.truncate(exch.values.len() - regular);
+            if end_stream == 1 {
+                exch.error = String::from(
+                    "http2: interim response ended stream");
+                exch.retry = 3;
+            }
+            return;
+        }
+        exch.status = status;
+        exch.headers_done = 1;
+    }
+    if end_stream == 1 {
+        exch.end_stream = 1;
+    }
+}
+
+fn h2_parse_status(value: &str) -> i32 {
+    if value.len() != 3 {
+        return -1;
+    }
+    let mut v = 0;
+    let mut i = 0;
+    while i < 3 {
+        let c = value[i] as i32;
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        v = v * 10 + (c - 48);
+        i += 1;
+    }
+    return v;
+}
+
+fn h2_parse_content_length(value: &str) -> i32 {
+    if value.len() == 0 || value.len() > 10 {
+        return -1;
+    }
+    let mut v: i64 = 0;
+    let mut i = 0;
+    while i < value.len() {
+        let c = value[i] as i32;
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        v = v * 10 + ((c - 48) as i64);
+        i += 1;
+    }
+    if v > 2147483647i64 {
+        return -1;
+    }
+    return v as i32;
+}
+
+// ---- frame pump ----
+
+// Read and dispatch one frame. Sets exch.error/retry on
+// failure, exch.end_stream on completion. Header blocks
+// (HEADERS + CONTINUATIONs) are assembled and HPACK-
+// decoded here even for streams other than the exchange,
+// because the dynamic table must stay in sync.
+fn h2_pump_one(conn: &mut H2Conn, exch: &mut H2Exchange) {
+    let frame = h2_read_frame(&mut *conn);
+    if frame.ok == 0 {
+        conn.dead = 1;
+        if exch.error.len() == 0 {
+            exch.error = frame.error.clone();
+            // No frame for this request yet: the classic
+            // stale pooled connection (or a server that
+            // closed an idle connection). Idempotent
+            // retry is safe; net decides.
+            exch.retry = if exch.got_any_frame == 0 { 2 } else { 3 };
+            if conn.goaway == 1 &&
+               exch.stream_id > conn.goaway_last_stream {
+                exch.retry = 1;
+            }
+        }
+        return;
+    }
+    // The server's first frame must be SETTINGS
+    // (RFC 9113 Section 3.4).
+    if conn.settings_seen == 0 && frame.ftype != H2_SETTINGS {
+        h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
+        exch.error = String::from(
+            "http2: first frame not SETTINGS");
+        exch.retry = 3;
+        return;
+    }
+    if frame.ftype == H2_SETTINGS {
+        if frame.stream_id != 0 {
+            h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
+            exch.error = String::from(
+                "http2: SETTINGS on a stream");
+            exch.retry = 3;
+            return;
+        }
+        if (frame.flags & H2_FLAG_ACK) != 0 {
+            if frame.payload.len() != 0 {
+                h2_send_goaway(&mut *conn, H2_ERR_FRAME_SIZE);
+                exch.error = String::from(
+                    "http2: SETTINGS ACK with payload");
+                exch.retry = 3;
+            }
+            return;
+        }
+        let (ok, table, window, max_frame) =
+            h2_parse_settings(&frame.payload);
+        if ok == 0 {
+            h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
+            exch.error = String::from(
+                "http2: invalid SETTINGS");
+            exch.retry = 3;
+            return;
+        }
+        conn.settings_seen = 1;
+        if table >= 0 {
+            // Cap our encoder table at 64 KiB even if the
+            // peer allows more (memory bound; the size
+            // update we emit is <= the peer's value).
+            let capped = if table > 65536 { 65536 } else { table };
+            hpk_encoder_set_max(&mut conn.enc, capped);
+        }
+        if max_frame >= 0 {
+            conn.peer_max_frame = max_frame;
+        }
+        if window >= 0 {
+            // Adjust the current stream's send window by
+            // the delta (may go negative).
+            let delta = window - conn.peer_initial_window;
+            conn.peer_initial_window = window;
+            conn.stream_send_window += delta;
+        }
+        let empty: Vec<u8> = Vec::new();
+        let _ = h2_send_frame(&mut *conn, H2_SETTINGS,
+                              H2_FLAG_ACK, 0, &empty);
+        return;
+    }
+    if frame.ftype == H2_PING {
+        if frame.stream_id != 0 || frame.payload.len() != 8 {
+            h2_send_goaway(&mut *conn, H2_ERR_FRAME_SIZE);
+            exch.error = String::from("http2: bad PING");
+            exch.retry = 3;
+            return;
+        }
+        if (frame.flags & H2_FLAG_ACK) == 0 {
+            let _ = h2_send_frame(&mut *conn, H2_PING,
+                                  H2_FLAG_ACK, 0,
+                                  &frame.payload);
+        }
+        return;
+    }
+    if frame.ftype == H2_WINDOW_UPDATE {
+        if frame.payload.len() != 4 {
+            h2_send_goaway(&mut *conn, H2_ERR_FRAME_SIZE);
+            exch.error = String::from(
+                "http2: bad WINDOW_UPDATE");
+            exch.retry = 3;
+            return;
+        }
+        let inc = h2_u32be(&frame.payload, 0) & 2147483647;
+        if inc == 0 {
+            if frame.stream_id == 0 {
+                h2_send_goaway(&mut *conn,
+                               H2_ERR_PROTOCOL);
+            } else {
+                h2_send_rst(&mut *conn, frame.stream_id,
+                            H2_ERR_PROTOCOL);
+            }
+            exch.error = String::from(
+                "http2: zero WINDOW_UPDATE");
+            exch.retry = 3;
+            return;
+        }
+        if frame.stream_id == 0 {
+            let total = (conn.conn_send_window as i64) +
+                        (inc as i64);
+            if total > 2147483647i64 {
+                h2_send_goaway(&mut *conn,
+                               H2_ERR_FLOW_CONTROL);
+                exch.error = String::from(
+                    "http2: connection window overflow");
+                exch.retry = 3;
+                return;
+            }
+            conn.conn_send_window = total as i32;
+        } else if frame.stream_id == exch.stream_id {
+            let total = (conn.stream_send_window as i64) +
+                        (inc as i64);
+            if total > 2147483647i64 {
+                h2_send_rst(&mut *conn, frame.stream_id,
+                            H2_ERR_FLOW_CONTROL);
+                exch.error = String::from(
+                    "http2: stream window overflow");
+                exch.retry = 3;
+                return;
+            }
+            conn.stream_send_window = total as i32;
+        }
+        // WINDOW_UPDATE for other (closed) streams is
+        // ignored, per RFC 9113 Section 6.9.
+        return;
+    }
+    if frame.ftype == H2_GOAWAY {
+        if frame.stream_id != 0 || frame.payload.len() < 8 {
+            h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
+            exch.error = String::from("http2: bad GOAWAY");
+            exch.retry = 3;
+            return;
+        }
+        conn.goaway = 1;
+        conn.goaway_last_stream =
+            h2_u32be(&frame.payload, 0) & 2147483647;
+        if exch.stream_id > conn.goaway_last_stream &&
+           exch.end_stream == 0 {
+            // Server did not process our stream: safe to
+            // retry on a fresh connection.
+            exch.error = String::from(
+                "http2: GOAWAY before stream processed");
+            exch.retry = 1;
+        }
+        // Otherwise keep reading: the response may still
+        // complete on this connection.
+        return;
+    }
+    if frame.ftype == H2_RST {
+        if frame.payload.len() != 4 {
+            h2_send_goaway(&mut *conn, H2_ERR_FRAME_SIZE);
+            exch.error = String::from("http2: bad RST_STREAM");
+            exch.retry = 3;
+            return;
+        }
+        if frame.stream_id == exch.stream_id {
+            let code = h2_u32be(&frame.payload, 0);
+            exch.got_any_frame = 1;
+            if code == H2_ERR_REFUSED {
+                exch.error = String::from(
+                    "http2: stream refused");
+                exch.retry = 1;
+            } else {
+                exch.error = format!(
+                    "http2: stream reset (error {})", code);
+                exch.retry = 3;
+            }
+        }
+        return;
+    }
+    if frame.ftype == H2_PUSH_PROMISE {
+        // We advertised ENABLE_PUSH=0.
+        h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
+        exch.error = String::from(
+            "http2: PUSH_PROMISE despite ENABLE_PUSH=0");
+        exch.retry = 3;
+        return;
+    }
+    if frame.ftype == H2_PRIORITY {
+        if frame.payload.len() != 5 {
+            h2_send_goaway(&mut *conn, H2_ERR_FRAME_SIZE);
+            exch.error = String::from("http2: bad PRIORITY");
+            exch.retry = 3;
+        }
+        return;
+    }
+    if frame.ftype == H2_HEADERS {
+        // Assemble the full header block first.
+        let (fok, frag, end_stream) =
+            h2_headers_fragment(&frame);
+        if fok == 0 {
+            h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
+            exch.error = String::from(
+                "http2: bad HEADERS padding");
+            exch.retry = 3;
+            return;
+        }
+        let mut block = frag;
+        let mut end_headers =
+            if (frame.flags & H2_FLAG_END_HEADERS) != 0 {
+                1
+            } else {
+                0
+            };
+        while end_headers == 0 {
+            let cont = h2_read_frame(&mut *conn);
+            if cont.ok == 0 {
+                conn.dead = 1;
+                exch.error = cont.error.clone();
+                exch.retry = 3;
+                return;
+            }
+            if cont.ftype != H2_CONTINUATION ||
+               cont.stream_id != frame.stream_id {
+                h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
+                exch.error = String::from(
+                    "http2: expected CONTINUATION");
+                exch.retry = 3;
+                return;
+            }
+            let mut i = 0;
+            while i < cont.payload.len() {
+                block.push(cont.payload[i]);
+                i += 1;
+            }
+            if block.len() > H2_MAX_HEADER_BLOCK {
+                h2_send_goaway(&mut *conn, H2_ERR_COMPRESSION);
+                exch.error = String::from(
+                    "http2: header block too large");
+                exch.retry = 3;
+                return;
+            }
+            if (cont.flags & H2_FLAG_END_HEADERS) != 0 {
+                end_headers = 1;
+            }
+        }
+        // HPACK-decode every block, even for other
+        // streams, to keep the dynamic table in sync.
+        let decoded = hpk_decode(&mut conn.dec, &block);
+        if decoded.ok == 0 {
+            h2_send_goaway(&mut *conn, H2_ERR_COMPRESSION);
+            exch.error = format!("http2: {}", decoded.error.clone());
+            exch.retry = 3;
+            return;
+        }
+        if frame.stream_id != exch.stream_id {
+            // Headers for a closed/other stream: reset it
+            // and keep waiting for ours.
+            if (frame.stream_id & 1) == 0 {
+                h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
+                exch.error = String::from(
+                    "http2: HEADERS on server stream");
+                exch.retry = 3;
+                return;
+            }
+            h2_send_rst(&mut *conn, frame.stream_id,
+                        H2_ERR_STREAM_CLOSED);
+            return;
+        }
+        exch.got_any_frame = 1;
+        h2_apply_headers(&mut *exch, &decoded.names,
+                         &decoded.values, end_stream);
+        if exch.error.len() > 0 {
+            h2_send_rst(&mut *conn, exch.stream_id,
+                        H2_ERR_PROTOCOL);
+        }
+        return;
+    }
+    if frame.ftype == H2_DATA {
+        if frame.stream_id == 0 {
+            h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
+            exch.error = String::from("http2: DATA on stream 0");
+            exch.retry = 3;
+            return;
+        }
+        if frame.stream_id != exch.stream_id {
+            if (frame.stream_id & 1) == 0 {
+                h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
+                exch.error = String::from(
+                    "http2: DATA on server stream");
+                exch.retry = 3;
+                return;
+            }
+            h2_send_rst(&mut *conn, frame.stream_id,
+                        H2_ERR_STREAM_CLOSED);
+            // Still account flow control for the bytes.
+            conn.conn_replenish += frame.payload.len();
+            h2_maybe_replenish(&mut *conn, &mut *exch);
+            return;
+        }
+        exch.got_any_frame = 1;
+        if exch.headers_done == 0 {
+            h2_send_rst(&mut *conn, exch.stream_id,
+                        H2_ERR_PROTOCOL);
+            exch.error = String::from(
+                "http2: DATA before HEADERS");
+            exch.retry = 3;
+            return;
+        }
+        // Strip padding; the whole payload (padding
+        // included) counts against flow control.
+        let mut start = 0;
+        let mut end = frame.payload.len();
+        if (frame.flags & H2_FLAG_PADDED) != 0 {
+            if frame.payload.len() < 1 {
+                h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
+                exch.error = String::from(
+                    "http2: bad DATA padding");
+                exch.retry = 3;
+                return;
+            }
+            let pad = frame.payload[0] as i32;
+            start = 1;
+            end -= pad;
+            if end < start {
+                h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
+                exch.error = String::from(
+                    "http2: bad DATA padding");
+                exch.retry = 3;
+                return;
+            }
+        }
+        if exch.body.len() + (end - start) > exch.max_body {
+            h2_send_rst(&mut *conn, exch.stream_id,
+                        H2_ERR_CANCEL);
+            exch.error = String::from("response too large");
+            exch.retry = 3;
+            return;
+        }
+        let mut i = start;
+        while i < end {
+            exch.body.push(frame.payload[i]);
+            i += 1;
+        }
+        conn.conn_replenish += frame.payload.len();
+        exch.stream_replenish += frame.payload.len();
+        h2_maybe_replenish(&mut *conn, &mut *exch);
+        if (frame.flags & H2_FLAG_END_STREAM) != 0 {
+            exch.end_stream = 1;
+        }
+        return;
+    }
+    if frame.ftype == H2_CONTINUATION {
+        // CONTINUATION outside a header block.
+        h2_send_goaway(&mut *conn, H2_ERR_PROTOCOL);
+        exch.error = String::from("http2: stray CONTINUATION");
+        exch.retry = 3;
+        return;
+    }
+    // Unknown frame types are ignored (RFC 9113 5.5).
+}
+
+// Return consumed DATA bytes to the peer once enough has
+// accumulated (connection window persists across requests
+// on a pooled connection, so it is also flushed at the
+// end of each exchange by h2_request).
+fn h2_maybe_replenish(conn: &mut H2Conn, exch: &mut H2Exchange) {
+    if exch.stream_replenish >= 524288 &&
+       exch.end_stream == 0 {
+        let inc = exch.stream_replenish;
+        exch.stream_replenish = 0;
+        h2_send_window_update(&mut *conn, exch.stream_id, inc);
+    }
+    if conn.conn_replenish >= 1048576 {
+        let inc = conn.conn_replenish;
+        conn.conn_replenish = 0;
+        h2_send_window_update(&mut *conn, 0, inc);
+    }
+}
+
+// ---- request ----
+
+fn h2_response_err(msg: &str, retry: i32) -> H2Response {
+    let n: Vec<String> = Vec::new();
+    let v: Vec<String> = Vec::new();
+    let b: Vec<u8> = Vec::new();
+    return H2Response {
+        ok: 0, error: String::from(msg), retry: retry,
+        status: 0, names: n, values: v, body: b,
+    };
+}
+
+// One synchronous request/response exchange on an open
+// connection. `names`/`values` must start with the
+// pseudo-headers (:method, :scheme, :path, :authority)
+// followed by regular lowercase fields; `never_index`
+// marks sensitive fields for HPACK. The connection stays
+// usable for the next request unless conn.dead/goaway is
+// set afterwards.
+pub fn h2_request(conn: &mut H2Conn, names: &Vec<String>,
+                  values: &Vec<String>,
+                  never_index: &Vec<i32>, body: &Vec<u8>,
+                  is_head: i32, max_body: i32) -> H2Response {
+    if conn.dead == 1 {
+        return h2_response_err("http2: connection dead", 1);
+    }
+    if conn.goaway == 1 {
+        return h2_response_err("http2: connection going away", 1);
+    }
+    if conn.next_stream_id > 2147483645 {
+        conn.dead = 1;
+        return h2_response_err("http2: stream ids exhausted", 1);
+    }
+    // Pseudo-header sanity (net builds these; fail before
+    // sending anything if they are missing).
+    let mut have_method = 0;
+    let mut have_path = 0;
+    let mut have_scheme = 0;
+    let mut have_authority = 0;
+    let mut i = 0;
+    while i < names.len() {
+        if names[i].clone() == ":method" { have_method = 1; }
+        if names[i].clone() == ":path" { have_path = 1; }
+        if names[i].clone() == ":scheme" { have_scheme = 1; }
+        if names[i].clone() == ":authority" {
+            have_authority = 1;
+        }
+        i += 1;
+    }
+    if have_method == 0 || have_path == 0 || have_scheme == 0 ||
+       have_authority == 0 {
+        return h2_response_err(
+            "http2: missing pseudo-header", 3);
+    }
+    let stream_id = conn.next_stream_id;
+    conn.next_stream_id += 2;
+    conn.stream_send_window = conn.peer_initial_window;
+    let en: Vec<String> = Vec::new();
+    let ev: Vec<String> = Vec::new();
+    let eb: Vec<u8> = Vec::new();
+    let mut exch = H2Exchange {
+        stream_id: stream_id, status: 0, names: en, values: ev,
+        body: eb, headers_done: 0, end_stream: 0,
+        error: String::from(""), retry: 0, got_any_frame: 0,
+        content_length: -1, stream_replenish: 0,
+        is_head: is_head, max_body: max_body,
+    };
+    // HEADERS (+ CONTINUATIONs), END_STREAM iff no body.
+    let block = hpk_encode(&mut conn.enc, names, values,
+                           never_index);
+    let has_body = body.len() > 0;
+    let mut offset = 0;
+    let mut first = 1;
+    loop {
+        let remaining = block.len() - offset;
+        let chunk = if remaining > conn.peer_max_frame {
+            conn.peer_max_frame
+        } else {
+            remaining
+        };
+        let mut payload: Vec<u8> = Vec::new();
+        let mut k = 0;
+        while k < chunk {
+            payload.push(block[offset + k]);
+            k += 1;
+        }
+        offset += chunk;
+        let last = offset >= block.len();
+        let mut flags = 0;
+        if last {
+            flags = flags | H2_FLAG_END_HEADERS;
+        }
+        if first == 1 && !has_body {
+            flags = flags | H2_FLAG_END_STREAM;
+        }
+        let ftype = if first == 1 {
+            H2_HEADERS
+        } else {
+            H2_CONTINUATION
+        };
+        if h2_send_frame(&mut *conn, ftype, flags, stream_id,
+                         &payload) == 0 {
+            // Nothing (or only part of HEADERS) reached
+            // the server; if this was a pooled connection
+            // it is the stale-connection case.
+            return h2_response_err("http2: write failed", 2);
+        }
+        first = 0;
+        if last {
+            break;
+        }
+    }
+    // Request DATA, respecting flow control; pump inbound
+    // frames while waiting for window (the response may
+    // also complete early, e.g. 413).
+    let mut sent = 0;
+    while sent < body.len() && exch.end_stream == 0 &&
+          exch.error.len() == 0 {
+        let mut allowed = conn.conn_send_window;
+        if conn.stream_send_window < allowed {
+            allowed = conn.stream_send_window;
+        }
+        if allowed <= 0 {
+            h2_pump_one(&mut *conn, &mut exch);
+            continue;
+        }
+        let mut chunk = body.len() - sent;
+        if chunk > allowed {
+            chunk = allowed;
+        }
+        if chunk > conn.peer_max_frame {
+            chunk = conn.peer_max_frame;
+        }
+        let mut payload: Vec<u8> = Vec::new();
+        let mut k = 0;
+        while k < chunk {
+            payload.push(body[sent + k]);
+            k += 1;
+        }
+        let flags = if sent + chunk >= body.len() {
+            H2_FLAG_END_STREAM
+        } else {
+            0
+        };
+        if h2_send_frame(&mut *conn, H2_DATA, flags, stream_id,
+                         &payload) == 0 {
+            return h2_response_err("http2: write failed", 3);
+        }
+        conn.conn_send_window -= chunk;
+        conn.stream_send_window -= chunk;
+        sent += chunk;
+    }
+    // Read until END_STREAM or error.
+    while exch.end_stream == 0 && exch.error.len() == 0 {
+        h2_pump_one(&mut *conn, &mut exch);
+    }
+    conn.last_used_ms = std::time::unix_now_millis();
+    // Flush connection-level replenishment so a pooled
+    // connection keeps its full window for the next
+    // request.
+    if conn.dead == 0 && conn.conn_replenish > 0 {
+        let inc = conn.conn_replenish;
+        conn.conn_replenish = 0;
+        h2_send_window_update(&mut *conn, 0, inc);
+    }
+    if exch.error.len() > 0 {
+        let mut resp = h2_response_err(&exch.error.clone(),
+                                       exch.retry);
+        resp.status = exch.status;
+        return resp;
+    }
+    // Content-Length must match DATA received (HEAD, 204
+    // and 304 carry no body by definition).
+    if exch.content_length >= 0 && exch.is_head == 0 &&
+       exch.status != 204 && exch.status != 304 &&
+       exch.body.len() != exch.content_length {
+        return h2_response_err(
+            "http2: content-length mismatch", 3);
+    }
+    conn.requests_done += 1;
+    let status = exch.status;
+    let mut names: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    let mut ni = 0;
+    while ni < exch.names.len() {
+        names.push(exch.names[ni].clone());
+        values.push(exch.values[ni].clone());
+        ni += 1;
+    }
+    let mut body: Vec<u8> = Vec::new();
+    let mut bi = 0;
+    while bi < exch.body.len() {
+        body.push(exch.body[bi]);
+        bi += 1;
+    }
+    return H2Response {
+        ok: 1, error: String::from(""), retry: 0,
+        status: status, names: names,
+        values: values, body: body,
+    };
+}
+
+// ---- tests (pure codec parts; live gates are the corpus
+// and fetch-demo runs recorded in docs/HTTP2.md) ----
+
+#[test]
+fn h2_frame_codec() {
+    let mut payload: Vec<u8> = Vec::new();
+    payload.push(1);
+    payload.push(2);
+    payload.push(3);
+    let frame = h2_frame_encode(1, 5, 3, &payload);
+    assert_eq!(frame.len(), 12);
+    let (len, ftype, flags, sid) = h2_frame_header(&frame, 0);
+    assert_eq!(len, 3);
+    assert_eq!(ftype, 1);
+    assert_eq!(flags, 5);
+    assert_eq!(sid, 3);
+    // Reserved bit in stream id is masked.
+    let mut raw: Vec<u8> = Vec::new();
+    raw.push(0);
+    raw.push(0);
+    raw.push(0);
+    raw.push(6);
+    raw.push(0);
+    raw.push(255);
+    raw.push(255);
+    raw.push(255);
+    raw.push(255);
+    let (len2, ftype2, flags2, sid2) = h2_frame_header(&raw, 0);
+    assert_eq!(len2, 0);
+    assert_eq!(ftype2, 6);
+    assert_eq!(sid2, 2147483647);
+    let _ = flags2;
+    // Short buffer.
+    let (len3, f3, fl3, s3) = h2_frame_header(&payload, 0);
+    assert_eq!(len3, -1);
+    let _ = f3 + fl3 + s3;
+}
+
+#[test]
+fn h2_settings_codec() {
+    let payload = h2_settings_payload();
+    assert_eq!(payload.len(), 36);
+    let (ok, table, window, max_frame) =
+        h2_parse_settings(&payload);
+    assert_eq!(ok, 1);
+    assert_eq!(table, 4096);
+    assert_eq!(window, 1048576);
+    assert_eq!(max_frame, 16384);
+    // Invalid: MAX_FRAME_SIZE below 16384.
+    let mut bad: Vec<u8> = Vec::new();
+    bad.push(0);
+    bad.push(5);
+    h2_push_u32(&mut bad, 1024);
+    let (ok2, t2, w2, m2) = h2_parse_settings(&bad);
+    assert_eq!(ok2, 0);
+    let _ = t2 + w2 + m2;
+    // Invalid: ENABLE_PUSH=2, INITIAL_WINDOW_SIZE=2^31,
+    // truncated entry.
+    let mut bad2: Vec<u8> = Vec::new();
+    bad2.push(0);
+    bad2.push(2);
+    h2_push_u32(&mut bad2, 2);
+    let (okb2, tb2, wb2, mb2) = h2_parse_settings(&bad2);
+    assert_eq!(okb2, 0);
+    let _ = tb2 + wb2 + mb2;
+    let mut bad3: Vec<u8> = Vec::new();
+    bad3.push(0);
+    bad3.push(4);
+    bad3.push(128);
+    bad3.push(0);
+    bad3.push(0);
+    bad3.push(0);
+    let (okb3, tb3, wb3, mb3) = h2_parse_settings(&bad3);
+    assert_eq!(okb3, 0);
+    let _ = tb3 + wb3 + mb3;
+    let mut bad4: Vec<u8> = Vec::new();
+    bad4.push(0);
+    bad4.push(1);
+    bad4.push(0);
+    let (okb4, tb4, wb4, mb4) = h2_parse_settings(&bad4);
+    assert_eq!(okb4, 0);
+    let _ = tb4 + wb4 + mb4;
+    // Unknown ids ignored.
+    let mut unk: Vec<u8> = Vec::new();
+    unk.push(0);
+    unk.push(99);
+    h2_push_u32(&mut unk, 12345);
+    let (ok5, t5, w5, m5) = h2_parse_settings(&unk);
+    assert_eq!(ok5, 1);
+    assert_eq!(t5, -1);
+    let _ = w5 + m5;
+}
+
+#[test]
+fn h2_response_header_validation() {
+    // Final block folds in; trailers append.
+    let en: Vec<String> = Vec::new();
+    let ev: Vec<String> = Vec::new();
+    let eb: Vec<u8> = Vec::new();
+    let mut exch = H2Exchange {
+        stream_id: 1, status: 0, names: en, values: ev,
+        body: eb, headers_done: 0, end_stream: 0,
+        error: String::from(""), retry: 0, got_any_frame: 1,
+        content_length: -1, stream_replenish: 0,
+        is_head: 0, max_body: 1048576,
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    names.push(String::from(":status"));
+    values.push(String::from("103"));
+    names.push(String::from("link"));
+    values.push(String::from("</style.css>; rel=preload"));
+    h2_apply_headers(&mut exch, &names, &values, 0);
+    assert_eq!(exch.error.len(), 0);
+    assert_eq!(exch.headers_done, 0);
+    assert_eq!(exch.names.len(), 0);
+    let mut names2: Vec<String> = Vec::new();
+    let mut values2: Vec<String> = Vec::new();
+    names2.push(String::from(":status"));
+    values2.push(String::from("200"));
+    names2.push(String::from("content-type"));
+    values2.push(String::from("text/html"));
+    names2.push(String::from("content-length"));
+    values2.push(String::from("5"));
+    h2_apply_headers(&mut exch, &names2, &values2, 0);
+    assert_eq!(exch.status, 200);
+    assert_eq!(exch.content_length, 5);
+    assert_eq!(exch.names.len(), 2);
+    // Trailers.
+    let mut names3: Vec<String> = Vec::new();
+    let mut values3: Vec<String> = Vec::new();
+    names3.push(String::from("x-checksum"));
+    values3.push(String::from("abc"));
+    h2_apply_headers(&mut exch, &names3, &values3, 1);
+    assert_eq!(exch.end_stream, 1);
+    assert_eq!(exch.names.len(), 3);
+    // Malformed: connection-specific field, uppercase,
+    // missing status, pseudo after regular.
+    let mut cases: Vec<String> = Vec::new();
+    cases.push(String::from("connection"));
+    cases.push(String::from("X-Bad"));
+    cases.push(String::from("content-type"));
+    let mut ci = 0;
+    while ci < 3 {
+        let en2: Vec<String> = Vec::new();
+        let ev2: Vec<String> = Vec::new();
+        let eb2: Vec<u8> = Vec::new();
+        let mut bad = H2Exchange {
+            stream_id: 1, status: 0, names: en2, values: ev2,
+            body: eb2, headers_done: 0, end_stream: 0,
+            error: String::from(""), retry: 0,
+            got_any_frame: 1, content_length: -1,
+            stream_replenish: 0, is_head: 0,
+            max_body: 1048576,
+        };
+        let mut bn: Vec<String> = Vec::new();
+        let mut bv: Vec<String> = Vec::new();
+        if ci < 2 {
+            bn.push(String::from(":status"));
+            bv.push(String::from("200"));
+        }
+        bn.push(cases[ci].clone());
+        bv.push(String::from("close"));
+        h2_apply_headers(&mut bad, &bn, &bv, 1);
+        assert!(bad.error.len() > 0);
+        ci += 1;
+    }
+}
+
+// ---- connection pool slots ----
+//
+// Ferra cannot store an H2Conn (multi-slot struct holding
+// a TlsStream) in a Vec or move it out of a borrowed
+// field, so the pool in net.fer keeps a fixed number of
+// these plain-data slots in the HttpClient plus the raw
+// TcpStreams in a channel (single-slot handles). Checking
+// a connection out rebuilds the H2Conn from its slot;
+// checking it in copies the state back and splits the
+// TLS stream (tls::split/join). HPACK dynamic tables,
+// flow-control windows, stream id counter and any
+// buffered read bytes all carry over, so a pooled
+// connection resumes exactly.
+
+pub struct H2Slot {
+    valid: i32,
+    origin: String,
+    tls_state: tls::TlsState,
+    enc_dyn_names: Vec<String>,
+    enc_dyn_values: Vec<String>,
+    enc_dyn_size: i32,
+    enc_max_size: i32,
+    enc_pending_update: i32,
+    dec_dyn_names: Vec<String>,
+    dec_dyn_values: Vec<String>,
+    dec_dyn_size: i32,
+    dec_capacity: i32,
+    next_stream_id: i32,
+    read_buf: Vec<u8>,
+    peer_max_frame: i32,
+    peer_initial_window: i32,
+    conn_send_window: i32,
+    settings_seen: i32,
+    goaway: i32,
+    goaway_last_stream: i32,
+    last_used_ms: i64,
+    requests_done: i32,
+    conn_replenish: i32,
+}
+
+pub fn h2_slot_new() -> H2Slot {
+    let a: Vec<String> = Vec::new();
+    let b: Vec<String> = Vec::new();
+    let c: Vec<String> = Vec::new();
+    let d: Vec<String> = Vec::new();
+    let e: Vec<u8> = Vec::new();
+    return H2Slot {
+        valid: 0, origin: String::from(""),
+        tls_state: tls::state_empty(),
+        enc_dyn_names: a, enc_dyn_values: b, enc_dyn_size: 0,
+        enc_max_size: HPK_DEFAULT_TABLE_SIZE,
+        enc_pending_update: -1,
+        dec_dyn_names: c, dec_dyn_values: d, dec_dyn_size: 0,
+        dec_capacity: HPK_DEFAULT_TABLE_SIZE,
+        next_stream_id: 1, read_buf: e,
+        peer_max_frame: 16384, peer_initial_window: 65535,
+        conn_send_window: 65535, settings_seen: 0,
+        goaway: 0, goaway_last_stream: 0,
+        last_used_ms: 0, requests_done: 0, conn_replenish: 0,
+    };
+}
+
+fn h2_copy_strings(src: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < src.len() {
+        out.push(src[i].clone());
+        i += 1;
+    }
+    return out;
+}
+
+fn h2_copy_bytes(src: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Rebuild a live connection from a pool slot + its
+// TcpStream (checked out of the pool channel by net.fer).
+pub fn h2_conn_from_slot(slot: &H2Slot,
+                         stream: TcpStream) -> H2Conn {
+    let mut enc = hpk_encoder_new(slot.enc_max_size);
+    enc.dyn_names = h2_copy_strings(&slot.enc_dyn_names);
+    enc.dyn_values = h2_copy_strings(&slot.enc_dyn_values);
+    enc.dyn_size = slot.enc_dyn_size;
+    enc.pending_update = slot.enc_pending_update;
+    let mut dec = hpk_decoder_new(HPK_DEFAULT_TABLE_SIZE,
+                                  HPK_MAX_HEADER_LIST);
+    dec.dyn_names = h2_copy_strings(&slot.dec_dyn_names);
+    dec.dyn_values = h2_copy_strings(&slot.dec_dyn_values);
+    dec.dyn_size = slot.dec_dyn_size;
+    dec.capacity = slot.dec_capacity;
+    // tls::join consumes the state; hand it a copy built
+    // field by field (the slot keeps its own until the
+    // connection is checked back in or discarded).
+    let mut state = tls::state_empty();
+    state.read_key = h2_copy_bytes(&slot.tls_state.read_key);
+    state.read_iv = h2_copy_bytes(&slot.tls_state.read_iv);
+    state.read_seq = slot.tls_state.read_seq;
+    state.buf = h2_copy_bytes(&slot.tls_state.buf);
+    state.peer_closed = slot.tls_state.peer_closed;
+    state.suite = slot.tls_state.suite;
+    state.alpn = slot.tls_state.alpn.clone();
+    state.write_seq = slot.tls_state.write_seq;
+    state.write_key = h2_copy_bytes(&slot.tls_state.write_key);
+    state.write_iv = h2_copy_bytes(&slot.tls_state.write_iv);
+    state.closed = slot.tls_state.closed;
+    return H2Conn {
+        stream: tls::join(stream, state),
+        origin: slot.origin.clone(),
+        enc: enc, dec: dec,
+        next_stream_id: slot.next_stream_id,
+        read_buf: h2_copy_bytes(&slot.read_buf),
+        peer_max_frame: slot.peer_max_frame,
+        peer_initial_window: slot.peer_initial_window,
+        conn_send_window: slot.conn_send_window,
+        stream_send_window: slot.peer_initial_window,
+        settings_seen: slot.settings_seen,
+        goaway: slot.goaway,
+        goaway_last_stream: slot.goaway_last_stream,
+        dead: 0, open_error: String::from(""),
+        last_used_ms: slot.last_used_ms,
+        requests_done: slot.requests_done,
+        conn_replenish: slot.conn_replenish,
+    };
+}
+
+// Copy a live connection's state back into its pool slot
+// and return the raw TcpStream for the pool channel. The
+// caller must not use the connection afterwards.
+pub fn h2_conn_into_slot(conn: H2Conn,
+                         slot: &mut H2Slot) -> TcpStream {
+    slot.valid = 1;
+    slot.origin = conn.origin.clone();
+    slot.enc_dyn_names = h2_copy_strings(&conn.enc.dyn_names);
+    slot.enc_dyn_values = h2_copy_strings(&conn.enc.dyn_values);
+    slot.enc_dyn_size = conn.enc.dyn_size;
+    slot.enc_max_size = conn.enc.max_size;
+    slot.enc_pending_update = conn.enc.pending_update;
+    slot.dec_dyn_names = h2_copy_strings(&conn.dec.dyn_names);
+    slot.dec_dyn_values = h2_copy_strings(&conn.dec.dyn_values);
+    slot.dec_dyn_size = conn.dec.dyn_size;
+    slot.dec_capacity = conn.dec.capacity;
+    slot.next_stream_id = conn.next_stream_id;
+    slot.read_buf = h2_copy_bytes(&conn.read_buf);
+    slot.peer_max_frame = conn.peer_max_frame;
+    slot.peer_initial_window = conn.peer_initial_window;
+    slot.conn_send_window = conn.conn_send_window;
+    slot.settings_seen = conn.settings_seen;
+    slot.goaway = conn.goaway;
+    slot.goaway_last_stream = conn.goaway_last_stream;
+    slot.last_used_ms = conn.last_used_ms;
+    slot.requests_done = conn.requests_done;
+    slot.conn_replenish = conn.conn_replenish;
+    let stream = conn.stream;
+    let (tcp, state) = tls::split(stream);
+    slot.tls_state = state;
+    return tcp;
+}

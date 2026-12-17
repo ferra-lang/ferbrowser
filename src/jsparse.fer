@@ -5,12 +5,18 @@
 // arrow functions by speculative parameter parse with state
 // restore. ASI: a statement may end at a newline, `}` or EOF
 // (restricted productions return/break/continue/postfix ++--
-// honour the newline). Modules (import/export declarations)
-// are a Stage 5a syntax error; dynamic import() parses and
-// rejects at runtime until a host loader exists.
+// honour the newline). ES modules: when p.module is set,
+// import/export declarations parse at the top level only
+// (JS_A_IMPORT / JS_A_EXPORT / JS_A_MODSPEC nodes, consumed
+// by jsmodule.fer); dynamic import(spec, options?) and
+// import.meta parse everywhere dynamic import is legal,
+// import.meta only inside modules.
 
 pub const JS_A_CHAIN: i32 = 58;  // a=base, b=first segment (member/call, a=-1)
-pub const JS_A_IMPORT_CALL: i32 = 59; // a=specifier expr
+pub const JS_A_IMPORT_CALL: i32 = 59; // a=specifier expr, b=options expr or -1
+pub const JS_A_IMPORT: i32 = 60; // a=first spec, a_str=specifier, flags 1 side-effect, 2 JSON
+pub const JS_A_EXPORT: i32 = 61; // flags 1 default-expr, 2 default-decl, 4 list, 8 star, 16 star-as-ns, 32 decl, 64 JSON-from; a=decl/expr/first spec, b=from-specifier or -1, a_str=ns name
+pub const JS_A_MODSPEC: i32 = 62; // a_str=source name, a_c=local/exported name, flags 1 namespace
 
 // Token kinds.
 pub const TK_EOF: i32 = 0;
@@ -136,6 +142,8 @@ pub struct JsParser {
     in_function: i32,
     allow_in: i32,
     depth: i32,
+    module: i32,           // parsing an ES module
+    allow_module_decl: i32, // at module top level
 }
 
 pub fn js_parser_new(src: String) -> JsParser {
@@ -147,6 +155,7 @@ pub fn js_parser_new(src: String) -> JsParser {
         brace_stack: brace_stack, error: String::from(""),
         strict: 0, in_async: 0, in_generator: 0, in_function: 0,
         allow_in: 1, depth: 0,
+        module: 0, allow_module_decl: 0,
     };
 }
 pub fn js_ast(vm: &mut JsVm, kind: i32, a: i32, b: i32, c: i32, d: i32, s: i32, num: f64, flags: i32) -> i32 {
@@ -729,6 +738,8 @@ pub fn jsp_parse_script(vm: &mut JsVm, p: &mut JsParser) -> i32 {
     return jsp_link(&mut *vm, &stmts);
 }
 pub fn jsp_block(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    let saved_mod_decl = p.allow_module_decl;
+    p.allow_module_decl = 0;
     jsp_expect(&mut *p, TK_LBRACE, "'{'");
     let mut stmts: Vec<i32> = Vec::new();
     while p.tok != TK_RBRACE && p.tok != TK_EOF && p.error.len() == 0 {
@@ -736,6 +747,7 @@ pub fn jsp_block(vm: &mut JsVm, p: &mut JsParser) -> i32 {
         if s >= 0 { stmts.push(s); }
     }
     jsp_expect(&mut *p, TK_RBRACE, "'}'");
+    p.allow_module_decl = saved_mod_decl;
     let first = jsp_link(&mut *vm, &stmts);
     return js_ast(&mut *vm, JS_A_BLOCK, first, -1, -1, -1, -1, 0.0, 0);
 }
@@ -858,17 +870,25 @@ pub fn jsp_stmt_inner(vm: &mut JsVm, p: &mut JsParser) -> i32 {
         jsp_semi(&mut *p);
         return js_ast(&mut *vm, JS_A_EMPTY, -1, -1, -1, -1, -1, 0.0, 0);
     }
+    if t == TK_IMPORT && jsp_import_is_decl(&mut *p) {
+        if p.allow_module_decl == 0 {
+            jsp_err(&mut *p,
+                "import declarations may only appear at the top level of a module");
+        }
+        return jsp_import_decl(&mut *vm, &mut *p);
+    }
     if t == TK_IMPORT {
-        // import(...) expression statement or import.meta handled
-        // in primary; declarations are unsupported in 5a.
+        // import(...) / import.meta expression statement.
         let e = jsp_expr(&mut *vm, &mut *p);
         jsp_semi(&mut *p);
         return js_ast(&mut *vm, JS_A_EXPRSTMT, e, -1, -1, -1, -1, 0.0, 0);
     }
     if t == TK_EXPORT {
-        jsp_err(&mut *p, "Modules (import/export) are not supported in Stage 5a");
-        jsp_advance(&mut *p);
-        return js_ast(&mut *vm, JS_A_EMPTY, -1, -1, -1, -1, -1, 0.0, 0);
+        if p.allow_module_decl == 0 {
+            jsp_err(&mut *p,
+                "export declarations may only appear at the top level of a module");
+        }
+        return jsp_export_decl(&mut *vm, &mut *p);
     }
     if jsp_is_ident_like(&*p, "async") {
         // async function declaration? Need lookahead: save state.
@@ -907,6 +927,285 @@ pub fn jsp_let_is_decl(p: &JsParser) -> bool {
     if i >= p.src.len() { return false; }
     let c = p.src[i] as i32;
     return jsp_is_id_start(c) || c == 91 || c == 123;
+}
+
+
+// ---- ES module declarations ------------------------------------
+
+// Is this `import` a declaration (vs import()/import.meta)?
+pub fn jsp_import_is_decl(p: &mut JsParser) -> bool {
+    let saved = jsp_save(&*p);
+    jsp_advance(&mut *p);
+    let t = p.tok;
+    let decl = t == TK_STR || t == TK_LBRACE || t == TK_STAR ||
+               t == TK_IDENT || t == TK_LET;
+    jsp_restore(&mut *p, &saved);
+    return decl;
+}
+// Module export/import name: identifier, keyword, or string
+// literal ("str" as x). Returns interned name id or -1.
+pub fn jsp_module_name(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    let text = jsp_prop_name_text(&*p);
+    if text.len() == 0 {
+        jsp_err(&mut *p, "Expected a module export name");
+        jsp_advance(&mut *p);
+        return -1;
+    }
+    let id = js_intern(&mut *vm, &text);
+    jsp_advance(&mut *p);
+    return id;
+}
+// Local binding name: a plain identifier.
+pub fn jsp_binding_name(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    if p.tok != TK_IDENT && p.tok != TK_LET {
+        jsp_err(&mut *p, "Expected a binding identifier");
+        jsp_advance(&mut *p);
+        return -1;
+    }
+    let id = js_intern(&mut *vm, &p.tok_text.clone());
+    jsp_advance(&mut *p);
+    return id;
+}
+pub fn jsp_expect_from(p: &mut JsParser) {
+    if jsp_is_ident_like(&*p, "from") {
+        jsp_advance(&mut *p);
+    } else {
+        jsp_err(&mut *p, "Expected 'from'");
+    }
+}
+pub fn jsp_module_specifier(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    if p.tok != TK_STR {
+        jsp_err(&mut *p, "Module specifier must be a string literal");
+        return -1;
+    }
+    let id = js_intern(&mut *vm, &p.tok_text.clone());
+    jsp_advance(&mut *p);
+    return id;
+}
+// Optional import attributes: with { type: "json" } (legacy
+// assert accepted). Returns 1 for JSON modules.
+pub fn jsp_import_attrs(p: &mut JsParser) -> i32 {
+    // "with" lexes as the TK_WITH keyword, not an identifier.
+    if p.tok != TK_WITH &&
+       !jsp_is_ident_like(&*p, "assert") {
+        return 0;
+    }
+    jsp_advance(&mut *p);
+    jsp_expect(&mut *p, TK_LBRACE, "'{'");
+    let mut json = 0;
+    while p.tok != TK_RBRACE && p.tok != TK_EOF {
+        let key = jsp_prop_name_text(&*p);
+        jsp_advance(&mut *p);
+        jsp_expect(&mut *p, TK_COLON, "':'");
+        if p.tok != TK_STR {
+            jsp_err(&mut *p, "Import attribute values must be strings");
+            break;
+        }
+        let value = p.tok_text.clone();
+        jsp_advance(&mut *p);
+        if key == "type" {
+            if value == "json" {
+                json = 1;
+            } else {
+                let mut buf: Vec<u8> = Vec::new();
+                byt_push_str(&mut buf, "Unsupported import attribute type \"");
+                byt_push_str(&mut buf, &value);
+                byt_push_str(&mut buf, "\"");
+                let msg = byt_to_string(&buf);
+                jsp_err(&mut *p, &msg);
+            }
+        }
+        if p.tok == TK_COMMA {
+            jsp_advance(&mut *p);
+        } else {
+            break;
+        }
+    }
+    jsp_expect(&mut *p, TK_RBRACE, "'}'");
+    return json;
+}
+// { a, b as c, "str" as d, } — for_import selects whether the
+// alias must be a binding identifier (import) or may be any
+// export name (export).
+pub fn jsp_spec_list(vm: &mut JsVm, p: &mut JsParser,
+                     for_import: bool) -> i32 {
+    jsp_expect(&mut *p, TK_LBRACE, "'{'");
+    let mut specs: Vec<i32> = Vec::new();
+    while p.tok != TK_RBRACE && p.tok != TK_EOF {
+        let src = jsp_module_name(&mut *vm, &mut *p);
+        let mut other = src;
+        if jsp_is_ident_like(&*p, "as") {
+            jsp_advance(&mut *p);
+            other = if for_import {
+                jsp_binding_name(&mut *vm, &mut *p)
+            } else {
+                jsp_module_name(&mut *vm, &mut *p)
+            };
+        } else if for_import && src >= 0 {
+            // Bare imported name must be a valid binding; a
+            // string name without `as` is a syntax error.
+            let text = vm.strings[src].clone();
+            if text.len() == 0 || !jsp_is_id_start(text[0] as i32) {
+                jsp_err(&mut *p,
+                    "String module export names need an 'as' binding");
+            }
+        }
+        specs.push(js_ast(&mut *vm, JS_A_MODSPEC, -1, -1, other, -1,
+                          src, 0.0, 0));
+        if p.tok == TK_COMMA {
+            jsp_advance(&mut *p);
+        } else {
+            break;
+        }
+    }
+    jsp_expect(&mut *p, TK_RBRACE, "'}'");
+    return jsp_link(&mut *vm, &specs);
+}
+pub fn jsp_import_decl(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    jsp_advance(&mut *p); // import
+    if p.tok == TK_STR {
+        let spec = jsp_module_specifier(&mut *vm, &mut *p);
+        let json = jsp_import_attrs(&mut *p);
+        jsp_semi(&mut *p);
+        return js_ast(&mut *vm, JS_A_IMPORT, -1, -1, -1, -1, spec,
+                      0.0, 1 + json * 2);
+    }
+    let mut specs: Vec<i32> = Vec::new();
+    if p.tok == TK_IDENT || p.tok == TK_LET {
+        let local = jsp_binding_name(&mut *vm, &mut *p);
+        let def = js_intern(&mut *vm, "default");
+        specs.push(js_ast(&mut *vm, JS_A_MODSPEC, -1, -1, local, -1,
+                          def, 0.0, 0));
+        if p.tok == TK_COMMA {
+            jsp_advance(&mut *p);
+        }
+    }
+    if p.tok == TK_STAR {
+        jsp_advance(&mut *p);
+        if jsp_is_ident_like(&*p, "as") {
+            jsp_advance(&mut *p);
+        } else {
+            jsp_err(&mut *p, "Expected 'as' after 'import *'");
+        }
+        let local = jsp_binding_name(&mut *vm, &mut *p);
+        let star = js_intern(&mut *vm, "*");
+        specs.push(js_ast(&mut *vm, JS_A_MODSPEC, -1, -1, local, -1,
+                          star, 0.0, 1));
+    } else if p.tok == TK_LBRACE {
+        let first = jsp_spec_list(&mut *vm, &mut *p, true);
+        let mut s = first;
+        while s >= 0 {
+            specs.push(s);
+            s = vm.a_next[s];
+        }
+    }
+    jsp_expect_from(&mut *p);
+    let spec = jsp_module_specifier(&mut *vm, &mut *p);
+    let json = jsp_import_attrs(&mut *p);
+    jsp_semi(&mut *p);
+    let first = jsp_link(&mut *vm, &specs);
+    return js_ast(&mut *vm, JS_A_IMPORT, first, -1, -1, -1, spec,
+                  0.0, json * 2);
+}
+pub fn jsp_export_decl(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    jsp_advance(&mut *p); // export
+    if p.tok == TK_DEFAULT {
+        jsp_advance(&mut *p);
+        let async_kw = jsp_is_ident_like(&*p, "async");
+        let is_async = async_kw && jsp_async_function_ahead(&mut *p);
+        if p.tok == TK_FUNCTION || is_async {
+            if is_async { jsp_advance(&mut *p); }
+            let f = jsp_function(&mut *vm, &mut *p, false, is_async);
+            let name = vm.a_str[f];
+            let decl = js_ast(&mut *vm, JS_A_FUNCDECL, f, -1, -1, -1,
+                              name, 0.0, 0);
+            return js_ast(&mut *vm, JS_A_EXPORT, decl, -1, -1, -1, -1,
+                          0.0, 2);
+        }
+        if p.tok == TK_CLASS {
+            let c = jsp_class(&mut *vm, &mut *p, false);
+            let name = vm.a_str[c];
+            let decl = js_ast(&mut *vm, JS_A_CLASSDECL, c, -1, -1, -1,
+                              name, 0.0, 0);
+            return js_ast(&mut *vm, JS_A_EXPORT, decl, -1, -1, -1, -1,
+                          0.0, 2);
+        }
+        let e = jsp_assign_expr(&mut *vm, &mut *p);
+        jsp_semi(&mut *p);
+        return js_ast(&mut *vm, JS_A_EXPORT, e, -1, -1, -1, -1, 0.0, 1);
+    }
+    if p.tok == TK_STAR {
+        jsp_advance(&mut *p);
+        if jsp_is_ident_like(&*p, "as") {
+            jsp_advance(&mut *p);
+            let ns_name = jsp_module_name(&mut *vm, &mut *p);
+            jsp_expect_from(&mut *p);
+            let spec = jsp_module_specifier(&mut *vm, &mut *p);
+            let json = jsp_import_attrs(&mut *p);
+            jsp_semi(&mut *p);
+            return js_ast(&mut *vm, JS_A_EXPORT, -1, spec, -1, -1,
+                          ns_name, 0.0, 16 + json * 64);
+        }
+        jsp_expect_from(&mut *p);
+        let spec = jsp_module_specifier(&mut *vm, &mut *p);
+        let json = jsp_import_attrs(&mut *p);
+        jsp_semi(&mut *p);
+        return js_ast(&mut *vm, JS_A_EXPORT, -1, spec, -1, -1, -1,
+                      0.0, 8 + json * 64);
+    }
+    if p.tok == TK_LBRACE {
+        let first = jsp_spec_list(&mut *vm, &mut *p, false);
+        let mut from_spec = -1;
+        let mut json = 0;
+        if jsp_is_ident_like(&*p, "from") {
+            jsp_advance(&mut *p);
+            from_spec = jsp_module_specifier(&mut *vm, &mut *p);
+            json = jsp_import_attrs(&mut *p);
+        }
+        jsp_semi(&mut *p);
+        return js_ast(&mut *vm, JS_A_EXPORT, first, from_spec, -1, -1,
+                      -1, 0.0, 4 + json * 64);
+    }
+    // Declaration exports.
+    let mut decl = -1;
+    if p.tok == TK_VAR || p.tok == TK_CONST ||
+       (p.tok == TK_LET && jsp_let_is_decl(&*p)) {
+        decl = jsp_var_decl(&mut *vm, &mut *p, true);
+        jsp_semi(&mut *p);
+    } else if p.tok == TK_FUNCTION {
+        let f = jsp_function(&mut *vm, &mut *p, true, false);
+        let name = vm.a_str[f];
+        decl = js_ast(&mut *vm, JS_A_FUNCDECL, f, -1, -1, -1, name,
+                      0.0, 0);
+    } else if jsp_is_ident_like(&*p, "async") {
+        if !jsp_async_function_ahead(&mut *p) {
+            jsp_err(&mut *p, "Unexpected token after 'export'");
+            jsp_advance(&mut *p);
+            return js_ast(&mut *vm, JS_A_EMPTY, -1, -1, -1, -1, -1, 0.0, 0);
+        }
+        jsp_advance(&mut *p); // async
+        let f = jsp_function(&mut *vm, &mut *p, true, true);
+        let name = vm.a_str[f];
+        decl = js_ast(&mut *vm, JS_A_FUNCDECL, f, -1, -1, -1, name,
+                      0.0, 0);
+    } else if p.tok == TK_CLASS {
+        let c = jsp_class(&mut *vm, &mut *p, true);
+        let name = vm.a_str[c];
+        decl = js_ast(&mut *vm, JS_A_CLASSDECL, c, -1, -1, -1, name,
+                      0.0, 0);
+    } else {
+        jsp_err(&mut *p, "Unexpected token after 'export'");
+        jsp_advance(&mut *p);
+        return js_ast(&mut *vm, JS_A_EMPTY, -1, -1, -1, -1, -1, 0.0, 0);
+    }
+    return js_ast(&mut *vm, JS_A_EXPORT, decl, -1, -1, -1, -1, 0.0, 32);
+}
+pub fn jsp_async_function_ahead(p: &mut JsParser) -> bool {
+    let saved = jsp_save(&*p);
+    jsp_advance(&mut *p);
+    let ok = p.tok == TK_FUNCTION && !p.tok_newline;
+    jsp_restore(&mut *p, &saved);
+    return ok;
 }
 
 pub struct JsParseSave {
@@ -1952,16 +2251,30 @@ pub fn jsp_primary(vm: &mut JsVm, p: &mut JsParser) -> i32 {
         jsp_advance(&mut *p);
         if p.tok == TK_DOT {
             jsp_advance(&mut *p);
+            if !jsp_is_ident_like(&*p, "meta") {
+                jsp_err(&mut *p, "Expected 'meta' after 'import.'");
+            }
             jsp_advance(&mut *p); // meta
+            if p.module == 0 {
+                jsp_err(&mut *p,
+                    "Cannot use 'import.meta' outside a module");
+            }
             return js_ast(&mut *vm, JS_A_IMPORT_META, -1, -1, -1, -1, -1, 0.0, 0);
         }
         if p.tok == TK_LPAREN {
             jsp_advance(&mut *p);
             let spec = jsp_assign_expr(&mut *vm, &mut *p);
+            let mut options = -1;
+            if p.tok == TK_COMMA {
+                jsp_advance(&mut *p);
+                if p.tok != TK_RPAREN {
+                    options = jsp_assign_expr(&mut *vm, &mut *p);
+                }
+            }
             jsp_expect(&mut *p, TK_RPAREN, "')'");
-            return js_ast(&mut *vm, JS_A_IMPORT_CALL, spec, -1, -1, -1, -1, 0.0, 0);
+            return js_ast(&mut *vm, JS_A_IMPORT_CALL, spec, options, -1, -1, -1, 0.0, 0);
         }
-        jsp_err(&mut *p, "Modules (import/export) are not supported in Stage 5a");
+        jsp_err(&mut *p, "Unexpected 'import'");
         return js_ast(&mut *vm, JS_A_UNDEF, -1, -1, -1, -1, -1, 0.0, 0);
     }
     if t == TK_LPAREN {

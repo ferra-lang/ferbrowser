@@ -69,6 +69,29 @@ pub fn js_eval_describe(vm: &mut JsVm, src: &str) -> String {
     }
     return js_inspect(&mut *vm, &r.value, 0);
 }
+// Load + evaluate an ES module by URL (realm 0) and return
+// its namespace object. Sources come from
+// js_module_define_source registrations, data: URLs, or the
+// browser host fetch hook when installed. Microtasks drain
+// after evaluation, like js_run.
+pub fn js_run_module(vm: &mut JsVm, url: &str) -> JsResult {
+    vm.steps = 0;
+    vm.flow = JS_F_NORMAL;
+    vm.flow_label = -1;
+    let value = js_module_run_url(&mut *vm, url);
+    if vm.flow == JS_F_THROW {
+        let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
+        vm.flow = JS_F_NORMAL;
+        let error = js_describe(&mut *vm, &ev);
+        return JsResult { ok: false, value: ev, error: error };
+    }
+    vm.flow = JS_F_NORMAL;
+    js_run_microtasks(&mut *vm);
+    vm.last_result_k = value.k;
+    vm.last_result_n = value.n;
+    vm.last_result_o = value.o;
+    return JsResult { ok: true, value: value, error: String::from("") };
+}
 pub fn js_host_define_fn(vm: &mut JsVm, name: &str, host_id: i32, len: i32) {
     let g = vm.global_obj;
     js_host_define_on(&mut *vm, g, name, host_id, len);

@@ -3,16 +3,18 @@
 // Supported: PNG (own DEFLATE inflate; color types
 // gray/RGB/palette/gray+alpha/RGBA, bit depths 1/2/4/8/16,
 // Adam7 interlace), GIF (first frame, LZW, transparency),
-// BMP (8/24/32 bpp uncompressed). Not supported yet: JPEG,
-// WebP, SVG, AVIF — those decode to an error and the page
-// keeps the alt-text placeholder (honest gap, README).
-// Output is always RGBA8.
+// BMP (8/24/32 bpp uncompressed), JPEG (src/jpeg.fer:
+// baseline + progressive, subsampling, restart markers,
+// CMYK/YCCK) and SVG (src/svg.fer subset rasterizer at its
+// intrinsic size). Not supported yet: WebP, AVIF — those
+// decode to an error and the page keeps the alt-text
+// placeholder (honest gap, README). Output is always RGBA8.
 
 pub struct DecodedImage {
     w: i32,
     h: i32,
     rgba: Vec<u8>,
-    format: String, // "png" | "gif" | "bmp" | ""
+    format: String, // "png" | "gif" | "bmp" | "jpeg" | "svg" | ""
     error: String, // "" on success
 }
 
@@ -85,9 +87,16 @@ pub fn img_decode(data: &Vec<u8>) -> DecodedImage {
        (data[1] as i32) == 77 {
         return img_decode_bmp(data);
     }
-    if data.len() >= 3 && (data[0] as i32) == 255 &&
+    if data.len() >= 2 && (data[0] as i32) == 255 &&
        (data[1] as i32) == 216 {
-        return img_fail("jpeg not supported yet");
+        let jpg = jpg_decode(data);
+        if jpg.error.len() > 0 {
+            return img_fail(&jpg.error.clone());
+        }
+        return DecodedImage {
+            w: jpg.w, h: jpg.h, rgba: jpg.rgba,
+            format: String::from("jpeg"), error: String::from(""),
+        };
     }
     if data.len() >= 12 && (data[0] as i32) == 82 &&
        (data[8] as i32) == 87 && (data[9] as i32) == 69 {
@@ -97,7 +106,14 @@ pub fn img_decode(data: &Vec<u8>) -> DecodedImage {
     let head = net_bytes_to_string(data, 0,
         if data.len() < 256 { data.len() } else { 256 });
     if css_find(&css_lower(&head), "<svg", 0) >= 0 {
-        return img_fail("svg not supported yet");
+        let svg = svg_render(data, 0, 0);
+        if svg.error.len() > 0 {
+            return img_fail(&svg.error.clone());
+        }
+        return DecodedImage {
+            w: svg.w, h: svg.h, rgba: svg.rgba,
+            format: String::from("svg"), error: String::from(""),
+        };
     }
     return img_fail("unknown image format");
 }

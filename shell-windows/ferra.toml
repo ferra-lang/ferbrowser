@@ -1,0 +1,11 @@
+[package]
+name = "ferbrowser-shell-windows"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+ferbrowser = { path = ".." }
+
+[[bin]]
+name = "ferbrowser"
+path = "src/main.fer"

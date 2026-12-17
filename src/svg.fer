@@ -1,0 +1,3566 @@
+// svg — SVG subset rasterizer in pure Ferra (batch-media).
+//
+// Parses an SVG document (small XML parser below; tag and
+// attribute names are matched case-insensitively because the
+// HTML parser lowercases foreign-content attributes, so inline
+// <svg viewBox=...> arrives as viewbox) and rasterizes it to
+// RGBA8 with 4x vertical supersampling scanline fill
+// (nonzero and even-odd rules).
+//
+// Supported: svg/g/defs/use/symbol/switch/a, path (all
+// commands incl. arcs, flattened adaptively), rect (rounded),
+// circle, ellipse, line, polyline, polygon, text/tspan
+// (Inter atlas, text-anchor; rotation of glyphs ignored),
+// viewBox + preserveAspectRatio (meet/slice/none), nested
+// svg viewports, transforms (translate/scale/rotate/skew/
+// matrix), fill/stroke with opacity, stroke width/caps/joins
+// (miter/bevel/round)/dashes, linear and radial gradients
+// (stops, spread, gradientTransform, both units, href
+// inheritance), clipPath (basic shapes), presentation
+// attributes, inline style, and <style> rules with simple
+// tag/.class/#id selectors, currentColor, display/visibility.
+//
+// Not supported (skipped, documented): patterns, masks,
+// filters, markers, animation, scripting, external
+// references, <image> inside SVG, text on a path / complex
+// text layout, and CSS beyond the simple selectors above.
+
+pub struct SvgImage {
+    w: i32,
+    h: i32,
+    rgba: Vec<u8>,
+    error: String, // "" on success
+}
+
+fn svg_fail(msg: &str) -> SvgImage {
+    let rgba: Vec<u8> = Vec::new();
+    return SvgImage {
+        w: 0, h: 0, rgba: rgba, error: String::from(msg),
+    };
+}
+
+// ---- XML arena ----
+
+struct SvgDoc {
+    kind: Vec<i32>, // 0 element, 1 text
+    name: Vec<String>,
+    text: Vec<String>,
+    parent: Vec<i32>,
+    first_child: Vec<i32>,
+    last_child: Vec<i32>,
+    next_sibling: Vec<i32>,
+    attr_first: Vec<i32>,
+    attr_count: Vec<i32>,
+    attr_names: Vec<String>,
+    attr_values: Vec<String>,
+    root: i32,
+}
+
+fn svg_doc_new() -> SvgDoc {
+    let a: Vec<i32> = Vec::new();
+    let b: Vec<String> = Vec::new();
+    let c: Vec<String> = Vec::new();
+    let d: Vec<i32> = Vec::new();
+    let e: Vec<i32> = Vec::new();
+    let f: Vec<i32> = Vec::new();
+    let g: Vec<i32> = Vec::new();
+    let h: Vec<i32> = Vec::new();
+    let i2: Vec<i32> = Vec::new();
+    let j: Vec<String> = Vec::new();
+    let k: Vec<String> = Vec::new();
+    return SvgDoc {
+        kind: a, name: b, text: c, parent: d, first_child: e,
+        last_child: f, next_sibling: g, attr_first: h,
+        attr_count: i2, attr_names: j, attr_values: k, root: -1,
+    };
+}
+
+fn svg_add_node(doc: &mut SvgDoc, kind: i32, name: &str, text: &str,
+                parent: i32) -> i32 {
+    let id = doc.kind.len();
+    doc.kind.push(kind);
+    doc.name.push(String::from(name));
+    doc.text.push(String::from(text));
+    doc.parent.push(parent);
+    doc.first_child.push(-1);
+    doc.last_child.push(-1);
+    doc.next_sibling.push(-1);
+    doc.attr_first.push(doc.attr_names.len());
+    doc.attr_count.push(0);
+    if parent >= 0 {
+        let last = doc.last_child[parent];
+        if last >= 0 {
+            doc.next_sibling[last] = id;
+        } else {
+            doc.first_child[parent] = id;
+        }
+        doc.last_child[parent] = id;
+    }
+    return id;
+}
+
+fn svg_attr(doc: &SvgDoc, node: i32, name: &str) -> String {
+    let mut i = 0;
+    while i < doc.attr_count[node] {
+        if doc.attr_names[doc.attr_first[node] + i].clone() == name {
+            return doc.attr_values[doc.attr_first[node] + i].clone();
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+fn svg_has_attr(doc: &SvgDoc, node: i32, name: &str) -> bool {
+    let mut i = 0;
+    while i < doc.attr_count[node] {
+        if doc.attr_names[doc.attr_first[node] + i].clone() == name {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Decode XML entities in a text/attribute chunk.
+fn svg_decode_entities(s: &str) -> String {
+    if css_find(s, "&", 0) < 0 {
+        return String::from(s);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] as i32 == 38 {
+            let semi = css_find(s, ";", i);
+            if semi > i && semi - i <= 12 {
+                let ent = byt_substr(s, i + 1, semi);
+                if ent == "amp" {
+                    buf.push(38);
+                    i = semi + 1;
+                    continue;
+                }
+                if ent == "lt" {
+                    buf.push(60);
+                    i = semi + 1;
+                    continue;
+                }
+                if ent == "gt" {
+                    buf.push(62);
+                    i = semi + 1;
+                    continue;
+                }
+                if ent == "quot" {
+                    buf.push(34);
+                    i = semi + 1;
+                    continue;
+                }
+                if ent == "apos" {
+                    buf.push(39);
+                    i = semi + 1;
+                    continue;
+                }
+                if css_starts_with(&ent, "#x") || css_starts_with(&ent, "#X") {
+                    let mut v = 0;
+                    let mut j = 2;
+                    while j < ent.len() {
+                        let c = ent[j] as i32;
+                        let d = if c >= 48 && c <= 57 { c - 48 }
+                            else if c >= 97 && c <= 102 { c - 87 }
+                            else if c >= 65 && c <= 70 { c - 55 }
+                            else { -1 };
+                        if d < 0 {
+                            v = -1;
+                            break;
+                        }
+                        v = v * 16 + d;
+                        j += 1;
+                    }
+                    if v > 0 && v <= 1114111 {
+                        byt_push_cp(&mut buf, v);
+                        i = semi + 1;
+                        continue;
+                    }
+                }
+                if css_starts_with(&ent, "#") {
+                    let n = css_parse_number(&byt_substr(&ent, 1, ent.len()));
+                    if n.ok == 1 && n.value > 0.0 && n.value <= 1114111.0 {
+                        byt_push_cp(&mut buf, n.value as i32);
+                        i = semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        buf.push(s[i] as u8);
+        i += 1;
+    }
+    return byt_to_string(&buf);
+}
+
+fn svg_is_name_char(c: i32) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 58 ||
+        c == 46 || c >= 128;
+}
+
+// Lenient XML parse: mismatched end tags pop to the matching
+// ancestor; unclosed elements close at EOF. Depth/node caps
+// keep hostile input bounded.
+fn svg_parse(src: &str) -> SvgDoc {
+    let mut doc = svg_doc_new();
+    let mut stack: Vec<i32> = Vec::new();
+    let n = src.len();
+    let mut i = 0;
+    while i < n && doc.kind.len() < 200000 {
+        if src[i] as i32 != 60 {
+            // Text run up to the next '<'.
+            let start = i;
+            while i < n && src[i] as i32 != 60 {
+                i += 1;
+            }
+            if stack.len() > 0 {
+                let parent = stack[stack.len() - 1];
+                let text = svg_decode_entities(&byt_substr(src, start, i));
+                if text.len() > 0 {
+                    svg_add_node(&mut doc, 1, "", &text, parent);
+                }
+            }
+            continue;
+        }
+        // Markup.
+        if css_starts_with(&byt_substr(src, i, if i + 4 < n { i + 4 } else { n }), "<!--") {
+            let end = css_find(src, "-->", i + 4);
+            i = if end < 0 { n } else { end + 3 };
+            continue;
+        }
+        if i + 9 <= n && byt_substr(src, i, i + 9) == "<![CDATA[" {
+            let end = css_find(src, "]]>", i + 9);
+            let text_end = if end < 0 { n } else { end };
+            if stack.len() > 0 {
+                let parent = stack[stack.len() - 1];
+                let text = byt_substr(src, i + 9, text_end);
+                if text.len() > 0 {
+                    svg_add_node(&mut doc, 1, "", &text, parent);
+                }
+            }
+            i = if end < 0 { n } else { end + 3 };
+            continue;
+        }
+        if i + 1 < n && (src[i + 1] as i32 == 63 || src[i + 1] as i32 == 33) {
+            // <?...?> processing instruction / <!DOCTYPE ...>
+            let is_doctype = src[i + 1] as i32 == 33;
+            let mut depth = 0;
+            i += 2;
+            while i < n {
+                let c = src[i] as i32;
+                if is_doctype && c == 91 {
+                    depth += 1;
+                } else if is_doctype && c == 93 && depth > 0 {
+                    depth -= 1;
+                } else if c == 62 && depth == 0 {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && src[i + 1] as i32 == 47 {
+            // End tag.
+            let mut j = i + 2;
+            while j < n && svg_is_name_char(src[j] as i32) {
+                j += 1;
+            }
+            let name = css_lower(&byt_substr(src, i + 2, j));
+            while j < n && src[j] as i32 != 62 {
+                j += 1;
+            }
+            i = if j < n { j + 1 } else { n };
+            // Pop to the matching open element, if any.
+            let mut k = stack.len() - 1;
+            while k >= 0 {
+                if doc.name[stack[k]].clone() == name {
+                    while stack.len() > k {
+                        stack.pop();
+                    }
+                    break;
+                }
+                k -= 1;
+            }
+            continue;
+        }
+        // Start tag.
+        let mut j = i + 1;
+        while j < n && svg_is_name_char(src[j] as i32) {
+            j += 1;
+        }
+        if j == i + 1 {
+            i += 1; // stray '<'
+            continue;
+        }
+        let name = css_lower(&byt_substr(src, i + 1, j));
+        let parent = if stack.len() > 0 { stack[stack.len() - 1] } else { -1 };
+        let node = svg_add_node(&mut doc, 0, &name, "", parent);
+        if doc.root < 0 && name == "svg" {
+            doc.root = node;
+        }
+        let mut self_closing = false;
+        // Attributes.
+        while j < n {
+            while j < n && byt_is_ws(src[j] as i32) {
+                j += 1;
+            }
+            if j >= n {
+                break;
+            }
+            let c = src[j] as i32;
+            if c == 62 {
+                j += 1;
+                break;
+            }
+            if c == 47 {
+                if j + 1 < n && src[j + 1] as i32 == 62 {
+                    self_closing = true;
+                    j += 2;
+                    break;
+                }
+                j += 1;
+                continue;
+            }
+            let astart = j;
+            while j < n && svg_is_name_char(src[j] as i32) {
+                j += 1;
+            }
+            if j == astart {
+                j += 1;
+                continue;
+            }
+            let aname = css_lower(&byt_substr(src, astart, j));
+            while j < n && byt_is_ws(src[j] as i32) {
+                j += 1;
+            }
+            let mut avalue = String::from("");
+            if j < n && src[j] as i32 == 61 {
+                j += 1;
+                while j < n && byt_is_ws(src[j] as i32) {
+                    j += 1;
+                }
+                if j < n && (src[j] as i32 == 34 || src[j] as i32 == 39) {
+                    let quote = src[j] as i32;
+                    j += 1;
+                    let vstart = j;
+                    while j < n && src[j] as i32 != quote {
+                        j += 1;
+                    }
+                    avalue = svg_decode_entities(&byt_substr(src, vstart, j));
+                    if j < n {
+                        j += 1;
+                    }
+                } else {
+                    let vstart = j;
+                    while j < n && !byt_is_ws(src[j] as i32) &&
+                          src[j] as i32 != 62 && src[j] as i32 != 47 {
+                        j += 1;
+                    }
+                    avalue = svg_decode_entities(&byt_substr(src, vstart, j));
+                }
+            }
+            if doc.attr_count[node] == 0 {
+                doc.attr_first[node] = doc.attr_names.len();
+            }
+            // First occurrence wins.
+            if !svg_has_attr(&doc, node, &aname) {
+                doc.attr_names.push(aname.clone());
+                doc.attr_values.push(avalue.clone());
+                doc.attr_count[node] = doc.attr_count[node] + 1;
+            }
+        }
+        i = j;
+        if !self_closing && stack.len() < 200 {
+            stack.push(node);
+        }
+    }
+    return doc;
+}
+
+// ---- numbers / lengths / matrices ----
+
+struct SvgScan {
+    s: String,
+    pos: i32,
+}
+
+fn svg_scan_skip_sep(sc: &mut SvgScan) {
+    while sc.pos < sc.s.len() {
+        let c = sc.s[sc.pos] as i32;
+        if byt_is_ws(c) || c == 44 {
+            sc.pos += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+// Next number in a list ("10, -20.5.5" style SVG syntax);
+// ok=0 when none. Uses CssNum via a small wrapper struct.
+struct SvgNum {
+    value: f64,
+    ok: i32,
+}
+
+fn svg_scan_number(sc: &mut SvgScan) -> SvgNum {
+    svg_scan_skip_sep(&mut *sc);
+    if sc.pos >= sc.s.len() {
+        return SvgNum { value: 0.0, ok: 0 };
+    }
+    let rest = byt_substr(&sc.s.clone(), sc.pos, sc.s.len());
+    let num = css_parse_number(&rest);
+    if num.ok == 0 {
+        return SvgNum { value: 0.0, ok: 0 };
+    }
+    sc.pos += num.len;
+    return SvgNum { value: num.value, ok: 1 };
+}
+
+fn svg_parse_numbers(s: &str) -> Vec<f64> {
+    let mut sc = SvgScan { s: String::from(s), pos: 0 };
+    let mut out: Vec<f64> = Vec::new();
+    while true {
+        let num = svg_scan_number(&mut sc);
+        if num.ok == 0 {
+            break;
+        }
+        out.push(num.value);
+        if out.len() > 100000 {
+            break;
+        }
+    }
+    return out;
+}
+
+// Length with unit; pct_base for %. Returns fallback when the
+// value is empty/invalid. em = font size.
+fn svg_length(s: &str, pct_base: f64, em: f64, fallback: f64) -> f64 {
+    let t = css_lower(&css_trim(s));
+    if t.len() == 0 {
+        return fallback;
+    }
+    let num = css_parse_number(&t);
+    if num.ok == 0 {
+        return fallback;
+    }
+    let unit = byt_substr(&t, num.len, t.len());
+    let v = num.value;
+    if unit == "" || unit == "px" {
+        return v;
+    }
+    if unit == "%" {
+        return v * pct_base / 100.0;
+    }
+    if unit == "em" {
+        return v * em;
+    }
+    if unit == "ex" {
+        return v * 0.5 * em;
+    }
+    if unit == "pt" {
+        return v * 96.0 / 72.0;
+    }
+    if unit == "pc" {
+        return v * 16.0;
+    }
+    if unit == "in" {
+        return v * 96.0;
+    }
+    if unit == "cm" {
+        return v * 96.0 / 2.54;
+    }
+    if unit == "mm" {
+        return v * 96.0 / 25.4;
+    }
+    return fallback;
+}
+
+fn svg_is_percent(s: &str) -> bool {
+    return css_ends_with(&css_trim(s), "%");
+}
+
+// Matrix [a b c d e f]: x' = a*x + c*y + e, y' = b*x + d*y + f.
+fn svg_mat_identity() -> Vec<f64> {
+    let mut m: Vec<f64> = Vec::new();
+    m.push(1.0); m.push(0.0); m.push(0.0);
+    m.push(1.0); m.push(0.0); m.push(0.0);
+    return m;
+}
+
+// m1 * m2 (apply m2 first, then m1).
+fn svg_mat_mul(m1: &Vec<f64>, m2: &Vec<f64>) -> Vec<f64> {
+    let mut m: Vec<f64> = Vec::new();
+    m.push(m1[0] * m2[0] + m1[2] * m2[1]);
+    m.push(m1[1] * m2[0] + m1[3] * m2[1]);
+    m.push(m1[0] * m2[2] + m1[2] * m2[3]);
+    m.push(m1[1] * m2[2] + m1[3] * m2[3]);
+    m.push(m1[0] * m2[4] + m1[2] * m2[5] + m1[4]);
+    m.push(m1[1] * m2[4] + m1[3] * m2[5] + m1[5]);
+    return m;
+}
+
+fn svg_mat_apply_x(m: &Vec<f64>, x: f64, y: f64) -> f64 {
+    return m[0] * x + m[2] * y + m[4];
+}
+
+fn svg_mat_apply_y(m: &Vec<f64>, x: f64, y: f64) -> f64 {
+    return m[1] * x + m[3] * y + m[5];
+}
+
+fn svg_mat_inverse(m: &Vec<f64>) -> Vec<f64> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if det == 0.0 {
+        return svg_mat_identity();
+    }
+    let mut inv: Vec<f64> = Vec::new();
+    inv.push(m[3] / det);
+    inv.push(-m[1] / det);
+    inv.push(-m[2] / det);
+    inv.push(m[0] / det);
+    inv.push((m[2] * m[5] - m[3] * m[4]) / det);
+    inv.push((m[1] * m[4] - m[0] * m[5]) / det);
+    return inv;
+}
+
+fn svg_mat_scale(m: &Vec<f64>) -> f64 {
+    // Average axis scale, for stroke/text sizing estimates.
+    let sx = (m[0] * m[0] + m[1] * m[1]).sqrt();
+    let sy = (m[2] * m[2] + m[3] * m[3]).sqrt();
+    return (sx + sy) / 2.0;
+}
+
+// Parse a transform attribute list into one matrix.
+fn svg_parse_transform(s: &str) -> Vec<f64> {
+    let mut result = svg_mat_identity();
+    let low = css_lower(s);
+    let mut i = 0;
+    while i < low.len() {
+        // Function name.
+        while i < low.len() && !byt_is_alpha(low[i] as i32) {
+            i += 1;
+        }
+        if i >= low.len() {
+            break;
+        }
+        let start = i;
+        while i < low.len() && byt_is_alpha(low[i] as i32) {
+            i += 1;
+        }
+        let fname = byt_substr(&low, start, i);
+        while i < low.len() && byt_is_ws(low[i] as i32) {
+            i += 1;
+        }
+        if i >= low.len() || low[i] as i32 != 40 {
+            continue;
+        }
+        let close = css_find(&low, ")", i);
+        if close < 0 {
+            break;
+        }
+        let args = svg_parse_numbers(&byt_substr(&low, i + 1, close));
+        i = close + 1;
+        let mut m = svg_mat_identity();
+        let pi = 3.141592653589793;
+        if fname == "translate" && args.len() >= 1 {
+            m[4] = args[0];
+            if args.len() >= 2 {
+                m[5] = args[1];
+            }
+        } else if fname == "scale" && args.len() >= 1 {
+            m[0] = args[0];
+            m[3] = if args.len() >= 2 { args[1] } else { args[0] };
+        } else if fname == "rotate" && args.len() >= 1 {
+            let rad = args[0] * pi / 180.0;
+            let cos = rad.cos();
+            let sin = rad.sin();
+            m[0] = cos;
+            m[1] = sin;
+            m[2] = -sin;
+            m[3] = cos;
+            if args.len() >= 3 {
+                let cx = args[1];
+                let cy = args[2];
+                m[4] = cx - cos * cx + sin * cy;
+                m[5] = cy - sin * cx - cos * cy;
+            }
+        } else if fname == "skewx" && args.len() >= 1 {
+            m[2] = (args[0] * pi / 180.0).tan();
+        } else if fname == "skewy" && args.len() >= 1 {
+            m[1] = (args[0] * pi / 180.0).tan();
+        } else if fname == "matrix" && args.len() >= 6 {
+            m[0] = args[0];
+            m[1] = args[1];
+            m[2] = args[2];
+            m[3] = args[3];
+            m[4] = args[4];
+            m[5] = args[5];
+        } else {
+            continue;
+        }
+        result = svg_mat_mul(&result, &m);
+    }
+    return result;
+}
+
+// ---- path geometry ----
+// A flattened path: points plus subpath starts/closed flags,
+// in user space.
+
+struct SvgPath {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    starts: Vec<i32>,
+    closed: Vec<i32>,
+}
+
+fn svg_path_new() -> SvgPath {
+    let a: Vec<f64> = Vec::new();
+    let b: Vec<f64> = Vec::new();
+    let c: Vec<i32> = Vec::new();
+    let d: Vec<i32> = Vec::new();
+    return SvgPath { xs: a, ys: b, starts: c, closed: d };
+}
+
+fn svg_path_move(p: &mut SvgPath, x: f64, y: f64) {
+    p.starts.push(p.xs.len());
+    p.closed.push(0);
+    p.xs.push(x);
+    p.ys.push(y);
+}
+
+fn svg_path_line(p: &mut SvgPath, x: f64, y: f64) {
+    if p.starts.len() == 0 {
+        svg_path_move(&mut *p, x, y);
+        return;
+    }
+    // Skip duplicate points (zero-length segments break stroke
+    // normals); cap total points for hostile input.
+    let last = p.xs.len() - 1;
+    if last >= 0 && p.xs[last] == x && p.ys[last] == y {
+        return;
+    }
+    if p.xs.len() > 100000 {
+        return;
+    }
+    p.xs.push(x);
+    p.ys.push(y);
+}
+
+fn svg_path_close(p: &mut SvgPath) {
+    if p.starts.len() > 0 {
+        p.closed[p.starts.len() - 1] = 1;
+    }
+}
+
+fn svg_flat_cubic(p: &mut SvgPath, x0: f64, y0: f64, x1: f64, y1: f64,
+                  x2: f64, y2: f64, x3: f64, y3: f64, depth: i32) {
+    // Flatness: control-point distance from the chord.
+    let dx = x3 - x0;
+    let dy = y3 - y0;
+    let chord = (dx * dx + dy * dy).sqrt();
+    let mut d1 = 0.0;
+    let mut d2 = 0.0;
+    if chord > 0.001 {
+        d1 = ((x1 - x0) * dy - (y1 - y0) * dx).abs() / chord;
+        d2 = ((x2 - x0) * dy - (y2 - y0) * dx).abs() / chord;
+    } else {
+        d1 = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt();
+        d2 = ((x2 - x0) * (x2 - x0) + (y2 - y0) * (y2 - y0)).sqrt();
+    }
+    if depth >= 12 || (d1 < 0.25 && d2 < 0.25) {
+        svg_path_line(&mut *p, x3, y3);
+        return;
+    }
+    let x01 = (x0 + x1) / 2.0;
+    let y01 = (y0 + y1) / 2.0;
+    let x12 = (x1 + x2) / 2.0;
+    let y12 = (y1 + y2) / 2.0;
+    let x23 = (x2 + x3) / 2.0;
+    let y23 = (y2 + y3) / 2.0;
+    let x012 = (x01 + x12) / 2.0;
+    let y012 = (y01 + y12) / 2.0;
+    let x123 = (x12 + x23) / 2.0;
+    let y123 = (y12 + y23) / 2.0;
+    let xm = (x012 + x123) / 2.0;
+    let ym = (y012 + y123) / 2.0;
+    svg_flat_cubic(&mut *p, x0, y0, x01, y01, x012, y012, xm, ym, depth + 1);
+    svg_flat_cubic(&mut *p, xm, ym, x123, y123, x23, y23, x3, y3, depth + 1);
+}
+
+fn svg_flat_quad(p: &mut SvgPath, x0: f64, y0: f64, x1: f64, y1: f64,
+                 x2: f64, y2: f64) {
+    // Elevate to cubic.
+    let cx1 = x0 + (x1 - x0) * 2.0 / 3.0;
+    let cy1 = y0 + (y1 - y0) * 2.0 / 3.0;
+    let cx2 = x2 + (x1 - x2) * 2.0 / 3.0;
+    let cy2 = y2 + (y1 - y2) * 2.0 / 3.0;
+    svg_flat_cubic(&mut *p, x0, y0, cx1, cy1, cx2, cy2, x2, y2, 0);
+}
+
+// Elliptical arc from current point to (x, y): endpoint to
+// centre conversion (SVG 1.1 F.6.5), then sampled.
+fn svg_flat_arc(p: &mut SvgPath, x0: f64, y0: f64, rx_in: f64, ry_in: f64,
+                rot_deg: f64, large_arc: i32, sweep: i32,
+                x: f64, y: f64) {
+    if x0 == x && y0 == y {
+        return;
+    }
+    let mut rx = rx_in.abs();
+    let mut ry = ry_in.abs();
+    if rx < 0.001 || ry < 0.001 {
+        svg_path_line(&mut *p, x, y);
+        return;
+    }
+    let pi = 3.141592653589793;
+    let phi = rot_deg * pi / 180.0;
+    let cos_phi = phi.cos();
+    let sin_phi = phi.sin();
+    let dx = (x0 - x) / 2.0;
+    let dy = (y0 - y) / 2.0;
+    let x1p = cos_phi * dx + sin_phi * dy;
+    let y1p = -sin_phi * dx + cos_phi * dy;
+    // Scale radii up if too small for the chord.
+    let lambda = x1p * x1p / (rx * rx) + y1p * y1p / (ry * ry);
+    if lambda > 1.0 {
+        let s = lambda.sqrt();
+        rx *= s;
+        ry *= s;
+    }
+    let num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
+    let den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+    let mut co = 0.0;
+    if den > 0.0 && num > 0.0 {
+        co = (num / den).sqrt();
+    }
+    if large_arc == sweep {
+        co = -co;
+    }
+    let cxp = co * rx * y1p / ry;
+    let cyp = -co * ry * x1p / rx;
+    let cx = cos_phi * cxp - sin_phi * cyp + (x0 + x) / 2.0;
+    let cy = sin_phi * cxp + cos_phi * cyp + (y0 + y) / 2.0;
+    // Start/end angles in ellipse space.
+    let ux = (x1p - cxp) / rx;
+    let uy = (y1p - cyp) / ry;
+    let vx = (-x1p - cxp) / rx;
+    let vy = (-y1p - cyp) / ry;
+    let start_ang = svg_atan2(uy, ux);
+    let mut delta = svg_atan2(vy, vx) - start_ang;
+    while delta < 0.0 {
+        delta += 2.0 * pi;
+    }
+    while delta >= 2.0 * pi {
+        delta -= 2.0 * pi;
+    }
+    if sweep == 0 && delta > 0.0 {
+        delta -= 2.0 * pi;
+    }
+    if sweep == 1 && delta < 0.0 {
+        delta += 2.0 * pi;
+    }
+    let rmax = if rx > ry { rx } else { ry };
+    let mut steps = (delta.abs() * rmax / 4.0) as i32;
+    if steps < 4 {
+        steps = 4;
+    }
+    if steps > 256 {
+        steps = 256;
+    }
+    let mut i = 1;
+    while i <= steps {
+        let t = start_ang + delta * (i as f64) / (steps as f64);
+        let ex = rx * t.cos();
+        let ey = ry * t.sin();
+        let px = cx + cos_phi * ex - sin_phi * ey;
+        let py = cy + sin_phi * ex + cos_phi * ey;
+        svg_path_line(&mut *p, px, py);
+        i += 1;
+    }
+}
+
+// atan2 via atan (Ferra f64 has tan; check atan availability
+// by using it — see svg_atan below).
+fn svg_atan2(y: f64, x: f64) -> f64 {
+    let pi = 3.141592653589793;
+    if x > 0.0 {
+        return svg_atan(y / x);
+    }
+    if x < 0.0 {
+        if y >= 0.0 {
+            return svg_atan(y / x) + pi;
+        }
+        return svg_atan(y / x) - pi;
+    }
+    if y > 0.0 {
+        return pi / 2.0;
+    }
+    if y < 0.0 {
+        return -pi / 2.0;
+    }
+    return 0.0;
+}
+
+fn svg_atan(v: f64) -> f64 {
+    // Range-reduce then Taylor is inaccurate near 1; use the
+    // identity atan(v) = pi/2 - atan(1/v) plus a rational
+    // approximation good to ~1e-4 rad — plenty for flattening.
+    let pi = 3.141592653589793;
+    let mut sign = 1.0;
+    let mut x = v;
+    if x < 0.0 {
+        sign = -1.0;
+        x = -x;
+    }
+    let mut flipped = false;
+    if x > 1.0 {
+        x = 1.0 / x;
+        flipped = true;
+    }
+    // atan(x) ~= x*(0.999866 - 0.330299x^2 + 0.180141x^4
+    //               - 0.085133x^6 + 0.020835x^8) for |x|<=1
+    let x2 = x * x;
+    let approx = x * (0.9998660 + x2 * (-0.3302995 + x2 * (0.1801410 +
+        x2 * (-0.0851330 + x2 * 0.0208351))));
+    if flipped {
+        return sign * (pi / 2.0 - approx);
+    }
+    return sign * approx;
+}
+
+// Parse path data (d attribute) into a flattened path.
+fn svg_parse_path(d: &str) -> SvgPath {
+    let mut p = svg_path_new();
+    let mut sc = SvgScan { s: String::from(d), pos: 0 };
+    let mut cmd = 0; // current command byte, 0 = none
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    let mut sx = 0.0; // subpath start
+    let mut sy = 0.0;
+    let mut pcx = 0.0; // previous cubic control point
+    let mut pcy = 0.0;
+    let mut pqx = 0.0; // previous quad control point
+    let mut pqy = 0.0;
+    let mut prev_cmd = 0;
+    let mut guard = 0;
+    while guard < 200000 {
+        guard += 1;
+        svg_scan_skip_sep(&mut sc);
+        if sc.pos >= sc.s.len() {
+            break;
+        }
+        let c = sc.s[sc.pos] as i32;
+        if byt_is_alpha(c) {
+            cmd = c;
+            sc.pos += 1;
+            if cmd == 90 || cmd == 122 {
+                // Z/z
+                svg_path_close(&mut p);
+                cx = sx;
+                cy = sy;
+                prev_cmd = cmd;
+                cmd = 0;
+                continue;
+            }
+        } else if cmd == 0 {
+            break;
+        }
+        let rel = cmd >= 97 && cmd <= 122;
+        let up = if rel { cmd - 32 } else { cmd };
+        // Implicit repeat: M becomes L after the first pair.
+        let eff = if up == 77 && prev_cmd != 0 && prev_cmd != 77 &&
+                     prev_cmd != 109 {
+            76
+        } else {
+            up
+        };
+        if eff == 77 {
+            // M (first pair only; repeats handled as L above
+            // via prev_cmd tracking below)
+            let x = svg_scan_number(&mut sc);
+            let y = svg_scan_number(&mut sc);
+            if x.ok == 0 || y.ok == 0 {
+                break;
+            }
+            cx = if rel { cx + x.value } else { x.value };
+            cy = if rel { cy + y.value } else { y.value };
+            sx = cx;
+            sy = cy;
+            svg_path_move(&mut p, cx, cy);
+            prev_cmd = 77;
+            // Subsequent coordinate pairs are implicit lineto.
+            cmd = if rel { 108 } else { 76 };
+        } else if eff == 76 {
+            let x = svg_scan_number(&mut sc);
+            let y = svg_scan_number(&mut sc);
+            if x.ok == 0 || y.ok == 0 {
+                break;
+            }
+            cx = if rel { cx + x.value } else { x.value };
+            cy = if rel { cy + y.value } else { y.value };
+            svg_path_line(&mut p, cx, cy);
+            prev_cmd = 76;
+        } else if eff == 72 {
+            let x = svg_scan_number(&mut sc);
+            if x.ok == 0 {
+                break;
+            }
+            cx = if rel { cx + x.value } else { x.value };
+            svg_path_line(&mut p, cx, cy);
+            prev_cmd = 72;
+        } else if eff == 86 {
+            let y = svg_scan_number(&mut sc);
+            if y.ok == 0 {
+                break;
+            }
+            cy = if rel { cy + y.value } else { y.value };
+            svg_path_line(&mut p, cx, cy);
+            prev_cmd = 86;
+        } else if eff == 67 {
+            let x1 = svg_scan_number(&mut sc);
+            let y1 = svg_scan_number(&mut sc);
+            let x2 = svg_scan_number(&mut sc);
+            let y2 = svg_scan_number(&mut sc);
+            let x = svg_scan_number(&mut sc);
+            let y = svg_scan_number(&mut sc);
+            if x.ok == 0 || y.ok == 0 {
+                break;
+            }
+            let ox = if rel { cx } else { 0.0 };
+            let oy = if rel { cy } else { 0.0 };
+            svg_flat_cubic(&mut p, cx, cy, ox + x1.value, oy + y1.value,
+                           ox + x2.value, oy + y2.value,
+                           ox + x.value, oy + y.value, 0);
+            pcx = ox + x2.value;
+            pcy = oy + y2.value;
+            cx = ox + x.value;
+            cy = oy + y.value;
+            prev_cmd = 67;
+        } else if eff == 83 {
+            let x2 = svg_scan_number(&mut sc);
+            let y2 = svg_scan_number(&mut sc);
+            let x = svg_scan_number(&mut sc);
+            let y = svg_scan_number(&mut sc);
+            if x.ok == 0 || y.ok == 0 {
+                break;
+            }
+            let ox = if rel { cx } else { 0.0 };
+            let oy = if rel { cy } else { 0.0 };
+            let mut x1 = cx;
+            let mut y1 = cy;
+            if prev_cmd == 67 || prev_cmd == 83 {
+                x1 = 2.0 * cx - pcx;
+                y1 = 2.0 * cy - pcy;
+            }
+            svg_flat_cubic(&mut p, cx, cy, x1, y1,
+                           ox + x2.value, oy + y2.value,
+                           ox + x.value, oy + y.value, 0);
+            pcx = ox + x2.value;
+            pcy = oy + y2.value;
+            cx = ox + x.value;
+            cy = oy + y.value;
+            prev_cmd = 83;
+        } else if eff == 81 {
+            let x1 = svg_scan_number(&mut sc);
+            let y1 = svg_scan_number(&mut sc);
+            let x = svg_scan_number(&mut sc);
+            let y = svg_scan_number(&mut sc);
+            if x.ok == 0 || y.ok == 0 {
+                break;
+            }
+            let ox = if rel { cx } else { 0.0 };
+            let oy = if rel { cy } else { 0.0 };
+            svg_flat_quad(&mut p, cx, cy, ox + x1.value, oy + y1.value,
+                          ox + x.value, oy + y.value);
+            pqx = ox + x1.value;
+            pqy = oy + y1.value;
+            cx = ox + x.value;
+            cy = oy + y.value;
+            prev_cmd = 81;
+        } else if eff == 84 {
+            let x = svg_scan_number(&mut sc);
+            let y = svg_scan_number(&mut sc);
+            if x.ok == 0 || y.ok == 0 {
+                break;
+            }
+            let ox = if rel { cx } else { 0.0 };
+            let oy = if rel { cy } else { 0.0 };
+            let mut x1 = cx;
+            let mut y1 = cy;
+            if prev_cmd == 81 || prev_cmd == 84 {
+                x1 = 2.0 * cx - pqx;
+                y1 = 2.0 * cy - pqy;
+            }
+            svg_flat_quad(&mut p, cx, cy, x1, y1,
+                          ox + x.value, oy + y.value);
+            pqx = x1;
+            pqy = y1;
+            cx = ox + x.value;
+            cy = oy + y.value;
+            prev_cmd = 84;
+        } else if eff == 65 {
+            let rx = svg_scan_number(&mut sc);
+            let ry = svg_scan_number(&mut sc);
+            let rot = svg_scan_number(&mut sc);
+            // Flags are single digits, possibly packed.
+            svg_scan_skip_sep(&mut sc);
+            let mut large = 0;
+            let mut sweep = 0;
+            if sc.pos < sc.s.len() {
+                let fc = sc.s[sc.pos] as i32;
+                if fc == 48 || fc == 49 {
+                    large = fc - 48;
+                    sc.pos += 1;
+                }
+            }
+            svg_scan_skip_sep(&mut sc);
+            if sc.pos < sc.s.len() {
+                let fc = sc.s[sc.pos] as i32;
+                if fc == 48 || fc == 49 {
+                    sweep = fc - 48;
+                    sc.pos += 1;
+                }
+            }
+            let x = svg_scan_number(&mut sc);
+            let y = svg_scan_number(&mut sc);
+            if x.ok == 0 || y.ok == 0 {
+                break;
+            }
+            let nx = if rel { cx + x.value } else { x.value };
+            let ny = if rel { cy + y.value } else { y.value };
+            svg_flat_arc(&mut p, cx, cy, rx.value, ry.value, rot.value,
+                         large, sweep, nx, ny);
+            cx = nx;
+            cy = ny;
+            prev_cmd = 65;
+        } else {
+            break; // unknown command
+        }
+    }
+    return p;
+}
+
+// ---- renderer ----
+
+struct SvgState {
+    m: Vec<f64>, // user -> device transform
+    fill_kind: i32, // 0 none, 1 solid, 2 gradient (by id)
+    fill_color: i64,
+    fill_grad: String,
+    stroke_kind: i32,
+    stroke_color: i64,
+    stroke_grad: String,
+    stroke_width: f64,
+    opacity: f64, // accumulated (group opacity approximation)
+    fill_opacity: f64,
+    stroke_opacity: f64,
+    fill_rule: i32, // 0 nonzero, 1 even-odd
+    linecap: i32,   // 0 butt, 1 round, 2 square
+    linejoin: i32,  // 0 miter, 1 round, 2 bevel
+    miter_limit: f64,
+    dash: String,
+    dash_offset: f64,
+    color: i64, // currentColor
+    font_size: f64,
+    font_weight: i32,
+    text_anchor: i32, // 0 start, 1 middle, 2 end
+    visibility: i32,  // 0 visible, 1 hidden
+    vp_w: f64, // current viewport size in user units (for %)
+    vp_h: f64,
+}
+
+fn svg_state_default() -> SvgState {
+    return SvgState {
+        m: svg_mat_identity(),
+        fill_kind: 1, fill_color: css_pack_color(0, 0, 0, 255),
+        fill_grad: String::from(""),
+        stroke_kind: 0, stroke_color: css_pack_color(0, 0, 0, 255),
+        stroke_grad: String::from(""),
+        stroke_width: 1.0, opacity: 1.0,
+        fill_opacity: 1.0, stroke_opacity: 1.0,
+        fill_rule: 0, linecap: 0, linejoin: 0, miter_limit: 4.0,
+        dash: String::from(""), dash_offset: 0.0,
+        color: css_pack_color(0, 0, 0, 255),
+        font_size: 16.0, font_weight: 400, text_anchor: 0,
+        visibility: 0, vp_w: 300.0, vp_h: 150.0,
+    };
+}
+
+fn svg_state_clone(s: &SvgState) -> SvgState {
+    let mut m: Vec<f64> = Vec::new();
+    let mut i = 0;
+    while i < 6 {
+        m.push(s.m[i]);
+        i += 1;
+    }
+    return SvgState {
+        m: m,
+        fill_kind: s.fill_kind, fill_color: s.fill_color,
+        fill_grad: s.fill_grad.clone(),
+        stroke_kind: s.stroke_kind, stroke_color: s.stroke_color,
+        stroke_grad: s.stroke_grad.clone(),
+        stroke_width: s.stroke_width, opacity: s.opacity,
+        fill_opacity: s.fill_opacity, stroke_opacity: s.stroke_opacity,
+        fill_rule: s.fill_rule, linecap: s.linecap,
+        linejoin: s.linejoin, miter_limit: s.miter_limit,
+        dash: s.dash.clone(), dash_offset: s.dash_offset,
+        color: s.color, font_size: s.font_size,
+        font_weight: s.font_weight, text_anchor: s.text_anchor,
+        visibility: s.visibility, vp_w: s.vp_w, vp_h: s.vp_h,
+    };
+}
+
+struct SvgRender {
+    doc: SvgDoc,
+    w: i32,
+    h: i32,
+    rgba: Vec<u8>,
+    clip: Vec<u8>,     // alpha mask, w*h
+    clip_new: Vec<u8>, // scratch while building a clip
+    mode: i32,         // 0 paint, 1 clip-mask build
+    font: Font,
+    font_loaded: i32,
+    // id -> node
+    id_names: Vec<String>,
+    id_nodes: Vec<i32>,
+    // gradients
+    grad_kind: Vec<i32>, // 0 linear, 1 radial
+    grad_node: Vec<i32>,
+    grad_id: Vec<String>,
+    // style rules (simple selectors)
+    rule_sel_kind: Vec<i32>, // 0 tag, 1 class, 2 id, 3 universal
+    rule_sel: Vec<String>,
+    rule_decl_first: Vec<i32>,
+    rule_decl_count: Vec<i32>,
+    decl_name: Vec<String>,
+    decl_value: Vec<String>,
+}
+
+fn svg_find_id(r: &SvgRender, id: &str) -> i32 {
+    let mut i = 0;
+    while i < r.id_names.len() {
+        if r.id_names[i].clone() == id {
+            return r.id_nodes[i];
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Parse one declaration block "fill:red; stroke:#000" applying
+// each property to the state. Shared by style attributes and
+// <style> rules.
+fn svg_apply_decls(state: &mut SvgState, decls: &str) {
+    let parts = css_split_top(decls, 59);
+    let mut i = 0;
+    while i < parts.len() {
+        let part = parts[i].clone();
+        let colon = css_find(&part, ":", 0);
+        if colon > 0 {
+            let name = css_lower(&css_trim(&byt_substr(&part, 0, colon)));
+            let mut value = css_trim(&byt_substr(&part, colon + 1, part.len()));
+            if css_ends_with(&css_lower(&value), "!important") {
+                value = css_trim(&byt_substr(&value, 0, value.len() - 10));
+            }
+            svg_apply_property(&mut *state, &name, &value);
+        }
+        i += 1;
+    }
+}
+
+fn svg_parse_paint(state: &SvgState, value: &str, kind_out: &mut Vec<i32>,
+                   color_out: &mut Vec<i64>, grad_out: &mut Vec<String>) {
+    let v = css_trim(value);
+    let low = css_lower(&v);
+    if low == "none" {
+        kind_out[0] = 0;
+        return;
+    }
+    if low == "currentcolor" {
+        kind_out[0] = 1;
+        color_out[0] = state.color;
+        return;
+    }
+    if css_starts_with(&low, "url(") {
+        let close = css_find(&v, ")", 0);
+        let inner = if close > 4 { byt_substr(&v, 4, close) } else { String::from("") };
+        let inner_t = css_trim(&inner);
+        let unquoted = if inner_t.len() >= 2 &&
+            (inner_t[0] as i32 == 34 || inner_t[0] as i32 == 39) {
+            byt_substr(&inner_t, 1, inner_t.len() - 1)
+        } else {
+            inner_t.clone()
+        };
+        if css_starts_with(&unquoted, "#") {
+            kind_out[0] = 2;
+            grad_out[0] = byt_substr(&unquoted, 1, unquoted.len());
+            // Fallback colour after the url, if any.
+            if close >= 0 && close + 1 < v.len() {
+                let rest = css_trim(&byt_substr(&v, close + 1, v.len()));
+                let c = css_parse_color(&rest);
+                if c >= 0 {
+                    color_out[0] = c;
+                }
+            }
+            return;
+        }
+        kind_out[0] = 0; // external paint server: unsupported
+        return;
+    }
+    let c = css_parse_color(&v);
+    if c >= 0 {
+        kind_out[0] = 1;
+        color_out[0] = c;
+    }
+}
+
+fn svg_apply_property(state: &mut SvgState, name: &str, value: &str) {
+    let v = css_trim(value);
+    let low = css_lower(&v);
+    if name == "fill" || name == "stroke" {
+        let mut kind: Vec<i32> = Vec::new();
+        kind.push(0);
+        let mut color: Vec<i64> = Vec::new();
+        color.push(0);
+        let mut grad: Vec<String> = Vec::new();
+        grad.push(String::from(""));
+        svg_parse_paint(&*state, &v, &mut kind, &mut color, &mut grad);
+        if name == "fill" {
+            state.fill_kind = kind[0];
+            state.fill_color = color[0];
+            state.fill_grad = grad[0].clone();
+        } else {
+            state.stroke_kind = kind[0];
+            state.stroke_color = color[0];
+            state.stroke_grad = grad[0].clone();
+        }
+    } else if name == "color" {
+        let c = css_parse_color(&v);
+        if c >= 0 {
+            state.color = c;
+        }
+    } else if name == "opacity" {
+        let n = css_parse_number(&v);
+        if n.ok == 1 {
+            let mut o = n.value;
+            if css_ends_with(&v, "%") {
+                o = o / 100.0;
+            }
+            state.opacity = state.opacity * svg_clamp01(o);
+        }
+    } else if name == "fill-opacity" {
+        let n = css_parse_number(&v);
+        if n.ok == 1 {
+            state.fill_opacity = svg_clamp01(
+                if css_ends_with(&v, "%") { n.value / 100.0 } else { n.value });
+        }
+    } else if name == "stroke-opacity" {
+        let n = css_parse_number(&v);
+        if n.ok == 1 {
+            state.stroke_opacity = svg_clamp01(
+                if css_ends_with(&v, "%") { n.value / 100.0 } else { n.value });
+        }
+    } else if name == "stroke-width" {
+        let diag = (state.vp_w * state.vp_w + state.vp_h * state.vp_h).sqrt() /
+            1.4142135623730951;
+        let w = svg_length(&v, diag, state.font_size, -1.0);
+        if w >= 0.0 {
+            state.stroke_width = w;
+        }
+    } else if name == "fill-rule" || name == "clip-rule" {
+        state.fill_rule = if low == "evenodd" { 1 } else { 0 };
+    } else if name == "stroke-linecap" {
+        if low == "round" {
+            state.linecap = 1;
+        } else if low == "square" {
+            state.linecap = 2;
+        } else {
+            state.linecap = 0;
+        }
+    } else if name == "stroke-linejoin" {
+        if low == "round" {
+            state.linejoin = 1;
+        } else if low == "bevel" {
+            state.linejoin = 2;
+        } else {
+            state.linejoin = 0;
+        }
+    } else if name == "stroke-miterlimit" {
+        let n = css_parse_number(&v);
+        if n.ok == 1 && n.value >= 1.0 {
+            state.miter_limit = n.value;
+        }
+    } else if name == "stroke-dasharray" {
+        state.dash = if low == "none" { String::from("") } else { v.clone() };
+    } else if name == "stroke-dashoffset" {
+        state.dash_offset = svg_length(&v, state.vp_w, state.font_size, 0.0);
+    } else if name == "font-size" {
+        let fs = svg_length(&v, state.font_size, state.font_size, -1.0);
+        if fs > 0.0 {
+            state.font_size = fs;
+        } else if low == "small" {
+            state.font_size = 13.0;
+        } else if low == "medium" {
+            state.font_size = 16.0;
+        } else if low == "large" {
+            state.font_size = 18.0;
+        }
+    } else if name == "font-weight" {
+        if low == "bold" || low == "bolder" {
+            state.font_weight = 700;
+        } else if low == "normal" {
+            state.font_weight = 400;
+        } else {
+            let n = css_parse_number(&v);
+            if n.ok == 1 {
+                state.font_weight = n.value as i32;
+            }
+        }
+    } else if name == "text-anchor" {
+        if low == "middle" {
+            state.text_anchor = 1;
+        } else if low == "end" {
+            state.text_anchor = 2;
+        } else {
+            state.text_anchor = 0;
+        }
+    } else if name == "visibility" {
+        state.visibility = if low == "hidden" || low == "collapse" { 1 } else { 0 };
+    }
+    // display is handled by the caller (not inherited).
+}
+
+fn svg_clamp01(v: f64) -> f64 {
+    if v < 0.0 {
+        return 0.0;
+    }
+    if v > 1.0 {
+        return 1.0;
+    }
+    return v;
+}
+
+// Presentation attributes that map to properties.
+fn svg_is_presentation_attr(name: &str) -> bool {
+    return name == "fill" || name == "stroke" || name == "color" ||
+        name == "opacity" || name == "fill-opacity" ||
+        name == "stroke-opacity" || name == "stroke-width" ||
+        name == "fill-rule" || name == "clip-rule" ||
+        name == "stroke-linecap" || name == "stroke-linejoin" ||
+        name == "stroke-miterlimit" || name == "stroke-dasharray" ||
+        name == "stroke-dashoffset" || name == "font-size" ||
+        name == "font-weight" || name == "text-anchor" ||
+        name == "visibility";
+}
+
+// Effective state for an element: inherited state, then
+// presentation attributes, then matching <style> rules
+// (specificity then order), then the style attribute.
+fn svg_element_state(r: &SvgRender, node: i32, parent: &SvgState) -> SvgState {
+    let mut state = svg_state_clone(parent);
+    let mut i = 0;
+    while i < r.doc.attr_count[node] {
+        let name = r.doc.attr_names[r.doc.attr_first[node] + i].clone();
+        if svg_is_presentation_attr(&name) {
+            let value = r.doc.attr_values[r.doc.attr_first[node] + i].clone();
+            svg_apply_property(&mut state, &name, &value);
+        }
+        i += 1;
+    }
+    // Style rules in specificity order: tag/universal, class, id.
+    let tag = r.doc.name[node].clone();
+    let class_attr = svg_attr(&r.doc, node, "class");
+    let id_attr = svg_attr(&r.doc, node, "id");
+    let mut pass = 0;
+    while pass < 3 {
+        let mut rule = 0;
+        while rule < r.rule_sel.len() {
+            let kind = r.rule_sel_kind[rule];
+            let sel = r.rule_sel[rule].clone();
+            let mut matches = false;
+            if pass == 0 && (kind == 3 || (kind == 0 && sel == tag)) {
+                matches = true;
+            } else if pass == 1 && kind == 1 &&
+                      css_token_contains(&class_attr, &sel) {
+                matches = true;
+            } else if pass == 2 && kind == 2 && sel == id_attr &&
+                      id_attr.len() > 0 {
+                matches = true;
+            }
+            if matches {
+                let mut d = 0;
+                while d < r.rule_decl_count[rule] {
+                    let idx = r.rule_decl_first[rule] + d;
+                    let dn = r.decl_name[idx].clone();
+                    let dv = r.decl_value[idx].clone();
+                    svg_apply_property(&mut state, &dn, &dv);
+                    d += 1;
+                }
+            }
+            rule += 1;
+        }
+        pass += 1;
+    }
+    let style_attr = svg_attr(&r.doc, node, "style");
+    if style_attr.len() > 0 {
+        svg_apply_decls(&mut state, &style_attr);
+    }
+    return state;
+}
+
+fn svg_display_none(r: &SvgRender, node: i32) -> bool {
+    let style_attr = css_lower(&svg_attr(&r.doc, node, "style"));
+    if css_find(&style_attr, "display", 0) >= 0 &&
+       css_find(&style_attr, "none", 0) >= 0 {
+        // Crude but effective for the common display:none.
+        let parts = css_split_top(&style_attr, 59);
+        let mut i = 0;
+        while i < parts.len() {
+            let part = css_trim(&parts[i].clone());
+            if css_starts_with(&part, "display") &&
+               css_find(&part, "none", 0) >= 0 {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    if css_lower(&css_trim(&svg_attr(&r.doc, node, "display"))) == "none" {
+        return true;
+    }
+    return false;
+}
+
+// ---- gradients ----
+
+struct SvgGradient {
+    kind: i32, // 0 linear, 1 radial
+    units: i32, // 0 objectBoundingBox, 1 userSpaceOnUse
+    spread: i32, // 0 pad, 1 reflect, 2 repeat
+    x1: f64, y1: f64, x2: f64, y2: f64, // linear
+    cx: f64, cy: f64, r: f64, fx: f64, fy: f64, // radial
+    transform: Vec<f64>,
+    stop_offset: Vec<f64>,
+    stop_color: Vec<i64>,
+    ok: i32,
+}
+
+fn svg_gradient_blank() -> SvgGradient {
+    let stop_offset: Vec<f64> = Vec::new();
+    let stop_color: Vec<i64> = Vec::new();
+    return SvgGradient {
+        kind: 0, units: 0, spread: 0,
+        x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0,
+        cx: 0.5, cy: 0.5, r: 0.5, fx: -1.0, fy: -1.0,
+        transform: svg_mat_identity(),
+        stop_offset: stop_offset, stop_color: stop_color, ok: 0,
+    };
+}
+
+fn svg_gradient_resolve(r: &SvgRender, id: &str, state: &SvgState,
+                        depth: i32) -> SvgGradient {
+    let mut g = svg_gradient_blank();
+    if depth > 8 {
+        return svg_gradient_blank();
+    }
+    let node = svg_find_id(&*r, id);
+    if node < 0 {
+        return svg_gradient_blank();
+    }
+    let tag = r.doc.name[node].clone();
+    if tag != "lineargradient" && tag != "radialgradient" {
+        return svg_gradient_blank();
+    }
+    g.ok = 1;
+    g.kind = if tag == "radialgradient" { 1 } else { 0 };
+    // href inheritance: start from the referenced gradient,
+    // then override with own attributes/stops.
+    let mut href = svg_attr(&r.doc, node, "href");
+    if href.len() == 0 {
+        href = svg_attr(&r.doc, node, "xlink:href");
+    }
+    if css_starts_with(&href, "#") {
+        let base = svg_gradient_resolve(r, &byt_substr(&href, 1, href.len()),
+                                        state, depth + 1);
+        if base.ok == 1 {
+            g.units = base.units;
+            g.spread = base.spread;
+            g.x1 = base.x1; g.y1 = base.y1;
+            g.x2 = base.x2; g.y2 = base.y2;
+            g.cx = base.cx; g.cy = base.cy; g.r = base.r;
+            g.fx = base.fx; g.fy = base.fy;
+            g.transform = base.transform;
+            g.stop_offset = base.stop_offset;
+            g.stop_color = base.stop_color;
+        }
+    }
+    let units = css_lower(&svg_attr(&r.doc, node, "gradientunits"));
+    if units == "userspaceonuse" {
+        g.units = 1;
+    } else if units == "objectboundingbox" {
+        g.units = 0;
+    }
+    let spread = css_lower(&svg_attr(&r.doc, node, "spreadmethod"));
+    if spread == "reflect" {
+        g.spread = 1;
+    } else if spread == "repeat" {
+        g.spread = 2;
+    } else if spread == "pad" {
+        g.spread = 0;
+    }
+    let gt = svg_attr(&r.doc, node, "gradienttransform");
+    if gt.len() > 0 {
+        g.transform = svg_parse_transform(&gt);
+    }
+    // Geometry attributes: fractions for objectBoundingBox
+    // (bare numbers or %), user units otherwise.
+    let diag = (state.vp_w * state.vp_w + state.vp_h * state.vp_h).sqrt() /
+        1.4142135623730951;
+    let mut ai = 0;
+    while ai < r.doc.attr_count[node] {
+        let name = r.doc.attr_names[r.doc.attr_first[node] + ai].clone();
+        let value = r.doc.attr_values[r.doc.attr_first[node] + ai].clone();
+        let base = if name == "x1" || name == "x2" || name == "cx" ||
+                      name == "fx" {
+            state.vp_w
+        } else if name == "y1" || name == "y2" || name == "cy" ||
+                  name == "fy" {
+            state.vp_h
+        } else {
+            diag
+        };
+        let mut v = svg_length(&value, base, state.font_size, -99999.0);
+        if v != -99999.0 {
+            if g.units == 0 && !svg_is_percent(&value) {
+                // Bare number in bbox units is already a fraction;
+                // svg_length returned it unchanged. Percent was
+                // scaled by the viewport, so divide back out.
+            } else if g.units == 0 && svg_is_percent(&value) {
+                v = v / base;
+            }
+            if name == "x1" { g.x1 = v; }
+            else if name == "y1" { g.y1 = v; }
+            else if name == "x2" { g.x2 = v; }
+            else if name == "y2" { g.y2 = v; }
+            else if name == "cx" { g.cx = v; }
+            else if name == "cy" { g.cy = v; }
+            else if name == "r" { g.r = v; }
+            else if name == "fx" { g.fx = v; }
+            else if name == "fy" { g.fy = v; }
+        }
+        ai += 1;
+    }
+    if g.fx < 0.0 {
+        g.fx = g.cx;
+    }
+    if g.fy < 0.0 {
+        g.fy = g.cy;
+    }
+    // Own stops replace inherited ones.
+    let mut own_offsets: Vec<f64> = Vec::new();
+    let mut own_colors: Vec<i64> = Vec::new();
+    let mut child = r.doc.first_child[node];
+    while child >= 0 {
+        if r.doc.kind[child] == 0 && r.doc.name[child].clone() == "stop" {
+            let off_s = svg_attr(&r.doc, child, "offset");
+            let mut off = 0.0;
+            if svg_is_percent(&off_s) {
+                off = svg_length(&off_s, 1.0, 16.0, 0.0);
+            } else {
+                let n = css_parse_number(&css_trim(&off_s));
+                if n.ok == 1 {
+                    off = n.value;
+                }
+            }
+            let mut color = css_pack_color(0, 0, 0, 255);
+            let sc = svg_attr(&r.doc, child, "stop-color");
+            if sc.len() > 0 {
+                let c = css_parse_color(&sc);
+                if c >= 0 {
+                    color = c;
+                }
+            }
+            let mut alpha = 1.0;
+            let so = svg_attr(&r.doc, child, "stop-opacity");
+            if so.len() > 0 {
+                let n = css_parse_number(&css_trim(&so));
+                if n.ok == 1 {
+                    alpha = svg_clamp01(
+                        if svg_is_percent(&so) { n.value / 100.0 } else { n.value });
+                }
+            }
+            // stop-color/opacity may also come from style.
+            let style_attr = svg_attr(&r.doc, child, "style");
+            if style_attr.len() > 0 {
+                let parts = css_split_top(&style_attr, 59);
+                let mut pi = 0;
+                while pi < parts.len() {
+                    let part = parts[pi].clone();
+                    let colon = css_find(&part, ":", 0);
+                    if colon > 0 {
+                        let dn = css_lower(&css_trim(
+                            &byt_substr(&part, 0, colon)));
+                        let dv = css_trim(&byt_substr(&part, colon + 1, part.len()));
+                        if dn == "stop-color" {
+                            let c = css_parse_color(&dv);
+                            if c >= 0 {
+                                color = c;
+                            }
+                        } else if dn == "stop-opacity" {
+                            let n = css_parse_number(&dv);
+                            if n.ok == 1 {
+                                alpha = svg_clamp01(n.value);
+                            }
+                        }
+                    }
+                    pi += 1;
+                }
+            }
+            let a = ((css_color_a(color) as f64) * alpha) as i32;
+            own_offsets.push(svg_clamp01(off));
+            own_colors.push(css_pack_color(css_color_r(color),
+                                           css_color_g(color),
+                                           css_color_b(color), a));
+        }
+        child = r.doc.next_sibling[child];
+    }
+    if own_offsets.len() > 0 {
+        // Enforce non-decreasing offsets.
+        let mut i = 1;
+        while i < own_offsets.len() {
+            if own_offsets[i] < own_offsets[i - 1] {
+                own_offsets[i] = own_offsets[i - 1];
+            }
+            i += 1;
+        }
+        g.stop_offset = own_offsets;
+        g.stop_color = own_colors;
+    }
+    return g;
+}
+
+// Colour at gradient parameter t (spread applied by caller
+// geometry; here t is already spread-mapped to [0,1] except
+// pad clamping).
+fn svg_gradient_color(g: &SvgGradient, t_in: f64) -> i64 {
+    if g.stop_offset.len() == 0 {
+        return css_pack_color(0, 0, 0, 0);
+    }
+    let mut t = t_in;
+    if g.spread == 1 {
+        // reflect
+        let period = 2.0;
+        t = t - (t / period).floor() * period;
+        if t > 1.0 {
+            t = 2.0 - t;
+        }
+    } else if g.spread == 2 {
+        t = t - t.floor();
+    } else {
+        t = svg_clamp01(t);
+    }
+    if t <= g.stop_offset[0] {
+        return g.stop_color[0];
+    }
+    let last = g.stop_offset.len() - 1;
+    if t >= g.stop_offset[last] {
+        return g.stop_color[last];
+    }
+    let mut i = 1;
+    while i <= last {
+        if t <= g.stop_offset[i] {
+            let o0 = g.stop_offset[i - 1];
+            let o1 = g.stop_offset[i];
+            let f = if o1 > o0 { (t - o0) / (o1 - o0) } else { 0.0 };
+            let c0 = g.stop_color[i - 1];
+            let c1 = g.stop_color[i];
+            // Interpolate in premultiplied space.
+            let a0 = (css_color_a(c0) as f64) / 255.0;
+            let a1 = (css_color_a(c1) as f64) / 255.0;
+            let a = a0 + (a1 - a0) * f;
+            let mut rr = 0.0;
+            let mut gg = 0.0;
+            let mut bb = 0.0;
+            if a > 0.001 {
+                rr = ((css_color_r(c0) as f64) * a0 +
+                      ((css_color_r(c1) as f64) * a1 -
+                       (css_color_r(c0) as f64) * a0) * f) / a;
+                gg = ((css_color_g(c0) as f64) * a0 +
+                      ((css_color_g(c1) as f64) * a1 -
+                       (css_color_g(c0) as f64) * a0) * f) / a;
+                bb = ((css_color_b(c0) as f64) * a0 +
+                      ((css_color_b(c1) as f64) * a1 -
+                       (css_color_b(c0) as f64) * a0) * f) / a;
+            }
+            return css_pack_color(
+                svg_clamp255(rr), svg_clamp255(gg), svg_clamp255(bb),
+                svg_clamp255(a * 255.0));
+        }
+        i += 1;
+    }
+    return g.stop_color[last];
+}
+
+fn svg_clamp255(v: f64) -> i32 {
+    let r = (v + 0.5).floor() as i32;
+    if r < 0 {
+        return 0;
+    }
+    if r > 255 {
+        return 255;
+    }
+    return r;
+}
+
+// ---- rasterization ----
+
+// Source-over blend one pixel with coverage-scaled alpha.
+fn svg_blend(r: &mut SvgRender, x: i32, y: i32, color: i64, alpha: f64) {
+    if x < 0 || y < 0 || x >= r.w || y >= r.h {
+        return;
+    }
+    let idx = y * r.w + x;
+    let clip_a = (r.clip[idx] as f64) / 255.0;
+    let a = alpha * clip_a * ((css_color_a(color) as f64) / 255.0);
+    if a <= 0.001 {
+        return;
+    }
+    if r.mode == 1 {
+        let v = (a * 255.0) as i32;
+        if v > r.clip_new[idx] as i32 {
+            r.clip_new[idx] = (if v > 255 { 255 } else { v }) as u8;
+        }
+        return;
+    }
+    let o = idx * 4;
+    let da = (r.rgba[o + 3] as f64) / 255.0;
+    let out_a = a + da * (1.0 - a);
+    if out_a <= 0.001 {
+        return;
+    }
+    let sr = css_color_r(color) as f64;
+    let sg = css_color_g(color) as f64;
+    let sb = css_color_b(color) as f64;
+    let dr = r.rgba[o] as f64;
+    let dg = r.rgba[o + 1] as f64;
+    let db = r.rgba[o + 2] as f64;
+    r.rgba[o] = svg_clamp255((sr * a + dr * da * (1.0 - a)) / out_a) as u8;
+    r.rgba[o + 1] = svg_clamp255((sg * a + dg * da * (1.0 - a)) / out_a) as u8;
+    r.rgba[o + 2] = svg_clamp255((sb * a + db * da * (1.0 - a)) / out_a) as u8;
+    r.rgba[o + 3] = svg_clamp255(out_a * 255.0) as u8;
+}
+
+// Paint colour at a device point. kind: 1 solid, 2 gradient.
+// inv maps device -> user space; bbox is the shape's user-space
+// bounding box [x, y, w, h] for objectBoundingBox gradients.
+fn svg_paint_color(r: &SvgRender, kind: i32, color: i64,
+                   grad: &SvgGradient, state: &SvgState,
+                   inv: &Vec<f64>, bbox: &Vec<f64>,
+                   dev_x: f64, dev_y: f64) -> i64 {
+    if kind != 2 || grad.ok == 0 {
+        if kind == 2 {
+            return color; // fallback colour
+        }
+        return color;
+    }
+    // User-space point, then gradient space.
+    let ux = svg_mat_apply_x(inv, dev_x, dev_y);
+    let uy = svg_mat_apply_y(inv, dev_x, dev_y);
+    let mut gx = ux;
+    let mut gy = uy;
+    if grad.units == 0 {
+        gx = if bbox[2] > 0.0 { (ux - bbox[0]) / bbox[2] } else { 0.0 };
+        gy = if bbox[3] > 0.0 { (uy - bbox[1]) / bbox[3] } else { 0.0 };
+    }
+    // gradientTransform maps gradient space to user/bbox space,
+    // so invert it to sample.
+    let ginv = svg_mat_inverse(&grad.transform);
+    let px = svg_mat_apply_x(&ginv, gx, gy);
+    let py = svg_mat_apply_y(&ginv, gx, gy);
+    let mut t = 0.0;
+    if grad.kind == 0 {
+        let dx = grad.x2 - grad.x1;
+        let dy = grad.y2 - grad.y1;
+        let len2 = dx * dx + dy * dy;
+        if len2 > 0.0000001 {
+            t = ((px - grad.x1) * dx + (py - grad.y1) * dy) / len2;
+        } else {
+            t = 1.0;
+        }
+    } else {
+        // Solve |p - (f + t*(c-f))| = t*r for t >= 0.
+        let fx = grad.fx;
+        let fy = grad.fy;
+        let dcx = grad.cx - fx;
+        let dcy = grad.cy - fy;
+        let dpx = px - fx;
+        let dpy = py - fy;
+        let a = dcx * dcx + dcy * dcy - grad.r * grad.r;
+        let b = -2.0 * (dpx * dcx + dpy * dcy);
+        let c = dpx * dpx + dpy * dpy;
+        if a.abs() < 0.0000001 {
+            if b.abs() > 0.0000001 {
+                t = -c / b;
+            }
+        } else {
+            let disc = b * b - 4.0 * a * c;
+            if disc >= 0.0 {
+                let sq = disc.sqrt();
+                let t1 = (-b + sq) / (2.0 * a);
+                let t2 = (-b - sq) / (2.0 * a);
+                t = if t1 > t2 { t1 } else { t2 };
+            }
+        }
+        if t < 0.0 {
+            t = 0.0;
+        }
+    }
+    let _unused = state.opacity;
+    return svg_gradient_color(grad, t);
+}
+
+// Fill a flattened path (user space) with the given paint.
+// alpha already includes opacity and fill/stroke-opacity.
+fn svg_fill_path(r: &mut SvgRender, path: &SvgPath, state: &SvgState,
+                 kind: i32, color: i64, grad_id: &str, alpha: f64,
+                 fill_rule: i32) {
+    if kind == 0 || alpha <= 0.001 || path.xs.len() == 0 {
+        return;
+    }
+    let grad = if kind == 2 {
+        svg_gradient_resolve(&*r, grad_id, state, 0)
+    } else {
+svg_gradient_blank()
+    };
+    // Transform points to device space; track user bbox.
+    let mut dxs: Vec<f64> = Vec::new();
+    let mut dys: Vec<f64> = Vec::new();
+    let mut min_x = 1000000000000000000000000000000.0;
+    let mut min_y = 1000000000000000000000000000000.0;
+    let mut max_x = -1000000000000000000000000000000.0;
+    let mut max_y = -1000000000000000000000000000000.0;
+    let mut umin_x = 1000000000000000000000000000000.0;
+    let mut umin_y = 1000000000000000000000000000000.0;
+    let mut umax_x = -1000000000000000000000000000000.0;
+    let mut umax_y = -1000000000000000000000000000000.0;
+    let mut i = 0;
+    while i < path.xs.len() {
+        let ux = path.xs[i];
+        let uy = path.ys[i];
+        if ux < umin_x { umin_x = ux; }
+        if uy < umin_y { umin_y = uy; }
+        if ux > umax_x { umax_x = ux; }
+        if uy > umax_y { umax_y = uy; }
+        let dx = svg_mat_apply_x(&state.m, ux, uy);
+        let dy = svg_mat_apply_y(&state.m, ux, uy);
+        dxs.push(dx);
+        dys.push(dy);
+        if dx < min_x { min_x = dx; }
+        if dy < min_y { min_y = dy; }
+        if dx > max_x { max_x = dx; }
+        if dy > max_y { max_y = dy; }
+        i += 1;
+    }
+    let mut bbox: Vec<f64> = Vec::new();
+    bbox.push(umin_x);
+    bbox.push(umin_y);
+    bbox.push(umax_x - umin_x);
+    bbox.push(umax_y - umin_y);
+    let inv = svg_mat_inverse(&state.m);
+    let mut y0 = min_y.floor() as i32;
+    let mut y1 = max_y.ceil() as i32;
+    if y0 < 0 { y0 = 0; }
+    if y1 > r.h { y1 = r.h; }
+    if y1 <= y0 {
+        return;
+    }
+    let mut cov: Vec<f64> = Vec::new();
+    let mut ci = 0;
+    while ci < r.w {
+        cov.push(0.0);
+        ci += 1;
+    }
+    let mut row = y0;
+    while row < y1 {
+        let mut zi = 0;
+        while zi < r.w {
+            cov[zi] = 0.0;
+            zi += 1;
+        }
+        let mut sub = 0;
+        while sub < 4 {
+            let yy = (row as f64) + ((sub as f64) + 0.5) / 4.0;
+            // Edge intersections with this scanline.
+            let mut ix: Vec<f64> = Vec::new();
+            let mut idir: Vec<i32> = Vec::new();
+            let mut sp = 0;
+            while sp < path.starts.len() {
+                let start = path.starts[sp];
+                let end = if sp + 1 < path.starts.len() {
+                    path.starts[sp + 1]
+                } else {
+                    path.xs.len()
+                };
+                let mut e = start;
+                while e < end {
+                    let nxt = if e + 1 < end { e + 1 } else { start };
+                    let ex1 = dxs[e];
+                    let ey1 = dys[e];
+                    let ex2 = dxs[nxt];
+                    let ey2 = dys[nxt];
+                    if (ey1 <= yy && yy < ey2) || (ey2 <= yy && yy < ey1) {
+                        let t = (yy - ey1) / (ey2 - ey1);
+                        ix.push(ex1 + t * (ex2 - ex1));
+                        idir.push(if ey2 > ey1 { 1 } else { -1 });
+                    }
+                    e += 1;
+                }
+                sp += 1;
+            }
+            // Insertion sort by x.
+            let mut a = 1;
+            while a < ix.len() {
+                let mut b = a;
+                while b > 0 && ix[b] < ix[b - 1] {
+                    let tx = ix[b - 1];
+                    ix[b - 1] = ix[b];
+                    ix[b] = tx;
+                    let td = idir[b - 1];
+                    idir[b - 1] = idir[b];
+                    idir[b] = td;
+                    b -= 1;
+                }
+                a += 1;
+            }
+            // Walk spans.
+            let mut winding = 0;
+            let mut k = 0;
+            while k < ix.len() {
+                winding += idir[k];
+                let inside = if fill_rule == 1 {
+                    winding % 2 != 0
+                } else {
+                    winding != 0
+                };
+                if inside && k + 1 < ix.len() {
+                    let span_x0 = ix[k];
+                    let span_x1 = ix[k + 1];
+                    let mut px = span_x0.floor() as i32;
+                    let px_end = span_x1.ceil() as i32;
+                    if px < 0 {
+                        px = 0;
+                    }
+                    while px < px_end && px < r.w {
+                        let lo = if span_x0 > (px as f64) { span_x0 } else { px as f64 };
+                        let hi = if span_x1 < (px as f64) + 1.0 {
+                            span_x1
+                        } else {
+                            (px as f64) + 1.0
+                        };
+                        if hi > lo {
+                            cov[px] += (hi - lo) * 0.25;
+                        }
+                        px += 1;
+                    }
+                }
+                k += 1;
+            }
+            sub += 1;
+        }
+        let mut x = 0;
+        while x < r.w {
+            if cov[x] > 0.001 {
+                let c = svg_paint_color(&*r, kind, color, &grad, state,
+                                        &inv, &bbox,
+                                        (x as f64) + 0.5, (row as f64) + 0.5);
+                svg_blend(&mut *r, x, row, c, alpha * cov[x]);
+            }
+            x += 1;
+        }
+        row += 1;
+    }
+}
+
+// ---- stroke outline ----
+
+fn svg_push_pt(xs: &mut Vec<f64>, ys: &mut Vec<f64>, x: f64, y: f64) {
+    let n = xs.len();
+    if n > 0 && xs[n - 1] == x && ys[n - 1] == y {
+        return;
+    }
+    xs.push(x);
+    ys.push(y);
+}
+
+// Arc points around (cx, cy) radius rad from angle a0 to a1
+// (signed sweep), exclusive of the first point.
+fn svg_arc_pts(xs: &mut Vec<f64>, ys: &mut Vec<f64>, cx: f64, cy: f64,
+               rad: f64, a0: f64, sweep: f64) {
+    let pi = 3.141592653589793;
+    let mut steps = (sweep.abs() / (pi / 8.0)) as i32;
+    if steps < 1 {
+        steps = 1;
+    }
+    if steps > 32 {
+        steps = 32;
+    }
+    let mut i = 1;
+    while i <= steps {
+        let a = a0 + sweep * (i as f64) / (steps as f64);
+        svg_push_pt(&mut *xs, &mut *ys, cx + rad * a.cos(), cy + rad * a.sin());
+        i += 1;
+    }
+}
+
+// Outline one subpath (points [start, end)) as a fillable path.
+// Appends subpaths to `out`.
+fn svg_stroke_subpath(out: &mut SvgPath, path: &SvgPath, start: i32,
+                      end: i32, closed: i32, state: &SvgState) {
+    let hw = state.stroke_width / 2.0;
+    if hw <= 0.0 || end - start < 1 {
+        return;
+    }
+    // Collect points, dropping duplicates and (for closed) a
+    // repeated first point at the end.
+    let mut px: Vec<f64> = Vec::new();
+    let mut py: Vec<f64> = Vec::new();
+    let mut i = start;
+    while i < end {
+        svg_push_pt(&mut px, &mut py, path.xs[i], path.ys[i]);
+        i += 1;
+    }
+    if closed == 1 && px.len() > 1 &&
+       px[0] == px[px.len() - 1] && py[0] == py[px.len() - 1] {
+        px.pop();
+        py.pop();
+    }
+    let n = px.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        // Degenerate: round/square cap draws a dot.
+        if state.linecap == 1 {
+            svg_path_move(&mut *out, px[0] + hw, py[0]);
+            let mut ax: Vec<f64> = Vec::new();
+            let mut ay: Vec<f64> = Vec::new();
+            svg_arc_pts(&mut ax, &mut ay, px[0], py[0], hw, 0.0,
+                        6.283185307179586);
+            let mut k = 0;
+            while k < ax.len() {
+                svg_path_line(&mut *out, ax[k], ay[k]);
+                k += 1;
+            }
+            svg_path_close(&mut *out);
+        } else if state.linecap == 2 {
+            svg_path_move(&mut *out, px[0] - hw, py[0] - hw);
+            svg_path_line(&mut *out, px[0] + hw, py[0] - hw);
+            svg_path_line(&mut *out, px[0] + hw, py[0] + hw);
+            svg_path_line(&mut *out, px[0] - hw, py[0] + hw);
+            svg_path_close(&mut *out);
+        }
+        return;
+    }
+    // Square caps extend the endpoints.
+    if closed == 0 && state.linecap == 2 {
+        let d0x = px[1] - px[0];
+        let d0y = py[1] - py[0];
+        let l0 = (d0x * d0x + d0y * d0y).sqrt();
+        if l0 > 0.0 {
+            px[0] -= d0x / l0 * hw;
+            py[0] -= d0y / l0 * hw;
+        }
+        let dnx = px[n - 1] - px[n - 2];
+        let dny = py[n - 1] - py[n - 2];
+        let ln = (dnx * dnx + dny * dny).sqrt();
+        if ln > 0.0 {
+            px[n - 1] += dnx / ln * hw;
+            py[n - 1] += dny / ln * hw;
+        }
+    }
+    let mut left_x: Vec<f64> = Vec::new();
+    let mut left_y: Vec<f64> = Vec::new();
+    let mut right_x: Vec<f64> = Vec::new();
+    let mut right_y: Vec<f64> = Vec::new();
+    let pi = 3.141592653589793;
+    let mut vi = 0;
+    while vi < n {
+        let is_first = vi == 0;
+        let is_last = vi == n - 1;
+        if closed == 0 && (is_first || is_last) {
+            let mut dx = px[1] - px[0];
+            let mut dy = py[1] - py[0];
+            if !is_first {
+                dx = px[n - 1] - px[n - 2];
+                dy = py[n - 1] - py[n - 2];
+            }
+            let len = (dx * dx + dy * dy).sqrt();
+            let ux = if len > 0.0 { dx / len } else { 1.0 };
+            let uy = if len > 0.0 { dy / len } else { 0.0 };
+            let nx = -uy;
+            let ny = ux;
+            svg_push_pt(&mut left_x, &mut left_y,
+                        px[vi] + nx * hw, py[vi] + ny * hw);
+            svg_push_pt(&mut right_x, &mut right_y,
+                        px[vi] - nx * hw, py[vi] - ny * hw);
+            vi += 1;
+            continue;
+        }
+        let prev = if is_first { n - 1 } else { vi - 1 };
+        let nxt = if is_last { 0 } else { vi + 1 };
+        let mut d1x = px[vi] - px[prev];
+        let mut d1y = py[vi] - py[prev];
+        let l1 = (d1x * d1x + d1y * d1y).sqrt();
+        if l1 > 0.0 {
+            d1x /= l1;
+            d1y /= l1;
+        }
+        let mut d2x = px[nxt] - px[vi];
+        let mut d2y = py[nxt] - py[vi];
+        let l2 = (d2x * d2x + d2y * d2y).sqrt();
+        if l2 > 0.0 {
+            d2x /= l2;
+            d2y /= l2;
+        }
+        let n1x = -d1y;
+        let n1y = d1x;
+        let n2x = -d2y;
+        let n2y = d2x;
+        let cross = d1x * d2y - d1y * d2x;
+        let dot = d1x * d2x + d1y * d2y;
+        // Miter direction/length.
+        let mut mx = n1x + n2x;
+        let mut my = n1y + n2y;
+        let ml = (mx * mx + my * my).sqrt();
+        let mut miter_ok = false;
+        let mut miter_len = hw;
+        if ml > 0.001 {
+            mx /= ml;
+            my /= ml;
+            let cos_half = mx * n1x + my * n1y;
+            if cos_half > 0.001 {
+                miter_len = hw / cos_half;
+                miter_ok = miter_len / hw <= state.miter_limit;
+            }
+        }
+        if dot > 0.9999 {
+            // Straight through.
+            svg_push_pt(&mut left_x, &mut left_y,
+                        px[vi] + n1x * hw, py[vi] + n1y * hw);
+            svg_push_pt(&mut right_x, &mut right_y,
+                        px[vi] - n1x * hw, py[vi] - n1y * hw);
+        } else if state.linejoin == 0 && miter_ok {
+            svg_push_pt(&mut left_x, &mut left_y,
+                        px[vi] + mx * miter_len, py[vi] + my * miter_len);
+            svg_push_pt(&mut right_x, &mut right_y,
+                        px[vi] - mx * miter_len, py[vi] - my * miter_len);
+        } else {
+            // Bevel or round: outer side gets two/arc points,
+            // inner side the miter point (or bevel if sharp).
+            let outer_is_right = cross > 0.0;
+            let inner_len = if ml > 0.001 && miter_len < hw * 10.0 {
+                miter_len
+            } else {
+                hw
+            };
+            if outer_is_right {
+                svg_push_pt(&mut left_x, &mut left_y,
+                            px[vi] + mx * inner_len, py[vi] + my * inner_len);
+                if state.linejoin == 1 {
+                    svg_push_pt(&mut right_x, &mut right_y,
+                                px[vi] - n1x * hw, py[vi] - n1y * hw);
+                    let a0 = svg_atan2(-n1y, -n1x);
+                    let mut sweep = svg_atan2(-n2y, -n2x) - a0;
+                    while sweep > pi {
+                        sweep -= 2.0 * pi;
+                    }
+                    while sweep < -pi {
+                        sweep += 2.0 * pi;
+                    }
+                    svg_arc_pts(&mut right_x, &mut right_y, px[vi], py[vi],
+                                hw, a0, sweep);
+                } else {
+                    svg_push_pt(&mut right_x, &mut right_y,
+                                px[vi] - n1x * hw, py[vi] - n1y * hw);
+                    svg_push_pt(&mut right_x, &mut right_y,
+                                px[vi] - n2x * hw, py[vi] - n2y * hw);
+                }
+            } else {
+                svg_push_pt(&mut right_x, &mut right_y,
+                            px[vi] - mx * inner_len, py[vi] - my * inner_len);
+                if state.linejoin == 1 {
+                    svg_push_pt(&mut left_x, &mut left_y,
+                                px[vi] + n1x * hw, py[vi] + n1y * hw);
+                    let a0 = svg_atan2(n1y, n1x);
+                    let mut sweep = svg_atan2(n2y, n2x) - a0;
+                    while sweep > pi {
+                        sweep -= 2.0 * pi;
+                    }
+                    while sweep < -pi {
+                        sweep += 2.0 * pi;
+                    }
+                    svg_arc_pts(&mut left_x, &mut left_y, px[vi], py[vi],
+                                hw, a0, sweep);
+                } else {
+                    svg_push_pt(&mut left_x, &mut left_y,
+                                px[vi] + n1x * hw, py[vi] + n1y * hw);
+                    svg_push_pt(&mut left_x, &mut left_y,
+                                px[vi] + n2x * hw, py[vi] + n2y * hw);
+                }
+            }
+        }
+        vi += 1;
+    }
+    if closed == 1 {
+        // Ring: left loop + reversed right loop (nonzero fill
+        // leaves the hole).
+        if left_x.len() > 0 {
+            svg_path_move(&mut *out, left_x[0], left_y[0]);
+            let mut k = 1;
+            while k < left_x.len() {
+                svg_path_line(&mut *out, left_x[k], left_y[k]);
+                k += 1;
+            }
+            svg_path_close(&mut *out);
+        }
+        if right_x.len() > 0 {
+            svg_path_move(&mut *out, right_x[right_x.len() - 1],
+                          right_y[right_x.len() - 1]);
+            let mut k = right_x.len() - 2;
+            while k >= 0 {
+                svg_path_line(&mut *out, right_x[k], right_y[k]);
+                k -= 1;
+            }
+            svg_path_close(&mut *out);
+        }
+        return;
+    }
+    // Open: left side forward, end cap, right side back, start cap.
+    if left_x.len() == 0 {
+        return;
+    }
+    svg_path_move(&mut *out, left_x[0], left_y[0]);
+    let mut k = 1;
+    while k < left_x.len() {
+        svg_path_line(&mut *out, left_x[k], left_y[k]);
+        k += 1;
+    }
+    if state.linecap == 1 {
+        // Semicircle around the end point from left to right.
+        let ex = px[n - 1];
+        let ey = py[n - 1];
+        let a0 = svg_atan2(left_y[left_y.len() - 1] - ey,
+                           left_x[left_x.len() - 1] - ex);
+        let dx = px[n - 1] - px[n - 2];
+        let dy = py[n - 1] - py[n - 2];
+        let dir_ang = svg_atan2(dy, dx);
+        // Sweep through the direction angle.
+        let mut sweep = pi;
+        let mid = a0 + sweep / 2.0;
+        let mut diff = mid - dir_ang;
+        while diff > pi {
+            diff -= 2.0 * pi;
+        }
+        while diff < -pi {
+            diff += 2.0 * pi;
+        }
+        if diff.abs() > pi / 2.0 {
+            sweep = -pi;
+        }
+        let mut ax: Vec<f64> = Vec::new();
+        let mut ay: Vec<f64> = Vec::new();
+        svg_arc_pts(&mut ax, &mut ay, ex, ey, hw, a0, sweep);
+        let mut j = 0;
+        while j < ax.len() {
+            svg_path_line(&mut *out, ax[j], ay[j]);
+            j += 1;
+        }
+    }
+    let mut k2 = right_x.len() - 1;
+    while k2 >= 0 {
+        svg_path_line(&mut *out, right_x[k2], right_y[k2]);
+        k2 -= 1;
+    }
+    if state.linecap == 1 {
+        let ex = px[0];
+        let ey = py[0];
+        let a0 = svg_atan2(right_y[0] - ey, right_x[0] - ex);
+        let dx = px[0] - px[1];
+        let dy = py[0] - py[1];
+        let dir_ang = svg_atan2(dy, dx);
+        let mut sweep = pi;
+        let mid = a0 + sweep / 2.0;
+        let mut diff = mid - dir_ang;
+        while diff > pi {
+            diff -= 2.0 * pi;
+        }
+        while diff < -pi {
+            diff += 2.0 * pi;
+        }
+        if diff.abs() > pi / 2.0 {
+            sweep = -pi;
+        }
+        let mut ax: Vec<f64> = Vec::new();
+        let mut ay: Vec<f64> = Vec::new();
+        svg_arc_pts(&mut ax, &mut ay, ex, ey, hw, a0, sweep);
+        let mut j = 0;
+        while j < ax.len() {
+            svg_path_line(&mut *out, ax[j], ay[j]);
+            j += 1;
+        }
+    }
+    svg_path_close(&mut *out);
+}
+
+// Split a path into dash segments (open subpaths).
+fn svg_dash_path(path: &SvgPath, state: &SvgState) -> SvgPath {
+    let mut pattern = svg_parse_numbers(&state.dash);
+    if pattern.len() == 0 {
+        return svg_path_clone(path);
+    }
+    if pattern.len() % 2 == 1 {
+        let mut extra: Vec<f64> = Vec::new();
+        let mut i = 0;
+        while i < pattern.len() {
+            extra.push(pattern[i]);
+            i += 1;
+        }
+        let mut j = 0;
+        while j < extra.len() {
+            pattern.push(extra[j]);
+            j += 1;
+        }
+    }
+    let mut total = 0.0;
+    let mut i = 0;
+    while i < pattern.len() {
+        if pattern[i] < 0.0 {
+            pattern[i] = 0.0;
+        }
+        total += pattern[i];
+        i += 1;
+    }
+    if total <= 0.0 {
+        return svg_path_clone(path);
+    }
+    let mut out = svg_path_new();
+    let mut sp = 0;
+    while sp < path.starts.len() {
+        let start = path.starts[sp];
+        let end = if sp + 1 < path.starts.len() {
+            path.starts[sp + 1]
+        } else {
+            path.xs.len()
+        };
+        // Walk segments (including closing segment).
+        let seg_count = if path.closed[sp] == 1 { end - start } else { end - start - 1 };
+        let mut dash_idx = 0;
+        let mut dash_left = pattern[0];
+        let mut offset = state.dash_offset;
+        // Advance into the pattern by the offset.
+        offset = offset - (offset / total).floor() * total;
+        while offset > 0.0 {
+            if offset >= dash_left {
+                offset -= dash_left;
+                dash_idx = (dash_idx + 1) % pattern.len();
+                dash_left = pattern[dash_idx];
+            } else {
+                dash_left -= offset;
+                offset = 0.0;
+            }
+        }
+        let mut pen_down = dash_idx % 2 == 0;
+        let mut started = false;
+        let mut seg = 0;
+        while seg < seg_count {
+            let a = start + seg;
+            let b = if seg + 1 < end - start { start + seg + 1 } else { start };
+            let mut x0 = path.xs[a];
+            let mut y0 = path.ys[a];
+            let x1 = path.xs[b];
+            let y1 = path.ys[b];
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let seg_len = (dx * dx + dy * dy).sqrt();
+            let mut travelled = 0.0;
+            while travelled < seg_len {
+                let step = if dash_left < seg_len - travelled {
+                    dash_left
+                } else {
+                    seg_len - travelled
+                };
+                let nx = x0 + dx * step / seg_len;
+                let ny = y0 + dy * step / seg_len;
+                if pen_down {
+                    if !started {
+                        svg_path_move(&mut out, x0, y0);
+                        started = true;
+                    }
+                    svg_path_line(&mut out, nx, ny);
+                }
+                travelled += step;
+                dash_left -= step;
+                x0 = nx;
+                y0 = ny;
+                if dash_left <= 0.0001 {
+                    dash_idx = (dash_idx + 1) % pattern.len();
+                    dash_left = pattern[dash_idx];
+                    pen_down = dash_idx % 2 == 0;
+                    if !pen_down {
+                        started = false;
+                    }
+                    if dash_left <= 0.0001 {
+                        // Zero-length dash: avoid spinning; a
+                        // zero dash with round cap is a dot,
+                        // approximated by a tiny segment.
+                        if pen_down {
+                            if !started {
+                                svg_path_move(&mut out, x0, y0);
+                                started = true;
+                            }
+                            svg_path_line(&mut out, x0 + 0.01, y0);
+                        }
+                        dash_idx = (dash_idx + 1) % pattern.len();
+                        dash_left = pattern[dash_idx];
+                        pen_down = dash_idx % 2 == 0;
+                        if !pen_down {
+                            started = false;
+                        }
+                    }
+                }
+            }
+            seg += 1;
+        }
+        sp += 1;
+    }
+    return out;
+}
+
+fn svg_path_clone(path: &SvgPath) -> SvgPath {
+    let mut out = svg_path_new();
+    let mut i = 0;
+    while i < path.xs.len() {
+        out.xs.push(path.xs[i]);
+        out.ys.push(path.ys[i]);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < path.starts.len() {
+        out.starts.push(path.starts[j]);
+        out.closed.push(path.closed[j]);
+        j += 1;
+    }
+    return out;
+}
+
+// Stroke a path: dash-split, outline each subpath, fill.
+fn svg_stroke_path(r: &mut SvgRender, path: &SvgPath, state: &SvgState) {
+    if state.stroke_kind == 0 || state.stroke_width <= 0.0 {
+        return;
+    }
+    let dashed = svg_dash_path(path, state);
+    let mut outline = svg_path_new();
+    let mut sp = 0;
+    while sp < dashed.starts.len() {
+        let start = dashed.starts[sp];
+        let end = if sp + 1 < dashed.starts.len() {
+            dashed.starts[sp + 1]
+        } else {
+            dashed.xs.len()
+        };
+        svg_stroke_subpath(&mut outline, &dashed, start, end,
+                           dashed.closed[sp], state);
+        sp += 1;
+    }
+    let alpha = state.opacity * state.stroke_opacity;
+    svg_fill_path(&mut *r, &outline, state, state.stroke_kind,
+                  state.stroke_color, &state.stroke_grad.clone(),
+                  alpha, 0);
+}
+
+// ---- element rendering ----
+
+struct SvgVb {
+    m: Vec<f64>,
+    user_w: f64,
+    user_h: f64,
+    has: i32,
+}
+
+// viewBox -> viewport transform honouring preserveAspectRatio.
+fn svg_viewbox(doc: &SvgDoc, node: i32, vp_w: f64, vp_h: f64) -> SvgVb {
+    let vb = svg_attr(doc, node, "viewbox");
+    let nums = svg_parse_numbers(&vb);
+    if nums.len() < 4 || nums[2] <= 0.0 || nums[3] <= 0.0 {
+        return SvgVb {
+            m: svg_mat_identity(), user_w: vp_w, user_h: vp_h, has: 0,
+        };
+    }
+    let min_x = nums[0];
+    let min_y = nums[1];
+    let vb_w = nums[2];
+    let vb_h = nums[3];
+    let par = css_lower(&svg_attr(doc, node, "preserveaspectratio"));
+    let tokens = css_split_ws(&par);
+    let mut align = String::from("xmidymid");
+    let mut slice = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].clone();
+        if tok == "slice" {
+            slice = true;
+        } else if tok == "meet" {
+            // default
+        } else if tok.len() > 0 {
+            align = tok.clone();
+        }
+        i += 1;
+    }
+    let mut m = svg_mat_identity();
+    if align == "none" {
+        m[0] = vp_w / vb_w;
+        m[3] = vp_h / vb_h;
+        m[4] = -min_x * m[0];
+        m[5] = -min_y * m[3];
+    } else {
+        let sx = vp_w / vb_w;
+        let sy = vp_h / vb_h;
+        let s = if slice {
+            if sx > sy { sx } else { sy }
+        } else {
+            if sx < sy { sx } else { sy }
+        };
+        let mut ax = 0.5;
+        let mut ay = 0.5;
+        if css_starts_with(&align, "xmin") {
+            ax = 0.0;
+        } else if css_starts_with(&align, "xmax") {
+            ax = 1.0;
+        }
+        if css_find(&align, "ymin", 0) >= 0 {
+            ay = 0.0;
+        } else if css_find(&align, "ymax", 0) >= 0 {
+            ay = 1.0;
+        }
+        m[0] = s;
+        m[3] = s;
+        m[4] = (vp_w - vb_w * s) * ax - min_x * s;
+        m[5] = (vp_h - vb_h * s) * ay - min_y * s;
+    }
+    return SvgVb { m: m, user_w: vb_w, user_h: vb_h, has: 1 };
+}
+
+fn svg_shape_path(r: &SvgRender, node: i32, state: &SvgState) -> SvgPath {
+    let tag = r.doc.name[node].clone();
+    let mut p = svg_path_new();
+    let diag = (state.vp_w * state.vp_w + state.vp_h * state.vp_h).sqrt() /
+        1.4142135623730951;
+    let em = state.font_size;
+    if tag == "path" {
+        p = svg_parse_path(&svg_attr(&r.doc, node, "d"));
+    } else if tag == "rect" {
+        let x = svg_length(&svg_attr(&r.doc, node, "x"), state.vp_w, em, 0.0);
+        let y = svg_length(&svg_attr(&r.doc, node, "y"), state.vp_h, em, 0.0);
+        let w = svg_length(&svg_attr(&r.doc, node, "width"), state.vp_w, em, 0.0);
+        let h = svg_length(&svg_attr(&r.doc, node, "height"), state.vp_h, em, 0.0);
+        if w > 0.0 && h > 0.0 {
+        let mut rx = svg_length(&svg_attr(&r.doc, node, "rx"), state.vp_w, em, -1.0);
+        let mut ry = svg_length(&svg_attr(&r.doc, node, "ry"), state.vp_h, em, -1.0);
+        if rx < 0.0 && ry < 0.0 {
+            rx = 0.0;
+            ry = 0.0;
+        } else if rx < 0.0 {
+            rx = ry;
+        } else if ry < 0.0 {
+            ry = rx;
+        }
+        if rx > w / 2.0 {
+            rx = w / 2.0;
+        }
+        if ry > h / 2.0 {
+            ry = h / 2.0;
+        }
+        if rx <= 0.0 || ry <= 0.0 {
+            svg_path_move(&mut p, x, y);
+            svg_path_line(&mut p, x + w, y);
+            svg_path_line(&mut p, x + w, y + h);
+            svg_path_line(&mut p, x, y + h);
+            svg_path_close(&mut p);
+        } else {
+        // Rounded rect: lines + quarter-ellipse corners.
+        let pi = 3.141592653589793;
+        svg_path_move(&mut p, x + rx, y);
+        svg_path_line(&mut p, x + w - rx, y);
+        svg_ellipse_arc(&mut p, x + w - rx, y + ry, rx, ry, -pi / 2.0, pi / 2.0);
+        svg_path_line(&mut p, x + w, y + h - ry);
+        svg_ellipse_arc(&mut p, x + w - rx, y + h - ry, rx, ry, 0.0, pi / 2.0);
+        svg_path_line(&mut p, x + rx, y + h);
+        svg_ellipse_arc(&mut p, x + rx, y + h - ry, rx, ry, pi / 2.0, pi / 2.0);
+        svg_path_line(&mut p, x, y + ry);
+        svg_ellipse_arc(&mut p, x + rx, y + ry, rx, ry, pi, pi / 2.0);
+        svg_path_close(&mut p);
+        }
+        }
+    } else if tag == "circle" || tag == "ellipse" {
+        let cx = svg_length(&svg_attr(&r.doc, node, "cx"), state.vp_w, em, 0.0);
+        let cy = svg_length(&svg_attr(&r.doc, node, "cy"), state.vp_h, em, 0.0);
+        let mut rx = 0.0;
+        let mut ry = 0.0;
+        if tag == "circle" {
+            rx = svg_length(&svg_attr(&r.doc, node, "r"), diag, em, 0.0);
+            ry = rx;
+        } else {
+            rx = svg_length(&svg_attr(&r.doc, node, "rx"), state.vp_w, em, 0.0);
+            ry = svg_length(&svg_attr(&r.doc, node, "ry"), state.vp_h, em, 0.0);
+        }
+        if rx > 0.0 && ry > 0.0 {
+            let pi = 3.141592653589793;
+            svg_path_move(&mut p, cx + rx, cy);
+            svg_ellipse_arc(&mut p, cx, cy, rx, ry, 0.0, 2.0 * pi);
+            svg_path_close(&mut p);
+        }
+    } else if tag == "line" {
+        let x1 = svg_length(&svg_attr(&r.doc, node, "x1"), state.vp_w, em, 0.0);
+        let y1 = svg_length(&svg_attr(&r.doc, node, "y1"), state.vp_h, em, 0.0);
+        let x2 = svg_length(&svg_attr(&r.doc, node, "x2"), state.vp_w, em, 0.0);
+        let y2 = svg_length(&svg_attr(&r.doc, node, "y2"), state.vp_h, em, 0.0);
+        svg_path_move(&mut p, x1, y1);
+        svg_path_line(&mut p, x2, y2);
+    } else if tag == "polyline" || tag == "polygon" {
+        let nums = svg_parse_numbers(&svg_attr(&r.doc, node, "points"));
+        let mut i = 0;
+        while i + 1 < nums.len() {
+            if i == 0 {
+                svg_path_move(&mut p, nums[i], nums[i + 1]);
+            } else {
+                svg_path_line(&mut p, nums[i], nums[i + 1]);
+            }
+            i += 2;
+        }
+        if tag == "polygon" {
+            svg_path_close(&mut p);
+        }
+    }
+    return p;
+}
+
+fn svg_ellipse_arc(p: &mut SvgPath, cx: f64, cy: f64, rx: f64, ry: f64,
+                   a0: f64, sweep: f64) {
+    let rmax = if rx > ry { rx } else { ry };
+    let mut steps = (sweep.abs() * rmax / 4.0) as i32;
+    if steps < 4 {
+        steps = 4;
+    }
+    if steps > 128 {
+        steps = 128;
+    }
+    let mut i = 1;
+    while i <= steps {
+        let a = a0 + sweep * (i as f64) / (steps as f64);
+        svg_path_line(&mut *p, cx + rx * a.cos(), cy + ry * a.sin());
+        i += 1;
+    }
+}
+
+fn svg_render_children(r: &mut SvgRender, node: i32, state: &SvgState,
+                       depth: i32) {
+    let mut child = r.doc.first_child[node];
+    while child >= 0 {
+        svg_render_node(&mut *r, child, state, depth + 1);
+        child = r.doc.next_sibling[child];
+    }
+}
+
+// Extract url(#id) from a clip-path attribute/style value.
+fn svg_clip_id(r: &SvgRender, node: i32) -> String {
+    let mut value = svg_attr(&r.doc, node, "clip-path");
+    if value.len() == 0 {
+        let style_attr = svg_attr(&r.doc, node, "style");
+        let parts = css_split_top(&style_attr, 59);
+        let mut i = 0;
+        while i < parts.len() {
+            let part = parts[i].clone();
+            let colon = css_find(&part, ":", 0);
+            if colon > 0 &&
+               css_lower(&css_trim(&byt_substr(&part, 0, colon))) == "clip-path" {
+                value = css_trim(&byt_substr(&part, colon + 1, part.len()));
+            }
+            i += 1;
+        }
+    }
+    let low = css_lower(&value);
+    let start = css_find(&low, "url(", 0);
+    if start < 0 {
+        return String::from("");
+    }
+    let hash = css_find(&value, "#", start);
+    let close = css_find(&value, ")", start);
+    if hash < 0 || close < 0 || close <= hash + 1 {
+        return String::from("");
+    }
+    return css_trim(&byt_substr(&value, hash + 1, close));
+}
+
+fn svg_render_node(r: &mut SvgRender, node: i32, parent: &SvgState,
+                   depth: i32) {
+    if depth > 100 || r.doc.kind[node] != 0 {
+        return;
+    }
+    let tag = r.doc.name[node].clone();
+    if tag == "defs" || tag == "title" || tag == "desc" ||
+       tag == "metadata" || tag == "style" || tag == "script" ||
+       tag == "lineargradient" || tag == "radialgradient" ||
+       tag == "clippath" || tag == "mask" || tag == "pattern" ||
+       tag == "marker" || tag == "filter" || tag == "symbol" ||
+       tag == "image" || tag == "foreignobject" || tag == "animate" ||
+       tag == "animatetransform" || tag == "set" || tag == "mpath" {
+        return;
+    }
+    if svg_display_none(&*r, node) {
+        return;
+    }
+    let mut state = svg_element_state(&*r, node, parent);
+    let transform = svg_attr(&r.doc, node, "transform");
+    if transform.len() > 0 {
+        state.m = svg_mat_mul(&state.m, &svg_parse_transform(&transform));
+    }
+    // clip-path: build a mask from the clip children, intersect
+    // with the current clip, render, restore.
+    let clip_id = svg_clip_id(&*r, node);
+    if clip_id.len() > 0 && r.mode == 0 {
+        let clip_node = svg_find_id(&*r, &clip_id);
+        if clip_node >= 0 && r.doc.name[clip_node].clone() == "clippath" {
+            let saved_clip = svg_clone_bytes(&r.clip);
+            let mut zeros: Vec<u8> = Vec::new();
+            zeros.reserve(r.w * r.h);
+            let mut i = 0;
+            while i < r.w * r.h {
+                zeros.push(0);
+                i += 1;
+            }
+            r.clip_new = zeros;
+            r.mode = 1;
+            let clip_transform = svg_attr(&r.doc, clip_node, "transform");
+            let mut clip_state = svg_state_clone(&state);
+            if clip_transform.len() > 0 {
+                clip_state.m = svg_mat_mul(&clip_state.m,
+                                           &svg_parse_transform(&clip_transform));
+            }
+            svg_render_children(&mut *r, clip_node, &clip_state, depth + 1);
+            r.mode = 0;
+            let mut j = 0;
+            while j < r.w * r.h {
+                let v = (saved_clip[j] as i32) * (r.clip_new[j] as i32) / 255;
+                r.clip[j] = v as u8;
+                j += 1;
+            }
+            svg_render_element(&mut *r, node, &tag, &state, depth);
+            r.clip = saved_clip;
+            return;
+        }
+    }
+    svg_render_element(&mut *r, node, &tag, &state, depth);
+}
+
+fn svg_clone_bytes(v: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.reserve(v.len());
+    let mut i = 0;
+    while i < v.len() {
+        out.push(v[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn svg_render_element(r: &mut SvgRender, node: i32, tag: &str,
+                      state: &SvgState, depth: i32) {
+    if tag == "svg" {
+        // Nested viewport.
+        let x = svg_length(&svg_attr(&r.doc, node, "x"), state.vp_w,
+                           state.font_size, 0.0);
+        let y = svg_length(&svg_attr(&r.doc, node, "y"), state.vp_h,
+                           state.font_size, 0.0);
+        let w = svg_length(&svg_attr(&r.doc, node, "width"), state.vp_w,
+                           state.font_size, state.vp_w);
+        let h = svg_length(&svg_attr(&r.doc, node, "height"), state.vp_h,
+                           state.font_size, state.vp_h);
+        let vb = svg_viewbox(&r.doc, node, w, h);
+        let mut child_state = svg_state_clone(state);
+        let mut translate = svg_mat_identity();
+        translate[4] = x;
+        translate[5] = y;
+        child_state.m = svg_mat_mul(&state.m,
+                                    &svg_mat_mul(&translate, &vb.m));
+        child_state.vp_w = vb.user_w;
+        child_state.vp_h = vb.user_h;
+        // Overflow hidden: clip to the viewport rect.
+        let saved_clip = svg_clone_bytes(&r.clip);
+        if r.mode == 0 {
+            let cx0 = svg_mat_apply_x(&state.m, x, y);
+            let cy0 = svg_mat_apply_y(&state.m, x, y);
+            let cx1 = svg_mat_apply_x(&state.m, x + w, y + h);
+            let cy1 = svg_mat_apply_y(&state.m, x + w, y + h);
+            let rx0 = if cx0 < cx1 { cx0 } else { cx1 };
+            let ry0 = if cy0 < cy1 { cy0 } else { cy1 };
+            let rx1 = if cx0 > cx1 { cx0 } else { cx1 };
+            let ry1 = if cy0 > cy1 { cy0 } else { cy1 };
+            let mut py = 0;
+            while py < r.h {
+                let mut px = 0;
+                while px < r.w {
+                    if (px as f64) + 0.5 < rx0 || (px as f64) + 0.5 >= rx1 ||
+                       (py as f64) + 0.5 < ry0 || (py as f64) + 0.5 >= ry1 {
+                        r.clip[py * r.w + px] = 0;
+                    }
+                    px += 1;
+                }
+                py += 1;
+            }
+        }
+        svg_render_children(&mut *r, node, &child_state, depth);
+        r.clip = saved_clip;
+        return;
+    }
+    if tag == "g" || tag == "a" {
+        svg_render_children(&mut *r, node, state, depth);
+        return;
+    }
+    if tag == "switch" {
+        let mut child = r.doc.first_child[node];
+        while child >= 0 {
+            if r.doc.kind[child] == 0 && !svg_display_none(&*r, child) {
+                svg_render_node(&mut *r, child, state, depth + 1);
+                return;
+            }
+            child = r.doc.next_sibling[child];
+        }
+        return;
+    }
+    if tag == "use" {
+        let mut href = svg_attr(&r.doc, node, "href");
+        if href.len() == 0 {
+            href = svg_attr(&r.doc, node, "xlink:href");
+        }
+        if !css_starts_with(&href, "#") {
+            return;
+        }
+        let target = svg_find_id(&*r, &byt_substr(&href, 1, href.len()));
+        if target < 0 {
+            return;
+        }
+        let x = svg_length(&svg_attr(&r.doc, node, "x"), state.vp_w,
+                           state.font_size, 0.0);
+        let y = svg_length(&svg_attr(&r.doc, node, "y"), state.vp_h,
+                           state.font_size, 0.0);
+        let mut child_state = svg_state_clone(state);
+        let mut translate = svg_mat_identity();
+        translate[4] = x;
+        translate[5] = y;
+        child_state.m = svg_mat_mul(&state.m, &translate);
+        let target_tag = r.doc.name[target].clone();
+        if target_tag == "symbol" || target_tag == "svg" {
+            let w = svg_length(&svg_attr(&r.doc, node, "width"), state.vp_w,
+                               state.font_size, state.vp_w);
+            let h = svg_length(&svg_attr(&r.doc, node, "height"), state.vp_h,
+                               state.font_size, state.vp_h);
+            let vb = svg_viewbox(&r.doc, target, w, h);
+            child_state.m = svg_mat_mul(&child_state.m, &vb.m);
+            child_state.vp_w = vb.user_w;
+            child_state.vp_h = vb.user_h;
+            svg_render_children(&mut *r, target, &child_state, depth + 1);
+        } else {
+            svg_render_node(&mut *r, target, &child_state, depth + 1);
+        }
+        return;
+    }
+    if tag == "text" {
+        if state.visibility == 0 && r.mode == 0 {
+            svg_render_text(&mut *r, node, state, depth);
+        }
+        return;
+    }
+    if tag == "path" || tag == "rect" || tag == "circle" ||
+       tag == "ellipse" || tag == "line" || tag == "polyline" ||
+       tag == "polygon" {
+        if state.visibility != 0 && r.mode == 0 {
+            return;
+        }
+        let path = svg_shape_path(&*r, node, state);
+        if r.mode == 1 {
+            // Clip geometry: fill coverage only. A line/polyline
+            // has no fill area; browsers clip with the raw
+            // geometry, so stroke-only shapes contribute via
+            // their outline here as an approximation.
+            if tag == "line" || tag == "polyline" {
+                svg_stroke_path(&mut *r, &path, state);
+            } else {
+                svg_fill_path(&mut *r, &path, state, 1,
+                              css_pack_color(0, 0, 0, 255), "",
+                              1.0, state.fill_rule);
+            }
+            return;
+        }
+        let fill_alpha = state.opacity * state.fill_opacity;
+        svg_fill_path(&mut *r, &path, state, state.fill_kind,
+                      state.fill_color, &state.fill_grad.clone(),
+                      fill_alpha, state.fill_rule);
+        svg_stroke_path(&mut *r, &path, state);
+        return;
+    }
+    // Unknown container: render children.
+    svg_render_children(&mut *r, node, state, depth);
+}
+
+// ---- text ----
+
+struct SvgTextSeg {
+    text: Vec<String>,
+    x: Vec<f64>,   // absolute x or -1e30
+    y: Vec<f64>,
+    dx: Vec<f64>,
+    dy: Vec<f64>,
+    // Per-segment state columns (no Vec<struct> in Ferra).
+    m: Vec<f64>, // 6 per segment
+    fill_kind: Vec<i32>,
+    fill_color: Vec<i64>,
+    opacity: Vec<f64>,
+    fill_opacity: Vec<f64>,
+    font_size: Vec<f64>,
+    font_weight: Vec<i32>,
+}
+
+fn svg_collect_text(r: &SvgRender, node: i32, state: &SvgState,
+                    segs: &mut SvgTextSeg, depth: i32) {
+    if depth > 20 {
+        return;
+    }
+    let mut child = r.doc.first_child[node];
+    while child >= 0 {
+        if r.doc.kind[child] == 1 {
+            segs.text.push(r.doc.text[child].clone());
+            segs.x.push(-1000000000000000000000000000000.0);
+            segs.y.push(-1000000000000000000000000000000.0);
+            segs.dx.push(0.0);
+            segs.dy.push(0.0);
+            let mut mi = 0;
+            while mi < 6 {
+                segs.m.push(state.m[mi]);
+                mi += 1;
+            }
+            segs.fill_kind.push(state.fill_kind);
+            segs.fill_color.push(state.fill_color);
+            segs.opacity.push(state.opacity);
+            segs.fill_opacity.push(state.fill_opacity);
+            segs.font_size.push(state.font_size);
+            segs.font_weight.push(state.font_weight);
+        } else if r.doc.name[child].clone() == "tspan" ||
+                  r.doc.name[child].clone() == "a" {
+            let mut tstate = svg_element_state(&*r, child, state);
+            let transform = svg_attr(&r.doc, child, "transform");
+            if transform.len() > 0 {
+                tstate.m = svg_mat_mul(&tstate.m,
+                                       &svg_parse_transform(&transform));
+            }
+            // Position applies to the first text inside.
+            let before = segs.text.len();
+            svg_collect_text(&*r, child, &tstate, &mut *segs, depth + 1);
+            if segs.text.len() > before {
+                let xs = svg_parse_numbers(&svg_attr(&r.doc, child, "x"));
+                let ys = svg_parse_numbers(&svg_attr(&r.doc, child, "y"));
+                let dxs = svg_parse_numbers(&svg_attr(&r.doc, child, "dx"));
+                let dys = svg_parse_numbers(&svg_attr(&r.doc, child, "dy"));
+                if xs.len() > 0 {
+                    segs.x[before] = xs[0];
+                }
+                if ys.len() > 0 {
+                    segs.y[before] = ys[0];
+                }
+                if dxs.len() > 0 {
+                    segs.dx[before] = dxs[0];
+                }
+                if dys.len() > 0 {
+                    segs.dy[before] = dys[0];
+                }
+            }
+        }
+        child = r.doc.next_sibling[child];
+    }
+}
+
+fn svg_collapse_ws(s: &str) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut last_ws = true; // trims leading
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if byt_is_ws(c) {
+            if !last_ws {
+                buf.push(32);
+                last_ws = true;
+            }
+        } else {
+            buf.push(s[i] as u8);
+            last_ws = false;
+        }
+        i += 1;
+    }
+    // Trim trailing space.
+    let mut out = byt_to_string(&buf);
+    if css_ends_with(&out, " ") {
+        out = byt_substr(&out, 0, out.len() - 1);
+    }
+    return out;
+}
+
+fn svg_render_text(r: &mut SvgRender, node: i32, state: &SvgState,
+                   depth: i32) {
+    if r.font_loaded == 0 {
+        r.font = fnt_load();
+        r.font_loaded = 1;
+    }
+    let xs = svg_parse_numbers(&svg_attr(&r.doc, node, "x"));
+    let ys = svg_parse_numbers(&svg_attr(&r.doc, node, "y"));
+    let dxs = svg_parse_numbers(&svg_attr(&r.doc, node, "dx"));
+    let dys = svg_parse_numbers(&svg_attr(&r.doc, node, "dy"));
+    let mut cursor_x = if xs.len() > 0 { xs[0] } else { 0.0 };
+    let mut cursor_y = if ys.len() > 0 { ys[0] } else { 0.0 };
+    if dxs.len() > 0 {
+        cursor_x += dxs[0];
+    }
+    if dys.len() > 0 {
+        cursor_y += dys[0];
+    }
+    let seg_text: Vec<String> = Vec::new();
+    let seg_x: Vec<f64> = Vec::new();
+    let seg_y: Vec<f64> = Vec::new();
+    let seg_dx: Vec<f64> = Vec::new();
+    let seg_dy: Vec<f64> = Vec::new();
+    let seg_m: Vec<f64> = Vec::new();
+    let seg_fk: Vec<i32> = Vec::new();
+    let seg_fc: Vec<i64> = Vec::new();
+    let seg_op: Vec<f64> = Vec::new();
+    let seg_fo: Vec<f64> = Vec::new();
+    let seg_fs: Vec<f64> = Vec::new();
+    let seg_fw: Vec<i32> = Vec::new();
+    let mut segs = SvgTextSeg {
+        text: seg_text, x: seg_x, y: seg_y,
+        dx: seg_dx, dy: seg_dy, m: seg_m,
+        fill_kind: seg_fk, fill_color: seg_fc,
+        opacity: seg_op, fill_opacity: seg_fo,
+        font_size: seg_fs, font_weight: seg_fw,
+    };
+    svg_collect_text(&*r, node, state, &mut segs, depth);
+    // Collapse whitespace per segment; drop empties.
+    let mut i = 0;
+    while i < segs.text.len() {
+        segs.text[i] = svg_collapse_ws(&segs.text[i].clone());
+        i += 1;
+    }
+    // text-anchor: shift the start by the measured width.
+    if state.text_anchor != 0 {
+        let mut total = 0.0;
+        let mut j = 0;
+        while j < segs.text.len() {
+            total += fnt_measure(&r.font, &segs.text[j].clone(),
+                                 segs.font_size[j], segs.font_weight[j], 0);
+            j += 1;
+        }
+        if state.text_anchor == 1 {
+            cursor_x -= total / 2.0;
+        } else {
+            cursor_x -= total;
+        }
+    }
+    let mut k = 0;
+    while k < segs.text.len() {
+        if segs.x[k] > -100000000000000000000000000000.0 {
+            cursor_x = segs.x[k];
+        }
+        if segs.y[k] > -100000000000000000000000000000.0 {
+            cursor_y = segs.y[k];
+        }
+        cursor_x += segs.dx[k];
+        cursor_y += segs.dy[k];
+        let text = segs.text[k].clone();
+        if text.len() > 0 {
+            let mut st = svg_state_clone(state);
+            let mut mi = 0;
+            while mi < 6 {
+                st.m[mi] = segs.m[k * 6 + mi];
+                mi += 1;
+            }
+            st.fill_kind = segs.fill_kind[k];
+            st.fill_color = segs.fill_color[k];
+            st.opacity = segs.opacity[k];
+            st.fill_opacity = segs.fill_opacity[k];
+            st.font_size = segs.font_size[k];
+            st.font_weight = segs.font_weight[k];
+            cursor_x = svg_draw_text_run(&mut *r, &st, &text,
+                                         cursor_x, cursor_y);
+        }
+        k += 1;
+    }
+}
+
+// Draw one text run at user-space (x, baseline y); returns the
+// advanced cursor x in user units. Glyphs are not rotated
+// (documented); scale comes from the transform.
+fn svg_draw_text_run(r: &mut SvgRender, state: &SvgState, text: &str,
+                     x: f64, baseline: f64) -> f64 {
+    let scale = svg_mat_scale(&state.m);
+    let font_px = state.font_size * scale;
+    if font_px < 1.0 {
+        return x;
+    }
+    let origin_x = svg_mat_apply_x(&state.m, x, baseline);
+    let origin_y = svg_mat_apply_y(&state.m, x, baseline);
+    let color = if state.fill_kind == 0 {
+        return x + fnt_measure(&r.font, text, state.font_size,
+                               state.font_weight, 0);
+    } else {
+        state.fill_color
+    };
+    let alpha = state.opacity * state.fill_opacity;
+    let bold = fnt_is_bold(state.font_weight);
+    let mut pen = 0.0; // device px from origin
+    let mut i = 0;
+    while i < text.len() {
+        let packed = fnt_utf8_at(text, i);
+        let cp = packed / 8;
+        let g = fnt_glyph(&r.font, if cp == 160 { 32 } else { cp });
+        let base = g * 7;
+        let bx = (if bold { r.font.semi_metrics[base + 1] as i32 }
+                  else { r.font.reg_metrics[base + 1] as i32 }) - 8;
+        let by = (if bold { r.font.semi_metrics[base + 2] as i32 }
+                  else { r.font.reg_metrics[base + 2] as i32 }) - 32;
+        let gw = if bold { r.font.semi_metrics[base + 3] as i32 }
+                 else { r.font.reg_metrics[base + 3] as i32 };
+        let gh = if bold { r.font.semi_metrics[base + 4] as i32 }
+                 else { r.font.reg_metrics[base + 4] as i32 };
+        let off = (if bold { r.font.semi_metrics[base + 5] as i32 }
+                   else { r.font.reg_metrics[base + 5] as i32 }) +
+            (if bold { r.font.semi_metrics[base + 6] as i32 }
+             else { r.font.reg_metrics[base + 6] as i32 }) * 256;
+        if gw > 0 && gh > 0 {
+            let gscale = font_px / 13.0;
+            let dest_x = origin_x + pen + (bx as f64) * gscale;
+            let dest_y = origin_y + (by as f64) * gscale;
+            let dest_w = (gw as f64) * gscale;
+            let dest_h = (gh as f64) * gscale;
+            let mut py = dest_y.floor() as i32;
+            let py_end = (dest_y + dest_h).ceil() as i32;
+            while py < py_end {
+                let mut px = dest_x.floor() as i32;
+                let px_end = (dest_x + dest_w).ceil() as i32;
+                while px < px_end {
+                    let sx = ((px as f64) + 0.5 - dest_x) / gscale;
+                    let sy = ((py as f64) + 0.5 - dest_y) / gscale;
+                    let ix = sx.floor() as i32;
+                    let iy = sy.floor() as i32;
+                    if ix >= 0 && ix < gw && iy >= 0 && iy < gh {
+                        let av = if bold {
+                            r.font.semi_alpha[off + iy * gw + ix] as i32
+                        } else {
+                            r.font.reg_alpha[off + iy * gw + ix] as i32
+                        };
+                        if av > 0 {
+                            svg_blend(&mut *r, px, py, color,
+                                      alpha * (av as f64) / 255.0);
+                        }
+                    }
+                    px += 1;
+                }
+                py += 1;
+            }
+        }
+        pen += fnt_advance(&r.font, cp, font_px, state.font_weight, 0);
+        i += packed % 8;
+    }
+    return x + pen / scale;
+}
+
+// ---- pre-pass: ids and <style> rules ----
+
+fn svg_parse_style_rules(r: &mut SvgRender, css: &str) {
+    // Strip comments crudely.
+    let mut text = String::from(css);
+    while true {
+        let start = css_find(&text, "/*", 0);
+        if start < 0 {
+            break;
+        }
+        let end = css_find(&text, "*/", start + 2);
+        if end < 0 {
+            text = byt_substr(&text, 0, start);
+            break;
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, &byt_substr(&text, 0, start));
+        byt_push_str(&mut buf, " ");
+        byt_push_str(&mut buf, &byt_substr(&text, end + 2, text.len()));
+        text = byt_to_string(&buf);
+    }
+    let mut pos = 0;
+    while pos < text.len() {
+        let open = css_find(&text, "{", pos);
+        if open < 0 {
+            break;
+        }
+        let close = css_find(&text, "}", open);
+        if close < 0 {
+            break;
+        }
+        let selector_text = byt_substr(&text, pos, open);
+        let decl_text = byt_substr(&text, open + 1, close);
+        pos = close + 1;
+        if css_find(&selector_text, "@", 0) >= 0 {
+            continue; // at-rules unsupported
+        }
+        // Parse declarations once.
+        let mut names: Vec<String> = Vec::new();
+        let mut values: Vec<String> = Vec::new();
+        let parts = css_split_top(&decl_text, 59);
+        let mut pi = 0;
+        while pi < parts.len() {
+            let part = parts[pi].clone();
+            let colon = css_find(&part, ":", 0);
+            if colon > 0 {
+                names.push(css_lower(&css_trim(&byt_substr(&part, 0, colon))));
+                values.push(css_trim(&byt_substr(&part, colon + 1, part.len())));
+            }
+            pi += 1;
+        }
+        if names.len() == 0 {
+            continue;
+        }
+        let selectors = css_split_top(&selector_text, 44);
+        let mut si = 0;
+        while si < selectors.len() {
+            // Last compound of a complex selector (approximation).
+            let compounds = css_split_ws(&css_trim(&selectors[si].clone()));
+            if compounds.len() > 0 {
+                let mut sel = compounds[compounds.len() - 1].clone();
+                // Strip pseudo-classes and attribute selectors.
+                let colon = css_find(&sel, ":", 0);
+                if colon >= 0 {
+                    sel = byt_substr(&sel, 0, colon);
+                }
+                let bracket = css_find(&sel, "[", 0);
+                if bracket >= 0 {
+                    sel = byt_substr(&sel, 0, bracket);
+                }
+                let mut kind = 0;
+                let mut name = css_lower(&sel);
+                if sel == "*" {
+                    kind = 3;
+                    name = String::from("");
+                } else if css_starts_with(&sel, ".") {
+                    kind = 1;
+                    name = byt_substr(&sel, 1, sel.len());
+                } else if css_starts_with(&sel, "#") {
+                    kind = 2;
+                    name = byt_substr(&sel, 1, sel.len());
+                }
+                // Compound like "rect.hot": keep the class part.
+                let dot = css_find(&sel, ".", 0);
+                if kind == 0 && dot > 0 {
+                    kind = 1;
+                    name = byt_substr(&sel, dot + 1, sel.len());
+                }
+                if name.len() > 0 || kind == 3 {
+                    r.rule_sel_kind.push(kind);
+                    r.rule_sel.push(name.clone());
+                    r.rule_decl_first.push(r.decl_name.len());
+                    r.rule_decl_count.push(names.len());
+                    let mut d = 0;
+                    while d < names.len() {
+                        r.decl_name.push(names[d].clone());
+                        r.decl_value.push(values[d].clone());
+                        d += 1;
+                    }
+                }
+            }
+            si += 1;
+        }
+    }
+}
+
+fn svg_prepass(r: &mut SvgRender) {
+    let mut stack: Vec<i32> = Vec::new();
+    if r.doc.root >= 0 {
+        stack.push(r.doc.root);
+    }
+    while stack.len() > 0 {
+        let node = stack[stack.len() - 1];
+        stack.pop();
+        if r.doc.kind[node] == 0 {
+            let id = svg_attr(&r.doc, node, "id");
+            if id.len() > 0 {
+                r.id_names.push(id.clone());
+                r.id_nodes.push(node);
+            }
+            if r.doc.name[node].clone() == "style" {
+                let mut css: Vec<u8> = Vec::new();
+                let mut child = r.doc.first_child[node];
+                while child >= 0 {
+                    if r.doc.kind[child] == 1 {
+                        byt_push_str(&mut css, &r.doc.text[child].clone());
+                    }
+                    child = r.doc.next_sibling[child];
+                }
+                svg_parse_style_rules(&mut *r, &byt_to_string(&css));
+            }
+        }
+        let mut child = r.doc.first_child[node];
+        while child >= 0 {
+            stack.push(child);
+            child = r.doc.next_sibling[child];
+        }
+    }
+}
+
+// ---- entry points ----
+
+pub struct SvgSize {
+    w: f64,
+    h: f64,
+    ok: i32,
+}
+
+// Intrinsic size: width/height attributes, else viewBox, else
+// the replaced-element default 30336. One given dimension
+// plus a viewBox ratio derives the other.
+pub fn svg_intrinsic(data: &Vec<u8>) -> SvgSize {
+    let src = net_bytes_to_string(data, 0, data.len());
+    let doc = svg_parse(&src);
+    if doc.root < 0 {
+        return SvgSize { w: 0.0, h: 0.0, ok: 0 };
+    }
+    return svg_intrinsic_doc(&doc);
+}
+
+fn svg_intrinsic_doc(doc: &SvgDoc) -> SvgSize {
+    let root = doc.root;
+    let w_attr = svg_attr(doc, root, "width");
+    let h_attr = svg_attr(doc, root, "height");
+    let mut w = -1.0;
+    let mut h = -1.0;
+    if w_attr.len() > 0 && !svg_is_percent(&w_attr) {
+        w = svg_length(&w_attr, 0.0, 16.0, -1.0);
+    }
+    if h_attr.len() > 0 && !svg_is_percent(&h_attr) {
+        h = svg_length(&h_attr, 0.0, 16.0, -1.0);
+    }
+    let vb = svg_parse_numbers(&svg_attr(doc, root, "viewbox"));
+    let mut vb_w = 0.0;
+    let mut vb_h = 0.0;
+    if vb.len() >= 4 {
+        vb_w = vb[2];
+        vb_h = vb[3];
+    }
+    if w <= 0.0 && h <= 0.0 {
+        if vb_w > 0.0 && vb_h > 0.0 {
+            w = vb_w;
+            h = vb_h;
+        } else {
+            w = 300.0;
+            h = 150.0;
+        }
+    } else if w <= 0.0 {
+        w = if vb_w > 0.0 && vb_h > 0.0 { h * vb_w / vb_h } else { 300.0 };
+    } else if h <= 0.0 {
+        h = if vb_w > 0.0 && vb_h > 0.0 { w * vb_h / vb_w } else { 150.0 };
+    }
+    return SvgSize { w: w, h: h, ok: 1 };
+}
+
+// Rasterize at target_w x target_h device px; a zero target
+// dimension derives from the intrinsic size/ratio.
+pub fn svg_render(data: &Vec<u8>, target_w: i32, target_h: i32) -> SvgImage {
+    let src = net_bytes_to_string(data, 0, data.len());
+    let doc = svg_parse(&src);
+    if doc.root < 0 {
+        return svg_fail("no svg element");
+    }
+    let intrinsic = svg_intrinsic_doc(&doc);
+    let mut w = target_w;
+    let mut h = target_h;
+    if w <= 0 && h <= 0 {
+        w = intrinsic.w.round() as i32;
+        h = intrinsic.h.round() as i32;
+    } else if w <= 0 {
+        w = ((h as f64) * intrinsic.w / intrinsic.h).round() as i32;
+    } else if h <= 0 {
+        h = ((w as f64) * intrinsic.h / intrinsic.w).round() as i32;
+    }
+    if w < 1 {
+        w = 1;
+    }
+    if h < 1 {
+        h = 1;
+    }
+    if w > 4096 {
+        h = h * 4096 / w;
+        w = 4096;
+    }
+    if h > 4096 {
+        w = w * 4096 / h;
+        h = 4096;
+    }
+    if w < 1 {
+        w = 1;
+    }
+    if h < 1 {
+        h = 1;
+    }
+    let mut rgba: Vec<u8> = Vec::new();
+    rgba.reserve(w * h * 4);
+    let mut i = 0;
+    while i < w * h * 4 {
+        rgba.push(0);
+        i += 1;
+    }
+    let mut clip: Vec<u8> = Vec::new();
+    clip.reserve(w * h);
+    let mut j = 0;
+    while j < w * h {
+        clip.push(255);
+        j += 1;
+    }
+    let clip_new: Vec<u8> = Vec::new();
+    let id_names: Vec<String> = Vec::new();
+    let id_nodes: Vec<i32> = Vec::new();
+    let grad_kind: Vec<i32> = Vec::new();
+    let grad_node: Vec<i32> = Vec::new();
+    let grad_id: Vec<String> = Vec::new();
+    let rule_sel_kind: Vec<i32> = Vec::new();
+    let rule_sel: Vec<String> = Vec::new();
+    let rule_decl_first: Vec<i32> = Vec::new();
+    let rule_decl_count: Vec<i32> = Vec::new();
+    let decl_name: Vec<String> = Vec::new();
+    let decl_value: Vec<String> = Vec::new();
+    let mut r = SvgRender {
+        doc: doc, w: w, h: h, rgba: rgba, clip: clip,
+        clip_new: clip_new, mode: 0,
+        font: fnt_blank(), font_loaded: 0,
+        id_names: id_names, id_nodes: id_nodes,
+        grad_kind: grad_kind, grad_node: grad_node,
+        grad_id: grad_id,
+        rule_sel_kind: rule_sel_kind, rule_sel: rule_sel,
+        rule_decl_first: rule_decl_first,
+        rule_decl_count: rule_decl_count,
+        decl_name: decl_name, decl_value: decl_value,
+    };
+    svg_prepass(&mut r);
+    let root = r.doc.root;
+    let mut state = svg_state_default();
+    // Root element state (fill etc. inherit into the tree) and
+    // viewport transform.
+    state = svg_element_state(&r, root, &state);
+    let vb = svg_viewbox(&r.doc, root, w as f64, h as f64);
+    if vb.has == 1 {
+        state.vp_w = vb.user_w;
+        state.vp_h = vb.user_h;
+        state.m = vb.m;
+    } else {
+        state.vp_w = w as f64;
+        state.vp_h = h as f64;
+    }
+    let transform = svg_attr(&r.doc, root, "transform");
+    if transform.len() > 0 {
+        state.m = svg_mat_mul(&state.m, &svg_parse_transform(&transform));
+    }
+    svg_render_children(&mut r, root, &state, 0);
+    return SvgImage {
+        w: w, h: h, rgba: r.rgba, error: String::from(""),
+    };
+}
+
+#[test]
+fn svg_basic_shapes() {
+    let src = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect x='10' y='10' width='80' height='80' fill='#ff0000'/><circle cx='50' cy='50' r='20' fill='#0000ff'/></svg>";
+    let mut data: Vec<u8> = Vec::new();
+    byt_push_str(&mut data, src);
+    let img = svg_render(&data, 100, 100);
+    assert_eq!(img.error, "");
+    assert_eq!(img.w, 100);
+    // Corner transparent, rect red, centre blue.
+    assert_eq!(img.rgba[3] as i32, 0);
+    let o = (15 * 100 + 15) * 4;
+    assert_eq!(img.rgba[o] as i32, 255);
+    assert_eq!(img.rgba[o + 2] as i32, 0);
+    let c = (50 * 100 + 50) * 4;
+    assert_eq!(img.rgba[c + 2] as i32, 255);
+    assert_eq!(img.rgba[c] as i32, 0);
+}
+
+#[test]
+fn svg_path_and_gradient() {
+    let src = "<svg viewBox='0 0 100 50'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='0'><stop offset='0' stop-color='#000000'/><stop offset='1' stop-color='#ffffff'/></linearGradient></defs><path d='M0 50 L50 0 L100 50 Z' fill='url(#g)'/></svg>";
+    let mut data: Vec<u8> = Vec::new();
+    byt_push_str(&mut data, src);
+    let img = svg_render(&data, 100, 50);
+    assert_eq!(img.error, "");
+    let left = (45 * 100 + 10) * 4;
+    let right = (45 * 100 + 90) * 4;
+    assert!(img.rgba[left] as i32 > 10 && (img.rgba[left] as i32) < 80);
+    assert!(img.rgba[right] as i32 > 180);
+    // Above the triangle: transparent.
+    assert_eq!(img.rgba[(2 * 100 + 2) * 4 + 3] as i32, 0);
+}
+
+#[test]
+fn svg_stroke_dash_use_clip() {
+    let src = "<svg viewBox='0 0 100 60'><defs><clipPath id='c'><rect x='0' y='0' width='50' height='60'/></clipPath><g id='dot'><circle cx='0' cy='0' r='8' fill='#00aa00'/></g></defs><rect x='0' y='0' width='100' height='60' fill='#ff0000' clip-path='url(#c)'/><use href='#dot' x='75' y='30'/><line x1='5' y1='55' x2='95' y2='55' stroke='#0000ff' stroke-width='4' stroke-dasharray='10 10'/></svg>";
+    let mut data: Vec<u8> = Vec::new();
+    byt_push_str(&mut data, src);
+    let img = svg_render(&data, 100, 60);
+    assert_eq!(img.error, "");
+    // Clipped red rect only on the left half.
+    let left = (10 * 100 + 10) * 4;
+    assert_eq!(img.rgba[left] as i32, 255);
+    let right = (10 * 100 + 90) * 4;
+    assert_eq!(img.rgba[right + 3] as i32, 0);
+    // <use> dot centre is green.
+    let dot = (30 * 100 + 75) * 4;
+    assert!((img.rgba[dot + 1] as i32) > 120);
+    assert_eq!(img.rgba[dot] as i32, 0);
+    // Dash on at x=10, gap at x=20 (10 on / 10 off from x=5).
+    let on = (55 * 100 + 10) * 4;
+    assert_eq!(img.rgba[on + 2] as i32, 255);
+    let off = (55 * 100 + 20) * 4;
+    assert!((img.rgba[off + 2] as i32) < 200);
+}
+
+#[test]
+fn svg_transform_and_text() {
+    let src = "<svg viewBox='0 0 100 100'><g transform='translate(50 50) rotate(45)'><rect x='-10' y='-10' width='20' height='20' fill='#ff0000'/></g><text x='50' y='95' text-anchor='middle' font-size='16' fill='#000000'>Hi</text></svg>";
+    let mut data: Vec<u8> = Vec::new();
+    byt_push_str(&mut data, src);
+    let img = svg_render(&data, 100, 100);
+    assert_eq!(img.error, "");
+    // Rotated square covers the centre, not its unrotated corner.
+    let centre = (50 * 100 + 50) * 4;
+    assert_eq!(img.rgba[centre] as i32, 255);
+    let corner = (41 * 100 + 41) * 4;
+    assert_eq!(img.rgba[corner + 3] as i32, 0);
+    // Some dark text pixels near the bottom centre.
+    let mut dark = 0;
+    let mut y = 78;
+    while y < 100 {
+        let mut x = 30;
+        while x < 70 {
+            let idx = (y * 100 + x) * 4;
+            if (img.rgba[idx + 3] as i32) > 0 && (img.rgba[idx] as i32) < 80 {
+                dark += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    assert!(dark > 10);
+}
