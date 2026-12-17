@@ -1042,15 +1042,16 @@ fn sh_navigate_inner(
     sh_log_t(&*sh, "load-start");
     let mut final_url = url.clone();
     let mut base_status = String::from("");
+    // Early paint: document + CSS first, images + scripts after.
+    let mut early = false;
     if sh_starts_with(&url, "http://") || sh_starts_with(&url, "https://") {
         let mut client = ferbrowser::net::net_client_new();
         client.ca_pem = sh.ca_pem.clone();
-        page.wp = ferbrowser::webhost::web_page_load_client(
+        page.wp = ferbrowser::webhost::web_page_load_early(
             client,
             &url,
             sh.vp_w as f64,
             sh.vp_h as f64,
-            PUMP_MS,
         );
         if page.wp.error.len() > 0 {
             println!(
@@ -1068,6 +1069,7 @@ fn sh_navigate_inner(
             );
             base_status = detail;
         } else {
+            early = true;
             if page.wp.final_url.len() > 0 {
                 final_url = page.wp.final_url.clone();
             }
@@ -1103,7 +1105,7 @@ fn sh_navigate_inner(
             PUMP_MS,
         );
     }
-    sh_log_t(&*sh, "load-done");
+    sh_log_t(&*sh, "doc-css-done");
     let t = sh.active;
     sh.tab_url[t] = final_url.clone();
     sh.tab_scroll[t] = 0;
@@ -1115,6 +1117,14 @@ fn sh_navigate_inner(
     sh.addr_select_all = false;
     sh.hover_href = String::from("");
     sh_render_active(&mut *sh, &mut *page, font);
+    if early {
+        sh.status = String::from("Loading images and scripts ...");
+        sh_frame(&mut *sh, &*page, font);
+        sh_log_t(&*sh, "first-paint");
+        ferbrowser::webhost::web_page_load_finish(&mut page.wp, PUMP_MS);
+        sh_log_t(&*sh, "load-done");
+        sh_render_active(&mut *sh, &mut *page, font);
+    }
     sh.status = sh_load_status(&*page, &base_status);
     println!(
         "ferbrowser: navigate {} title={}",
@@ -2460,7 +2470,7 @@ fn sh_app_main(shared: i64) -> i32 {
     sh_navigate(&mut sh, &mut page, &font, &start_url, true);
     println!("ferbrowser: first page loaded, entering message loop");
     sh_frame(&mut sh, &page, &font);
-    sh_log_t(&sh, "first-paint");
+    sh_log_t(&sh, "full-paint");
     sh.dirty = false;
 
     while !sh.quit {

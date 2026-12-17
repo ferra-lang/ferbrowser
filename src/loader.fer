@@ -72,7 +72,7 @@ fn lod_sheet_cap(client: &HttpClient) -> i32 {
     return LOD_MAX_SHEETS;
 }
 
-fn lod_image_cap(client: &HttpClient) -> i32 {
+pub fn lod_image_cap(client: &HttpClient) -> i32 {
     if client.image_cap > 0 && client.image_cap < LOD_MAX_IMAGES {
         return client.image_cap;
     }
@@ -86,7 +86,7 @@ fn lod_css_cap(client: &HttpClient) -> i32 {
     return LOD_MAX_CSS_BYTES;
 }
 
-fn lod_img_cap(client: &HttpClient) -> i32 {
+pub fn lod_img_cap(client: &HttpClient) -> i32 {
     if client.img_cap > 0 && client.img_cap < LOD_MAX_IMG_BYTES {
         return client.img_cap;
     }
@@ -281,9 +281,89 @@ fn lod_data_url_bytes(url: &str) -> Vec<u8> {
 }
 
 
+// Base URL for subresources: final URL, overridden by the first
+// <base href>.
+pub fn lod_base_url(doc: &Document, final_url: &str) -> Url {
+    let mut base = url_parse(final_url);
+    let bases = dom_by_tag(doc, "base");
+    if bases.len() > 0 {
+        let href = dom_get_attr(doc, bases[0], "href");
+        if href.len() > 0 {
+            let resolved = url_resolve(&base, &href);
+            if resolved.valid == 1 {
+                base = resolved;
+            }
+        }
+    }
+    return base;
+}
+
+// Fetch + decode one <img> into images. stats = [fetched, decoded,
+// failed, bytes, mixed-blocked]; the caller enforces the caps.
+pub fn lod_image_one(client: &mut HttpClient, base: &Url,
+                     page_url: &str, node: i32, src_in: &str,
+                     srcset: &str, images: &mut Images,
+                     stats: &mut Vec<i32>) {
+    let mut src = src_in.clone();
+    if srcset.len() > 0 {
+        let picked = lod_srcset_pick(srcset);
+        if picked.len() > 0 {
+            src = picked;
+        }
+    }
+    if src.len() == 0 {
+        return;
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut fetched = false;
+    if css_starts_with(&css_lower(&src), "data:") {
+        bytes = lod_data_url_bytes(&src);
+        fetched = bytes.len() > 0;
+    } else {
+        let img_url = url_resolve(base, &src);
+        if img_url.valid == 1 &&
+           cmp_is_mixed_content(page_url, &url_to_string(&img_url)) {
+            stats[4] += 1;
+        } else if img_url.valid == 1 &&
+           (img_url.scheme.clone() == "http" ||
+            img_url.scheme.clone() == "https") {
+            net_client_set_context(&mut *client, page_url,
+                                   &cmp_origin(page_url),
+                                   "image", "no-cors", 0, 1);
+            let iresp = net_fetch_url(&mut *client, &img_url);
+            net_client_clear_context(&mut *client);
+            if iresp.status == 200 {
+                bytes = iresp.body;
+                fetched = true;
+            }
+        }
+    }
+    if fetched {
+        stats[0] += 1;
+        stats[3] += bytes.len();
+        let decoded = img_decode(&bytes);
+        if decoded.error.len() == 0 {
+            img_arena_add(&mut *images, node, &decoded);
+            stats[1] += 1;
+        } else {
+            stats[2] += 1;
+        }
+    } else {
+        stats[2] += 1;
+    }
+}
+
 // Load a page: document + external CSS + images.
 pub fn lod_load(client: &mut HttpClient, raw_url: &str,
                 vw: f64, vh: f64) -> Page {
+    return lod_load_opts(&mut *client, raw_url, vw, vh, true);
+}
+
+// with_images = false stops after document + CSS + the load-time
+// cascade (the early-paint phase); lod_image_one fetches the
+// images afterwards.
+pub fn lod_load_opts(client: &mut HttpClient, raw_url: &str,
+                     vw: f64, vh: f64, with_images: bool) -> Page {
     let resp = net_fetch(&mut *client, raw_url);
     let empty_nodes: Vec<i32> = Vec::new();
     let empty_css: Vec<String> = Vec::new();
@@ -407,63 +487,31 @@ pub fn lod_load(client: &mut HttpClient, raw_url: &str,
         net_trace("style-compute-done");
         // Images.
         let mut images = img_arena_new();
-        let imgs = dom_by_tag(&doc, "img");
-        let mut ii = 0;
-        while ii < imgs.len() &&
-              page.img_fetched + page.img_failed < lod_image_cap(&*client) &&
-              page.img_bytes < lod_img_cap(&*client) {
-            let node = imgs[ii];
-            let mut src = dom_get_attr(&doc, node, "src");
-            let srcset = dom_get_attr(&doc, node, "srcset");
-            if srcset.len() > 0 {
-                let picked = lod_srcset_pick(&srcset);
-                if picked.len() > 0 {
-                    src = picked;
-                }
+        if with_images {
+            let mut istats: Vec<i32> = Vec::new();
+            istats.push(0);
+            istats.push(0);
+            istats.push(0);
+            istats.push(0);
+            istats.push(0);
+            let imgs = dom_by_tag(&doc, "img");
+            let mut ii = 0;
+            while ii < imgs.len() &&
+                  istats[0] + istats[2] < lod_image_cap(&*client) &&
+                  istats[3] < lod_img_cap(&*client) {
+                let node = imgs[ii];
+                let src = dom_get_attr(&doc, node, "src");
+                let srcset = dom_get_attr(&doc, node, "srcset");
+                lod_image_one(&mut *client, &base,
+                              &resp.final_url.clone(), node, &src,
+                              &srcset, &mut images, &mut istats);
+                ii += 1;
             }
-            if src.len() > 0 {
-                let mut bytes: Vec<u8> = Vec::new();
-                let mut fetched = false;
-                if css_starts_with(&css_lower(&src), "data:") {
-                    bytes = lod_data_url_bytes(&src);
-                    fetched = bytes.len() > 0;
-                } else {
-                    let img_url = url_resolve(&base, &src);
-                    if img_url.valid == 1 &&
-                       cmp_is_mixed_content(
-                           &resp.final_url.clone(),
-                           &url_to_string(&img_url)) {
-                        page.mixed_blocked += 1;
-                    } else if img_url.valid == 1 &&
-                       (img_url.scheme.clone() == "http" ||
-                        img_url.scheme.clone() == "https") {
-                        net_client_set_context(
-                            &mut *client, &resp.final_url.clone(),
-                            &cmp_origin(&resp.final_url.clone()),
-                            "image", "no-cors", 0, 1);
-                        let iresp = net_fetch_url(&mut *client, &img_url);
-                        net_client_clear_context(&mut *client);
-                        if iresp.status == 200 {
-                            bytes = iresp.body;
-                            fetched = true;
-                        }
-                    }
-                }
-                if fetched {
-                    page.img_fetched += 1;
-                    page.img_bytes += bytes.len();
-                    let decoded = img_decode(&bytes);
-                    if decoded.error.len() == 0 {
-                        img_arena_add(&mut images, node, &decoded);
-                        page.img_decoded += 1;
-                    } else {
-                        page.img_failed += 1;
-                    }
-                } else {
-                    page.img_failed += 1;
-                }
-            }
-            ii += 1;
+            page.img_fetched = istats[0];
+            page.img_decoded = istats[1];
+            page.img_failed = istats[2];
+            page.img_bytes = istats[3];
+            page.mixed_blocked += istats[4];
         }
         net_trace("images-done");
         page.sheet_nodes = sheet_nodes;
