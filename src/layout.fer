@@ -4297,9 +4297,19 @@ fn lay_process_abs(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: 
         }
         let avail_w = lay_max(0.0, cb_w - (if has_left { left } else { 0.0 })
             - (if has_right { right } else { 0.0 }));
-        let box_id = lay_block(&mut *lay, doc, cs, font, node, parent_box, 0.0,
-                               avail_w, cb_h, 0.0, mode, forced_cw, forced_ch,
-                               lay.f_len, parent_box, 1);
+        // Replaced elements (img/video/canvas/input) need
+        // the atomic box (kind 6) or paint emits no image
+        // item for absolutely-positioned images (measured
+        // in the FerOS shell gate 2026-12-16).
+        let box_id = if lay_is_replaced(doc, node) {
+            lay_atomic_box(&mut *lay, doc, cs, font, node,
+                           avail_w, cb_h, parent_box,
+                           lay.f_len, parent_box, 1, forced_cw)
+        } else {
+            lay_block(&mut *lay, doc, cs, font, node, parent_box, 0.0,
+                      avail_w, cb_h, 0.0, mode, forced_cw, forced_ch,
+                      lay.f_len, parent_box, 1)
+        };
         let mut bx = sx;
         let mut by = sy;
         if has_left {

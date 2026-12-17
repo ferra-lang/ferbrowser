@@ -5400,14 +5400,27 @@ pub struct WebPage {
     // mixed-content subresources blocked by the loader.
     challenge: String,
     mixed_blocked: i32,
+    // Document fetch facts for embedder status lines: ALPN
+    // protocol (empty = plain HTTP / no ALPN), redirect hops.
+    alpn: String,
+    redirects: i32,
 }
 
 // Build a page from an HTML string (fixture / test entry).
 pub fn web_page_from_html(html: &str, url: &str, vw: f64,
                           vh: f64, pump_budget_ms: i32) -> WebPage {
+    return web_page_from_html_client(net_client_new(), html, url,
+                                     vw, vh, pump_budget_ms);
+}
+
+// As web_page_from_html, with an embedder-configured client
+// (resource caps, timeouts) for script/fetch subresources.
+pub fn web_page_from_html_client(client: HttpClient, html: &str,
+                                 url: &str, vw: f64, vh: f64,
+                                 pump_budget_ms: i32) -> WebPage {
     let mut vm = js_new();
     web_host_set_doc(&mut vm.host, html_parse(html));
-    web_host_set_client(&mut vm.host, net_client_new());
+    web_host_set_client(&mut vm.host, client);
     web_install(&mut vm, url, vw, vh);
     web_run_page(&mut vm, pump_budget_ms);
     return WebPage {
@@ -5421,6 +5434,8 @@ pub fn web_page_from_html(html: &str, url: &str, vw: f64,
         error: String::from(""),
         challenge: String::from(""),
         mixed_blocked: 0,
+        alpn: String::from(""),
+        redirects: 0,
     };
 }
 
@@ -5428,7 +5443,17 @@ pub fn web_page_from_html(html: &str, url: &str, vw: f64,
 // then run its scripts and pump timers.
 pub fn web_page_load(raw_url: &str, vw: f64, vh: f64,
                      pump_budget_ms: i32) -> WebPage {
-    let mut client = net_client_new();
+    return web_page_load_client(net_client_new(), raw_url, vw, vh,
+                                pump_budget_ms);
+}
+
+// As web_page_load, with an embedder-configured client
+// (resource caps, timeouts; the FerOS shell caps these for
+// its 56 MiB heap).
+pub fn web_page_load_client(client_in: HttpClient, raw_url: &str,
+                            vw: f64, vh: f64,
+                            pump_budget_ms: i32) -> WebPage {
+    let mut client = client_in;
     let loaded = lod_load(&mut client, raw_url, vw, vh);
     let final_url = loaded.final_url.clone();
     let status = loaded.status;
@@ -5441,11 +5466,30 @@ pub fn web_page_load(raw_url: &str, vw: f64, vh: f64,
     let load_error = loaded.error.clone();
     let challenge = loaded.challenge.clone();
     let mixed_blocked = loaded.mixed_blocked;
+    let alpn = loaded.alpn.clone();
+    let redirects = loaded.redirects;
     let mut vm = js_new();
-    web_host_set_doc(&mut vm.host, web_clone_document(&loaded.doc));
+    // The clone renumbers nodes (parser creation order is
+    // not clone DFS order), so loader sheet/image node ids
+    // must be remapped by tag index or external CSS and
+    // decoded images silently never apply/paint (measured
+    // in the FerOS shell gate 2026-12-16: css=1/1 fetched,
+    // white page).
+    let cloned = web_clone_document(&loaded.doc);
+    let mut sheet_nodes: Vec<i32> = Vec::new();
     let mut sn = 0;
     while sn < loaded.sheet_nodes.len() {
-        web_host_push_i32(&mut vm.host, 1, loaded.sheet_nodes[sn]);
+        sheet_nodes.push(web_remap_node(&loaded.doc, &cloned,
+                                        "link",
+                                        loaded.sheet_nodes[sn]));
+        sn += 1;
+    }
+    let images = web_clone_images_remapped(&loaded.doc, &cloned,
+                                           &loaded.images);
+    web_host_set_doc(&mut vm.host, cloned);
+    sn = 0;
+    while sn < sheet_nodes.len() {
+        web_host_push_i32(&mut vm.host, 1, sheet_nodes[sn]);
         web_host_push_string(&mut vm.host, 2, loaded.sheet_css[sn].clone());
         sn += 1;
     }
@@ -5456,7 +5500,7 @@ pub fn web_page_load(raw_url: &str, vw: f64, vh: f64,
     }
     return WebPage {
         vm: vm,
-        images: web_clone_images(&loaded.images),
+        images: images,
         final_url: final_url,
         status: status,
         html_bytes: html_bytes,
@@ -5468,6 +5512,8 @@ pub fn web_page_load(raw_url: &str, vw: f64, vh: f64,
         error: load_error,
         challenge: challenge,
         mixed_blocked: mixed_blocked,
+        alpn: alpn,
+        redirects: redirects,
     };
 }
 
@@ -5527,6 +5573,110 @@ pub fn web_page_title(page: &WebPage) -> String {
     return dom_title(&page.vm.host.doc);
 }
 
+// ---- embedder API (FerOS shell) -------------------------------------
+// The shell renders into its own framebuffer and drives input
+// itself; these wrappers keep it out of nested VM places
+// (&mut page.vm.host writes do not persist in Ferra codegen).
+
+// Cascade (with the loader's external sheets) + layout +
+// display list for the page's current DOM, JS mutations
+// included, written into the embedder's slots (Ferra
+// partial moves make a returned struct of arenas unusable).
+// Returns (canvas colour, page height px). The embedder
+// rasters dl itself (pai_raster_packed_images + page.images).
+pub fn web_page_render_parts(page: &WebPage, font: &Font,
+                             vw: f64, vh: f64,
+                             cs: &mut ComputedStyles,
+                             lay: &mut Layout,
+                             dl: &mut DisplayList) -> (i64, i32) {
+    *cs = sty_compute_sheets(&page.vm.host.doc,
+                             &page.vm.host.sheet_nodes,
+                             &page.vm.host.sheet_css, "",
+                             vw, vh);
+    *lay = lay_document_images(&page.vm.host.doc, &*cs, font,
+                               vw, vh, &page.images);
+    *dl = pai_build(&page.vm.host.doc, &*cs, &*lay);
+    let canvas = pai_canvas_color(&page.vm.host.doc, &*cs);
+    let mut page_h = lay.page_height as i32;
+    if page_h < vh as i32 {
+        page_h = vh as i32;
+    }
+    return (canvas, page_h);
+}
+
+// Dispatch a click at a DOM node (events, inline handlers,
+// activation behaviour), then drain microtasks and pump
+// timers briefly. A link/form navigation request lands in
+// web_page_take_nav_url for the embedder to perform.
+pub fn web_page_click(page: &mut WebPage, node: i32) {
+    if node < 0 || node >= page.vm.host.doc.kinds.len() {
+        return;
+    }
+    web_click(&mut page.vm, node);
+    web_drain_microtasks(&mut page.vm);
+    web_mo_deliver(&mut page.vm);
+    web_drain_microtasks(&mut page.vm);
+    let _ran = web_pump(&mut page.vm, 250, 1000);
+}
+
+// Run due timers (budget bounds waiting for future ones).
+// Returns tasks run; re-render when web_page_mutations moved.
+pub fn web_page_pump(page: &mut WebPage, budget_ms: i32) -> i32 {
+    return web_pump(&mut page.vm, budget_ms, 1000);
+}
+
+pub fn web_page_pending_timers(page: &WebPage) -> i32 {
+    return web_pending_timers(&page.vm);
+}
+
+pub fn web_page_mutations(page: &WebPage) -> i32 {
+    return page.vm.host.mutation_count;
+}
+
+// Pending navigation requested by the page (link click, form
+// submit, location assignment), "" when none. Taking it
+// clears it; the embedder performs the navigation.
+pub fn web_page_take_nav_url(page: &mut WebPage) -> String {
+    let url = page.vm.host.nav_url.clone();
+    if url.len() > 0 {
+        web_host_set_string(&mut page.vm.host, 3, String::from(""));
+    }
+    return url;
+}
+
+pub fn web_page_node_kind(page: &WebPage, node: i32) -> i32 {
+    if node < 0 || node >= page.vm.host.doc.kinds.len() {
+        return -1;
+    }
+    return page.vm.host.doc.kinds[node];
+}
+
+pub fn web_page_node_name(page: &WebPage, node: i32) -> String {
+    if node < 0 || node >= page.vm.host.doc.names.len() {
+        return String::from("");
+    }
+    return page.vm.host.doc.names[node].clone();
+}
+
+pub fn web_page_node_parent(page: &WebPage, node: i32) -> i32 {
+    if node < 0 || node >= page.vm.host.doc.parents.len() {
+        return -1;
+    }
+    return page.vm.host.doc.parents[node];
+}
+
+pub fn web_page_node_attr(page: &WebPage, node: i32,
+                          name: &str) -> String {
+    if node < 0 || node >= page.vm.host.doc.kinds.len() {
+        return String::from("");
+    }
+    return dom_get_attr(&page.vm.host.doc, node, name);
+}
+
+pub fn web_page_console_drain(page: &mut WebPage) -> Vec<String> {
+    return js_console_drain(&mut page.vm);
+}
+
 pub fn web_make_url_params(vm: &mut JsVm, href: &str) -> JsVal {
     let u = url_parse(href);
     return web_make_params(&mut *vm, &u.query.clone());
@@ -5565,6 +5715,44 @@ pub fn web_clone_document(src: &Document) -> Document {
     return doc;
 }
 
+// Map a node id from the loader document to the cloned
+// document by index among elements with the same tag
+// (clone preserves document order). -1 when absent.
+pub fn web_remap_node(old_doc: &Document, new_doc: &Document,
+                      tag: &str, node: i32) -> i32 {
+    let olds = dom_by_tag(old_doc, tag);
+    let news = dom_by_tag(new_doc, tag);
+    let mut i = 0;
+    while i < olds.len() && i < news.len() {
+        if olds[i] == node {
+            return news[i];
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn web_clone_images_remapped(old_doc: &Document,
+                                 new_doc: &Document,
+                                 src: &Images) -> Images {
+    let mut out = img_arena_new();
+    let mut i = 0;
+    while i < src.node.len() {
+        out.node.push(web_remap_node(old_doc, new_doc, "img",
+                                     src.node[i]));
+        out.w.push(src.w[i]);
+        out.h.push(src.h[i]);
+        out.off.push(src.off[i]);
+        i += 1;
+    }
+    let mut k = 0;
+    while k < src.pixels.len() {
+        out.pixels.push(src.pixels[k]);
+        k += 1;
+    }
+    return out;
+}
+
 pub fn web_clone_images(src: &Images) -> Images {
     let mut out = img_arena_new();
     let mut i = 0;
@@ -5596,11 +5784,29 @@ fn web_test_eval(page: &mut WebPage, src: &str) -> String {
 }
 
 #[test]
+fn web_clone_remap_link_and_img() {
+    // Loader sheet/image node ids must remap onto the clone
+    // or external CSS/images never apply after web_page_load.
+    let doc = html_parse(
+        "<title>T</title><link rel=stylesheet href=/a.css><h1>H</h1><img src=/p.png>");
+    let cloned = web_clone_document(&doc);
+    let links = dom_by_tag(&doc, "link");
+    let imgs = dom_by_tag(&doc, "img");
+    assert_eq!(links.len(), 1);
+    assert_eq!(imgs.len(), 1);
+    let link2 = web_remap_node(&doc, &cloned, "link", links[0]);
+    let img2 = web_remap_node(&doc, &cloned, "img", imgs[0]);
+    assert_eq!(cloned.names[link2].clone(), "link");
+    assert_eq!(cloned.names[img2].clone(), "img");
+    assert_eq!(dom_get_attr(&cloned, link2, "href"), "/a.css");
+}
+
+#[test]
 fn web_globals_and_queries() {
     let mut page = web_test_page(
         "<title>T</title><body><div id=wrap>          <p id=a class=item>one</p>          <p id=b class='item special'>two</p></div></body>");
     let got = web_test_eval(&mut page,
-        "[window === globalThis, document === window.document,            navigator.userAgent.includes('FerBrowser/0.6.0'),            location.hostname, location.pathname, location.search,            location.hash, document.readyState, document.title,            document.querySelectorAll('.item').length,            document.querySelectorAll('.item').item(1).id,            document.getElementById('b').matches('.item.special'),            document.getElementById('b').closest('#wrap').id,            document.getElementsByTagName('p').length,            document.getElementsByClassName('special')[0].id]           .join('|')");
+        "[window === globalThis, document === window.document,            navigator.userAgent.includes('FerBrowser/0.7.0'),            location.hostname, location.pathname, location.search,            location.hash, document.readyState, document.title,            document.querySelectorAll('.item').length,            document.querySelectorAll('.item').item(1).id,            document.getElementById('b').matches('.item.special'),            document.getElementById('b').closest('#wrap').id,            document.getElementsByTagName('p').length,            document.getElementsByClassName('special')[0].id]           .join('|')");
     assert_eq!(got,
         "true|true|true|example.test|/page|?x=1|#frag|complete|T|2|b|true|wrap|2|b");
     assert_eq!(page.vm.host.scripts_failed, 0);
@@ -5730,10 +5936,10 @@ fn web_stage7_mixed_content_and_identity() {
     assert_eq!(page.vm.host.scripts_failed, 1);
     let ua = web_test_eval(&mut page, "navigator.userAgent");
     assert_eq!(ua,
-        "Mozilla/5.0 (compatible; FerBrowser/0.6.0; Linux x86_64) FerBrowser/0.6.0");
+        "Mozilla/5.0 (compatible; FerBrowser/0.7.0; Linux x86_64) FerBrowser/0.7.0");
     let brands = web_test_eval(&mut page,
         "navigator.userAgentData.brands[0].brand + '/' + navigator.userAgentData.brands[0].version + '/' + navigator.userAgentData.platform");
-    assert_eq!(brands, "FerBrowser/0.6/Linux");
+    assert_eq!(brands, "FerBrowser/0.7/Linux");
 }
 
 // ---- ES modules + Web Workers host layer ----------------------

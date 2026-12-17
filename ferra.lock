@@ -19,7 +19,7 @@ features = "default"
 
 [[package]]
 name = "ferbrowser"
-version = "0.6.0"
+version = "0.7.0"
 source = "path+."
 features = "default"
 

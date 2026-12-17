@@ -54,10 +54,41 @@ pub struct Page {
     mixed_blocked: i32,
 }
 
+// Default subresource caps; an embedder can lower them via
+// HttpClient sheet_cap/image_cap/css_cap/img_cap (0 = these
+// defaults). The FerOS shell does, for its 56 MiB heap cap.
 const LOD_MAX_SHEETS: i32 = 32;
 const LOD_MAX_IMAGES: i32 = 96;
 const LOD_MAX_CSS_BYTES: i32 = 8388608;
 const LOD_MAX_IMG_BYTES: i32 = 16777216;
+
+fn lod_sheet_cap(client: &HttpClient) -> i32 {
+    if client.sheet_cap > 0 && client.sheet_cap < LOD_MAX_SHEETS {
+        return client.sheet_cap;
+    }
+    return LOD_MAX_SHEETS;
+}
+
+fn lod_image_cap(client: &HttpClient) -> i32 {
+    if client.image_cap > 0 && client.image_cap < LOD_MAX_IMAGES {
+        return client.image_cap;
+    }
+    return LOD_MAX_IMAGES;
+}
+
+fn lod_css_cap(client: &HttpClient) -> i32 {
+    if client.css_cap > 0 && client.css_cap < LOD_MAX_CSS_BYTES {
+        return client.css_cap;
+    }
+    return LOD_MAX_CSS_BYTES;
+}
+
+fn lod_img_cap(client: &HttpClient) -> i32 {
+    if client.img_cap > 0 && client.img_cap < LOD_MAX_IMG_BYTES {
+        return client.img_cap;
+    }
+    return LOD_MAX_IMG_BYTES;
+}
 
 fn lod_sniff_charset(body: &Vec<u8>) -> String {
     // Scan the first 1024 bytes for charset=... (meta).
@@ -144,7 +175,8 @@ fn lod_fetch_css(client: &mut HttpClient, url: &Url, depth: i32,
     let final_base = url_parse(&resp.final_url.clone());
     let mut out = String::from("");
     let mut k = 0;
-    while k < sheet.imports.len() && stats[0] < LOD_MAX_SHEETS {
+    while k < sheet.imports.len() &&
+          stats[0] < lod_sheet_cap(&*client) {
         let import_url = url_resolve(&final_base, &sheet.imports[k].clone());
         if import_url.valid == 1 &&
            (import_url.scheme.clone() == "http" ||
@@ -326,8 +358,9 @@ pub fn lod_load(client: &mut HttpClient, raw_url: &str,
         stats.push(0);
         let links = dom_by_tag(&doc, "link");
         let mut li = 0;
-        while li < links.len() && stats[0] + stats[1] < LOD_MAX_SHEETS &&
-              stats[2] < LOD_MAX_CSS_BYTES {
+        while li < links.len() &&
+              stats[0] + stats[1] < lod_sheet_cap(&*client) &&
+              stats[2] < lod_css_cap(&*client) {
             let node = links[li];
             let rel = css_lower(&dom_get_attr(&doc, node, "rel"));
             let href = dom_get_attr(&doc, node, "href");
@@ -368,8 +401,9 @@ pub fn lod_load(client: &mut HttpClient, raw_url: &str,
         let mut images = img_arena_new();
         let imgs = dom_by_tag(&doc, "img");
         let mut ii = 0;
-        while ii < imgs.len() && page.img_fetched + page.img_failed < LOD_MAX_IMAGES &&
-              page.img_bytes < LOD_MAX_IMG_BYTES {
+        while ii < imgs.len() &&
+              page.img_fetched + page.img_failed < lod_image_cap(&*client) &&
+              page.img_bytes < lod_img_cap(&*client) {
             let node = imgs[ii];
             let mut src = dom_get_attr(&doc, node, "src");
             let srcset = dom_get_attr(&doc, node, "srcset");

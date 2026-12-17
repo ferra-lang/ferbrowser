@@ -35,11 +35,11 @@
 // Saved-response parsing (`net_parse_response`) is separate
 // from transport so tests run offline.
 
-pub const NET_VERSION: &str = "0.6.0";
+pub const NET_VERSION: &str = "0.7.0";
 // One honest identity everywhere: HTTP header, navigator.
 // userAgent and userAgentData all derive from this string.
 pub const NET_USER_AGENT: &str =
-    "Mozilla/5.0 (compatible; FerBrowser/0.6.0; Linux x86_64) FerBrowser/0.6.0";
+    "Mozilla/5.0 (compatible; FerBrowser/0.7.0; Linux x86_64) FerBrowser/0.7.0";
 const NET_MAX_BODY: i32 = 33554432; // 32 MiB
 const NET_MAX_HEADER: i32 = 65536;
 
@@ -959,6 +959,16 @@ pub struct HttpClient {
     h2_pool_tx: Sender<TcpStream>,
     h2_pool_rx: Receiver<TcpStream>,
     h2_pool_queue: Vec<i32>,
+    // Embedder resource caps (0 = built-in default). The
+    // FerOS shell sets these to fit its 56 MiB heap cap:
+    // body_cap bounds one response body, sheet_cap/image_cap
+    // bound subresource counts, css_cap/img_cap bound total
+    // subresource bytes (loader).
+    body_cap: i32,
+    sheet_cap: i32,
+    image_cap: i32,
+    css_cap: i32,
+    img_cap: i32,
 }
 
 pub fn net_client_new() -> HttpClient {
@@ -1002,6 +1012,8 @@ pub fn net_client_new() -> HttpClient {
         h2_pool_tx: h2_tx,
         h2_pool_rx: h2_rx,
         h2_pool_queue: h2_queue,
+        body_cap: 0, sheet_cap: 0, image_cap: 0,
+        css_cap: 0, img_cap: 0,
     };
     // Persistent cookies/cache are opt-in via the profile
     // directory so tests and one-off fetches stay hermetic.
@@ -1071,6 +1083,8 @@ pub fn net_client_blank() -> HttpClient {
         h2_pool_tx: h2_tx,
         h2_pool_rx: h2_rx,
         h2_pool_queue: h2_queue,
+        body_cap: 0, sheet_cap: 0, image_cap: 0,
+        css_cap: 0, img_cap: 0,
     };
 }
 
@@ -1227,7 +1241,15 @@ fn net_resolve_addrs(host: &str, port: i32) -> Result<Vec<String>, String> {
     return Ok(out);
 }
 
-fn net_read_all_plain(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+pub fn net_body_cap(client: &HttpClient) -> i32 {
+    if client.body_cap > 0 && client.body_cap < NET_MAX_BODY {
+        return client.body_cap;
+    }
+    return NET_MAX_BODY;
+}
+
+fn net_read_all_plain(stream: &mut TcpStream,
+                      cap: i32) -> Result<Vec<u8>, String> {
     let mut raw: Vec<u8> = Vec::new();
     loop {
         match (*stream).read_up_to(16384) {
@@ -1240,7 +1262,7 @@ fn net_read_all_plain(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
                     raw.push(chunk[i]);
                     i += 1;
                 }
-                if raw.len() > NET_MAX_BODY + NET_MAX_HEADER {
+                if raw.len() > cap + NET_MAX_HEADER {
                     return Err(String::from("response too large"));
                 }
                 if net_response_complete(&raw) {
@@ -1267,7 +1289,8 @@ fn net_read_all_plain(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
     return Ok(raw);
 }
 
-fn net_read_all_tls(ts: &mut tls::TlsStream) -> Result<Vec<u8>, String> {
+fn net_read_all_tls(ts: &mut tls::TlsStream,
+                    cap: i32) -> Result<Vec<u8>, String> {
     let mut raw: Vec<u8> = Vec::new();
     loop {
         match ts.read(16384) {
@@ -1280,7 +1303,7 @@ fn net_read_all_tls(ts: &mut tls::TlsStream) -> Result<Vec<u8>, String> {
                     raw.push(chunk[i]);
                     i += 1;
                 }
-                if raw.len() > NET_MAX_BODY + NET_MAX_HEADER {
+                if raw.len() > cap + NET_MAX_HEADER {
                     return Err(String::from("response too large"));
                 }
                 if net_response_complete(&raw) {
@@ -1661,7 +1684,7 @@ fn net_h2_exchange(client: &mut HttpClient,
     };
     let h2resp = h2_request(&mut *conn, &h.names, &h.values,
                             &h.never, &body, is_head,
-                            NET_MAX_BODY);
+                            net_body_cap(&*client));
     let mut resp = net_blank_response();
     resp.final_url = url_to_string(url);
     resp.alpn = String::from("h2");
@@ -1994,7 +2017,7 @@ fn net_fetch_h1_tls(client: &mut HttpClient, url: &Url,
             return net_clone_response(&resp);
         },
     }
-    let raw = match net_read_all_tls(&mut ts) {
+    let raw = match net_read_all_tls(&mut ts, net_body_cap(&*client)) {
         Ok(v) => v,
         Err(e) => {
             resp.error = e;
@@ -2141,7 +2164,7 @@ fn net_fetch_on_stream(client: &mut HttpClient, url: &Url,
             return net_clone_response(&resp);
         },
     }
-    let raw = match net_read_all_plain(&mut stream) {
+    let raw = match net_read_all_plain(&mut stream, net_body_cap(&*client)) {
         Ok(v) => v,
         Err(e) => {
             resp.error = e;
@@ -2855,7 +2878,7 @@ fn net_headers_standard_set() {
     let mut client = net_client_blank();
     let url = url_parse("https://example.com/page");
     let req = net_build_request(&client, &url, false, "", "", "");
-    assert!(css_find(&req, "User-Agent: Mozilla/5.0 (compatible; FerBrowser/0.6.0; Linux x86_64) FerBrowser/0.6.0", 0) >= 0);
+    assert!(css_find(&req, "User-Agent: Mozilla/5.0 (compatible; FerBrowser/0.7.0; Linux x86_64) FerBrowser/0.7.0", 0) >= 0);
     assert!(css_find(&req, "Accept: text/html", 0) >= 0);
     assert!(css_find(&req, "Accept-Language: en", 0) >= 0);
     assert!(css_find(&req, "Accept-Encoding: gzip", 0) >= 0);
