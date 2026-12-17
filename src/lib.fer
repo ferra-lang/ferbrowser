@@ -32,10 +32,15 @@
 //   paint      — display list + rasterizer (pai_*)
 //   png        — PNG encoder, fixed-Huffman DEFLATE (png_*)
 //   url        — URL parsing + relative resolution (url_*)
-//   net        — HTTP client, cookies, cache (net_*)
+//   hpack      — HPACK header compression, RFC 7541 (hpk_*)
+//   http2      — HTTP/2 client, RFC 9113 (h2_*)
+//   net        — HTTP client (HTTP/1.1 + HTTP/2 via ALPN,
+//                pooled h2 connections), cookies, cache (net_*)
 //   compat     — Stage 7 policy: origin/mixed-content/CORS,
 //                challenge detection (cmp_*)
-//   image      — PNG/GIF/BMP decoding to RGBA (img_*)
+//   jpeg       — JPEG decoding, baseline + progressive (jpg_*)
+//   svg        — SVG subset rasterizer (svg_*)
+//   image      — PNG/GIF/BMP/JPEG/SVG decoding to RGBA (img_*)
 //   loader     — page + subresource loading (lod_*)
 //   js         — JS VM arenas, values, conversions, GC (js_*)
 //   jsparse    — JS lexer/parser -> AST arena (jsp_*)
@@ -45,13 +50,16 @@
 //   jsbuiltin2 — more builtins (Array/String methods)
 //   jsbuiltin3 — Promise/Map/Set/Date/Symbol/JSON/inspect
 //   jsregexp   — backtracking RegExp engine
+//   jsproxy    — Proxy + Reflect traps/invariants
+//   jsmodule   — ES modules: graph, live bindings, import maps
+//   jsclone    — structured-clone subset (workers)
 //   jshost     — public host API (js_new / js_run /
 //                js_host_define_fn / js_console_drain)
 //   webhost    — browser host: install, window/timers/fetch/
 //                XHR, script loading, page API (web_*)
 //   webdom     — DOM bindings: wrappers, queries, mutation,
 //                classList/style, events (web_*)
-//   jstest     — Stage 5a JS corpus gate (133 fixtures)
+//   jstest     — Stage 5a JS corpus gate (168 fixtures)
 //
 // Typical use:
 //   let doc = ferbrowser::parser::html_parse(html);
@@ -85,8 +93,12 @@ mod font;
 mod layout;
 mod png;
 mod url;
+mod hpack;
+mod http2;
 mod net;
 mod compat;
+mod jpeg;
+mod svg;
 mod image;
 mod paint;
 mod loader;
@@ -97,6 +109,9 @@ mod jsbuiltins;
 mod jsbuiltin2;
 mod jsbuiltin3;
 mod jsregexp;
+mod jsproxy;
+mod jsmodule;
+mod jsclone;
 mod jshost;
 mod webhost;
 mod webdom;

@@ -1,79 +1,139 @@
-# HTTP/2 — design (Stage 7, not yet implemented)
+# HTTP/2 client
 
-Status: **design only.** FerBrowser offers exactly `http/1.1`
-in ALPN today and records the selected protocol on every
-response. Offering `h2` before the client below exists would
-be a false capability claim, so ALPN stays `http/1.1` until
-the whole stack lands and is gated. HTTP/1.1 remains fully
-supported by the open web; HTTP/2 is a performance and
-fingerprint-completeness item, not a correctness blocker for
-loading pages.
+Status: **implemented and gated** (2026-12-16, batch
+`batch-h2`, on top of v0.6.0). HTTPS offers `h2,http/1.1`
+in ALPN (`tls::connect_alpn`, tls 0.1.2); when the server
+selects `h2` the request runs on the HTTP/2 client,
+otherwise it falls back to HTTP/1.1 on the same
+connection. Plain HTTP stays HTTP/1.1 (no cleartext h2c —
+browsers do not use it). `FERBROWSER_NO_H2=1` or
+`client.h2_enabled = 0` forces HTTP/1.1.
 
-## Why it did not fit the Stage 7 basics scope
+Code: `src/hpack.fer` (RFC 7541), `src/http2.fer`
+(RFC 9113 frame layer + connection), pool/retry/header
+integration in `src/net.fer`. The loader and the
+fetch/XHR host need no changes: they already go through
+`net_fetch`/`net_request`, so document, subresources and
+page fetches all reuse pooled connections.
 
-HTTP/2 is not a header tweak; it replaces the transport:
+## What is implemented
 
-1. **Connection pooling first.** HTTP/2 multiplexes many
-   streams over one connection, but FerBrowser currently
-   opens one connection per request (`Connection: close`,
-   truthfully). A pool keyed by origin (with TLS session
-   reuse) is a prerequisite, and it is also the fix for the
-   measured per-handshake allocation churn. Pooling changes
-   the client's ownership model: `net_fetch_once` currently
-   consumes a stream per request; a pooled connection must
-   outlive requests inside `HttpClient`, with idle timeout,
-   GOAWAY handling, and retry rules for idempotent requests
-   on a dead pooled connection.
-2. **Frame layer.** 9-byte frame headers, SETTINGS exchange
-   and acknowledgement, PING, WINDOW_UPDATE flow control at
-   both connection and stream level, RST_STREAM, GOAWAY,
-   CONTINUATION, and strict error handling (a malformed frame
-   is a connection error, not a page error). The TLS package
-   exposes a byte stream (`read`/`write`), which is enough,
-   but reads must be buffered exactly: frames split across
-   TLS records are normal.
-3. **HPACK.** Header compression with static + dynamic tables,
-   Huffman coding (the full 257-symbol table), integer
-   encoding, and the security caps (dynamic table size,
-   header list size) that keep a hostile server from
-   exhausting the FerOS heap cap. This is a self-contained
-   codec, testable against RFC 7541 examples offline.
-4. **Stream multiplexing vs the synchronous client.** The
-   loader fetches CSS/images sequentially and fetch/XHR is
-   synchronous under an async surface. A minimal HTTP/2
-   client can stay synchronous per request (one stream at a
-   time per connection, reading frames until END_STREAM,
-   handling interleaved PING/SETTINGS/WINDOW_UPDATE), which
-   gets protocol correctness without an event loop. Real
-   multiplexing (parallel subresources) needs the poll-style
-   readiness work already noted in PLAN.md.
-5. **Semantics mapping.** Pseudo-headers (`:method`, `:path`,
-   `:scheme`, `:authority`), no `Connection`/`Keep-Alive`/
-   `Transfer-Encoding` headers, trailers, 103 Early Hints,
-   server push (decline via SETTINGS_ENABLE_PUSH=0, the
-   modern-browser behaviour), and priority signals
-   (RFC 9218 `priority` header only; the old dependency tree
-   is deprecated).
-6. **ALPN and fallback.** Offer `h2, http/1.1`; if the server
-   selects `h2`, speak HTTP/2; `http/1.1` or no ALPN falls
-   back to the current client. Cleartext `h2c` upgrade is
-   out of scope (browsers do not use it). The tls package
-   must accept `h2` as a selected protocol instead of
-   failing the handshake.
+- **HPACK** (`hpk_*`): static + dynamic tables with
+  eviction, integer coding, Huffman encode/decode (full
+  257-symbol table from RFC 7541 Appendix B, hex-encoded
+  constants), indexed / incremental / without-indexing /
+  never-indexed representations, dynamic table size
+  updates in both directions. Cookie and Authorization
+  are sent never-indexed and never enter the dynamic
+  table. Decoder caps: dynamic table bounded by our
+  advertised 4096, header list ≤ 64 KiB (sum of
+  name+value+32), ≤ 256 fields, bounded integer
+  continuations, EOS/padding rejection.
+- **Frame layer** (`h2_*`): connection preface, SETTINGS
+  exchange/ACK with validation (first frame must be
+  SETTINGS; invalid INITIAL_WINDOW_SIZE / MAX_FRAME_SIZE
+  / ENABLE_PUSH are connection errors), PING ACK,
+  HEADERS + CONTINUATION assembly and splitting both
+  ways, DATA with padding, trailers, 1xx interim
+  responses consumed (103 included), RST_STREAM,
+  GOAWAY, unknown frame types ignored, PUSH_PROMISE is a
+  connection error (we advertise ENABLE_PUSH=0).
+- **Flow control** both directions: we advertise a 1 MiB
+  stream window and a 16 MiB connection window
+  (WINDOW_UPDATE after the preface), replenished as DATA
+  is consumed (batched; connection window flushed at the
+  end of each exchange so pooled connections keep their
+  window). Request DATA respects the peer's stream +
+  connection windows and MAX_FRAME_SIZE, pumping inbound
+  frames while waiting for window; the response may
+  complete early (e.g. 413) and stops the upload.
+- **Header validation**: exactly one `:status`,
+  pseudo-headers first, no uppercase field names, no
+  connection-specific fields (`connection`, `keep-alive`,
+  `proxy-connection`, `transfer-encoding`, `upgrade`,
+  `host`; `te` only `trailers`), Content-Length must
+  match DATA received (HEAD/204/304 exempt). Malformed
+  responses reset the stream; HPACK errors are
+  COMPRESSION_ERROR connection errors. Every header
+  block is HPACK-decoded even for other streams, so the
+  dynamic table cannot desync.
+- **Connection pooling**: 4 slots keyed by exact origin
+  in `HttpClient`, 60 s idle timeout, oldest evicted
+  when full. Ferra cannot store an `H2Conn` in a
+  Vec/Option, so slots are plain-data `H2Slot` structs
+  (HPACK tables, windows, stream counter, TLS state via
+  `tls::split`/`join`) and the raw `TcpStream`s live in
+  a channel. HPACK/flow-control state carries over, so a
+  pooled connection resumes exactly.
+- **Retry semantics** (one retry): GOAWAY with
+  last-stream-id below ours and REFUSED_STREAM mean
+  "not processed" and retry on a fresh connection for
+  any method; a pooled connection that dies with no
+  response bytes (stale idle close) retries only
+  idempotent methods. A REFUSED retry opens a fresh
+  connection even though the pooled one is still healthy
+  (it stays pooled for later requests).
 
-## Gated implementation order
+## Honest limits
 
-1. Connection pool for HTTP/1.1 keep-alive (origin key,
-   idle/GOAWAY-equivalent handling, idempotent retry) —
-   measured against the Wikipedia load memory/time.
-2. HPACK codec as its own module with RFC 7541 test vectors.
-3. Frame layer + synchronous single-stream HTTP/2 request
-   path behind ALPN, offline saved-frame fixtures first,
-   then live gates (example.com, Wikipedia, a Cloudflare-
-   fronted site) with ALPN recorded in the corpus table.
-4. Flow-control tuning and parallel subresource streams
-   only after an event-loop/poll readiness primitive exists.
+- **Synchronous, one stream at a time per connection.**
+  Multiplexing today means connection reuse across
+  sequential requests, not parallel subresource streams.
+  Parallel streams need the poll/event-loop readiness
+  work noted in PLAN.md.
+- **Server push declined** (ENABLE_PUSH=0, like modern
+  browsers). **No prioritization**: no PRIORITY frames
+  sent, received ones ignored, no RFC 9218 `priority`
+  header.
+- **103 Early Hints** are consumed and discarded; no
+  preload from them.
+- **No connection coalescing** across origins (pool key
+  is the exact origin, no certificate-SAN sharing), no
+  Alt-Svc, no HTTP/3.
+- HTTP/1.1 connections are still one-per-request
+  (`Connection: close`, truthfully); pooling is
+  HTTP/2-only.
+- First HEADERS may be sent before the peer's SETTINGS
+  is read (legal, browser-like): the encoder table is
+  the RFC default 4096 until SETTINGS lowers it, then a
+  size update is emitted. Our encoder table is capped
+  at 64 KiB even if the peer allows more.
+- Per-read socket timeout only (30 s default, same as
+  HTTP/1.1); no total-download deadline.
+- Peer flow-control violations are not policed: our
+  windows are large and replenished as DATA is consumed,
+  and the body cap (32 MiB) still bounds memory.
 
-Each step keeps the honest-claims rule: the corpus records
-the negotiated ALPN per site, and `h2` is only offered once
-step 3 passes its gate.
+## Gates (2026-12-16)
+
+1. **Unit tests** (`ferra test`): HPACK RFC 7541
+   Appendix C vectors — C.3/C.4 requests and C.5/C.6
+   responses, with and without Huffman, dynamic-table
+   evolution and eviction at capacity 256 — plus integer
+   coding (C.1), Huffman round-trip/EOS/padding
+   rejection, hostile-decoder rejection, frame/SETTINGS
+   codecs, response-header validation, and HTTP/2
+   request-header shaping in `net.fer`.
+2. **Offline server gate** (`examples/http2-gate/run.sh`,
+   local Python h2 server with manual frames): GET with
+   PING + trailers, pooled reuse (same connection,
+   stream ids 1→3→5→7), 200 KB POST echo under flow
+   control, GOAWAY retry on a fresh connection,
+   REFUSED_STREAM retry, 2 MiB response with window
+   replenishment, HTTP/1.1 ALPN fallback — 18/18 checks.
+3. **Live fetch**: example.com over h2 (200, 577 B);
+   pooled reuse measured in one process:
+   example.com 1685 ms → 131 ms, Wikipedia second article
+   385 ms after a 2297 ms first load. `FERBROWSER_NO_H2=1`
+   falls back to HTTP/1.1 (200, ALPN `http/1.1`).
+4. **Corpus** (`scripts/corpus.sh`, `docs/CORPUS.md`,
+   run 2026-12-16T14:45Z): **9 loads / 1 challenged /
+   0 errors** (was 8 loads / 2 timeouts). ALPN `h2` on
+   8 sites (example.com, Wikipedia, Hacker News,
+   rust-lang.org, github.com, cloudflare.com,
+   discord.com — previously a proxy timeout — and
+   google.com); MDN and Stack Overflow selected
+   `http/1.1` (fallback path; Stack Overflow served a
+   Cloudflare challenge, 403). Document-level probe,
+   one process per site, so pooling is not exercised
+   there.

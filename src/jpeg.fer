@@ -1,0 +1,1393 @@
+// jpeg — JPEG decoding in pure Ferra (batch-media).
+//
+// Supported: baseline (SOF0) and extended sequential (SOF1,
+// Huffman) and progressive (SOF2) DCT-based JPEG, 8-bit
+// samples, 1/3/4 components, chroma subsampling up to 4x4 per
+// component (4:4:4, 4:2:2, 4:2:0, 4:1:1, ...), restart
+// markers, interleaved and non-interleaved scans, spectral
+// selection and successive approximation (DC/AC first and
+// refinement scans), JFIF YCbCr, Adobe APP14 RGB / CMYK /
+// YCCK, and component-id RGB. Chroma upsampling is bilinear
+// when a component is subsampled, exact at 1:1. The IDCT is a
+// direct separable float transform (accuracy well within the
+// usual JPEG tolerance; not bit-exact with libjpeg's integer
+// IDCT, which no two decoders agree on anyway).
+//
+// Not supported (honest errors, never a crash): arithmetic
+// coding, lossless JPEG (SOF3), hierarchical/differential
+// processes, 12-bit samples, and DNL-defined height. A file
+// truncated inside a scan renders the blocks decoded so far
+// (missing samples stay mid-grey), like other browsers.
+//
+// Output is always RGBA8, alpha 255.
+
+pub struct JpegImage {
+    w: i32,
+    h: i32,
+    rgba: Vec<u8>,
+    error: String, // "" on success
+}
+
+fn jpg_fail(msg: &str) -> JpegImage {
+    let rgba: Vec<u8> = Vec::new();
+    return JpegImage {
+        w: 0, h: 0, rgba: rgba, error: String::from(msg),
+    };
+}
+
+struct Jpg {
+    w: i32,
+    h: i32,
+    ncomp: i32,
+    progressive: i32,
+    seen_frame: i32,
+    seen_scan: i32,
+    comp_id: Vec<i32>,   // [4]
+    comp_h: Vec<i32>,    // [4] horizontal sampling
+    comp_v: Vec<i32>,    // [4] vertical sampling
+    comp_q: Vec<i32>,    // [4] quant table id
+    comp_bw: Vec<i32>,   // [4] width in blocks
+    comp_bh: Vec<i32>,   // [4] height in blocks
+    plane_off: Vec<i32>, // [4] offset into samples
+    plane_pw: Vec<i32>,  // [4] padded sample width (bw*8)
+    plane_ph: Vec<i32>,  // [4] padded sample height (bh*8)
+    coef_off: Vec<i32>,  // [4] offset into coef (progressive)
+    hmax: i32,
+    vmax: i32,
+    restart_interval: i32,
+    adobe_transform: i32, // -1 none, 0 RGB/CMYK, 1 YCbCr, 2 YCCK
+    quant: Vec<i32>,      // [4*64], zigzag order as stored
+    quant_set: Vec<i32>,  // [4]
+    huff_counts: Vec<i32>,   // [2*4*16]
+    huff_syms: Vec<i32>,     // [2*4*256]
+    huff_mincode: Vec<i32>,  // [2*4*16]
+    huff_maxcode: Vec<i32>,  // [2*4*16], -1 = no codes
+    huff_valptr: Vec<i32>,   // [2*4*16]
+    huff_set: Vec<i32>,      // [8]
+    pos: i32,       // next byte to read from the file
+    bitbuf: i64,    // entropy bit buffer (low bitcnt bits valid)
+    bitcnt: i32,
+    marker: i32,    // pending marker code at pos (pos at 255), -1 none
+    hit_eof: i32,
+    dc_pred: Vec<i32>, // [4]
+    eobrun: i32,       // progressive AC end-of-block run
+    samples: Vec<u8>,  // decoded component planes, concatenated
+    coef: Vec<i32>,    // progressive coefficients, zigzag order
+    cos_t: Vec<f64>,   // [64] IDCT cosine table [u*8+x]
+    error: String,
+}
+
+fn jpg_zeros_i32(n: i32) -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    v.reserve(n);
+    let mut i = 0;
+    while i < n {
+        v.push(0);
+        i += 1;
+    }
+    return v;
+}
+
+fn jpg_new() -> Jpg {
+    let samples: Vec<u8> = Vec::new();
+    let coef: Vec<i32> = Vec::new();
+    let mut cos_t: Vec<f64> = Vec::new();
+    let pi = 3.141592653589793;
+    let mut u = 0;
+    while u < 8 {
+        let mut x = 0;
+        while x < 8 {
+            cos_t.push((((2 * x + 1) * u) as f64 * pi / 16.0).cos());
+            x += 1;
+        }
+        u += 1;
+    }
+    return Jpg {
+        w: 0, h: 0, ncomp: 0, progressive: 0,
+        seen_frame: 0, seen_scan: 0,
+        comp_id: jpg_zeros_i32(4), comp_h: jpg_zeros_i32(4),
+        comp_v: jpg_zeros_i32(4), comp_q: jpg_zeros_i32(4),
+        comp_bw: jpg_zeros_i32(4), comp_bh: jpg_zeros_i32(4),
+        plane_off: jpg_zeros_i32(4), plane_pw: jpg_zeros_i32(4),
+        plane_ph: jpg_zeros_i32(4), coef_off: jpg_zeros_i32(4),
+        hmax: 1, vmax: 1, restart_interval: 0, adobe_transform: -1,
+        quant: jpg_zeros_i32(256), quant_set: jpg_zeros_i32(4),
+        huff_counts: jpg_zeros_i32(128), huff_syms: jpg_zeros_i32(2048),
+        huff_mincode: jpg_zeros_i32(128), huff_maxcode: jpg_zeros_i32(128),
+        huff_valptr: jpg_zeros_i32(128), huff_set: jpg_zeros_i32(8),
+        pos: 0, bitbuf: 0, bitcnt: 0, marker: -1, hit_eof: 0,
+        dc_pred: jpg_zeros_i32(4), eobrun: 0,
+        samples: samples, coef: coef, cos_t: cos_t,
+        error: String::from(""),
+    };
+}
+
+// Zigzag scan order: index in zigzag order -> raster index.
+fn jpg_zigzag(k: i32) -> i32 {
+    let z = [0, 1, 8, 16, 9, 2, 3, 10,
+             17, 24, 32, 25, 18, 11, 4, 5,
+             12, 19, 26, 33, 40, 48, 41, 34,
+             27, 20, 13, 6, 7, 14, 21, 28,
+             35, 42, 49, 56, 57, 50, 43, 36,
+             29, 22, 15, 23, 30, 37, 44, 51,
+             58, 59, 52, 45, 38, 31, 39, 46,
+             53, 60, 61, 54, 47, 55, 62, 63];
+    return z[k];
+}
+
+fn jpg_u16(data: &Vec<u8>, pos: i32) -> i32 {
+    return ((data[pos] as i32) << 8) | (data[pos + 1] as i32);
+}
+
+fn jpg_ceil_div(a: i32, b: i32) -> i32 {
+    return (a + b - 1) / b;
+}
+
+fn jpg_clamp255(v: f64) -> i32 {
+    let r = (v + 0.5).floor() as i32;
+    if r < 0 {
+        return 0;
+    }
+    if r > 255 {
+        return 255;
+    }
+    return r;
+}
+
+// ---- entropy bit reader ----
+// 65280 in the scan is a stuffed data 255; 255 followed by
+// a non-zero byte is a marker: pos stays on the 255, the code
+// is remembered, and padding 1-bits are fed to the decoder so
+// the current block/scan can finish. Past end of file the same
+// padding is fed (truncated scans render partially).
+
+fn jpg_next_byte(st: &mut Jpg, data: &Vec<u8>) -> i32 {
+    if st.marker >= 0 {
+        return 255;
+    }
+    while true {
+        if st.pos >= data.len() {
+            st.hit_eof = 1;
+            return 255;
+        }
+        let b = data[st.pos] as i32;
+        if b != 255 {
+            st.pos += 1;
+            return b;
+        }
+        if st.pos + 1 >= data.len() {
+            st.hit_eof = 1;
+            st.pos += 1;
+            return 255;
+        }
+        let nb = data[st.pos + 1] as i32;
+        if nb == 0 {
+            st.pos += 2;
+            return 255;
+        }
+        if nb == 255 {
+            st.pos += 1; // fill byte, keep looking
+            continue;
+        }
+        st.marker = nb;
+        return 255;
+    }
+    return 255;
+}
+
+fn jpg_fill(st: &mut Jpg, data: &Vec<u8>) {
+    while st.bitcnt <= 48 {
+        let b = jpg_next_byte(&mut *st, data);
+        st.bitbuf = (st.bitbuf << 8) | (b as i64);
+        st.bitcnt += 8;
+    }
+}
+
+fn jpg_bits(st: &mut Jpg, data: &Vec<u8>, n: i32) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    jpg_fill(&mut *st, data);
+    let shift = st.bitcnt - n;
+    let v = ((st.bitbuf >> shift) & (((1 as i64) << n) - 1)) as i32;
+    st.bitcnt -= n;
+    if st.bitcnt > 0 {
+        st.bitbuf = st.bitbuf & (((1 as i64) << st.bitcnt) - 1);
+    } else {
+        st.bitbuf = 0;
+    }
+    return v;
+}
+
+fn jpg_bit(st: &mut Jpg, data: &Vec<u8>) -> i32 {
+    return jpg_bits(&mut *st, data, 1);
+}
+
+// RECEIVE + EXTEND (JPEG Annex F): read an s-bit magnitude and
+// sign-extend it.
+fn jpg_receive_extend(st: &mut Jpg, data: &Vec<u8>, s: i32) -> i32 {
+    if s == 0 {
+        return 0;
+    }
+    let v = jpg_bits(&mut *st, data, s);
+    if v < (1 << (s - 1)) {
+        return v - ((1 << s) - 1);
+    }
+    return v;
+}
+
+// Huffman decode one symbol; -1 when no code matches (corrupt
+// stream, or padding bits past a truncated scan's end).
+fn jpg_huff_decode(st: &mut Jpg, data: &Vec<u8>, class: i32, id: i32) -> i32 {
+    let t = class * 4 + id;
+    let base = t * 16;
+    let mut code = 0;
+    let mut len = 1;
+    while len <= 16 {
+        code = (code << 1) | jpg_bit(&mut *st, data);
+        let cnt = st.huff_counts[base + len - 1];
+        if cnt > 0 && code >= st.huff_mincode[base + len - 1] &&
+           code <= st.huff_maxcode[base + len - 1] {
+            let idx = st.huff_valptr[base + len - 1] +
+                (code - st.huff_mincode[base + len - 1]);
+            return st.huff_syms[t * 256 + idx];
+        }
+        len += 1;
+    }
+    return -1;
+}
+
+// ---- IDCT ----
+// Dequantize + inverse DCT one block. coef is in zigzag order;
+// output samples go to the component plane at block (bx, by).
+fn jpg_idct_block(st: &mut Jpg, comp: i32, bx: i32, by: i32,
+                  coef: &Vec<i32>) {
+    let qid = st.comp_q[comp];
+    // Raster-order dequantized coefficients.
+    let mut f: Vec<f64> = Vec::new();
+    let mut i = 0;
+    while i < 64 {
+        f.push(0.0);
+        i += 1;
+    }
+    let mut k = 0;
+    while k < 64 {
+        f[jpg_zigzag(k)] = (coef[k] * st.quant[qid * 64 + k]) as f64;
+        k += 1;
+    }
+    // Separable IDCT: rows (over u) then columns (over v).
+    // g[y][x] = sum_u C(u)/2 * f[y][u] * cos((2x+1)u pi/16)
+    // out[y][x] = sum_v C(v)/2 * g[v][x] * cos((2y+1)v pi/16)
+    // with C(0) = 1/sqrt(2). The two 1/2 factors give the 1/4.
+    let mut g: Vec<f64> = Vec::new();
+    let mut i2 = 0;
+    while i2 < 64 {
+        g.push(0.0);
+        i2 += 1;
+    }
+    let inv_sqrt2 = 0.7071067811865476;
+    let mut y = 0;
+    while y < 8 {
+        let mut x = 0;
+        while x < 8 {
+            let mut sum = 0.0;
+            let mut u = 0;
+            while u < 8 {
+                let cu = if u == 0 { inv_sqrt2 } else { 1.0 };
+                sum += cu * f[y * 8 + u] * st.cos_t[u * 8 + x];
+                u += 1;
+            }
+            g[y * 8 + x] = sum * 0.5;
+            x += 1;
+        }
+        y += 1;
+    }
+    let off = st.plane_off[comp];
+    let pw = st.plane_pw[comp];
+    let mut yy = 0;
+    while yy < 8 {
+        let mut x = 0;
+        while x < 8 {
+            let mut sum = 0.0;
+            let mut v = 0;
+            while v < 8 {
+                let cv = if v == 0 { inv_sqrt2 } else { 1.0 };
+                sum += cv * g[v * 8 + x] * st.cos_t[v * 8 + yy];
+                v += 1;
+            }
+            let sample = jpg_clamp255(sum * 0.5 + 128.0);
+            st.samples[off + (by * 8 + yy) * pw + bx * 8 + x] =
+                sample as u8;
+            x += 1;
+        }
+        yy += 1;
+    }
+}
+
+// ---- block decoding ----
+
+// Baseline / extended sequential: full block into coef (zigzag
+// order), then IDCT. Returns false on a corrupt Huffman code.
+fn jpg_decode_block_baseline(st: &mut Jpg, data: &Vec<u8>, comp: i32,
+                             bx: i32, by: i32, td: i32, ta: i32) -> bool {
+    let mut coef = jpg_zeros_i32(64);
+    let t = jpg_huff_decode(&mut *st, data, 0, td);
+    if t < 0 || t > 15 {
+        return false;
+    }
+    st.dc_pred[comp] += jpg_receive_extend(&mut *st, data, t);
+    coef[0] = st.dc_pred[comp];
+    let mut k = 1;
+    while k < 64 {
+        let rs = jpg_huff_decode(&mut *st, data, 1, ta);
+        if rs < 0 {
+            return false;
+        }
+        let r = rs >> 4;
+        let s = rs & 15;
+        if s == 0 {
+            if r < 15 {
+                break; // EOB
+            }
+            k += 16; // ZRL
+        } else {
+            k += r;
+            if k >= 64 {
+                return false;
+            }
+            coef[k] = jpg_receive_extend(&mut *st, data, s);
+            k += 1;
+        }
+    }
+    jpg_idct_block(&mut *st, comp, bx, by, &coef);
+    return true;
+}
+
+// Progressive DC scan (first or refinement).
+fn jpg_decode_block_dc(st: &mut Jpg, data: &Vec<u8>, comp: i32,
+                       bx: i32, by: i32, td: i32,
+                       ah: i32, al: i32) -> bool {
+    let idx = st.coef_off[comp] + (by * st.comp_bw[comp] + bx) * 64;
+    if ah == 0 {
+        let t = jpg_huff_decode(&mut *st, data, 0, td);
+        if t < 0 || t > 15 {
+            return false;
+        }
+        st.dc_pred[comp] += jpg_receive_extend(&mut *st, data, t);
+        st.coef[idx] = st.dc_pred[comp] << al;
+    } else {
+        let bit = jpg_bit(&mut *st, data);
+        st.coef[idx] = st.coef[idx] | (bit << al);
+    }
+    return true;
+}
+
+// One correction bit for an already-nonzero coefficient in an
+// AC refinement scan.
+fn jpg_refine_coef(st: &mut Jpg, data: &Vec<u8>, idx: i32, p1: i32) {
+    let bit = jpg_bit(&mut *st, data);
+    if bit == 1 && (st.coef[idx] & p1) == 0 {
+        if st.coef[idx] > 0 {
+            st.coef[idx] += p1;
+        } else {
+            st.coef[idx] -= p1;
+        }
+    }
+}
+
+// Progressive AC scan, first (ah == 0) or refinement (ah > 0).
+// Single component only, per spec.
+fn jpg_decode_block_ac(st: &mut Jpg, data: &Vec<u8>, comp: i32,
+                       bx: i32, by: i32, ta: i32,
+                       ss: i32, se: i32, ah: i32, al: i32) -> bool {
+    let base = st.coef_off[comp] + (by * st.comp_bw[comp] + bx) * 64;
+    if ah == 0 {
+        if st.eobrun > 0 {
+            st.eobrun -= 1;
+            return true;
+        }
+        let mut k = ss;
+        while k <= se {
+            let rs = jpg_huff_decode(&mut *st, data, 1, ta);
+            if rs < 0 {
+                return false;
+            }
+            let r = rs >> 4;
+            let s = rs & 15;
+            if s == 0 {
+                if r < 15 {
+                    // EOB run of 2^r + extra bits blocks.
+                    let mut run = 1 << r;
+                    if r > 0 {
+                        run += jpg_bits(&mut *st, data, r);
+                    }
+                    st.eobrun = run - 1;
+                    return true;
+                }
+                k += 16; // ZRL
+            } else {
+                // First scan: full magnitude category, scaled
+                // by the point transform (refinement scans are
+                // the ones where new coefficients are +-2^Al).
+                k += r;
+                if k > se {
+                    return false;
+                }
+                st.coef[base + k] =
+                    jpg_receive_extend(&mut *st, data, s) << al;
+                k += 1;
+            }
+        }
+        return true;
+    }
+    // Refinement scan (Annex G.1.2.2).
+    let p1 = 1 << al;
+    if st.eobrun > 0 {
+        let mut k = ss;
+        while k <= se {
+            if st.coef[base + k] != 0 {
+                jpg_refine_coef(&mut *st, data, base + k, p1);
+            }
+            k += 1;
+        }
+        st.eobrun -= 1;
+        return true;
+    }
+    let mut k = ss;
+    while k <= se {
+        let rs = jpg_huff_decode(&mut *st, data, 1, ta);
+        if rs < 0 {
+            return false;
+        }
+        let r = rs >> 4;
+        let s = rs & 15;
+        if s == 0 {
+            if r < 15 {
+                let mut run = 1 << r;
+                if r > 0 {
+                    run += jpg_bits(&mut *st, data, r);
+                }
+                st.eobrun = run;
+                // Refine the rest of this block, then this
+                // block consumes one EOB-run slot.
+                while k <= se {
+                    if st.coef[base + k] != 0 {
+                        jpg_refine_coef(&mut *st, data, base + k, p1);
+                    }
+                    k += 1;
+                }
+                st.eobrun -= 1;
+                return true;
+            }
+            // ZRL: skip 16 zero coefficients, refining the
+            // nonzero ones passed over.
+            let mut run = 16;
+            while run > 0 && k <= se {
+                if st.coef[base + k] != 0 {
+                    jpg_refine_coef(&mut *st, data, base + k, p1);
+                } else {
+                    run -= 1;
+                }
+                k += 1;
+            }
+        } else if s == 1 {
+            let sign = jpg_bit(&mut *st, data);
+            let mut run = r;
+            while k <= se {
+                if st.coef[base + k] != 0 {
+                    jpg_refine_coef(&mut *st, data, base + k, p1);
+                    k += 1;
+                } else if run == 0 {
+                    st.coef[base + k] =
+                        (if sign == 1 { 1 } else { -1 }) << al;
+                    k += 1;
+                    break;
+                } else {
+                    run -= 1;
+                    k += 1;
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// At a restart boundary: drop buffered bits, consume the RSTn
+// marker if present, reset predictors. The bit reader never
+// consumed the marker bytes, so pos still points at its 255.
+fn jpg_restart(st: &mut Jpg, data: &Vec<u8>) {
+    st.bitcnt = 0;
+    st.bitbuf = 0;
+    if st.marker >= 208 && st.marker <= 215 {
+        st.pos += 2;
+        st.marker = -1;
+    } else if st.pos + 1 < data.len() && (data[st.pos] as i32) == 255 &&
+              (data[st.pos + 1] as i32) >= 208 &&
+              (data[st.pos + 1] as i32) <= 215 {
+        st.pos += 2;
+    }
+    let mut i = 0;
+    while i < 4 {
+        st.dc_pred[i] = 0;
+        i += 1;
+    }
+    st.eobrun = 0;
+}
+
+// Decode one scan's entropy data. scan_comp/td/ta have ns
+// entries. Sets st.error on corrupt data; truncation is not
+// an error (partial render).
+fn jpg_decode_scan(st: &mut Jpg, data: &Vec<u8>, ns: i32,
+                   scan_comp: &Vec<i32>, scan_td: &Vec<i32>,
+                   scan_ta: &Vec<i32>, ss: i32, se: i32,
+                   ah: i32, al: i32) {
+    st.bitcnt = 0;
+    st.bitbuf = 0;
+    st.marker = -1;
+    st.eobrun = 0;
+    let mut i = 0;
+    while i < 4 {
+        st.dc_pred[i] = 0;
+        i += 1;
+    }
+    let interleaved = ns > 1;
+    let mut mcus_x = 0;
+    let mut mcus_y = 0;
+    if interleaved {
+        mcus_x = jpg_ceil_div(st.w, 8 * st.hmax);
+        mcus_y = jpg_ceil_div(st.h, 8 * st.vmax);
+    } else {
+        // Non-interleaved scans carry only the blocks covering
+        // the component's own sample area, not the MCU padding.
+        let comp = scan_comp[0];
+        let cw = jpg_ceil_div(st.w * st.comp_h[comp], st.hmax);
+        let ch = jpg_ceil_div(st.h * st.comp_v[comp], st.vmax);
+        mcus_x = jpg_ceil_div(cw, 8);
+        mcus_y = jpg_ceil_div(ch, 8);
+    }
+    let total = mcus_x * mcus_y;
+    let mut mcu = 0;
+    while mcu < total {
+        if st.restart_interval > 0 && mcu > 0 &&
+           mcu % st.restart_interval == 0 {
+            jpg_restart(&mut *st, data);
+        }
+        let mx = mcu % mcus_x;
+        let my = mcu / mcus_x;
+        let mut ok = true;
+        let mut ci = 0;
+        while ci < ns && ok {
+            let comp = scan_comp[ci];
+            let hv = if interleaved { st.comp_h[comp] } else { 1 };
+            let vv = if interleaved { st.comp_v[comp] } else { 1 };
+            let mut vy = 0;
+            while vy < vv && ok {
+                let mut hx = 0;
+                while hx < hv && ok {
+                    let bx = mx * hv + hx;
+                    let by = my * vv + vy;
+                    if bx < st.comp_bw[comp] && by < st.comp_bh[comp] {
+                        if st.progressive == 0 {
+                            ok = jpg_decode_block_baseline(
+                                &mut *st, data, comp, bx, by,
+                                scan_td[ci], scan_ta[ci]);
+                        } else if ss == 0 {
+                            ok = jpg_decode_block_dc(
+                                &mut *st, data, comp, bx, by,
+                                scan_td[ci], ah, al);
+                        } else {
+                            ok = jpg_decode_block_ac(
+                                &mut *st, data, comp, bx, by,
+                                scan_ta[ci], ss, se, ah, al);
+                        }
+                    }
+                    hx += 1;
+                }
+                vy += 1;
+            }
+            ci += 1;
+        }
+        if !ok {
+            if st.hit_eof == 0 && st.marker < 0 {
+                st.error = String::from("corrupt jpeg entropy data");
+            }
+            break;
+        }
+        mcu += 1;
+    }
+    // Resync to the next marker: buffered bits are padding or
+    // lookahead; the marker (if the reader met one) is at pos.
+    st.bitcnt = 0;
+    st.bitbuf = 0;
+    st.marker = -1;
+}
+
+// ---- segment parsing ----
+
+fn jpg_parse_quant(st: &mut Jpg, data: &Vec<u8>, start: i32, end: i32) {
+    let mut p = start;
+    while p < end {
+        let pq = (data[p] as i32) >> 4;
+        let tq = (data[p] as i32) & 15;
+        p += 1;
+        if tq > 3 {
+            st.error = String::from("jpeg quant table id out of range");
+            return;
+        }
+        let bytes = if pq == 0 { 64 } else { 128 };
+        if p + bytes > end {
+            st.error = String::from("truncated jpeg quant table");
+            return;
+        }
+        let mut k = 0;
+        while k < 64 {
+            if pq == 0 {
+                st.quant[tq * 64 + k] = data[p + k] as i32;
+            } else {
+                st.quant[tq * 64 + k] = jpg_u16(data, p + k * 2);
+            }
+            k += 1;
+        }
+        st.quant_set[tq] = 1;
+        p += bytes;
+    }
+}
+
+fn jpg_parse_huffman(st: &mut Jpg, data: &Vec<u8>, start: i32, end: i32) {
+    let mut p = start;
+    while p < end {
+        let class = (data[p] as i32) >> 4;
+        let id = (data[p] as i32) & 15;
+        p += 1;
+        if class > 1 || id > 3 || p + 16 > end {
+            st.error = String::from("bad jpeg huffman table");
+            return;
+        }
+        let t = class * 4 + id;
+        let mut total = 0;
+        let mut len = 0;
+        while len < 16 {
+            let cnt = data[p + len] as i32;
+            st.huff_counts[t * 16 + len] = cnt;
+            total += cnt;
+            len += 1;
+        }
+        p += 16;
+        if total > 256 || p + total > end {
+            st.error = String::from("bad jpeg huffman table");
+            return;
+        }
+        let mut i = 0;
+        while i < total {
+            st.huff_syms[t * 256 + i] = data[p + i] as i32;
+            i += 1;
+        }
+        p += total;
+        // Canonical code ranges (Annex C).
+        let mut code = 0;
+        let mut k = 0;
+        let mut l = 0;
+        while l < 16 {
+            let cnt = st.huff_counts[t * 16 + l];
+            if cnt > 0 {
+                st.huff_valptr[t * 16 + l] = k;
+                st.huff_mincode[t * 16 + l] = code;
+                st.huff_maxcode[t * 16 + l] = code + cnt - 1;
+                k += cnt;
+                code = (code + cnt) << 1;
+            } else {
+                st.huff_maxcode[t * 16 + l] = -1;
+                code = code << 1;
+            }
+            l += 1;
+        }
+        st.huff_set[t] = 1;
+    }
+}
+
+fn jpg_parse_frame(st: &mut Jpg, data: &Vec<u8>, start: i32, end: i32,
+                   progressive: i32) {
+    if st.seen_frame == 1 {
+        st.error = String::from("multiple jpeg frames");
+        return;
+    }
+    if end - start < 6 {
+        st.error = String::from("truncated jpeg frame header");
+        return;
+    }
+    let precision = data[start] as i32;
+    if precision != 8 {
+        st.error = String::from("jpeg sample precision not 8");
+        return;
+    }
+    st.h = jpg_u16(data, start + 1);
+    st.w = jpg_u16(data, start + 3);
+    st.ncomp = data[start + 5] as i32;
+    if st.w <= 0 || st.h <= 0 {
+        st.error = String::from("jpeg height defined by DNL not supported");
+        return;
+    }
+    if st.ncomp < 1 || st.ncomp > 4 {
+        st.error = String::from("jpeg component count out of range");
+        return;
+    }
+    if (st.w as i64) * (st.h as i64) > 67108864 {
+        st.error = String::from("jpeg image too large");
+        return;
+    }
+    if end - start < 6 + st.ncomp * 3 {
+        st.error = String::from("truncated jpeg frame header");
+        return;
+    }
+    st.progressive = progressive;
+    st.hmax = 1;
+    st.vmax = 1;
+    let mut i = 0;
+    while i < st.ncomp {
+        let p = start + 6 + i * 3;
+        st.comp_id[i] = data[p] as i32;
+        st.comp_h[i] = (data[p + 1] as i32) >> 4;
+        st.comp_v[i] = (data[p + 1] as i32) & 15;
+        st.comp_q[i] = data[p + 2] as i32;
+        if st.comp_h[i] < 1 || st.comp_h[i] > 4 ||
+           st.comp_v[i] < 1 || st.comp_v[i] > 4 || st.comp_q[i] > 3 {
+            st.error = String::from("bad jpeg component sampling");
+            return;
+        }
+        if st.comp_h[i] > st.hmax {
+            st.hmax = st.comp_h[i];
+        }
+        if st.comp_v[i] > st.vmax {
+            st.vmax = st.comp_v[i];
+        }
+        i += 1;
+    }
+    // Component planes (padded to whole blocks) and, for
+    // progressive, the coefficient arena.
+    let mut sample_total = 0;
+    let mut coef_total = 0;
+    let mut c = 0;
+    while c < st.ncomp {
+        // Blocks are padded to the interleaved MCU grid: edge
+        // MCUs contain dummy blocks past the image edge that
+        // still carry entropy data (and, in progressive files,
+        // coefficients refined by later scans), so they need
+        // real storage even though they are never sampled.
+        st.comp_bw[c] = jpg_ceil_div(st.w, 8 * st.hmax) * st.comp_h[c];
+        st.comp_bh[c] = jpg_ceil_div(st.h, 8 * st.vmax) * st.comp_v[c];
+        st.plane_pw[c] = st.comp_bw[c] * 8;
+        st.plane_ph[c] = st.comp_bh[c] * 8;
+        st.plane_off[c] = sample_total;
+        sample_total += st.plane_pw[c] * st.plane_ph[c];
+        st.coef_off[c] = coef_total;
+        coef_total += st.comp_bw[c] * st.comp_bh[c] * 64;
+        c += 1;
+    }
+    st.samples.reserve(sample_total);
+    let mut s = 0;
+    while s < sample_total {
+        st.samples.push(128);
+        s += 1;
+    }
+    if progressive == 1 {
+        st.coef = jpg_zeros_i32(coef_total);
+    }
+    st.seen_frame = 1;
+}
+
+fn jpg_parse_scan(st: &mut Jpg, data: &Vec<u8>, start: i32, end: i32) {
+    if st.seen_frame == 0 {
+        st.error = String::from("jpeg scan before frame");
+        return;
+    }
+    if end - start < 1 {
+        st.error = String::from("truncated jpeg scan header");
+        return;
+    }
+    let ns = data[start] as i32;
+    if ns < 1 || ns > 4 || end - start < 1 + ns * 2 + 3 {
+        st.error = String::from("bad jpeg scan header");
+        return;
+    }
+    let mut scan_comp: Vec<i32> = Vec::new();
+    let mut scan_td: Vec<i32> = Vec::new();
+    let mut scan_ta: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < ns {
+        let id = data[start + 1 + i * 2] as i32;
+        let tt = data[start + 2 + i * 2] as i32;
+        let mut comp = -1;
+        let mut c = 0;
+        while c < st.ncomp {
+            if st.comp_id[c] == id {
+                comp = c;
+            }
+            c += 1;
+        }
+        if comp < 0 {
+            st.error = String::from("jpeg scan component not in frame");
+            return;
+        }
+        scan_comp.push(comp);
+        scan_td.push(tt >> 4);
+        scan_ta.push(tt & 15);
+        i += 1;
+    }
+    let tail = start + 1 + ns * 2;
+    let ss = data[tail] as i32;
+    let se = data[tail + 1] as i32;
+    let ah = (data[tail + 2] as i32) >> 4;
+    let al = (data[tail + 2] as i32) & 15;
+    // Validate the tables this scan will use.
+    let mut j = 0;
+    while j < ns {
+        let comp = scan_comp[j];
+        if st.quant_set[st.comp_q[comp]] == 0 {
+            st.error = String::from("jpeg quant table missing");
+            return;
+        }
+        if st.progressive == 0 || ss == 0 {
+            if scan_td[j] > 3 || st.huff_set[scan_td[j]] == 0 {
+                st.error = String::from("jpeg dc huffman table missing");
+                return;
+            }
+        }
+        if st.progressive == 0 || ss > 0 {
+            if scan_ta[j] > 3 || st.huff_set[4 + scan_ta[j]] == 0 {
+                st.error = String::from("jpeg ac huffman table missing");
+                return;
+            }
+        }
+        j += 1;
+    }
+    if st.progressive == 1 && ss > 0 && ns != 1 {
+        st.error = String::from("progressive ac scan must be single-component");
+        return;
+    }
+    st.pos = end;
+    st.seen_scan = 1;
+    jpg_decode_scan(&mut *st, data, ns, &scan_comp, &scan_td, &scan_ta,
+                    ss, se, ah, al);
+}
+
+// Read the next marker code, advancing pos past it. Returns -1
+// at end of file. Non-marker bytes between segments (padding
+// some encoders emit) are skipped.
+fn jpg_read_marker(st: &mut Jpg, data: &Vec<u8>) -> i32 {
+    while st.pos < data.len() {
+        if (data[st.pos] as i32) != 255 {
+            st.pos += 1;
+            continue;
+        }
+        // Skip fill 255 bytes.
+        let mut p = st.pos + 1;
+        while p < data.len() && (data[p] as i32) == 255 {
+            p += 1;
+        }
+        if p >= data.len() {
+            st.pos = data.len();
+            return -1;
+        }
+        let code = data[p] as i32;
+        if code == 0 {
+            st.pos = p + 1; // stuffed byte outside a scan: skip
+            continue;
+        }
+        st.pos = p + 1;
+        return code;
+    }
+    return -1;
+}
+
+// Sample one component plane at image pixel (x, y), bilinearly
+// upsampling subsampled components. Component sample centres
+// sit at the centre of the image area they cover.
+fn jpg_sample(st: &Jpg, comp: i32, x: i32, y: i32) -> f64 {
+    let off = st.plane_off[comp];
+    let pw = st.plane_pw[comp];
+    let ph = st.plane_ph[comp];
+    if st.comp_h[comp] == st.hmax && st.comp_v[comp] == st.vmax {
+        let sx = if x < pw { x } else { pw - 1 };
+        let sy = if y < ph { y } else { ph - 1 };
+        return st.samples[off + sy * pw + sx] as f64;
+    }
+    let fx = ((x as f64) + 0.5) * (st.comp_h[comp] as f64) /
+        (st.hmax as f64) - 0.5;
+    let fy = ((y as f64) + 0.5) * (st.comp_v[comp] as f64) /
+        (st.vmax as f64) - 0.5;
+    let mut x0 = fx.floor() as i32;
+    let mut y0 = fy.floor() as i32;
+    let tx = fx - (x0 as f64);
+    let ty = fy - (y0 as f64);
+    if x0 < 0 {
+        x0 = 0;
+    }
+    if y0 < 0 {
+        y0 = 0;
+    }
+    let x1 = if x0 + 1 < pw { x0 + 1 } else { pw - 1 };
+    let y1 = if y0 + 1 < ph { y0 + 1 } else { ph - 1 };
+    if x0 >= pw {
+        x0 = pw - 1;
+    }
+    if y0 >= ph {
+        y0 = ph - 1;
+    }
+    let a = st.samples[off + y0 * pw + x0] as f64;
+    let b = st.samples[off + y0 * pw + x1] as f64;
+    let c = st.samples[off + y1 * pw + x0] as f64;
+    let d = st.samples[off + y1 * pw + x1] as f64;
+    return a * (1.0 - tx) * (1.0 - ty) + b * tx * (1.0 - ty) +
+        c * (1.0 - tx) * ty + d * tx * ty;
+}
+
+fn jpg_to_rgba(st: &mut Jpg) -> JpegImage {
+    // Progressive: coefficients are complete (or as complete as
+    // the file got); run the IDCT over every block now.
+    if st.progressive == 1 {
+        let mut comp = 0;
+        while comp < st.ncomp {
+            let mut by = 0;
+            while by < st.comp_bh[comp] {
+                let mut bx = 0;
+                while bx < st.comp_bw[comp] {
+                    let base = st.coef_off[comp] +
+                        (by * st.comp_bw[comp] + bx) * 64;
+                    let mut coef: Vec<i32> = Vec::new();
+                    let mut k = 0;
+                    while k < 64 {
+                        coef.push(st.coef[base + k]);
+                        k += 1;
+                    }
+                    jpg_idct_block(&mut *st, comp, bx, by, &coef);
+                    bx += 1;
+                }
+                by += 1;
+            }
+            comp += 1;
+        }
+    }
+    // Colour space: Adobe APP14 transform wins; else component
+    // ids ('R','G','B' / 1,2,3) and count decide.
+    let mut mode = 0; // 0 grey, 1 YCbCr, 2 RGB, 3 CMYK, 4 YCCK
+    if st.ncomp == 1 {
+        mode = 0;
+    } else if st.ncomp == 3 {
+        if st.adobe_transform == 0 {
+            mode = 2;
+        } else if st.adobe_transform == 1 {
+            mode = 1;
+        } else if st.comp_id[0] == 82 && st.comp_id[1] == 71 &&
+                  st.comp_id[2] == 66 {
+            mode = 2;
+        } else {
+            mode = 1;
+        }
+    } else {
+        if st.adobe_transform == 2 {
+            mode = 4;
+        } else {
+            mode = 3;
+        }
+    }
+    let mut rgba: Vec<u8> = Vec::new();
+    rgba.reserve(st.w * st.h * 4);
+    let mut y = 0;
+    while y < st.h {
+        let mut x = 0;
+        while x < st.w {
+            let s0 = jpg_sample(&*st, 0, x, y);
+            let mut r = s0;
+            let mut g = s0;
+            let mut b = s0;
+            if mode == 1 {
+                let cb = jpg_sample(&*st, 1, x, y) - 128.0;
+                let cr = jpg_sample(&*st, 2, x, y) - 128.0;
+                r = s0 + 1.402 * cr;
+                g = s0 - 0.344136 * cb - 0.714136 * cr;
+                b = s0 + 1.772 * cb;
+            } else if mode == 2 {
+                g = jpg_sample(&*st, 1, x, y);
+                b = jpg_sample(&*st, 2, x, y);
+            } else if mode == 3 || mode == 4 {
+                // Adobe CMYK samples are stored inverted.
+                let mut c = 255.0 - s0;
+                let mut m = 255.0 - jpg_sample(&*st, 1, x, y);
+                let mut yy = 255.0 - jpg_sample(&*st, 2, x, y);
+                let kk = 255.0 - jpg_sample(&*st, 3, x, y);
+                if mode == 4 {
+                    // YCCK: first three are Y, Cb, Cr (also
+                    // inverted by Adobe convention).
+                    let yv = 255.0 - c;
+                    let cb = (255.0 - m) - 128.0;
+                    let cr = (255.0 - yy) - 128.0;
+                    c = 255.0 - (yv + 1.402 * cr);
+                    m = 255.0 - (yv - 0.344136 * cb - 0.714136 * cr);
+                    yy = 255.0 - (yv + 1.772 * cb);
+                }
+                r = (255.0 - c) * (255.0 - kk) / 255.0;
+                g = (255.0 - m) * (255.0 - kk) / 255.0;
+                b = (255.0 - yy) * (255.0 - kk) / 255.0;
+            }
+            rgba.push(jpg_clamp255(r) as u8);
+            rgba.push(jpg_clamp255(g) as u8);
+            rgba.push(jpg_clamp255(b) as u8);
+            rgba.push(255);
+            x += 1;
+        }
+        y += 1;
+    }
+    return JpegImage {
+        w: st.w, h: st.h, rgba: rgba, error: String::from(""),
+    };
+}
+
+pub fn jpg_decode(data: &Vec<u8>) -> JpegImage {
+    if data.len() < 2 || (data[0] as i32) != 255 ||
+       (data[1] as i32) != 216 {
+        return jpg_fail("not a jpeg (no SOI marker)");
+    }
+    let mut st = jpg_new();
+    st.pos = 2;
+    while true {
+        let marker = jpg_read_marker(&mut st, data);
+        if marker < 0 || marker == 217 {
+            break; // EOF or EOI
+        }
+        if marker == 216 || marker == 1 ||
+           (marker >= 208 && marker <= 215) {
+            continue; // standalone markers carry no segment
+        }
+        if st.pos + 2 > data.len() {
+            break;
+        }
+        let seg_len = jpg_u16(data, st.pos);
+        if seg_len < 2 || st.pos + seg_len > data.len() {
+            if st.seen_scan == 1 {
+                break; // trailing garbage after the image
+            }
+            return jpg_fail("truncated jpeg segment");
+        }
+        let start = st.pos + 2;
+        let end = st.pos + seg_len;
+        if marker == 219 {
+            jpg_parse_quant(&mut st, data, start, end);
+            st.pos = end;
+        } else if marker == 196 {
+            jpg_parse_huffman(&mut st, data, start, end);
+            st.pos = end;
+        } else if marker == 192 || marker == 193 {
+            jpg_parse_frame(&mut st, data, start, end, 0);
+            st.pos = end;
+        } else if marker == 194 {
+            jpg_parse_frame(&mut st, data, start, end, 1);
+            st.pos = end;
+        } else if marker == 195 {
+            return jpg_fail("lossless jpeg not supported");
+        } else if marker == 197 || marker == 198 || marker == 199 ||
+                  marker == 201 || marker == 202 || marker == 203 ||
+                  marker == 205 || marker == 206 || marker == 207 ||
+                  marker == 204 {
+            return jpg_fail("arithmetic/differential jpeg not supported");
+        } else if marker == 221 {
+            if end - start >= 2 {
+                st.restart_interval = jpg_u16(data, start);
+            }
+            st.pos = end;
+        } else if marker == 238 {
+            // Adobe APP14: "Adobe" + version/flags + transform.
+            if end - start >= 12 && (data[start] as i32) == 65 &&
+               (data[start + 1] as i32) == 100 {
+                st.adobe_transform = data[start + 11] as i32;
+            }
+            st.pos = end;
+        } else if marker == 218 {
+            jpg_parse_scan(&mut st, data, start, end);
+            // st.pos now sits at the marker after the scan.
+        } else {
+            st.pos = end; // APPn, COM, DQT-like others: skip
+        }
+        if st.error.len() > 0 {
+            return jpg_fail(&st.error.clone());
+        }
+    }
+    if st.seen_frame == 0 {
+        return jpg_fail("jpeg has no frame");
+    }
+    if st.seen_scan == 0 {
+        return jpg_fail("jpeg has no scan data");
+    }
+    return jpg_to_rgba(&mut st);
+}
+
+#[test]
+fn jpg_rejects_non_jpeg() {
+    let mut data: Vec<u8> = Vec::new();
+    data.push(255);
+    data.push(216);
+    data.push(255);
+    let img = jpg_decode(&data);
+    assert!(img.error.len() > 0);
+    let mut png: Vec<u8> = Vec::new();
+    png.push(137);
+    png.push(80);
+    let img2 = jpg_decode(&png);
+    assert!(img2.error.len() > 0);
+}
+
+// Real JPEG fixtures (generated with PIL/libjpeg, gradient +
+// shapes) embedded as hex so they survive text-only pushes.
+// Reference means/pixels are libjpeg's decode; tolerances
+// cover IDCT rounding and chroma upsampling differences.
+fn jpg_test_bytes(hex: &str) -> Vec<u8> {
+    let mut data: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i + 1 < hex.len() {
+        let hi = jpg_test_hexval(hex[i] as i32);
+        let lo = jpg_test_hexval(hex[i + 1] as i32);
+        data.push((hi * 16 + lo) as u8);
+        i += 2;
+    }
+    return data;
+}
+
+fn jpg_test_hexval(c: i32) -> i32 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    return c - 87; // a-f
+}
+
+fn jpg_test_mean(img: &JpegImage, channel: i32) -> i32 {
+    let mut sum = 0;
+    let mut i = channel;
+    while i < img.rgba.len() {
+        sum += img.rgba[i] as i32;
+        i += 4;
+    }
+    return sum / (img.w * img.h);
+}
+
+fn jpg_test_near(a: i32, b: i32) -> bool {
+    let d = a - b;
+    return d >= -4 && d <= 4;
+}
+
+fn jpg_fixture_base420() -> Vec<u8> {
+    let mut hex: Vec<u8> = Vec::new();
+    byt_push_str(&mut hex, "ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a07");
+    byt_push_str(&mut hex, "0706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffdb0043010304");
+    byt_push_str(&mut hex, "0405040509050509140d0b0d141414141414141414141414141414141414141414141414141414141414141414141414");
+    byt_push_str(&mut hex, "1414141414141414141414141414ffc00011080030004003012200021101031101ffc4001f0000010501010101010100");
+    byt_push_str(&mut hex, "000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d010203000411051221");
+    byt_push_str(&mut hex, "31410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a");
+    byt_push_str(&mut hex, "434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a9293949596979899");
+    byt_push_str(&mut hex, "9aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1");
+    byt_push_str(&mut hex, "f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100");
+    byt_push_str(&mut hex, "020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f015");
+    byt_push_str(&mut hex, "6272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a63646566676869");
+    byt_push_str(&mut hex, "6a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4");
+    byt_push_str(&mut hex, "c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00fc");
+    byt_push_str(&mut hex, "d7b2d03a7cb5bf65a074f96baab1d03a7cbfa57b47826dfecbe18b28b18dbbff00f43635e6e231ff0054a6aa5afadb7b");
+    byt_push_str(&mut hex, "1f47c0f849712e325848d5e4e58395edcdb38ab5aebf9b73c32c740e9f2d74165a074f96bdbea1bdb7fb55b3c58ceec7");
+    byt_push_str(&mut hex, "f3cd6786e20752ac29fb3dda5bf77e87ef32e16a996e1ea621e279b922dfc36bd95ff999e6b65a074f96ba0b1d03a7cb");
+    byt_push_str(&mut hex, "5d4d9681d3e5fd2ba0b1d03a7cb5f774eb1c79766db6a72b65a074f96b7ecb40e9f2d75765e1fe9f2d6fd9681d3e5fd2");
+    byt_push_str(&mut hex, "bd5a758fd3b2ecdb6d4f9b6cb40e9f2d763a65bfd96c628b18db9fe66b62cb40e9f2d74163a074f96bf1bad1facc142f");
+    byt_push_str(&mut hex, "6d4ff397c3fe3d8f0ae3a78d951f6bcd070b7372daf28bbdf965fcb6b5baee72157348b7fb56a30c58ceecff00226bd0");
+    byt_push_str(&mut hex, "ac740e9f2d74165a074f96961f2e50a91a9cfb34f6edf33fa1ab78c34f34c255c32c172f3c651bfb4bdae9abdb915ed7");
+    byt_push_str(&mut hex, "ee8e52cb40e9f2d5d13e8fa6dc182ef54b1b59d31ba29ae111972323209cf43527c56d467f067831ee2da3fdfdd4a2d1");
+    byt_push_str(&mut hex, "25dc54c5b9189718e72029c7230483db07e6e9a692e6692595da596462ceee72cc4f24927a9afe82e14e12967b8678ca");
+    byt_push_str(&mut hex, "d539217b2b59b6d6efc91f9cd4e2b9e07963463ccfcf63eb5d06d6cb5880cd61756f7b12b6c325bcab2286c0382413cf");
+    byt_push_str(&mut hex, "23f3aeaac740e9f2d7c83e02f1cdf7807c416fa8da969a05706e2c8cac91dc2e08c363b80c4a920e0e0e0f4afd07b1d0");
+    byt_push_str(&mut hex, "3a7cb58f116453e1eaf08f3f34269d9ecf4b5d35e575af5b9fa870b7167f6a537ccb9671dd74d766bee67cdb65a074f9");
+    byt_push_str(&mut hex, "7f4adfb2d03a7cb5d5d9681d3e5adfb2f0ff004f96bf9d29563fccdcbb36db5394b1d03a7cb5d059681d3e5fd2baab1f");
+    byt_push_str(&mut hex, "0ff4f96ba0b2f0ff004f96bd5a758fd3b2ecdb6d4f01fda17c01a86b9f0ce5974f8d1ce9b30d427576da4c291c81cae7");
+    byt_push_str(&mut hex, "82406dd8e3201c64e01f8f2bf582cbc3fd3e5ae5b56fd94fe1d78b359bad5b53f0ca4d7f76fe64f245753c21dfbb6d47");
+    byt_push_str(&mut hex, "55c9ea481c9249c924d7ee3c1bc774323c2cb038da6e50bb7171b37776ba69b5a75bdfcaddbef28e2a389b3bea7e7378");
+    byt_push_str(&mut hex, "17c15a9fc44f1669be1dd1d237d42fa4291f9cfb114052cccc7d155598e013c7009c03faaf63a074f97f4a5f869f03fc");
+    byt_push_str(&mut hex, "2ff0c2d2eadbc33a347a647772092760ef2bc840c282ee59b039c2e7037310324e7d22c740e9f2d71f14f15c388b114d");
+    byt_push_str(&mut hex, "d0838d3a69daff00136ed76eda2d924aefbdf5b2fd2787ab4700a4d4b595aff2dbf33fffd9");
+    return jpg_test_bytes(&byt_to_string(&hex));
+}
+
+fn jpg_fixture_prog420() -> Vec<u8> {
+    let mut hex: Vec<u8> = Vec::new();
+    byt_push_str(&mut hex, "ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a07");
+    byt_push_str(&mut hex, "0706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffdb0043010304");
+    byt_push_str(&mut hex, "0405040509050509140d0b0d141414141414141414141414141414141414141414141414141414141414141414141414");
+    byt_push_str(&mut hex, "1414141414141414141414141414ffc20011080030004003012200021101031101ffc4001b0001000203010100000000");
+    byt_push_str(&mut hex, "0000000000000504060207080300ffc4001b01000105010100000000000000000000000602030405070801ffda000c03");
+    byt_push_str(&mut hex, "010002100310000001e6b9eadd2358d190bbe093dad20aa17ac953d69f2c9f5b333100de721fdac2879a195ed96b7d04");
+    byt_push_str(&mut hex, "736d2ba83a11051ada7ad3f3ae66290550944f40d3bd6059cdf7397567d646493fffc4001c1000030100030101000000");
+    byt_push_str(&mut hex, "000000000000000203040105120611ffda00080101000105024809012024048090120240481897ce61d7d2a4048099c4");
+    byt_push_str(&mut hex, "809026be5092faa240fd8cda0a96e1202404809012076b4e71e3e79e5b9c1b9f06848090120240481f438297eb0c38a9");
+    byt_push_str(&mut hex, "d8eb48090133899c4ce2672bf29d76bb75bd1e5eb15207ffc40026110001030302050500000000000000000001000311");
+    byt_push_str(&mut hex, "020405215106121331e114324161d1ffda0008010301013f01c1b4724f1685510277dbf51c5d56cdd4e752606de55bdd");
+    byt_push_str(&mut hex, "ab7bb5c3f9e18a7cbc68e6911de3e47d1d957c614dd35537d189047bbc2ab2a588140958bcb7aaa75d0856f76adeed50");
+    byt_push_str(&mut hex, "e87163eb0c4ebdd7ffc4001e11000105000301010000000000000000000200010305110412134191ffda000801020101");
+    byt_push_str(&mut hex, "3f01927f21eca3b0ec4c3d509a1346de8d8a3e3e1316aaaa97e747ec658cac782f5e6cdbace84d09aa6bd0e0c4f04c3a");
+    byt_push_str(&mut hex, "df315a5ab58c83d1b047f57fffc400241000020103030305000000000000000000010211031021000420121351303341");
+    byt_push_str(&mut hex, "4271ffda0008010100063f02f4505a3901602d0d5514f82da946571e54cf2ea51963d33e3449c93a5a8b91f649c37226");
+    byt_push_str(&mut hex, "98f6cf70fe41b53dbd18ee39c4f36ab536d2ed924311a65db5114c3193f336ffc4002010000301000202020300000000");
+    byt_push_str(&mut hex, "000000000001611121311051719181a1b1ffda0008010100013f2189126448932244992cdfebf1a5ec4499022449678b");
+    byt_push_str(&mut hex, "51138adfb49346678798134991264c88efd0dd6724f9fd0f21b1adbed9a62b7d848bf7c1322449911201f1ade71d33ef");
+    byt_push_str(&mut hex, "7c2a66c5ae25c6b6fe126c9912048810143dfe53bf789a46ce94eb6f4e5ebfc564cfffda000c03010002000300000010");
+    byt_push_str(&mut hex, "74cc9483e6ba50262dffc4001f11000203010002030100000000000000000111002131415181617191b1ffda00080103");
+    byt_push_str(&mut hex, "01013f10b52d65c10498f68505d1e1a0fca65732b968cab83237f412eec09f68b2608695a7e44b607ce4709d4397847e");
+    byt_push_str(&mut hex, "1995ccae212ee0921647eb3fb3ffc4001e11010100020203010100000000000000000111213100411051617181ffda00");
+    byt_push_str(&mut hex, "08010201013f108d1733738ddb10dfb7f3c843b99e0f51475ebfbc7791c245536fc3987d6c74e2513e533ddf30b0aaaa");
+    byt_push_str(&mut hex, "16b288a63bb7e4f4f0e065d96559834015f7730fffc4001f1001000301000202030000000000000000010011312141c1");
+    byt_push_str(&mut hex, "10b15191d1ffda0008010100013f10ce338c6338ce318ce338c7d2707afeb7c727be3eee67e9318ca33f499c723aebed");
+    byt_push_str(&mut hex, "f8e4b7d7d2cce062b1f530b2c5bc625b4c84506945ef4fdcc6338c6318ce38fab7cae935db055d2947c5289d8bda3d55");
+    byt_push_str(&mut hex, "758e10556a84aa7904a469a69c98c67e9338c633f48e330b5111db8a1c3960d5b43160a3938487e1050bce0b438fa4ce");
+    byt_push_str(&mut hex, "328c2328ca28a5755e7e98ea87555b5584d5427c1417a0ed5a8b02d6f18fffd9");
+    return jpg_test_bytes(&byt_to_string(&hex));
+}
+
+fn jpg_fixture_gray() -> Vec<u8> {
+    let mut hex: Vec<u8> = Vec::new();
+    byt_push_str(&mut hex, "ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a07");
+    byt_push_str(&mut hex, "0706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffc0000b080030");
+    byt_push_str(&mut hex, "004001011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b51000020103");
+    byt_push_str(&mut hex, "03020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f024336272");
+    byt_push_str(&mut hex, "82090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475");
+    byt_push_str(&mut hex, "767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9");
+    byt_push_str(&mut hex, "cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f00fcd7b2d03a7cb5bf");
+    byt_push_str(&mut hex, "65a074f96b7ec740e9f2d74165a074f96b7ecb40e9f2d74163a074f96b7ecb40e9f2d6fd9681d3e5af9b6c740e9f2fe9");
+    byt_push_str(&mut hex, "5ed1e09b7fb2f862ca2c636eff00fd0d8d6e5437b6ff006ab678b19dd8fe79a4b2d03a7cbfa574163a074f96ba0b2f0f");
+    byt_push_str(&mut hex, "f4f96b7ecb40e9f2fe95f36d9681d3e5aec74cb7fb2d8c51631b73fccd59ab9a45bfdab51862c67767f9135dbd9681d3");
+    byt_push_str(&mut hex, "e5aba27d1f4db8305dea9636b3a6374535c2232e46464139e86ba8d06d6cb5880cd61756f7b12b6c325bcab2286c0382");
+    byt_push_str(&mut hex, "413cf23f3aeaac740e9f2d7cd965a074f96ba0b1d03a7cb5bf63a074f96ba0b2d03a7cb58bf15b519fc19e0c7b8b68ff");
+    byt_push_str(&mut hex, "007f7528b4497715316e4625c639c80a71c8c120f6c1f9ba69a4b99a496576965918b3bb9cb313c9249ea6ba1f0178e6");
+    byt_push_str(&mut hex, "fbc03e20b7d46d4b4d02b83716465648ee170461b1dc06254907070707a57e83d8e81d3e5af9b6cb40e9f2fe95bf65a0");
+    byt_push_str(&mut hex, "74f96b7ec740e9f2d74165a074f97f4ae2ff00685f006a1ae7c33965d3e3473a6cc3509d5db6930a472072b9e0901b76");
+    byt_push_str(&mut hex, "38c807193807e3cadef02f82b53f889e2cd37c3ba3a46fa85f48523f39f62280a59998fa2aab31c0278e013807f55ec7");
+    byt_push_str(&mut hex, "40e9f2fe95f36d9681d3e5adfb2f0ff4f96b7ec7c3fd3e5ae82cbc3fd3e5adfb2f0ff4f96b96d5bf653f875e2cd66eb5");
+    byt_push_str(&mut hex, "6d4fc32935fddbf993c915d4f0877eedb51d5727a92072492724935dff00c34f81fe17f86169756de19d1a3d323bb904");
+    byt_push_str(&mut hex, "93b07795e4206141772cd81ce17381b98819273e9163a074f96bffd9");
+    return jpg_test_bytes(&byt_to_string(&hex));
+}
+
+fn jpg_fixture_odd() -> Vec<u8> {
+    let mut hex: Vec<u8> = Vec::new();
+    byt_push_str(&mut hex, "ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a07");
+    byt_push_str(&mut hex, "0706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffdb0043010304");
+    byt_push_str(&mut hex, "0405040509050509140d0b0d141414141414141414141414141414141414141414141414141414141414141414141414");
+    byt_push_str(&mut hex, "1414141414141414141414141414ffc00011080017002503012200021101031101ffc4001f0000010501010101010100");
+    byt_push_str(&mut hex, "000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d010203000411051221");
+    byt_push_str(&mut hex, "31410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a");
+    byt_push_str(&mut hex, "434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a9293949596979899");
+    byt_push_str(&mut hex, "9aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1");
+    byt_push_str(&mut hex, "f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100");
+    byt_push_str(&mut hex, "020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f015");
+    byt_push_str(&mut hex, "6272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a63646566676869");
+    byt_push_str(&mut hex, "6a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4");
+    byt_push_str(&mut hex, "c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00fc");
+    byt_push_str(&mut hex, "fad2fc0bd3f77fa5761a5f817a7eeff4af57d2fc0bd3f77fa5761a5f817a7eeff4ac30d8cf33e6b27e29dbde3ca34bf0");
+    byt_push_str(&mut hex, "2f4fddfe95d8697e05e9fbbfd2bd5f4bf02f4fddfe95d8697e05e9fbbfd2beaf0d8cf33f72c9f8a76f78f23b3f02feeb");
+    byt_push_str(&mut hex, "fd5fe9457d0f65e05fdd7fabfd28af7e38cd373f55a7c53ee2f78e274af0527cbf2ad761a578293e5f9568a2bf07c354");
+    byt_push_str(&mut hex, "969a9fe4ce4f8fafa7bc761a578293e5f956bb0d2bc149f2fcab4515f5786a92d353f73c9f1d5f4f78eaecfc149e5745");
+    byt_push_str(&mut hex, "a28a2bdf8d495b73f54a58fc4722f78fffd9");
+    return jpg_test_bytes(&byt_to_string(&hex));
+}
+
+fn jpg_fixture_restart() -> Vec<u8> {
+    let mut hex: Vec<u8> = Vec::new();
+    byt_push_str(&mut hex, "ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a07");
+    byt_push_str(&mut hex, "0706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffdb0043010304");
+    byt_push_str(&mut hex, "0405040509050509140d0b0d141414141414141414141414141414141414141414141414141414141414141414141414");
+    byt_push_str(&mut hex, "1414141414141414141414141414ffc00011080030004003012200021101031101ffc4001f0000010501010101010100");
+    byt_push_str(&mut hex, "000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d010203000411051221");
+    byt_push_str(&mut hex, "31410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a");
+    byt_push_str(&mut hex, "434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a9293949596979899");
+    byt_push_str(&mut hex, "9aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1");
+    byt_push_str(&mut hex, "f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100");
+    byt_push_str(&mut hex, "020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f015");
+    byt_push_str(&mut hex, "6272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a63646566676869");
+    byt_push_str(&mut hex, "6a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4");
+    byt_push_str(&mut hex, "c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffdd00040004ffda000c0301000211");
+    byt_push_str(&mut hex, "0311003f00fcd8b2d07a7cb5bd65a074f96baab1d0338f97f4af68f04dbfd97c31651631b77ffe86c6bcdc463fea94d5");
+    byt_push_str(&mut hex, "4b5f5b6f63e8f823092e23c5cb0b1a9c9cb172bdafb34ad6baefb9e1963a074f96ba0b2d03a7cb5edf50dedbfdaad9e2");
+    byt_push_str(&mut hex, "c67763f9e6b3c367eea55853e4dda5bf77e87ef32e17a997509d775f9b9137b5af657eecf35b2d03a7cb5d058e81d3e5");
+    byt_push_str(&mut hex, "aea6cb40e9f2fe95d058e81d3e5afbba758e3cbb36db5395b2d03a7cb5bf65a074f96babb2f0ff004f96b7ecb40e9f2f");
+    byt_push_str(&mut hex, "e95ead3ac7e9d9766db6a7ffd0f9aacb40e9f2d763a65bfd96c628b18db9fe66b62cb40e9f2d74163a074f96be56b47e");
+    byt_push_str(&mut hex, "b3050bdb53e0f8038f23c2f8d963254bda7345c6d7b5aed3bdecfb1c855cd22dfed5a8c31633bb3fc89af42b1d03a7cb");
+    byt_push_str(&mut hex, "5d059681d3e5a587cbd42a46a73ecd3dbb7ccfe86abe3053ccf0b530eb09cbce9abf3ded756bdb975b5ce52cb40e9f2d");
+    byt_push_str(&mut hex, "5d13e8fa6dc182ef54b1b59d31ba29ae111972323209cf43527c56d467f067831ee2da3fdfdd4a2d125dc54c5b918971");
+    byt_push_str(&mut hex, "8e72029c7230483db07e6e9a692e6692595da596462ceee72cc4f24927a9afe82e15e1396798778bab3e585ecad66db5");
+    byt_push_str(&mut hex, "bbf247e733e2b9e07963463ccfcf63eb5d06d6cb5880cd61756f7b12b6c325bcab2286c0382413cf23f3aeaac740e9f2");
+    byt_push_str(&mut hex, "d7c83e02f1cdf7807c416fa8da969a05706e2c8cac91dc2e08c363b80c4a920e0e0e0f4afd07b1d03a7cb58f10e473c8");
+    byt_push_str(&mut hex, "2bc23cfcd092767b3d2d74d791fa870bf15ff69d37ccb9671dd74d7668ffd16d9681d3e5fd2b7ecb40e9f2d75765a074");
+    byt_push_str(&mut hex, "f96b7ecbc3fd3e5af85a558fe21cbb36db5394b1d03a7cb5d059681d3e5fd2baab1f0ff4f96ba0b2f0ff004f96bd5a75");
+    byt_push_str(&mut hex, "8fd3b2ecdb6d4f01fda17c01a86b9f0ce5974f8d1ce9b30d427576da4c291c81cae782406dd8e3201c64e01f8f2bf582");
+    byt_push_str(&mut hex, "cbc3fd3e5ae5b56fd953e1d78b359bad5b53f0ca4d7f76fe64f245753c21dfbb6d4755c9ea481c9249c924d7ee3c1dc7");
+    byt_push_str(&mut hex, "54324c34b058c83942edc5c6cddddae9a6d687de51c54713677d4fce6f02f82b53f889e2cd37c3ba3a46fa85f48523f3");
+    byt_push_str(&mut hex, "9f62280a59998fa2aab31c0278e013807f55ec740e9f2fe947c34f81fe16f8616b756de19d1a3d323bb90493b07795e4");
+    byt_push_str(&mut hex, "206141772cd81ce17381b98819273e9363a074f96b8f8a38aa1c438883a30718413b5f76deeddb6d969767e93c3f5a38");
+    byt_push_str(&mut hex, "1526a5acad7f96c7ffd9");
+    return jpg_test_bytes(&byt_to_string(&hex));
+}
+
+#[test]
+fn jpg_baseline_420_fixture() {
+    let img = jpg_decode(&jpg_fixture_base420());
+    assert!(img.error.len() == 0);
+    assert!(img.w == 64 && img.h == 48);
+    assert!(jpg_test_near(jpg_test_mean(&img, 0), 126));
+    assert!(jpg_test_near(jpg_test_mean(&img, 1), 111));
+    assert!(jpg_test_near(jpg_test_mean(&img, 2), 127));
+    let at = (24 * 64 + 32) * 4;
+    assert!(jpg_test_near(img.rgba[at] as i32, 131));
+    assert!(jpg_test_near(img.rgba[at + 1] as i32, 127));
+    assert!(jpg_test_near(img.rgba[at + 2] as i32, 124));
+    let corner = (47 * 64 + 63) * 4;
+    assert!(jpg_test_near(img.rgba[corner] as i32, 253));
+}
+
+#[test]
+fn jpg_progressive_420_fixture() {
+    let img = jpg_decode(&jpg_fixture_prog420());
+    assert!(img.error.len() == 0);
+    assert!(img.w == 64 && img.h == 48);
+    assert!(jpg_test_near(jpg_test_mean(&img, 0), 126));
+    assert!(jpg_test_near(jpg_test_mean(&img, 1), 111));
+    assert!(jpg_test_near(jpg_test_mean(&img, 2), 127));
+    let at = (24 * 64 + 32) * 4;
+    assert!(jpg_test_near(img.rgba[at] as i32, 131));
+}
+
+#[test]
+fn jpg_grayscale_fixture() {
+    let img = jpg_decode(&jpg_fixture_gray());
+    assert!(img.error.len() == 0);
+    assert!(img.w == 64 && img.h == 48);
+    assert!(jpg_test_near(jpg_test_mean(&img, 0), 117));
+    assert!(jpg_test_near(jpg_test_mean(&img, 0),
+                          jpg_test_mean(&img, 2)));
+}
+
+#[test]
+fn jpg_odd_size_fixture() {
+    let img = jpg_decode(&jpg_fixture_odd());
+    assert!(img.error.len() == 0);
+    assert!(img.w == 37 && img.h == 23);
+    assert!(jpg_test_near(jpg_test_mean(&img, 0), 107));
+    assert!(jpg_test_near(jpg_test_mean(&img, 1), 110));
+    assert!(jpg_test_near(jpg_test_mean(&img, 2), 115));
+    let at = (22 * 37 + 36) * 4;
+    assert!(jpg_test_near(img.rgba[at] as i32, 214));
+    assert!(jpg_test_near(img.rgba[at + 2] as i32, 228));
+}
+
+#[test]
+fn jpg_restart_markers_fixture() {
+    let img = jpg_decode(&jpg_fixture_restart());
+    assert!(img.error.len() == 0);
+    assert!(img.w == 64 && img.h == 48);
+    let at = (24 * 64 + 32) * 4;
+    assert!(jpg_test_near(img.rgba[at] as i32, 132));
+    assert!(jpg_test_near(img.rgba[at + 1] as i32, 126));
+    assert!(jpg_test_near(img.rgba[at + 2] as i32, 128));
+}

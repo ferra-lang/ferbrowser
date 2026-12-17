@@ -1,0 +1,1398 @@
+// jsmodule — ES modules for the Stage 5a engine core:
+// static import/export, dynamic import(), import.meta,
+// module namespace objects, live bindings, cycles, import
+// maps (exact + trailing-slash prefix mappings; no scopes),
+// and JSON modules via import attributes.
+//
+// Model: a module registry in the VM keyed by (realm, URL).
+// Realm 0 is the page/main realm; worker realms are >0 and
+// get their own module instances. Loading is synchronous
+// (fetch through the host hook), instantiation creates the
+// module environment and all bindings before any module in
+// the graph evaluates, and evaluation is depth-first
+// post-order with cycle guards — so hoisted functions and
+// live bindings behave across cycles, and let/const/class
+// bindings throw on TDZ access exactly like local ones.
+// Imported names are getter bindings on the module
+// environment that read through to the exporting module's
+// environment on every access (live bindings); assigning to
+// an import is a TypeError. Namespace objects are arena
+// rows of kind JS_O_MODNS (o_fn = module index) with a null
+// prototype, sorted keys, and read-only live properties.
+//
+// The core stays host-agnostic: sources come from the
+// define-source registry (tests, Node-like hosts), data:
+// URLs, or — when the browser host is installed — the
+// web_module_fetch hook in webhost.fer (http/https/blob/
+// file with CORS/mixed-content/MIME checks there).
+// Bare specifiers resolve only through an import map;
+// otherwise resolution fails with an honest TypeError
+// naming the specifier (no node_modules guessing).
+
+pub const JS_MOD_LOADING: i32 = 0;
+pub const JS_MOD_INSTANTIATED: i32 = 1;
+pub const JS_MOD_EVALUATED: i32 = 2;
+pub const JS_MOD_ERRORED: i32 = 3;
+pub const JS_MOD_EVALUATING: i32 = 4;
+
+// ---- host API --------------------------------------------------
+
+// Register a module source under an exact URL (the URL a
+// specifier resolves to). Used by tests and embedders; the
+// browser host fetches over the network instead.
+pub fn js_module_define_source(vm: &mut JsVm, url: &str, src: &str) {
+    let mut i = 0;
+    while i < vm.modsrc_url.len() {
+        if vm.modsrc_url[i].clone() == url {
+            vm.modsrc_text[i] = String::from(src);
+            return;
+        }
+        i += 1;
+    }
+    vm.modsrc_url.push(String::from(url));
+    vm.modsrc_text.push(String::from(src));
+}
+// Default referrer for dynamic import() outside a module
+// (embedder-set; the browser host uses the page URL).
+pub fn js_module_set_base_url(vm: &mut JsVm, url: &str) {
+    vm.mod_base_url = String::from(url);
+}
+// Parse and register an import map JSON document. Mappings
+// resolve against base_url. Only the top-level "imports"
+// object is honoured; "scopes" are rejected honestly
+// instead of being silently ignored.
+pub fn js_module_add_importmap(vm: &mut JsVm, json: &str,
+                               base_url: &str) -> bool {
+    let json_obj = js_global_get(&mut *vm, "JSON");
+    if json_obj.k != 5 {
+        js_throw_type(&mut *vm, "Import map: JSON unavailable");
+        return false;
+    }
+    let parse = js_get_named(&mut *vm, json_obj.o, "parse");
+    let text = js_str_val(&mut *vm, String::from(json));
+    let map = js_call1(&mut *vm, &parse, &json_obj, &text);
+    if vm.flow == JS_F_THROW {
+        // Re-label as an import-map error, keeping SyntaxError.
+        let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
+        vm.flow = JS_F_NORMAL;
+        let desc = js_describe(&mut *vm, &ev);
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "Import map is not valid JSON: ");
+        byt_push_str(&mut buf, &desc);
+        let msg = byt_to_string(&buf);
+        js_throw_syntax(&mut *vm, &msg);
+        return false;
+    }
+    if map.k != 5 {
+        js_throw_type(&mut *vm, "Import map must be a JSON object");
+        return false;
+    }
+    if js_has_named(&mut *vm, map.o, "scopes") {
+        js_throw_type(&mut *vm,
+            "Import map scopes are not supported in FerBrowser yet");
+        return false;
+    }
+    let imports = js_get_named(&mut *vm, map.o, "imports");
+    if imports.k == 0 {
+        return true;
+    }
+    if imports.k != 5 {
+        js_throw_type(&mut *vm, "Import map \"imports\" must be an object");
+        return false;
+    }
+    let keys = js_own_keys(&mut *vm, imports.o, 0);
+    let mut i = 0;
+    while i < keys.len() {
+        let key = vm.strings[keys[i]].clone();
+        let value = js_get(&mut *vm, imports.o, keys[i]);
+        if value.k != 4 {
+            js_throw_type(&mut *vm,
+                "Import map values must be strings");
+            return false;
+        }
+        let raw = vm.strings[value.o].clone();
+        let resolved = js_module_resolve_url_like(&mut *vm, &raw, base_url);
+        if vm.flow == JS_F_THROW { return false; }
+        if css_ends_with(&key, "/") && !css_ends_with(&resolved, "/") {
+            js_throw_type(&mut *vm,
+                "Import map prefix mapping value must end with \"/\"");
+            return false;
+        }
+        // Later maps may not override earlier keys (spec);
+        // keep the first registration.
+        let mut exists = false;
+        let mut j = 0;
+        while j < vm.imap_key.len() {
+            if vm.imap_key[j].clone() == key { exists = true; }
+            j += 1;
+        }
+        if !exists {
+            vm.imap_key.push(key);
+            vm.imap_val.push(resolved);
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// ---- specifier resolution --------------------------------------
+
+// Resolve a URL-like reference (./x, ../x, /x, scheme:...) 
+// against a referrer. Returns "" with a throw on failure.
+pub fn js_module_resolve_url_like(vm: &mut JsVm, spec: &str,
+                                  referrer: &str) -> String {
+    let lower = css_lower(spec);
+    if css_starts_with(&lower, "data:") ||
+       css_starts_with(&lower, "blob:") {
+        return String::from(spec);
+    }
+    // Absolute URL with a scheme.
+    let parsed = url_parse(spec);
+    if parsed.valid == 1 && parsed.scheme.len() > 0 {
+        if parsed.scheme.clone() == "http" ||
+           parsed.scheme.clone() == "https" ||
+           parsed.scheme.clone() == "file" {
+            return url_to_string(&parsed);
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "Unsupported module URL scheme in \"");
+        byt_push_str(&mut buf, spec);
+        byt_push_str(&mut buf, "\"");
+        let msg = byt_to_string(&buf);
+        js_throw_type(&mut *vm, &msg);
+        return String::from("");
+    }
+    if css_starts_with(spec, "//") {
+        // Protocol-relative: inherit the referrer scheme.
+        let base = url_parse(referrer);
+        if base.valid == 1 && base.scheme.len() > 0 {
+            let mut buf: Vec<u8> = Vec::new();
+            byt_push_str(&mut buf, &base.scheme.clone());
+            byt_push_str(&mut buf, ":");
+            byt_push_str(&mut buf, spec);
+            let joined = byt_to_string(&buf);
+            let p2 = url_parse(&joined);
+            if p2.valid == 1 {
+                return url_to_string(&p2);
+            }
+        }
+    }
+    let base = url_parse(referrer);
+    if base.valid == 1 && base.scheme.len() > 0 {
+        let resolved = url_resolve(&base, spec);
+        if resolved.valid == 1 {
+            return url_to_string(&resolved);
+        }
+    }
+    // Textual fallback for non-URL referrers (embedder keys
+    // like "app/main.js"): join with the referrer directory
+    // and normalize dot segments.
+    if css_starts_with(spec, "./") || css_starts_with(spec, "../") ||
+       css_starts_with(spec, "/") {
+        let mut dir = String::from("");
+        let mut last_slash = -1;
+        let mut i = 0;
+        while i < referrer.len() {
+            if (referrer[i] as i32) == 47 { last_slash = i; }
+            i += 1;
+        }
+        if last_slash >= 0 && !css_starts_with(spec, "/") {
+            dir = byt_substr(referrer, 0, last_slash + 1);
+        }
+        let mut joined = String::from("");
+        joined.push_str(&dir);
+        joined.push_str(spec);
+        return js_module_normalize_text_path(&joined);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, "Cannot resolve \"");
+    byt_push_str(&mut buf, spec);
+    byt_push_str(&mut buf, "\" against \"");
+    byt_push_str(&mut buf, referrer);
+    byt_push_str(&mut buf, "\"");
+    let msg = byt_to_string(&buf);
+    js_throw_type(&mut *vm, &msg);
+    return String::from("");
+}
+pub fn js_module_normalize_text_path(path: &str) -> String {
+    let absolute = css_starts_with(path, "/");
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < path.len() {
+        while i < path.len() && (path[i] as i32) == 47 { i += 1; }
+        if i >= path.len() { break; }
+        let start = i;
+        while i < path.len() && (path[i] as i32) != 47 { i += 1; }
+        let seg = byt_substr(path, start, i);
+        if seg == "." {
+            // skip
+        } else if seg == ".." {
+            if parts.len() > 0 {
+                let _ = parts.pop();
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+    let mut out = String::from(if absolute { "/" } else { "" });
+    let mut j = 0;
+    while j < parts.len() {
+        if j > 0 { out.push_str("/"); }
+        out.push_str(&parts[j].clone());
+        j += 1;
+    }
+    return out;
+}
+pub fn js_module_is_bare(spec: &str) -> bool {
+    if css_starts_with(spec, "./") || css_starts_with(spec, "../") ||
+       css_starts_with(spec, "/") {
+        return false;
+    }
+    let parsed = url_parse(spec);
+    if parsed.valid == 1 && parsed.scheme.len() > 0 {
+        // "data:...", "https://...", but also "foo:bar" — a
+        // colon in the first segment makes it URL-like per
+        // spec, and unknown schemes error in resolve_url_like.
+        return false;
+    }
+    return true;
+}
+// Full specifier resolution incl. import maps. Throws a
+// TypeError naming the specifier for unresolvable bare
+// specifiers — FerBrowser never guesses node_modules paths.
+pub fn js_module_resolve_specifier(vm: &mut JsVm, spec: &str,
+                                   referrer: &str) -> String {
+    if !js_module_is_bare(spec) {
+        return js_module_resolve_url_like(&mut *vm, spec, referrer);
+    }
+    // Import map: exact match first.
+    let mut i = 0;
+    while i < vm.imap_key.len() {
+        if vm.imap_key[i].clone() == spec {
+            return vm.imap_val[i].clone();
+        }
+        i += 1;
+    }
+    // Longest trailing-slash prefix match.
+    let mut best = -1;
+    let mut best_len = -1;
+    i = 0;
+    while i < vm.imap_key.len() {
+        let key = vm.imap_key[i].clone();
+        if css_ends_with(&key, "/") && css_starts_with(spec, &key) &&
+           key.len() > best_len {
+            best = i;
+            best_len = key.len();
+        }
+        i += 1;
+    }
+    if best >= 0 {
+        let key = vm.imap_key[best].clone();
+        let rest = byt_substr(spec, key.len(), spec.len());
+        let mut out = vm.imap_val[best].clone();
+        out.push_str(&rest);
+        return out;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, "Failed to resolve module specifier \"");
+    byt_push_str(&mut buf, spec);
+    byt_push_str(&mut buf,
+        "\": bare specifiers are not supported without an import map");
+    if referrer.len() > 0 {
+        byt_push_str(&mut buf, " (imported from ");
+        byt_push_str(&mut buf, referrer);
+        byt_push_str(&mut buf, ")");
+    }
+    let msg = byt_to_string(&buf);
+    js_throw_type(&mut *vm, &msg);
+    return String::from("");
+}
+
+// ---- source fetching -------------------------------------------
+
+pub fn js_module_b64_decode(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut acc = 0;
+    let mut nbits = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        let mut v = -1;
+        if c >= 65 && c <= 90 { v = c - 65; }
+        else if c >= 97 && c <= 122 { v = c - 71; }
+        else if c >= 48 && c <= 57 { v = c + 4; }
+        else if c == 43 { v = 62; }
+        else if c == 47 { v = 63; }
+        if v >= 0 {
+            acc = (acc << 6) | v;
+            nbits += 6;
+            if nbits >= 8 {
+                nbits -= 8;
+                out.push(((acc >> nbits) & 255) as u8);
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+// Decode a data: URL body to text. Returns "" + throw on a
+// malformed URL or a non-JavaScript/JSON media type.
+pub fn js_module_data_url_source(vm: &mut JsVm, url: &str,
+                                 json: bool) -> String {
+    let comma = css_find(url, ",", 0);
+    if comma < 0 {
+        js_throw_type(&mut *vm, "Malformed data: module URL");
+        return String::from("");
+    }
+    let meta = css_lower(&byt_substr(url, 5, comma));
+    let is_js = css_find(&meta, "javascript", 0) >= 0 ||
+                css_find(&meta, "ecmascript", 0) >= 0;
+    let is_json = css_find(&meta, "json", 0) >= 0;
+    if json && !is_json {
+        js_throw_type(&mut *vm,
+            "JSON module data: URL must have a JSON media type");
+        return String::from("");
+    }
+    if !json && !is_js {
+        js_throw_type(&mut *vm,
+            "Module data: URL must have a JavaScript media type (e.g. data:text/javascript,...)");
+        return String::from("");
+    }
+    let data = byt_substr(url, comma + 1, url.len());
+    let bytes = if css_find(&meta, ";base64", 0) >= 0 {
+        js_module_b64_decode(&data)
+    } else {
+        url_percent_decode(&data)
+    };
+    return net_bytes_to_string(&bytes, 0, bytes.len());
+}
+// Fetch module source text by resolved URL. Throws on any
+// failure; the message names the URL.
+pub fn js_module_fetch_source(vm: &mut JsVm, url: &str,
+                              json: bool) -> String {
+    let mut i = 0;
+    while i < vm.modsrc_url.len() {
+        if vm.modsrc_url[i].clone() == url {
+            return vm.modsrc_text[i].clone();
+        }
+        i += 1;
+    }
+    let lower = css_lower(url);
+    if css_starts_with(&lower, "data:") {
+        return js_module_data_url_source(&mut *vm, url, json);
+    }
+    if vm.host.installed == 1 {
+        return web_module_fetch(&mut *vm, url, json);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, "Failed to load module \"");
+    byt_push_str(&mut buf, url);
+    byt_push_str(&mut buf,
+        "\": no module source registered and no browser host installed");
+    let msg = byt_to_string(&buf);
+    js_throw_type(&mut *vm, &msg);
+    return String::from("");
+}
+
+// ---- graph loading ---------------------------------------------
+
+pub fn js_module_find(vm: &JsVm, realm: i32, url: &str,
+                      json: bool) -> i32 {
+    let mut i = 0;
+    while i < vm.mod_url.len() {
+        if vm.mod_realm[i] == realm && vm.mod_url[i].clone() == url &&
+           (vm.mod_json[i] == 1) == json {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+// Load (fetch + parse) a module and, recursively, every
+// module it statically imports or re-exports from. Cycles
+// return the in-progress record. Returns module index or
+// -1 with vm.flow == throw.
+pub fn js_module_load_graph(vm: &mut JsVm, realm: i32, url: &str,
+                            json: bool) -> i32 {
+    let existing = js_module_find(&*vm, realm, url, json);
+    if existing >= 0 {
+        return existing;
+    }
+    let src = js_module_fetch_source(&mut *vm, url, json);
+    if vm.flow == JS_F_THROW { return -1; }
+    // Create the record before recursing so cycles terminate.
+    vm.mod_url.push(String::from(url));
+    vm.mod_realm.push(realm);
+    vm.mod_env.push(-1);
+    vm.mod_ns.push(-1);
+    vm.mod_state.push(JS_MOD_LOADING);
+    vm.mod_ast.push(-1);
+    vm.mod_meta.push(-1);
+    vm.mod_json.push(if json { 1 } else { 0 });
+    vm.mod_text.push(src.clone());
+    vm.mod_err_k.push(0);
+    vm.mod_err_n.push(0.0);
+    vm.mod_err_o.push(-1);
+    vm.mod_exports_built.push(0);
+    let mod_idx = vm.mod_url.len() - 1;
+    if json {
+        return mod_idx;
+    }
+    if css_ends_with(&css_lower(url), ".json") {
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "Failed to load module \"");
+        byt_push_str(&mut buf, url);
+        byt_push_str(&mut buf,
+            "\": JSON modules need an import attribute (with { type: \"json\" })");
+        let msg = byt_to_string(&buf);
+        js_throw_type(&mut *vm, &msg);
+        return -1;
+    }
+    let mut p = js_parser_new(src.clone());
+    p.module = 1;
+    p.strict = 1;
+    p.in_async = 1; // top-level await (settled promises only)
+    p.allow_module_decl = 1;
+    let first = jsp_parse_script(&mut *vm, &mut p);
+    if p.error.len() > 0 {
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, &p.error.clone());
+        byt_push_str(&mut buf, " in module ");
+        byt_push_str(&mut buf, url);
+        let msg = byt_to_string(&buf);
+        let body = if msg.len() > 13 {
+            byt_substr(&msg, 13, msg.len())
+        } else {
+            msg
+        };
+        js_throw_syntax(&mut *vm, &body);
+        return -1;
+    }
+    vm.mod_ast[mod_idx] = first;
+    // Recurse into static dependencies in source order.
+    let mut s = first;
+    while s >= 0 {
+        let kind = vm.a_kind[s];
+        let mut spec_id = -1;
+        let mut dep_json = false;
+        if kind == JS_A_IMPORT {
+            spec_id = vm.a_str[s];
+            dep_json = (vm.a_flags[s] & 2) != 0;
+        } else if kind == JS_A_EXPORT &&
+                  (vm.a_flags[s] & (4 | 8 | 16)) != 0 &&
+                  vm.a_b[s] >= 0 {
+            spec_id = vm.a_b[s];
+            dep_json = (vm.a_flags[s] & 64) != 0;
+        }
+        if spec_id >= 0 {
+            let spec = vm.strings[spec_id].clone();
+            let resolved = js_module_resolve_specifier(
+                &mut *vm, &spec, url);
+            if vm.flow == JS_F_THROW { return -1; }
+            let dep = js_module_load_graph(
+                &mut *vm, realm, &resolved, dep_json);
+            if dep < 0 { return -1; }
+            vm.mod_dep_owner.push(mod_idx);
+            vm.mod_dep_target.push(dep);
+            vm.mod_dep_spec.push(spec_id);
+            vm.mod_dep_json.push(if dep_json { 1 } else { 0 });
+        }
+        s = vm.a_next[s];
+    }
+    return mod_idx;
+}
+// Dependency module index for (owner, specifier string id).
+pub fn js_module_dep(vm: &JsVm, owner: i32, spec_id: i32,
+                     json: bool) -> i32 {
+    let mut i = 0;
+    while i < vm.mod_dep_owner.len() {
+        if vm.mod_dep_owner[i] == owner &&
+           vm.mod_dep_spec[i] == spec_id &&
+           (vm.mod_dep_json[i] == 1) == json {
+            return vm.mod_dep_target[i];
+        }
+        i += 1;
+    }
+    return -1;
+}
+pub fn js_module_deps(vm: &JsVm, owner: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < vm.mod_dep_owner.len() {
+        if vm.mod_dep_owner[i] == owner {
+            let dep = vm.mod_dep_target[i];
+            let mut seen = false;
+            let mut j = 0;
+            while j < out.len() {
+                if out[j] == dep { seen = true; }
+                j += 1;
+            }
+            if !seen { out.push(dep); }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---- export table ----------------------------------------------
+// exp_kind: 0 local binding, 1 re-export, 2 namespace
+// re-export, 3 star re-export (exp_name = -1).
+
+pub fn js_module_add_export(vm: &mut JsVm, mod_idx: i32, name: i32,
+                            kind: i32, src_mod: i32, src_name: i32) -> bool {
+    if kind != 3 {
+        let mut i = 0;
+        while i < vm.exp_mod.len() {
+            if vm.exp_mod[i] == mod_idx && vm.exp_kind[i] != 3 &&
+               vm.exp_name[i] == name {
+                let mut buf: Vec<u8> = Vec::new();
+                byt_push_str(&mut buf, "Duplicate export of '");
+                byt_push_str(&mut buf, &vm.strings[name].clone());
+                byt_push_str(&mut buf, "' in module ");
+                byt_push_str(&mut buf, &vm.mod_url[mod_idx].clone());
+                let msg = byt_to_string(&buf);
+                js_throw_syntax(&mut *vm, &msg);
+                return false;
+            }
+            i += 1;
+        }
+    }
+    vm.exp_mod.push(mod_idx);
+    vm.exp_name.push(name);
+    vm.exp_kind.push(kind);
+    vm.exp_src_mod.push(src_mod);
+    vm.exp_src_name.push(src_name);
+    return true;
+}
+pub fn js_module_build_exports(vm: &mut JsVm, mod_idx: i32) -> bool {
+    if vm.mod_exports_built[mod_idx] == 1 {
+        return true;
+    }
+    vm.mod_exports_built[mod_idx] = 1;
+    if vm.mod_json[mod_idx] == 1 {
+        let def = js_intern(&mut *vm, "default");
+        let local = js_intern(&mut *vm, "*default*");
+        return js_module_add_export(&mut *vm, mod_idx, def, 0,
+                                    mod_idx, local);
+    }
+    let mut s = vm.mod_ast[mod_idx];
+    while s >= 0 {
+        if vm.a_kind[s] == JS_A_EXPORT {
+            let flags = vm.a_flags[s];
+            if (flags & 32) != 0 {
+                // export <decl>: every bound name is exported.
+                let decl = vm.a_a[s];
+                let dkind = vm.a_kind[decl];
+                if dkind == JS_A_VARDECL {
+                    let mut d = vm.a_a[decl];
+                    while d >= 0 {
+                        let mut names: Vec<i32> = Vec::new();
+                        js_pattern_names(&mut *vm, vm.a_a[d], &mut names);
+                        let mut i = 0;
+                        while i < names.len() {
+                            if !js_module_add_export(&mut *vm, mod_idx,
+                                    names[i], 0, mod_idx, names[i]) {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                        d = vm.a_next[d];
+                    }
+                } else {
+                    // function / class declaration
+                    let name = vm.a_str[decl];
+                    if !js_module_add_export(&mut *vm, mod_idx,
+                            name, 0, mod_idx, name) {
+                        return false;
+                    }
+                }
+            } else if (flags & 1) != 0 {
+                let def = js_intern(&mut *vm, "default");
+                let local = js_intern(&mut *vm, "*default*");
+                if !js_module_add_export(&mut *vm, mod_idx, def, 0,
+                                         mod_idx, local) {
+                    return false;
+                }
+            } else if (flags & 2) != 0 {
+                let decl = vm.a_a[s];
+                let def = js_intern(&mut *vm, "default");
+                let local = if vm.a_str[decl] >= 0 {
+                    vm.a_str[decl]
+                } else {
+                    js_intern(&mut *vm, "*default*")
+                };
+                if !js_module_add_export(&mut *vm, mod_idx, def, 0,
+                                         mod_idx, local) {
+                    return false;
+                }
+            } else if (flags & 4) != 0 {
+                let from_id = vm.a_b[s];
+                let dep = if from_id >= 0 {
+                    js_module_dep(&*vm, mod_idx, from_id,
+                                  (flags & 64) != 0)
+                } else {
+                    -1
+                };
+                let mut spec = vm.a_a[s];
+                while spec >= 0 {
+                    let src_name = vm.a_str[spec];
+                    let exported = vm.a_c[spec];
+                    let ok = if from_id >= 0 {
+                        js_module_add_export(&mut *vm, mod_idx,
+                            exported, 1, dep, src_name)
+                    } else {
+                        js_module_add_export(&mut *vm, mod_idx,
+                            exported, 0, mod_idx, src_name)
+                    };
+                    if !ok { return false; }
+                    spec = vm.a_next[spec];
+                }
+            } else if (flags & 8) != 0 {
+                let dep = js_module_dep(&*vm, mod_idx, vm.a_b[s],
+                                        (flags & 64) != 0);
+                if !js_module_add_export(&mut *vm, mod_idx, -1, 3,
+                                         dep, -1) {
+                    return false;
+                }
+            } else if (flags & 16) != 0 {
+                let dep = js_module_dep(&*vm, mod_idx, vm.a_b[s],
+                                        (flags & 64) != 0);
+                if !js_module_add_export(&mut *vm, mod_idx,
+                        vm.a_str[s], 2, dep, -1) {
+                    return false;
+                }
+            }
+        }
+        s = vm.a_next[s];
+    }
+    return true;
+}
+// Resolve an export name to an export-table entry index,
+// following re-exports and star exports. -1 = not provided,
+// -2 = ambiguous star export.
+pub fn js_module_resolve_export(vm: &mut JsVm, mod_idx: i32,
+                                name: i32, depth: i32) -> i32 {
+    if depth > 100 {
+        return -1;
+    }
+    let mut i = 0;
+    while i < vm.exp_mod.len() {
+        if vm.exp_mod[i] == mod_idx && vm.exp_kind[i] != 3 &&
+           vm.exp_name[i] == name {
+            if vm.exp_kind[i] == 1 {
+                return js_module_resolve_export(
+                    &mut *vm, vm.exp_src_mod[i],
+                    vm.exp_src_name[i], depth + 1);
+            }
+            return i;
+        }
+        i += 1;
+    }
+    if vm.strings[name].clone() == "default" {
+        return -1; // star exports never carry default
+    }
+    let mut found = -1;
+    i = 0;
+    while i < vm.exp_mod.len() {
+        if vm.exp_mod[i] == mod_idx && vm.exp_kind[i] == 3 {
+            let r = js_module_resolve_export(
+                &mut *vm, vm.exp_src_mod[i], name, depth + 1);
+            if r == -2 {
+                return -2;
+            }
+            if r >= 0 {
+                if found >= 0 && found != r {
+                    // Same binding reached twice is fine;
+                    // different bindings are ambiguous.
+                    let same = vm.exp_src_mod[found] == vm.exp_src_mod[r] &&
+                               vm.exp_src_name[found] == vm.exp_src_name[r] &&
+                               vm.exp_kind[found] == vm.exp_kind[r];
+                    if !same {
+                        return -2;
+                    }
+                } else {
+                    found = r;
+                }
+            }
+        }
+        i += 1;
+    }
+    return found;
+}
+// All export names of a module (explicit + star-expanded,
+// ambiguous star names excluded), sorted.
+pub fn js_module_export_names(vm: &mut JsVm, mod_idx: i32) -> Vec<i32> {
+    let mut names: Vec<i32> = Vec::new();
+    js_module_collect_names(&mut *vm, mod_idx, &mut names, 0, true);
+    // Insertion sort by string value.
+    let mut i = 1;
+    while i < names.len() {
+        let mut j = i;
+        while j > 0 &&
+              vm.strings[names[j - 1]].clone() > vm.strings[names[j]].clone() {
+            let t = names[j];
+            names[j] = names[j - 1];
+            names[j - 1] = t;
+            j -= 1;
+        }
+        i += 1;
+    }
+    return names;
+}
+pub fn js_module_collect_names(vm: &mut JsVm, mod_idx: i32,
+                               names: &mut Vec<i32>, depth: i32,
+                               include_default: bool) {
+    if depth > 100 { return; }
+    let mut i = 0;
+    while i < vm.exp_mod.len() {
+        if vm.exp_mod[i] == mod_idx && vm.exp_kind[i] != 3 {
+            let name = vm.exp_name[i];
+            if include_default ||
+               vm.strings[name].clone() != "default" {
+                let mut seen = false;
+                let mut j = 0;
+                while j < names.len() {
+                    if names[j] == name { seen = true; }
+                    j += 1;
+                }
+                if !seen {
+                    // Only names that actually resolve (a
+                    // re-export of a missing name is a link
+                    // error caught at instantiation; be safe).
+                    if js_module_resolve_export(&mut *vm, mod_idx,
+                                                name, 0) >= 0 {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < vm.exp_mod.len() {
+        if vm.exp_mod[i] == mod_idx && vm.exp_kind[i] == 3 {
+            let dep = vm.exp_src_mod[i];
+            let mut dep_names: Vec<i32> = Vec::new();
+            js_module_collect_names(&mut *vm, dep, &mut dep_names,
+                                    depth + 1, false);
+            let mut j = 0;
+            while j < dep_names.len() {
+                let name = dep_names[j];
+                let mut seen = false;
+                let mut k = 0;
+                while k < names.len() {
+                    if names[k] == name { seen = true; }
+                    k += 1;
+                }
+                if !seen &&
+                   js_module_resolve_export(&mut *vm, mod_idx,
+                                            name, 0) >= 0 {
+                    names.push(name);
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+}
+// Read an exported binding's current value (live). Throws
+// ReferenceError on TDZ, like reading the local binding.
+pub fn js_module_read_export(vm: &mut JsVm, mod_idx: i32,
+                             name: i32) -> JsVal {
+    let entry = js_module_resolve_export(&mut *vm, mod_idx, name, 0);
+    if entry < 0 {
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "The requested module '");
+        byt_push_str(&mut buf, &vm.mod_url[mod_idx].clone());
+        byt_push_str(&mut buf, "' does not provide an export named '");
+        byt_push_str(&mut buf, &vm.strings[name].clone());
+        byt_push_str(&mut buf, "'");
+        let msg = byt_to_string(&buf);
+        js_throw_syntax(&mut *vm, &msg);
+        return js_undef();
+    }
+    if vm.exp_kind[entry] == 2 {
+        let ns = js_module_namespace(&mut *vm, vm.exp_src_mod[entry]);
+        return js_objv(ns);
+    }
+    let src_mod = vm.exp_src_mod[entry];
+    let local = vm.exp_src_name[entry];
+    let env = vm.mod_env[src_mod];
+    if env < 0 {
+        return js_undef();
+    }
+    return js_get_var(&mut *vm, env, local);
+}
+
+// ---- instantiation ---------------------------------------------
+
+pub fn js_module_namespace(vm: &mut JsVm, mod_idx: i32) -> i32 {
+    if vm.mod_ns[mod_idx] >= 0 {
+        return vm.mod_ns[mod_idx];
+    }
+    let ns = js_obj_new(&mut *vm, JS_O_MODNS, -1);
+    vm.o_fn[ns] = mod_idx;
+    vm.o_flags[ns] = 0; // not extensible
+    vm.mod_ns[mod_idx] = ns;
+    vm.host_roots.push(ns);
+    return ns;
+}
+// Realm declarative environment (parent of module envs).
+pub fn js_module_realm_decl_env(vm: &mut JsVm, realm: i32) -> i32 {
+    if realm == 0 || vm.host.installed == 0 {
+        return vm.decl_env;
+    }
+    return web_realm_decl_env(&mut *vm, realm);
+}
+pub fn js_module_instantiate_graph(vm: &mut JsVm, root: i32) -> bool {
+    // Collect reachable modules.
+    let mut stack: Vec<i32> = Vec::new();
+    let mut seen: Vec<i32> = Vec::new();
+    stack.push(root);
+    while stack.len() > 0 {
+        let m = stack[stack.len() - 1];
+        stack.truncate(stack.len() - 1);
+        let mut already = false;
+        let mut i = 0;
+        while i < seen.len() {
+            if seen[i] == m { already = true; }
+            i += 1;
+        }
+        if already { continue; }
+        seen.push(m);
+        let deps = js_module_deps(&*vm, m);
+        i = 0;
+        while i < deps.len() {
+            stack.push(deps[i]);
+            i += 1;
+        }
+    }
+    // Export tables for the whole graph first, so import
+    // validation and cycles see complete tables.
+    let mut i = 0;
+    while i < seen.len() {
+        if !js_module_build_exports(&mut *vm, seen[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < seen.len() {
+        if vm.mod_state[seen[i]] == JS_MOD_LOADING {
+            if !js_module_instantiate_one(&mut *vm, seen[i]) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+pub fn js_module_instantiate_one(vm: &mut JsVm, mod_idx: i32) -> bool {
+    let realm = vm.mod_realm[mod_idx];
+    let parent = js_module_realm_decl_env(&mut *vm, realm);
+    let env_obj = js_plain(&mut *vm);
+    // flags: 1 has-this (undefined) + 4 strict + 32 module
+    // var-env. Top-level `this` in a module is undefined.
+    let env = js_env_new(&mut *vm, parent, env_obj, 1 + 4 + 32);
+    vm.en_this_k[env] = 0;
+    vm.en_this_n[env] = 0.0;
+    vm.en_this_o[env] = -1;
+    vm.mod_env[mod_idx] = env;
+    vm.root_envs.push(env);
+    js_module_namespace(&mut *vm, mod_idx);
+    if vm.mod_json[mod_idx] == 1 {
+        let local = js_intern(&mut *vm, "*default*");
+        js_declare_lexical(&mut *vm, env, local, true);
+        vm.mod_state[mod_idx] = JS_MOD_INSTANTIATED;
+        return true;
+    }
+    let first = vm.mod_ast[mod_idx];
+    // Duplicate-binding checks (lexical/import vs var/function).
+    if !js_module_check_bindings(&mut *vm, mod_idx, first) {
+        return false;
+    }
+    // Import bindings: live getters (or namespace values).
+    let mut s = first;
+    while s >= 0 {
+        if vm.a_kind[s] == JS_A_IMPORT {
+            let dep = js_module_dep(&*vm, mod_idx, vm.a_str[s],
+                                    (vm.a_flags[s] & 2) != 0);
+            let mut spec = vm.a_a[s];
+            while spec >= 0 {
+                let local = vm.a_c[spec];
+                if (vm.a_flags[spec] & 1) != 0 {
+                    // import * as ns
+                    let ns = js_module_namespace(&mut *vm, dep);
+                    let nsv = js_objv(ns);
+                    js_prop_define(&mut *vm, env_obj, local, &nsv,
+                                   JS_P_CONST);
+                } else {
+                    let imported = vm.a_str[spec];
+                    let entry = js_module_resolve_export(
+                        &mut *vm, dep, imported, 0);
+                    if entry < 0 {
+                        let mut buf: Vec<u8> = Vec::new();
+                        byt_push_str(&mut buf, "The requested module '");
+                        byt_push_str(&mut buf, &vm.mod_url[dep].clone());
+                        byt_push_str(&mut buf,
+                            "' does not provide an export named '");
+                        byt_push_str(&mut buf,
+                                     &vm.strings[imported].clone());
+                        byt_push_str(&mut buf, "'");
+                        let msg = byt_to_string(&buf);
+                        js_throw_syntax(&mut *vm, &msg);
+                        return false;
+                    }
+                    vm.impbind_mod.push(dep);
+                    vm.impbind_name.push(imported);
+                    let bind_idx = vm.impbind_mod.len() - 1;
+                    let getter = js_make_native(&mut *vm, "", 1830, 0);
+                    vm.o_fn[getter] = bind_idx;
+                    js_prop_define_accessor(&mut *vm, env_obj, local,
+                                            getter, -1, JS_P_CONST);
+                }
+                spec = vm.a_next[spec];
+            }
+        }
+        s = vm.a_next[s];
+    }
+    // Validate re-exports resolve.
+    let mut i = 0;
+    while i < vm.exp_mod.len() {
+        if vm.exp_mod[i] == mod_idx && vm.exp_kind[i] == 1 {
+            let entry = js_module_resolve_export(
+                &mut *vm, vm.exp_src_mod[i], vm.exp_src_name[i], 0);
+            if entry < 0 {
+                let mut buf: Vec<u8> = Vec::new();
+                byt_push_str(&mut buf, "The requested module '");
+                byt_push_str(&mut buf,
+                             &vm.mod_url[vm.exp_src_mod[i]].clone());
+                byt_push_str(&mut buf,
+                    "' does not provide an export named '");
+                byt_push_str(&mut buf,
+                             &vm.strings[vm.exp_src_name[i]].clone());
+                byt_push_str(&mut buf, "'");
+                let msg = byt_to_string(&buf);
+                js_throw_syntax(&mut *vm, &msg);
+                return false;
+            }
+        }
+        i += 1;
+    }
+    // Hoist vars into the module env; predeclare lexical
+    // bindings (TDZ) and initialize function declarations.
+    // Both helpers see through export wrappers.
+    js_hoist_vars(&mut *vm, first, env);
+    js_block_predeclare(&mut *vm, first, env);
+    // *default* binding for export default <expr> and
+    // anonymous default class (TDZ) / function (initialized
+    // by predeclare through the export wrapper).
+    s = first;
+    while s >= 0 {
+        if vm.a_kind[s] == JS_A_EXPORT {
+            let flags = vm.a_flags[s];
+            let needs_default = (flags & 1) != 0 ||
+                ((flags & 2) != 0 && vm.a_str[vm.a_a[s]] < 0 &&
+                 vm.a_kind[vm.a_a[s]] == JS_A_CLASSDECL);
+            if needs_default {
+                let local = js_intern(&mut *vm, "*default*");
+                if js_prop_find(&*vm, env_obj, local) < 0 {
+                    js_declare_lexical(&mut *vm, env, local, true);
+                }
+            }
+        }
+        s = vm.a_next[s];
+    }
+    vm.mod_state[mod_idx] = JS_MOD_INSTANTIATED;
+    return true;
+}
+// Lexical/import binding names must not collide with each
+// other or with var/function names at module top level.
+pub fn js_module_check_bindings(vm: &mut JsVm, mod_idx: i32,
+                                first: i32) -> bool {
+    let mut lexical: Vec<i32> = Vec::new();
+    let mut varlike: Vec<i32> = Vec::new();
+    let mut s = first;
+    while s >= 0 {
+        let mut stmt = s;
+        if vm.a_kind[s] == JS_A_EXPORT &&
+           (vm.a_flags[s] & (32 | 2)) != 0 {
+            stmt = vm.a_a[s];
+        }
+        if vm.a_kind[s] == JS_A_IMPORT {
+            let mut spec = vm.a_a[s];
+            while spec >= 0 {
+                lexical.push(vm.a_c[spec]);
+                spec = vm.a_next[spec];
+            }
+        } else if vm.a_kind[stmt] == JS_A_VARDECL {
+            let is_var = vm.a_c[stmt] == 0;
+            let mut d = vm.a_a[stmt];
+            while d >= 0 {
+                let mut names: Vec<i32> = Vec::new();
+                js_pattern_names(&mut *vm, vm.a_a[d], &mut names);
+                let mut i = 0;
+                while i < names.len() {
+                    if is_var {
+                        varlike.push(names[i]);
+                    } else {
+                        lexical.push(names[i]);
+                    }
+                    i += 1;
+                }
+                d = vm.a_next[d];
+            }
+        } else if vm.a_kind[stmt] == JS_A_FUNCDECL {
+            if vm.a_str[stmt] >= 0 {
+                varlike.push(vm.a_str[stmt]);
+            }
+        } else if vm.a_kind[stmt] == JS_A_CLASSDECL {
+            if vm.a_str[stmt] >= 0 {
+                lexical.push(vm.a_str[stmt]);
+            }
+        }
+        s = vm.a_next[s];
+    }
+    let mut i = 0;
+    while i < lexical.len() {
+        let mut j = i + 1;
+        while j < lexical.len() {
+            if lexical[i] == lexical[j] {
+                return js_module_dup_error(&mut *vm, mod_idx, lexical[i]);
+            }
+            j += 1;
+        }
+        j = 0;
+        while j < varlike.len() {
+            if lexical[i] == varlike[j] {
+                return js_module_dup_error(&mut *vm, mod_idx, lexical[i]);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+pub fn js_module_dup_error(vm: &mut JsVm, mod_idx: i32,
+                           name: i32) -> bool {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, "Identifier '");
+    byt_push_str(&mut buf, &vm.strings[name].clone());
+    byt_push_str(&mut buf, "' has already been declared in module ");
+    byt_push_str(&mut buf, &vm.mod_url[mod_idx].clone());
+    let msg = byt_to_string(&buf);
+    js_throw_syntax(&mut *vm, &msg);
+    return false;
+}
+
+// ---- evaluation --------------------------------------------------
+
+pub fn js_module_evaluate(vm: &mut JsVm, mod_idx: i32) -> bool {
+    let state = vm.mod_state[mod_idx];
+    if state == JS_MOD_EVALUATED || state == JS_MOD_EVALUATING {
+        return true; // done, or cycle back-edge
+    }
+    if state == JS_MOD_ERRORED {
+        let ev = JsVal {
+            k: vm.mod_err_k[mod_idx],
+            n: vm.mod_err_n[mod_idx],
+            o: vm.mod_err_o[mod_idx],
+        };
+        js_throw_val(&mut *vm, &ev);
+        return false;
+    }
+    vm.mod_state[mod_idx] = JS_MOD_EVALUATING;
+    let saved_realm = vm.current_realm;
+    vm.current_realm = vm.mod_realm[mod_idx];
+    vm.mod_eval_depth += 1;
+    let deps = js_module_deps(&*vm, mod_idx);
+    let mut i = 0;
+    let mut ok = true;
+    while i < deps.len() {
+        if !js_module_evaluate(&mut *vm, deps[i]) {
+            ok = false;
+            break;
+        }
+        i += 1;
+    }
+    if ok {
+        if vm.mod_json[mod_idx] == 1 {
+            ok = js_module_evaluate_json(&mut *vm, mod_idx);
+        } else {
+            let env = vm.mod_env[mod_idx];
+            js_exec_list(&mut *vm, vm.mod_ast[mod_idx], env);
+            if vm.flow == JS_F_THROW {
+                ok = false;
+            } else {
+                vm.flow = JS_F_NORMAL;
+            }
+        }
+    }
+    vm.mod_eval_depth -= 1;
+    vm.current_realm = saved_realm;
+    if ok {
+        vm.mod_state[mod_idx] = JS_MOD_EVALUATED;
+    } else {
+        vm.mod_state[mod_idx] = JS_MOD_ERRORED;
+        vm.mod_err_k[mod_idx] = vm.comp_k;
+        vm.mod_err_n[mod_idx] = vm.comp_n;
+        vm.mod_err_o[mod_idx] = vm.comp_o;
+    }
+    return ok;
+}
+pub fn js_module_evaluate_json(vm: &mut JsVm, mod_idx: i32) -> bool {
+    let json_obj = js_global_get(&mut *vm, "JSON");
+    let parse = js_get_named(&mut *vm, json_obj.o, "parse");
+    let text = js_str_val(&mut *vm, vm.mod_text[mod_idx].clone());
+    let value = js_call1(&mut *vm, &parse, &json_obj, &text);
+    if vm.flow == JS_F_THROW {
+        return false;
+    }
+    let local = js_intern(&mut *vm, "*default*");
+    js_init_binding(&mut *vm, vm.mod_env[mod_idx], local, &value);
+    return true;
+}
+// Import a module by specifier; returns its namespace object
+// value, or undefined with vm.flow == throw.
+pub fn js_import_module(vm: &mut JsVm, spec: &str, referrer: &str,
+                        realm: i32, json: bool) -> JsVal {
+    let url = js_module_resolve_specifier(&mut *vm, spec, referrer);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    let mod_idx = js_module_load_graph(&mut *vm, realm, &url, json);
+    if mod_idx < 0 { return js_undef(); }
+    if !js_module_instantiate_graph(&mut *vm, mod_idx) {
+        return js_undef();
+    }
+    if !js_module_evaluate(&mut *vm, mod_idx) {
+        return js_undef();
+    }
+    let ns = js_module_namespace(&mut *vm, mod_idx);
+    return js_objv(ns);
+}
+// Host entry: load+evaluate the module at an exact URL in
+// realm 0 and return its namespace (JsResult-shaped via
+// js_run conventions: check vm.flow).
+pub fn js_module_run_url(vm: &mut JsVm, url: &str) -> JsVal {
+    return js_import_module(&mut *vm, url, &vm.mod_base_url.clone(),
+                            0, false);
+}
+
+// ---- namespace object internal methods ---------------------------
+
+pub fn js_modns_get(vm: &mut JsVm, obj: i32, name: i32) -> JsVal {
+    let mod_idx = vm.o_fn[obj];
+    if js_is_sym_name(&*vm, name) {
+        if js_sym_of_name(&*vm, name) == vm.sym_to_string_tag {
+            return js_str_val(&mut *vm, String::from("Module"));
+        }
+        return js_undef();
+    }
+    let names = js_module_export_names(&mut *vm, mod_idx);
+    let mut i = 0;
+    while i < names.len() {
+        if names[i] == name {
+            return js_module_read_export(&mut *vm, mod_idx, name);
+        }
+        i += 1;
+    }
+    return js_undef();
+}
+pub fn js_modns_has(vm: &mut JsVm, obj: i32, name: i32) -> bool {
+    let mod_idx = vm.o_fn[obj];
+    if js_is_sym_name(&*vm, name) {
+        return js_sym_of_name(&*vm, name) == vm.sym_to_string_tag;
+    }
+    let names = js_module_export_names(&mut *vm, mod_idx);
+    let mut i = 0;
+    while i < names.len() {
+        if names[i] == name { return true; }
+        i += 1;
+    }
+    return false;
+}
+pub fn js_modns_own_keys(vm: &mut JsVm, obj: i32, mode: i32) -> Vec<i32> {
+    let mod_idx = vm.o_fn[obj];
+    let mut out = js_module_export_names(&mut *vm, mod_idx);
+    if mode == 2 {
+        let tag = js_sym_prop_name(&mut *vm, vm.sym_to_string_tag);
+        out.push(tag);
+    }
+    return out;
+}
+pub fn js_modns_descriptor(vm: &mut JsVm, obj: i32, name: i32) -> JsVal {
+    if js_is_sym_name(&*vm, name) {
+        if js_sym_of_name(&*vm, name) == vm.sym_to_string_tag {
+            let d = js_plain(&mut *vm);
+            let v = js_str_val(&mut *vm, String::from("Module"));
+            js_desc_set(&mut *vm, d, "value", &v);
+            js_desc_set_bool(&mut *vm, d, "writable", false);
+            js_desc_set_bool(&mut *vm, d, "enumerable", false);
+            js_desc_set_bool(&mut *vm, d, "configurable", false);
+            return js_objv(d);
+        }
+        return js_undef();
+    }
+    if !js_modns_has(&mut *vm, obj, name) {
+        return js_undef();
+    }
+    let v = js_modns_get(&mut *vm, obj, name);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    let d = js_plain(&mut *vm);
+    js_desc_set(&mut *vm, d, "value", &v);
+    js_desc_set_bool(&mut *vm, d, "writable", true);
+    js_desc_set_bool(&mut *vm, d, "enumerable", true);
+    js_desc_set_bool(&mut *vm, d, "configurable", false);
+    return js_objv(d);
+}
+
+// ---- import.meta / dynamic import --------------------------------
+
+// Module index whose environment is in env's chain, or -1.
+pub fn js_module_of_env(vm: &JsVm, env: i32) -> i32 {
+    let mut e = env;
+    let mut depth = 0;
+    while e >= 0 && depth < 10000 {
+        let mut i = 0;
+        while i < vm.mod_env.len() {
+            if vm.mod_env[i] == e && e >= 0 {
+                return i;
+            }
+            i += 1;
+        }
+        e = vm.en_parent[e];
+        depth += 1;
+    }
+    return -1;
+}
+pub fn js_module_meta(vm: &mut JsVm, env: i32) -> JsVal {
+    let mod_idx = js_module_of_env(&*vm, env);
+    if mod_idx < 0 {
+        // Parser rejects import.meta outside modules; this is
+        // only reachable through eval trickery.
+        let obj = js_obj_new(&mut *vm, JS_O_PLAIN, -1);
+        return js_objv(obj);
+    }
+    if vm.mod_meta[mod_idx] >= 0 {
+        return js_objv(vm.mod_meta[mod_idx]);
+    }
+    let obj = js_obj_new(&mut *vm, JS_O_PLAIN, -1);
+    let url_v = js_str_val(&mut *vm, vm.mod_url[mod_idx].clone());
+    let url_name = js_intern(&mut *vm, "url");
+    js_prop_define(&mut *vm, obj, url_name, &url_v, JS_P_DEF);
+    let resolve = js_make_native(&mut *vm, "resolve", 1831, 1);
+    vm.o_fn[resolve] = mod_idx;
+    let rv = js_objv(resolve);
+    let resolve_name = js_intern(&mut *vm, "resolve");
+    js_prop_define(&mut *vm, obj, resolve_name, &rv, JS_P_DEF);
+    vm.mod_meta[mod_idx] = obj;
+    vm.host_roots.push(obj);
+    return js_objv(obj);
+}
+// Dynamic import(): returns a promise for the namespace.
+// Outside module evaluation the load is queued as a
+// microtask (spec ordering); during module evaluation it
+// runs synchronously so top-level `await import(...)` sees
+// a settled promise (the engine cannot suspend) — a
+// documented ordering deviation, see docs.
+pub fn js_module_dynamic_import(vm: &mut JsVm, spec_v: &JsVal,
+                                options: &JsVal, env: i32) -> JsVal {
+    let promise = js_promise_new(&mut *vm);
+    let spec = js_to_string(&mut *vm, spec_v);
+    if vm.flow == JS_F_THROW {
+        let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
+        vm.flow = JS_F_NORMAL;
+        js_promise_reject(&mut *vm, promise, &ev);
+        return js_objv(promise);
+    }
+    let mut json = false;
+    if options.k == 5 {
+        let with = js_get_named(&mut *vm, options.o, "with");
+        if with.k == 5 {
+            let ty = js_get_named(&mut *vm, with.o, "type");
+            if ty.k == 4 && vm.strings[ty.o].clone() == "json" {
+                json = true;
+            }
+        }
+        if vm.flow == JS_F_THROW {
+            let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
+            vm.flow = JS_F_NORMAL;
+            js_promise_reject(&mut *vm, promise, &ev);
+            return js_objv(promise);
+        }
+    }
+    // Referrer + realm from the calling environment.
+    let mod_idx = js_module_of_env(&*vm, env);
+    let mut referrer = vm.mod_base_url.clone();
+    let mut realm = vm.current_realm;
+    if mod_idx >= 0 {
+        referrer = vm.mod_url[mod_idx].clone();
+        realm = vm.mod_realm[mod_idx];
+    } else if vm.host.installed == 1 {
+        referrer = web_env_base_url(&mut *vm, env);
+        realm = web_env_realm(&mut *vm, env);
+    }
+    if vm.mod_eval_depth > 0 {
+        let ns = js_import_module(&mut *vm, &spec, &referrer,
+                                  realm, json);
+        if vm.flow == JS_F_THROW {
+            let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
+            vm.flow = JS_F_NORMAL;
+            js_promise_reject(&mut *vm, promise, &ev);
+        } else {
+            js_promise_resolve(&mut *vm, promise, &ns);
+        }
+        return js_objv(promise);
+    }
+    vm.dyn_spec.push(spec);
+    vm.dyn_ref.push(referrer);
+    vm.dyn_realm.push(realm);
+    vm.dyn_json.push(if json { 1 } else { 0 });
+    let dyn_idx = vm.dyn_spec.len() - 1;
+    let e = js_entry_alloc(&mut *vm);
+    vm.e_aux[e] = dyn_idx;
+    vm.e_aux2[e] = 4; // job kind: dynamic import
+    vm.e_k3[e] = 5;
+    vm.e_o3[e] = promise;
+    js_enqueue_job(&mut *vm, e);
+    return js_objv(promise);
+}
+pub fn js_module_run_dynamic(vm: &mut JsVm, dyn_idx: i32,
+                             promise: i32) {
+    let spec = vm.dyn_spec[dyn_idx].clone();
+    let referrer = vm.dyn_ref[dyn_idx].clone();
+    let realm = vm.dyn_realm[dyn_idx];
+    let json = vm.dyn_json[dyn_idx] == 1;
+    let ns = js_import_module(&mut *vm, &spec, &referrer, realm, json);
+    if vm.flow == JS_F_THROW {
+        let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
+        vm.flow = JS_F_NORMAL;
+        js_promise_reject(&mut *vm, promise, &ev);
+    } else {
+        js_promise_resolve(&mut *vm, promise, &ns);
+    }
+}
+// Native dispatch for module helpers (1830 import-binding
+// getter, 1831 import.meta.resolve).
+pub fn js_nat_module(vm: &mut JsVm, id: i32, this_v: &JsVal,
+                     base: i32, argc: i32, new_target: i32,
+                     fn_obj: i32) -> JsVal {
+    let _ = this_v; let _ = new_target;
+    if id == 1830 {
+        let bind_idx = vm.o_fn[fn_obj];
+        let dep = vm.impbind_mod[bind_idx];
+        let name = vm.impbind_name[bind_idx];
+        return js_module_read_export(&mut *vm, dep, name);
+    }
+    if id == 1831 {
+        let mod_idx = vm.o_fn[fn_obj];
+        let spec_v = js_arg_at(&mut *vm, base, 0, argc);
+        let spec = js_to_string(&mut *vm, &spec_v);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let referrer = vm.mod_url[mod_idx].clone();
+        let resolved = js_module_resolve_specifier(
+            &mut *vm, &spec, &referrer);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        return js_str_val(&mut *vm, resolved);
+    }
+    return js_undef();
+}

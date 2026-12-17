@@ -11,17 +11,17 @@ served (shown to the user to solve; never auto-solved).
 **error** = transport/TLS failure. Results depend on the
 network egress (IP reputation) of the machine running it.
 
-Run: 2026-12-16T12:47:39Z (UTC)
+Run: 2026-12-17T06:38:55Z (UTC)
 
 | Site | Result | Status | Challenge | Widget | Bytes | ALPN | ms | Title / error |
 |---|---|---:|---|---|---:|---|---:|---|
-| https://example.com/ | loads | 200 | - | - | 577 | http/1.1 | 1201 | Example Domain |
-| https://en.wikipedia.org/wiki/Web_browser | loads | 200 | - | - | 421850 | http/1.1 | 1566 | Web browser - Wikipedia |
-| https://news.ycombinator.com/ | loads | 200 | - | - | 32850 | http/1.1 | 1067 | Hacker News |
-| https://developer.mozilla.org/ | loads | 200 | - | - | 122434 | http/1.1 | 3218 | MDN Web Docs |
-| https://www.rust-lang.org/ | loads | 200 | - | - | 18595 | http/1.1 | 2849 | Rust Programming Language |
-| https://github.com/ | loads | 200 | - | - | 537842 | http/1.1 | 1700 | GitHub �� Change is constant. GitHub keeps you ahead. �� GitHub �� GitHub |
-| https://www.cloudflare.com/ | loads | 200 | - | - | 1374958 | http/1.1 | 4198 | Cloudflare: Build for the agent era |
-| https://discord.com/ | error | 0 | - | - | 0 | - | 20236 | proxy connect: timed out |
-| https://stackoverflow.com/ | error | 0 | - | - | 0 | http/1.1 | 22521 | timed out |
-| https://www.google.com/ | loads | 200 | - | - | 95258 | http/1.1 | 2310 | Google |
+| https://example.com/ | loads | 200 | - | - | 577 | h2 | 970 | Example Domain |
+| https://en.wikipedia.org/wiki/Web_browser | loads | 200 | - | - | 421857 | h2 | 1477 | Web browser - Wikipedia |
+| https://news.ycombinator.com/ | loads | 200 | - | - | 32429 | h2 | 1305 | Hacker News |
+| https://developer.mozilla.org/ | loads | 200 | - | - | 117756 | http/1.1 | 3318 | MDN Web Docs |
+| https://www.rust-lang.org/ | loads | 200 | - | - | 18595 | h2 | 1760 | Rust Programming Language |
+| https://github.com/ | loads | 200 | - | - | 538097 | h2 | 1710 | GitHub · Change is constant. GitHub keeps you ahead. · GitHub · GitHub |
+| https://www.cloudflare.com/ | loads | 200 | - | - | 1374958 | h2 | 2208 | Cloudflare: Build for the agent era |
+| https://discord.com/ | loads | 200 | - | - | 164160 | h2 | 1191 | Discord - Group Chat That’s All Fun & Games |
+| https://stackoverflow.com/ | challenged | 403 | cloudflare | - | 5634 | http/1.1 | 2117 | Just a moment... |
+| https://www.google.com/ | loads | 200 | - | - | 94836 | h2 | 1324 | Google |

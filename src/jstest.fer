@@ -228,3 +228,284 @@ fn jst_host_console_gc() {
     js_collect(&mut vm);
     assert_eq!(js_eval_describe(&mut vm, "keep.n"), format!("{}", expect));
 }
+
+#[test]
+fn jst_proxy_reflect() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    // Proxy traps (all 13), Reflect, invariants, revocable.
+    jst_add(&mut s, &mut e, "const p = new Proxy({x: 1}, {get(t, k, r) { return Reflect.get(t, k, r) * 10; }}); p.x", "10");
+    jst_add(&mut s, &mut e, "const log = []; const p = new Proxy({}, {set(t, k, v, r) { log.push(k + '=' + v); return Reflect.set(t, k, v, r); }}); p.a = 5; log.join(',') + ':' + p.a", "a=5:5");
+    jst_add(&mut s, &mut e, "const p = new Proxy({a: 1}, {has(t, k) { return k === 'virtual' || Reflect.has(t, k); }}); ('virtual' in p) + ':' + ('a' in p) + ':' + ('b' in p)", "true:true:false");
+    jst_add(&mut s, &mut e, "const p = new Proxy({a: 1, b: 2}, {deleteProperty(t, k) { return k !== 'a' && Reflect.deleteProperty(t, k); }}); delete p.b; delete p.a; Object.keys(p).join(',')", "a");
+    jst_add(&mut s, &mut e, "const p = new Proxy({a: 1}, {get(t, k) { return k === 'extra' ? 9 : Reflect.get(t, k); }, ownKeys(t) { return ['a', 'extra']; }, getOwnPropertyDescriptor(t, k) { if (k === 'extra') return {value: 9, enumerable: true, configurable: true}; return Reflect.getOwnPropertyDescriptor(t, k); }}); Object.keys(p).join(',') + ':' + p.extra", "a,extra:9");
+    jst_add(&mut s, &mut e, "const p = new Proxy({}, {getOwnPropertyDescriptor(t, k) { return {value: 7, enumerable: true, configurable: true}; }}); Object.getOwnPropertyDescriptor(p, 'anything').value", "7");
+    jst_add(&mut s, &mut e, "const p = new Proxy({}, {defineProperty(t, k, d) { return Reflect.defineProperty(t, k, {value: d.value * 2, enumerable: true, configurable: true, writable: true}); }}); Object.defineProperty(p, 'x', {value: 21}); p.x", "42");
+    jst_add(&mut s, &mut e, "const proto = {inherited: 3}; const p = new Proxy(Object.create(proto), {getPrototypeOf(t) { return proto; }}); Object.getPrototypeOf(p) === proto && p.inherited === 3", "true");
+    jst_add(&mut s, &mut e, "let seen = ''; const p = new Proxy({}, {setPrototypeOf(t, proto) { seen = proto.tag; return Reflect.setPrototypeOf(t, proto); }}); Object.setPrototypeOf(p, {tag: 'P'}); seen", "P");
+    jst_add(&mut s, &mut e, "const p = new Proxy({}, {isExtensible(t) { return Reflect.isExtensible(t); }, preventExtensions(t) { Object.preventExtensions(t); return true; }}); Object.isExtensible(p) + ':' + (Object.preventExtensions(p) === p) + ':' + Object.isExtensible(p)", "true:true:false");
+    jst_add(&mut s, &mut e, "function add(a, b) { return a + b; } const p = new Proxy(add, {apply(t, thisArg, args) { return Reflect.apply(t, thisArg, args) * 100; }}); p(1, 2) + ':' + typeof p", "300:function");
+    jst_add(&mut s, &mut e, "class Box { constructor(v) { this.v = v; } } const P = new Proxy(Box, {construct(t, args, newTarget) { const o = Reflect.construct(t, args, newTarget); o.extra = true; return o; }}); const b = new P(5); b.v + ':' + b.extra + ':' + (b instanceof Box)", "5:true:true");
+    jst_add(&mut s, &mut e, "const r = Proxy.revocable({x: 1}, {}); const before = r.proxy.x; r.revoke(); r.revoke(); let name = ''; try { r.proxy.x; } catch (e) { name = e.name; } before + ':' + name", "1:TypeError");
+    jst_add(&mut s, &mut e, "const p = new Proxy([1, 2, 3], {}); Array.isArray(p) + ':' + p.length + ':' + p.map(x => x * 2).join(',')", "true:3:2,4,6");
+    jst_add(&mut s, &mut e, "const target = {}; Object.defineProperty(target, 'fixed', {value: 1, writable: false, configurable: false}); const p = new Proxy(target, {get() { return 2; }}); let name = ''; try { p.fixed; } catch (e) { name = e.name; } name", "TypeError");
+    jst_add(&mut s, &mut e, "const target = {a: 1}; Object.preventExtensions(target); const p = new Proxy(target, {ownKeys() { return ['a', 'b']; }}); let name = ''; try { Object.keys(p); } catch (e) { name = e.name; } name", "TypeError");
+    jst_add(&mut s, &mut e, "const p = new Proxy({a: 1}, {ownKeys() { return ['a', 'a']; }}); let name = ''; try { Reflect.ownKeys(p); } catch (e) { name = e.name; } name", "TypeError");
+    jst_add(&mut s, &mut e, "const p = new Proxy({}, {get: 42}); let name = ''; try { p.x; } catch (e) { name = e.name; } name", "TypeError");
+    jst_add(&mut s, &mut e, "let name = ''; try { Proxy({}, {}); } catch (e) { name = e.name; } name + ':' + typeof Proxy + ':' + ('prototype' in Proxy)", "TypeError:function:false");
+    jst_add(&mut s, &mut e, "const o = {x: 5, get double() { return this.x * 2; }}; Reflect.get(o, 'double', {x: 21})", "42");
+    jst_add(&mut s, &mut e, "const o = {}; const recv = {}; Reflect.set(o, 'a', 1, recv); ('a' in o) + ':' + recv.a", "false:1");
+    jst_add(&mut s, &mut e, "Reflect.has({a: 1}, 'a') + ':' + Reflect.deleteProperty({a: 1}, 'a') + ':' + Reflect.ownKeys({b: 1, a: 2}).join(',')", "true:true:b,a");
+    jst_add(&mut s, &mut e, "const frozen = Object.freeze({a: 1}); Reflect.set(frozen, 'a', 2) + ':' + Reflect.defineProperty(frozen, 'b', {value: 1}) + ':' + frozen.a", "false:false:1");
+    jst_add(&mut s, &mut e, "Reflect.getPrototypeOf([]) === Array.prototype && Reflect.isExtensible({}) && Reflect.preventExtensions({})", "true");
+    jst_add(&mut s, &mut e, "function f(a) { return this.base + a; } Reflect.apply(f, {base: 10}, [5])", "15");
+    jst_add(&mut s, &mut e, "class C { constructor(x) { this.x = x; } } const c = Reflect.construct(C, [9]); c.x + ':' + (c instanceof C)", "9:true");
+    jst_add(&mut s, &mut e, "const d = Reflect.getOwnPropertyDescriptor({a: 1}, 'a'); d.value + ':' + d.writable + ':' + d.enumerable + ':' + d.configurable", "1:true:true:true");
+    jst_add(&mut s, &mut e, "const o = {}; Reflect.defineProperty(o, 'x', {value: 3, enumerable: true}); Object.keys(o).join(',') + ':' + o.x", "x:3");
+    jst_add(&mut s, &mut e, "const p = new Proxy({a: 1, b: 2}, {}); JSON.stringify(p) + ':' + ({...p}).b + ':' + Object.assign({}, p).a", "{\"a\":1,\"b\":2}:2:1");
+    jst_add(&mut s, &mut e, "const sym = Symbol('s'); const p = new Proxy({[sym]: 8}, {get(t, k, r) { return Reflect.get(t, k, r); }}); p[sym]", "8");
+    jst_add(&mut s, &mut e, "const p = new Proxy(function() { return 'called'; }, {}); p() + ':' + (p instanceof Function)", "called:true");
+    jst_add(&mut s, &mut e, "class Base { hello() { return 'base'; } } class Sub extends Base {} const p = new Proxy(new Sub(), {}); p.hello() + ':' + (p instanceof Base)", "base:true");
+    jst_add(&mut s, &mut e, "const log = []; const p = new Proxy({n: 1}, {get(t, k, r) { log.push('get ' + String(k)); return Reflect.get(t, k, r); }}); p.n; p.missing; log.join('|')", "get n|get missing");
+    jst_add(&mut s, &mut e, "const target = {}; Object.defineProperty(target, 'locked', {value: 1, configurable: false, enumerable: true}); const p = new Proxy(target, {deleteProperty() { return true; }}); let name = ''; try { delete p.locked; } catch (e) { name = e.name; } name", "TypeError");
+    jst_add(&mut s, &mut e, "const p = new Proxy({}, {isExtensible() { return false; }}); let name = ''; try { Object.isExtensible(p); } catch (e) { name = e.name; } name", "TypeError");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
+
+#[test]
+fn jst_modules_graph_and_bindings() {
+    let mut vm = js_new();
+    js_module_define_source(&mut vm,
+        "https://example.test/lib.js",
+        "export let count = 0; export function inc() { count += 1; return count; } export default 'lib-default';");
+    js_module_define_source(&mut vm,
+        "https://example.test/main.js",
+        "import def, { count, inc } from './lib.js'; import * as ns from './lib.js'; export const before = count; inc(); export const after = count; export const live = () => ns.count; export { def as renamed }; export const metaUrl = import.meta.url; export const resolved = import.meta.resolve('./lib.js'); export const thisVal = this; export { inc };");
+    let r = js_run_module(&mut vm,
+                          "https://example.test/main.js");
+    assert!(r.ok);
+    js_global_set(&mut vm, "__ns", &r.value);
+    assert_eq!(js_eval_describe(&mut vm,
+        "[__ns.before, __ns.after, __ns.live(), __ns.renamed, __ns.metaUrl, __ns.resolved, String(__ns.thisVal)].join('|')"),
+        "0|1|1|lib-default|https://example.test/main.js|https://example.test/lib.js|undefined");
+    // Namespace shape: sorted keys, null proto, Module tag,
+    // read-only live properties.
+    assert_eq!(js_eval_describe(&mut vm,
+        "[Object.keys(__ns).join(','), Object.getPrototypeOf(__ns) === null, __ns[Symbol.toStringTag], Object.isFrozen(__ns)].join('|')"),
+        "after,before,inc,live,metaUrl,renamed,resolved,thisVal|true|Module|false");
+    // Live binding: inc() through the namespace is visible.
+    assert_eq!(js_eval_describe(&mut vm,
+        "__ns.inc(); __ns.live()"), "2");
+    // Evaluated once: a second import returns the same
+    // namespace and does not re-run the module.
+    let r2 = js_run_module(&mut vm,
+                           "https://example.test/main.js");
+    assert!(r2.ok);
+    js_global_set(&mut vm, "__ns2", &r2.value);
+    assert_eq!(js_eval_describe(&mut vm, "__ns === __ns2"),
+               "true");
+}
+
+#[test]
+fn jst_modules_cycles_reexports_json() {
+    // Cycle with hoisted function access during evaluation.
+    let mut vm = js_new();
+    js_module_define_source(&mut vm,
+        "https://example.test/a.js",
+        "import { b } from './b.js'; export function a() { return 'a'; } export let av = 'A'; export const fromB = () => b();");
+    js_module_define_source(&mut vm,
+        "https://example.test/b.js",
+        "import { a } from './a.js'; export function b() { return a() + 'b'; } export const seen = typeof a;");
+    let r = js_run_module(&mut vm, "https://example.test/a.js");
+    assert!(r.ok);
+    js_global_set(&mut vm, "__a", &r.value);
+    assert_eq!(js_eval_describe(&mut vm, "__a.fromB() + __a.av"),
+               "abA");
+    let rb = js_run_module(&mut vm, "https://example.test/b.js");
+    assert!(rb.ok);
+    js_global_set(&mut vm, "__b", &rb.value);
+    assert_eq!(js_eval_describe(&mut vm, "__b.seen + __b.b()"),
+               "functionab");
+    // TDZ across a cycle throws ReferenceError.
+    let mut vm2 = js_new();
+    js_module_define_source(&mut vm2,
+        "https://example.test/c.js",
+        "import { dv } from './d.js'; export const cv = dv + 1;");
+    js_module_define_source(&mut vm2,
+        "https://example.test/d.js",
+        "import { cv } from './c.js'; export let dv = 1; export const seenCv = () => cv;");
+    let rd = js_run_module(&mut vm2,
+                           "https://example.test/d.js");
+    assert!(!rd.ok);
+    assert!(rd.error.contains("ReferenceError"));
+    // Re-exports: star (no default), named, namespace.
+    let mut vm3 = js_new();
+    js_module_define_source(&mut vm3,
+        "https://example.test/base.js",
+        "export const x = 1; export const y = 2; export default 0;");
+    js_module_define_source(&mut vm3,
+        "https://example.test/mid.js",
+        "export * from './base.js'; export { x as ex } from './base.js'; export * as baseNs from './base.js';");
+    js_module_define_source(&mut vm3,
+        "https://example.test/entry.js",
+        "import { y, ex, baseNs } from './mid.js'; import * as mid from './mid.js'; export const out = [y, ex, baseNs.default, 'default' in mid, Object.keys(mid).join(',')].join('|');");
+    let re = js_run_module(&mut vm3,
+                           "https://example.test/entry.js");
+    assert!(re.ok);
+    js_global_set(&mut vm3, "__e", &re.value);
+    assert_eq!(js_eval_describe(&mut vm3, "__e.out"),
+               "2|1|0|false|baseNs,ex,x,y");
+    // Ambiguous star export: excluded from namespace, and
+    // importing it is a link SyntaxError.
+    let mut vm4 = js_new();
+    js_module_define_source(&mut vm4,
+        "https://example.test/s1.js", "export const v = 'one';");
+    js_module_define_source(&mut vm4,
+        "https://example.test/s2.js", "export const v = 'two';");
+    js_module_define_source(&mut vm4,
+        "https://example.test/amb.js",
+        "export * from './s1.js'; export * from './s2.js';");
+    js_module_define_source(&mut vm4,
+        "https://example.test/amb-entry.js",
+        "import * as ns from './amb.js'; export const has = 'v' in ns;");
+    let ra = js_run_module(&mut vm4,
+                           "https://example.test/amb-entry.js");
+    assert!(ra.ok);
+    js_global_set(&mut vm4, "__amb", &ra.value);
+    assert_eq!(js_eval_describe(&mut vm4, "__amb.has"), "false");
+    js_module_define_source(&mut vm4,
+        "https://example.test/amb-bad.js",
+        "import { v } from './amb.js'; export const out = v;");
+    let rbad = js_run_module(&mut vm4,
+                             "https://example.test/amb-bad.js");
+    assert!(!rbad.ok);
+    assert!(rbad.error.contains("SyntaxError"));
+    // JSON module via import attribute; without it, error.
+    let mut vm5 = js_new();
+    js_module_define_source(&mut vm5,
+        "https://example.test/data.json", "{\"answer\": 42}");
+    js_module_define_source(&mut vm5,
+        "https://example.test/json-entry.js",
+        "import data from './data.json' with { type: 'json' }; export const ans = data.answer;");
+    let rj = js_run_module(&mut vm5,
+                           "https://example.test/json-entry.js");
+    assert!(rj.ok);
+    js_global_set(&mut vm5, "__j", &rj.value);
+    assert_eq!(js_eval_describe(&mut vm5, "__j.ans"), "42");
+    js_module_define_source(&mut vm5,
+        "https://example.test/json-bad.js",
+        "import data from './data.json'; export const ans = data.answer;");
+    let rjb = js_run_module(&mut vm5,
+                            "https://example.test/json-bad.js");
+    assert!(!rjb.ok);
+    assert!(rjb.error.contains("import attribute"));
+}
+
+#[test]
+fn jst_modules_errors_dynamic_importmap() {
+    // Bare specifier without an import map: honest TypeError.
+    let mut vm = js_new();
+    js_module_define_source(&mut vm,
+        "https://example.test/bare.js",
+        "import thing from 'bare-pkg'; export const out = thing;");
+    let r = js_run_module(&mut vm,
+                          "https://example.test/bare.js");
+    assert!(!r.ok);
+    assert!(r.error.contains("bare-pkg"));
+    assert!(r.error.contains("import map"));
+    // Missing export is a link SyntaxError; duplicate export
+    // too; assignment to an import is a TypeError; modules
+    // are strict (undeclared assignment throws).
+    js_module_define_source(&mut vm,
+        "https://example.test/lib.js",
+        "export const present = 1;");
+    js_module_define_source(&mut vm,
+        "https://example.test/missing.js",
+        "import { nope } from './lib.js'; export const out = nope;");
+    let rm = js_run_module(&mut vm,
+                           "https://example.test/missing.js");
+    assert!(!rm.ok);
+    assert!(rm.error.contains("SyntaxError"));
+    js_module_define_source(&mut vm,
+        "https://example.test/dup.js",
+        "export const a = 1; export { a };");
+    let rdu = js_run_module(&mut vm,
+                            "https://example.test/dup.js");
+    assert!(!rdu.ok);
+    js_module_define_source(&mut vm,
+        "https://example.test/assign.js",
+        "import { present } from './lib.js'; present = 2;");
+    let ras = js_run_module(&mut vm,
+                            "https://example.test/assign.js");
+    assert!(!ras.ok);
+    assert!(ras.error.contains("TypeError"));
+    js_module_define_source(&mut vm,
+        "https://example.test/strict.js",
+        "undeclaredInModule = 1;");
+    let rst = js_run_module(&mut vm,
+                            "https://example.test/strict.js");
+    assert!(!rst.ok);
+    assert!(rst.error.contains("ReferenceError"));
+    // Errored module rethrows on later import.
+    js_module_define_source(&mut vm,
+        "https://example.test/bad.js",
+        "throw new Error('kaboom');");
+    let rb1 = js_run_module(&mut vm,
+                            "https://example.test/bad.js");
+    assert!(!rb1.ok);
+    assert!(rb1.error.contains("kaboom"));
+    let rb2 = js_run_module(&mut vm,
+                            "https://example.test/bad.js");
+    assert!(!rb2.ok);
+    assert!(rb2.error.contains("kaboom"));
+    // Import map: exact + trailing-slash prefix mappings.
+    let mut vm2 = js_new();
+    js_module_define_source(&mut vm2,
+        "https://example.test/lib.js",
+        "export const value = 'mapped'; export default 'def';");
+    let map_ok = js_module_add_importmap(&mut vm2,
+        "{\"imports\": {\"bare-pkg\": \"./lib.js\", \"pkg/\": \"./\"}}",
+        "https://example.test/");
+    assert!(map_ok);
+    js_module_define_source(&mut vm2,
+        "https://example.test/mapped.js",
+        "import def from 'bare-pkg'; import { value } from 'pkg/lib.js'; export const out = def + ':' + value;");
+    let rmap = js_run_module(&mut vm2,
+                             "https://example.test/mapped.js");
+    assert!(rmap.ok);
+    js_global_set(&mut vm2, "__m", &rmap.value);
+    assert_eq!(js_eval_describe(&mut vm2, "__m.out"),
+               "def:mapped");
+    // Dynamic import: success, bare-specifier rejection, and
+    // top-level await inside a module.
+    js_module_set_base_url(&mut vm2,
+                           "https://example.test/mapped.js");
+    let rdyn = js_run(&mut vm2,
+        "globalThis.__dyn = 'pending'; import('./lib.js').then(ns => { globalThis.__dyn = ns.default; }); import('no-such-pkg').catch(e => { globalThis.__dynErr = e.name + ':' + e.message.includes('import map'); });");
+    assert!(rdyn.ok);
+    assert_eq!(js_eval_describe(&mut vm2,
+        "__dyn + '|' + __dynErr"), "def|TypeError:true");
+    js_module_define_source(&mut vm2,
+        "https://example.test/tla.js",
+        "const ns = await import('./lib.js'); export const out = ns.value;");
+    let rtla = js_run_module(&mut vm2,
+                             "https://example.test/tla.js");
+    assert!(rtla.ok);
+    js_global_set(&mut vm2, "__tla", &rtla.value);
+    assert_eq!(js_eval_describe(&mut vm2, "__tla.out"),
+               "mapped");
+    // data: module + string-named export/import.
+    let mut vm3 = js_new();
+    js_module_define_source(&mut vm3,
+        "https://example.test/strange.js",
+        "const x = 7; export { x as \"strange name\" };");
+    js_module_define_source(&mut vm3,
+        "https://example.test/strange-entry.js",
+        "import { \"strange name\" as sn } from './strange.js'; import def from 'data:text/javascript,export default 41'; export const out = sn + def;");
+    let rs = js_run_module(&mut vm3,
+        "https://example.test/strange-entry.js");
+    assert!(rs.ok);
+    js_global_set(&mut vm3, "__s", &rs.value);
+    assert_eq!(js_eval_describe(&mut vm3, "__s.out"), "48");
+}

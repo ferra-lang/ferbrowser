@@ -1,0 +1,11 @@
+[package]
+name = "http2-gate"
+version = "0.6.0"
+edition = "1"
+
+[dependencies]
+ferbrowser = { path = "../.." }
+
+[[bin]]
+name = "http2-gate"
+path = "src/main.fer"

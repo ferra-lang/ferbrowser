@@ -1,0 +1,357 @@
+// jsclone — structured clone subset (HTML structured
+// serialization) for Worker postMessage and the
+// structuredClone() web API. Supported: undefined, null,
+// booleans, numbers (incl. NaN/Infinity/-0), strings,
+// plain objects and arrays (own enumerable string-keyed
+// properties; symbol keys are dropped, getters are read),
+// Date, RegExp (source + flags; lastIndex resets), Map,
+// Set, Error (name/message/stack/cause when present), and
+// boxed String/Number/Boolean. Cycles and shared
+// references are preserved through a memo table.
+//
+// Not cloneable (DataCloneError, like browsers): functions,
+// symbols, promises, WeakMap/WeakSet, Proxy, module
+// namespace objects, and host platform objects (DOM nodes
+// and friends carry hidden __fer* state and are rejected).
+// There are no ArrayBuffer/typed-array objects in the
+// engine yet, so nothing binary can be cloned or
+// transferred; a non-empty transfer list is rejected by
+// the web host layer instead of being silently ignored.
+
+pub struct JsCloneMemo {
+    old_ids: Vec<i32>,
+    new_ids: Vec<i32>,
+}
+pub fn js_clone_memo_new() -> JsCloneMemo {
+    let old_ids: Vec<i32> = Vec::new();
+    let new_ids: Vec<i32> = Vec::new();
+    return JsCloneMemo { old_ids: old_ids, new_ids: new_ids };
+}
+pub fn js_clone_throw(vm: &mut JsVm, what: &str) {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, what);
+    byt_push_str(&mut buf, " could not be cloned");
+    let msg = byt_to_string(&buf);
+    let e = js_error_new(&mut *vm, vm.proto_error,
+                         "DataCloneError", &msg);
+    let v = js_objv(e);
+    js_throw_val(&mut *vm, &v);
+}
+pub fn js_structured_clone(vm: &mut JsVm, v: &JsVal) -> JsVal {
+    let mut memo = js_clone_memo_new();
+    return js_clone_value(&mut *vm, v, &mut memo, 0);
+}
+pub fn js_clone_value(vm: &mut JsVm, v: &JsVal,
+                      memo: &mut JsCloneMemo, depth: i32) -> JsVal {
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    if v.k == 0 || v.k == 1 || v.k == 2 || v.k == 3 {
+        return js_clone(v);
+    }
+    if v.k == 4 {
+        // Fresh string arena entry: the clone does not share
+        // identity with the source (strings are values anyway).
+        return js_str_val(&mut *vm, vm.strings[v.o].clone());
+    }
+    if v.k == 6 {
+        js_clone_throw(&mut *vm, "Symbol");
+        return js_undef();
+    }
+    if depth > 512 {
+        js_clone_throw(&mut *vm, "Object graph nested too deeply");
+        return js_undef();
+    }
+    let obj = v.o;
+    let mut i = 0;
+    while i < memo.old_ids.len() {
+        if memo.old_ids[i] == obj {
+            return js_objv(memo.new_ids[i]);
+        }
+        i += 1;
+    }
+    let ok = vm.o_kind[obj];
+    if ok == JS_O_FUNC || ok == JS_O_NATIVE || ok == JS_O_BOUND {
+        js_clone_throw(&mut *vm, "Function");
+        return js_undef();
+    }
+    if ok == JS_O_PROXY {
+        js_clone_throw(&mut *vm, "Proxy");
+        return js_undef();
+    }
+    if ok == JS_O_MODNS {
+        js_clone_throw(&mut *vm, "Module namespace object");
+        return js_undef();
+    }
+    if ok == JS_O_PROMISE {
+        js_clone_throw(&mut *vm, "Promise");
+        return js_undef();
+    }
+    if ok == JS_O_WEAKMAP || ok == JS_O_WEAKSET {
+        js_clone_throw(&mut *vm, "WeakMap/WeakSet");
+        return js_undef();
+    }
+    // Host platform objects are not cloneable, except Blob
+    // (serializable in browsers: body + type carry over).
+    // DOM wrappers carry no hidden props (node id rides in
+    // o_fn), so check identity and prototype explicitly.
+    if vm.host.installed == 1 {
+        let blob_idx = web_blob_index(&*vm, obj);
+        if blob_idx >= 0 {
+            let body = vm.host.blob_body[blob_idx].clone();
+            let btype = vm.host.blob_type[blob_idx].clone();
+            let copy_v = web_make_blob(&mut *vm, &body, &btype);
+            memo.old_ids.push(obj);
+            memo.new_ids.push(copy_v.o);
+            js_clone_props(&mut *vm, obj, copy_v.o, &mut *memo,
+                           depth);
+            return copy_v;
+        }
+        let self_v = js_objv(obj);
+        if web_node_of(&*vm, &self_v) >= 0 {
+            js_clone_throw(&mut *vm, "DOM node");
+            return js_undef();
+        }
+        if js_clone_is_platform(&*vm, obj) {
+            js_clone_throw(&mut *vm, "Platform object");
+            return js_undef();
+        }
+    }
+    // Other host objects carry hidden __fer* properties.
+    let mut p = vm.o_first_prop[obj];
+    while p >= 0 {
+        let pname = vm.strings[vm.p_name[p]].clone();
+        if pname.len() > 5 && byt_substr(&pname, 0, 5) == "__fer" {
+            js_clone_throw(&mut *vm, "Platform object");
+            return js_undef();
+        }
+        p = vm.p_next[p];
+    }
+    if ok == JS_O_DATE {
+        let copy = js_obj_new(&mut *vm, JS_O_DATE, vm.proto_date);
+        vm.o_num[copy] = vm.o_num[obj];
+        memo.old_ids.push(obj);
+        memo.new_ids.push(copy);
+        js_clone_props(&mut *vm, obj, copy, &mut *memo, depth);
+        return js_objv(copy);
+    }
+    if ok == JS_O_REGEXP {
+        let copy = js_obj_new(&mut *vm, JS_O_REGEXP, vm.proto_regexp);
+        vm.o_str[copy] = js_str_new(&mut *vm, vm.strings[vm.o_str[obj]].clone());
+        vm.o_str2[copy] = js_str_new(&mut *vm, vm.strings[vm.o_str2[obj]].clone());
+        memo.old_ids.push(obj);
+        memo.new_ids.push(copy);
+        js_clone_props(&mut *vm, obj, copy, &mut *memo, depth);
+        return js_objv(copy);
+    }
+    if ok == JS_O_BOXED {
+        if vm.o_box_k[obj] == 6 {
+            js_clone_throw(&mut *vm, "Symbol wrapper");
+            return js_undef();
+        }
+        let proto = if vm.o_box_k[obj] == 4 { vm.proto_string }
+            else if vm.o_box_k[obj] == 3 { vm.proto_number }
+            else { vm.proto_boolean };
+        let copy = js_obj_new(&mut *vm, JS_O_BOXED, proto);
+        vm.o_box_k[copy] = vm.o_box_k[obj];
+        vm.o_box_n[copy] = vm.o_box_n[obj];
+        vm.o_num[copy] = vm.o_num[obj];
+        if vm.o_box_k[obj] == 4 {
+            vm.o_str[copy] = js_str_new(&mut *vm, vm.strings[vm.o_str[obj]].clone());
+            vm.o_box_o[copy] = vm.o_str[copy];
+        }
+        memo.old_ids.push(obj);
+        memo.new_ids.push(copy);
+        js_clone_props(&mut *vm, obj, copy, &mut *memo, depth);
+        return js_objv(copy);
+    }
+    if ok == JS_O_MAP || ok == JS_O_SET {
+        let proto = if ok == JS_O_MAP { vm.proto_map } else { vm.proto_set };
+        let copy = js_obj_new(&mut *vm, ok, proto);
+        memo.old_ids.push(obj);
+        memo.new_ids.push(copy);
+        // Snapshot entries first: cloning a key/value may run
+        // getters that mutate the source collection.
+        let mut keys = js_clone_memo_new();
+        let mut vals = js_clone_memo_new();
+        let mut e = vm.o_first_entry[obj];
+        while e >= 0 {
+            if vm.e_aux[e] != 0 {
+                keys.old_ids.push(vm.e_k1[e]);
+                keys.new_ids.push(vm.e_o1[e]);
+                // Reuse memo columns as (kind, object) pairs;
+                // numbers ride in a parallel f64 list below.
+                vals.old_ids.push(vm.e_k2[e]);
+                vals.new_ids.push(vm.e_o2[e]);
+            }
+            e = vm.e_next[e];
+        }
+        // Entry numbers were not captured above; re-walk with
+        // f64 columns. (Kept separate to stay in the arena
+        // idiom: parallel Vec columns, no Vec<struct>.)
+        let mut kn: Vec<f64> = Vec::new();
+        let mut vn: Vec<f64> = Vec::new();
+        e = vm.o_first_entry[obj];
+        while e >= 0 {
+            if vm.e_aux[e] != 0 {
+                kn.push(vm.e_n1[e]);
+                vn.push(vm.e_n2[e]);
+            }
+            e = vm.e_next[e];
+        }
+        let mut idx = 0;
+        while idx < keys.old_ids.len() {
+            let kv = JsVal { k: keys.old_ids[idx], n: kn[idx], o: keys.new_ids[idx] };
+            let ck = js_clone_value(&mut *vm, &kv, &mut *memo, depth + 1);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            let vv = JsVal { k: vals.old_ids[idx], n: vn[idx], o: vals.new_ids[idx] };
+            let cv = js_clone_value(&mut *vm, &vv, &mut *memo, depth + 1);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            js_clone_collection_add(&mut *vm, copy, &ck, &cv, ok == JS_O_MAP);
+            idx += 1;
+        }
+        js_clone_props(&mut *vm, obj, copy, &mut *memo, depth);
+        return js_objv(copy);
+    }
+    // Plain objects, arrays, and Error instances (prototype
+    // is preserved only for the built-in Error family; other
+    // prototypes become Object.prototype, as in browsers).
+    let is_array = ok == JS_O_ARRAY;
+    let mut proto = vm.proto_object;
+    if is_array {
+        proto = vm.proto_array;
+    } else if js_clone_is_error(&mut *vm, obj) {
+        proto = vm.o_proto[obj];
+    }
+    let copy = js_obj_new(&mut *vm,
+        if is_array { JS_O_ARRAY } else { JS_O_PLAIN }, proto);
+    if is_array {
+        vm.o_len[copy] = vm.o_len[obj];
+    }
+    memo.old_ids.push(obj);
+    memo.new_ids.push(copy);
+    js_clone_props(&mut *vm, obj, copy, &mut *memo, depth);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    return js_objv(copy);
+}
+pub fn js_clone_is_error(vm: &mut JsVm, obj: i32) -> bool {
+    let mut cur = vm.o_proto[obj];
+    let mut depth = 0;
+    while cur >= 0 && depth < 100 {
+        if cur == vm.proto_error { return true; }
+        cur = vm.o_proto[cur];
+        depth += 1;
+    }
+    return false;
+}
+// Copy own enumerable string-keyed properties, reading values
+// through [[Get]] so getters run (and may throw) like the
+// spec's serialization. Error name/message/stack are
+// non-enumerable in this engine but part of the clone.
+pub fn js_clone_props(vm: &mut JsVm, obj: i32, copy: i32,
+                      memo: &mut JsCloneMemo, depth: i32) {
+    if js_clone_is_error(&mut *vm, obj) {
+        let names = "name message stack cause";
+        let parts = css_split_ws(names);
+        let mut i = 0;
+        while i < parts.len() {
+            let name = js_intern(&mut *vm, &parts[i].clone());
+            if js_has_own(&mut *vm, obj, name) {
+                let v = js_get(&mut *vm, obj, name);
+                if vm.flow == JS_F_THROW { return; }
+                let cv = js_clone_value(&mut *vm, &v, &mut *memo, depth + 1);
+                if vm.flow == JS_F_THROW { return; }
+                js_prop_define(&mut *vm, copy, name, &cv, JS_P_W | JS_P_C);
+            }
+            i += 1;
+        }
+    }
+    let keys = js_own_keys(&mut *vm, obj, 0);
+    if vm.flow == JS_F_THROW { return; }
+    let is_error = js_clone_is_error(&mut *vm, obj);
+    let mut i = 0;
+    while i < keys.len() {
+        let kname = vm.strings[keys[i]].clone();
+        // RegExp lastIndex resets on clone; Error fields were
+        // already copied above (identity of cause preserved).
+        if vm.o_kind[obj] == JS_O_REGEXP && kname == "lastIndex" {
+            i += 1;
+            continue;
+        }
+        if is_error && (kname == "name" || kname == "message" ||
+                        kname == "stack" || kname == "cause") {
+            i += 1;
+            continue;
+        }
+        let v = js_get(&mut *vm, obj, keys[i]);
+        if vm.flow == JS_F_THROW { return; }
+        let cv = js_clone_value(&mut *vm, &v, &mut *memo, depth + 1);
+        if vm.flow == JS_F_THROW { return; }
+        js_prop_define(&mut *vm, copy, keys[i], &cv, JS_P_DEF);
+        i += 1;
+    }
+}
+// Append a cloned entry to a cloned Map/Set, preserving
+// insertion order (entries are a head-inserted list in the
+// collection natives, so append at the tail here).
+pub fn js_clone_collection_add(vm: &mut JsVm, copy: i32,
+                               k: &JsVal, v: &JsVal, is_map: bool) {
+    let e = js_entry_alloc(&mut *vm);
+    vm.e_k1[e] = k.k; vm.e_n1[e] = k.n; vm.e_o1[e] = k.o;
+    if is_map {
+        vm.e_k2[e] = v.k; vm.e_n2[e] = v.n; vm.e_o2[e] = v.o;
+    } else {
+        vm.e_k2[e] = k.k; vm.e_n2[e] = k.n; vm.e_o2[e] = k.o;
+    }
+    vm.e_aux[e] = 1;
+    vm.e_next[e] = -1;
+    if vm.o_first_entry[copy] < 0 {
+        vm.o_first_entry[copy] = e;
+    } else {
+        let mut tail = vm.o_first_entry[copy];
+        while vm.e_next[tail] >= 0 { tail = vm.e_next[tail]; }
+        vm.e_next[tail] = e;
+    }
+}
+
+// True when obj's prototype chain passes through a browser
+// host prototype (Event, Node, Worker, Headers, ...): such
+// platform objects have internal slots and cannot be cloned.
+// Blob is handled before this check; plain objects and the
+// ECMAScript built-ins handled above never match.
+pub fn js_clone_is_platform(vm: &JsVm, obj: i32) -> bool {
+    let mut cur = vm.o_proto[obj];
+    let mut depth = 0;
+    while cur >= 0 && depth < 100 {
+        if cur == vm.host.proto_event_target ||
+           cur == vm.host.proto_node ||
+           cur == vm.host.proto_element ||
+           cur == vm.host.proto_html_element ||
+           cur == vm.host.proto_document ||
+           cur == vm.host.proto_text ||
+           cur == vm.host.proto_comment ||
+           cur == vm.host.proto_fragment ||
+           cur == vm.host.proto_window ||
+           cur == vm.host.proto_event ||
+           cur == vm.host.proto_class_list ||
+           cur == vm.host.proto_style ||
+           cur == vm.host.proto_storage ||
+           cur == vm.host.proto_location ||
+           cur == vm.host.proto_navigator ||
+           cur == vm.host.proto_history ||
+           cur == vm.host.proto_xhr ||
+           cur == vm.host.proto_headers ||
+           cur == vm.host.proto_response ||
+           cur == vm.host.proto_url ||
+           cur == vm.host.proto_url_params ||
+           cur == vm.host.proto_form_data ||
+           cur == vm.host.proto_blob ||
+           cur == vm.host.proto_worker ||
+           cur == vm.host.proto_message_event ||
+           cur == vm.host.proto_error_event ||
+           cur == vm.host.proto_worker_scope {
+            return true;
+        }
+        cur = vm.o_proto[cur];
+        depth += 1;
+    }
+    return false;
+}

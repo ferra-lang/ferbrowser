@@ -60,7 +60,19 @@ pub fn js_nat_array(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32
     }
     if id == 301 {
         let arg = js_arg_at(&mut *vm, base, 0, argc);
-        return js_bool(arg.k == 5 && vm.o_kind[arg.o] == JS_O_ARRAY);
+        if arg.k != 5 { return js_bool(false); }
+        let mut cur = arg.o;
+        let mut depth = 0;
+        while vm.o_kind[cur] == JS_O_PROXY && depth < 1000 {
+            if js_proxy_revoked(&*vm, cur) {
+                js_throw_type(&mut *vm,
+                    "Cannot perform 'isArray' on a proxy that has been revoked");
+                return js_undef();
+            }
+            cur = vm.o_fn[cur];
+            depth += 1;
+        }
+        return js_bool(vm.o_kind[cur] == JS_O_ARRAY);
     }
     if id == 302 {
         let arg = js_arg_at(&mut *vm, base, 0, argc);

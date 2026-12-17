@@ -16,19 +16,22 @@
 // Usage: corpus [url ...]   (defaults to the fixed site list)
 
 fn clean(s: &str) -> String {
-    // TSV-safe: tabs/newlines become spaces.
-    let mut out = String::from("");
+    // TSV-safe: tabs/newlines become spaces. Copy bytes
+    // verbatim otherwise: per-byte substr splits UTF-8
+    // sequences and each byte became U+FFFD (GitHub and
+    // Discord titles in CORPUS.md were mojibake).
+    let mut buf: Vec<u8> = Vec::new();
     let mut i = 0;
     while i < s.len() {
         let c = s[i] as i32;
         if c == 9 || c == 10 || c == 13 {
-            out.push_str(" ");
+            buf.push(32);
         } else {
-            out.push_str(&ferbrowser::bytes::byt_substr(s, i, i + 1));
+            buf.push(c as u8);
         }
         i += 1;
     }
-    return out;
+    return ferbrowser::bytes::byt_to_string(&buf);
 }
 
 fn main() {

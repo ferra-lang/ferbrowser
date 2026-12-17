@@ -1,0 +1,26 @@
+<!DOCTYPE html><html><head><style>
+body{margin:0;font-family:sans-serif;background:#f4f6f8}
+h1{font-size:22px;margin:14px}
+.grid{display:grid;grid-template-columns:1fr 2fr 120px;gap:12px;margin:14px}
+.cell{background:#2f6fed;color:#fff;padding:14px;border-radius:8px;font-size:15px}
+.cell:nth-child(2){background:#e4572e}
+.cell:nth-child(3){background:#17a398}
+.wide{grid-column:span 2;background:#6c4bd8}
+.areas{display:grid;grid-template-areas:"head head" "side main" "foot foot";
+ grid-template-columns:150px 1fr;gap:10px;margin:14px}
+.areas div{padding:12px;border-radius:8px;color:#fff}
+.head{grid-area:head;background:#12355b}.side{grid-area:side;background:#8c5e10}
+.main{grid-area:main;background:#2e7d32}.foot{grid-area:foot;background:#555}
+.auto{display:grid;grid-template-columns:repeat(auto-fill,minmax(90px,1fr));gap:8px;margin:14px}
+.auto div{background:#dfe7f3;padding:10px;border-radius:6px;text-align:center}
+.rows{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:40px 1fr 40px;height:220px;gap:8px;margin:14px}
+.rows div{background:#f2b705;padding:10px;border-radius:6px}
+</style></head><body>
+<h1>CSS grid in FerBrowser</h1>
+<div class="grid"><div class="cell">1fr</div><div class="cell">2fr</div><div class="cell">120px</div>
+<div class="cell wide">span 2</div><div class="cell">auto-placed</div></div>
+<div class="areas"><div class="head">header (area)</div><div class="side">sidebar</div>
+<div class="main">main content area</div><div class="foot">footer</div></div>
+<div class="auto"><div>1</div><div>2</div><div>3</div><div>4</div><div>5</div><div>6</div><div>7</div><div>8</div></div>
+<div class="rows"><div>40px row</div><div>right</div><div>1fr row</div><div>right</div><div>40px</div><div>right</div></div>
+</body></html>

@@ -16,6 +16,8 @@ pub fn js_native_dispatch(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, arg
     if id < 500 { return js_nat_string(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
     if id < 1400 { return js_nat_misc(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
     if id < 1500 { return js_nat_regexp(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
+    if id >= 1800 && id < 1830 { return js_nat_proxy_reflect(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
+    if id >= 1830 && id < 1840 { return js_nat_module(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
     return js_nat_misc2(&mut *vm, id, this_v, base, argc, new_target, fn_obj);
 }
 // ---- native helpers --------------------------------------------------
@@ -666,6 +668,7 @@ pub fn js_install_globals(vm: &mut JsVm) {
     js_define_native(&mut *vm, g, "decodeURIComponent", 8, 1);
     js_define_native(&mut *vm, g, "eval", 9, 1);
     js_define_native(&mut *vm, g, "queueMicrotask", 10, 1);
+    js_install_proxy_reflect(&mut *vm);
 }
 pub fn js_global_ctor(vm: &mut JsVm, name: &str, ctor: i32) {
     let v = js_objv(ctor);
@@ -871,7 +874,8 @@ pub fn js_nat_global(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
         let arg = js_arg_at(&mut *vm, base, 0, argc);
         if arg.k != 4 { return js_clone(&arg); }
         let src = vm.strings[arg.o].clone();
-        return js_eval_code(&mut *vm, &src, vm.decl_env, false);
+        let realm_env = js_module_realm_decl_env(&mut *vm, vm.current_realm);
+        return js_eval_code(&mut *vm, &src, realm_env, false);
     }
     if id == 10 {
         let cb = js_arg_at(&mut *vm, base, 0, argc);
@@ -890,13 +894,19 @@ pub fn js_nat_global(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
 
 // ---- Object ----------------------------------------------------------
 pub fn js_descriptor_object(vm: &mut JsVm, obj: i32, name: i32) -> JsVal {
+    if vm.o_kind[obj] == JS_O_PROXY {
+        return js_proxy_descriptor(&mut *vm, obj, name);
+    }
+    if vm.o_kind[obj] == JS_O_MODNS {
+        return js_modns_descriptor(&mut *vm, obj, name);
+    }
     let p = js_prop_find(&*vm, obj, name);
     if p < 0 {
         if vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length {
             let d = js_plain(&mut *vm);
             let v = js_num(vm.o_len[obj] as f64);
             js_desc_set(&mut *vm, d, "value", &v);
-            js_desc_set_bool(&mut *vm, d, "writable", true);
+            js_desc_set_bool(&mut *vm, d, "writable", (vm.o_flags[obj] & 512) == 0);
             js_desc_set_bool(&mut *vm, d, "enumerable", false);
             js_desc_set_bool(&mut *vm, d, "configurable", false);
             return js_objv(d);
@@ -931,6 +941,12 @@ pub fn js_define_property_impl(vm: &mut JsVm, obj: i32, name: i32, desc: &JsVal)
         js_throw_type(&mut *vm, "Property description must be an object");
         return false;
     }
+    if vm.o_kind[obj] == JS_O_PROXY {
+        return js_proxy_define(&mut *vm, obj, name, desc);
+    }
+    if vm.o_kind[obj] == JS_O_MODNS {
+        return false;
+    }
     let get_v = js_get_named(&mut *vm, desc.o, "get");
     let set_v = js_get_named(&mut *vm, desc.o, "set");
     let has_get = js_has_named(&mut *vm, desc.o, "get");
@@ -939,7 +955,59 @@ pub fn js_define_property_impl(vm: &mut JsVm, obj: i32, name: i32, desc: &JsVal)
     let has_writable = js_has_named(&mut *vm, desc.o, "writable");
     let enum_v = js_get_named(&mut *vm, desc.o, "enumerable");
     let conf_v = js_get_named(&mut *vm, desc.o, "configurable");
+    let has_conf = js_has_named(&mut *vm, desc.o, "configurable");
+    let has_enum = js_has_named(&mut *vm, desc.o, "enumerable");
     let existing = js_prop_find(&*vm, obj, name);
+    // Validate against the current descriptor / extensibility
+    // (ValidateAndApplyPropertyDescriptor subset): adding to a
+    // non-extensible object, or changing a non-configurable
+    // property beyond a writable value, fails.
+    if existing < 0 && (vm.o_flags[obj] & 1) == 0 &&
+       !(vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length) {
+        return false;
+    }
+    if existing >= 0 && (vm.p_flags[existing] & JS_P_C) == 0 {
+        if has_conf && js_to_bool(&*vm, &conf_v) {
+            return false;
+        }
+        if has_enum && js_to_bool(&*vm, &enum_v) !=
+               ((vm.p_flags[existing] & JS_P_E) != 0) {
+            return false;
+        }
+        let cur_accessor =
+            (vm.p_flags[existing] & (JS_P_GET | JS_P_SET)) != 0;
+        if has_get || has_set {
+            if !cur_accessor { return false; }
+            if has_get {
+                let want = if get_v.k == 0 { -1 }
+                    else if get_v.k == 5 { get_v.o } else { -2 };
+                if want != vm.p_get[existing] { return false; }
+            }
+            if has_set {
+                let want = if set_v.k == 0 { -1 }
+                    else if set_v.k == 5 { set_v.o } else { -2 };
+                if want != vm.p_set[existing] { return false; }
+            }
+        } else if cur_accessor && (has_value || has_writable) {
+            return false;
+        } else if !cur_accessor {
+            if (vm.p_flags[existing] & JS_P_W) == 0 {
+                if has_writable {
+                    let wv = js_get_named(&mut *vm, desc.o, "writable");
+                    if js_to_bool(&*vm, &wv) { return false; }
+                }
+                if has_value {
+                    let nv = js_get_named(&mut *vm, desc.o, "value");
+                    let cur = JsVal { k: vm.p_k[existing],
+                                      n: vm.p_n[existing],
+                                      o: vm.p_o[existing] };
+                    if !js_same_value(&*vm, &nv, &cur) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
     let mut flags = 0;
     if existing >= 0 {
         flags = vm.p_flags[existing];
@@ -995,8 +1063,25 @@ pub fn js_define_property_impl(vm: &mut JsVm, obj: i32, name: i32, desc: &JsVal)
         js_undef()
     };
     if vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length {
-        let num = js_to_number(&mut *vm, &value);
-        vm.o_len[obj] = js_to_uint32(num) as i32;
+        if has_value {
+            if (vm.o_flags[obj] & 512) != 0 {
+                let num = js_to_number(&mut *vm, &value);
+                if js_to_uint32(num) as i32 != vm.o_len[obj] {
+                    return false;
+                }
+            } else {
+                let num = js_to_number(&mut *vm, &value);
+                vm.o_len[obj] = js_to_uint32(num) as i32;
+            }
+        }
+        if has_writable {
+            let wv = js_get_named(&mut *vm, desc.o, "writable");
+            if !js_to_bool(&*vm, &wv) {
+                vm.o_flags[obj] = vm.o_flags[obj] | 512;
+            } else if (vm.o_flags[obj] & 512) != 0 {
+                return false;
+            }
+        }
         return true;
     }
     js_prop_define(&mut *vm, obj, name, &value, flags);
@@ -1151,7 +1236,11 @@ pub fn js_nat_object(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
         let key = js_arg_at(&mut *vm, base, 1, argc);
         let name = js_to_prop_key(&mut *vm, &key);
         let desc = js_arg_at(&mut *vm, base, 2, argc);
-        js_define_property_impl(&mut *vm, target.o, name, &desc);
+        if !js_define_property_impl(&mut *vm, target.o, name, &desc) &&
+           vm.flow != JS_F_THROW {
+            js_throw_type(&mut *vm, "Cannot define property");
+            return js_undef();
+        }
         return target;
     }
     if id == 108 {
@@ -1166,7 +1255,12 @@ pub fn js_nat_object(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
             let mut i = 0;
             while i < keys.len() {
                 let desc = js_get(&mut *vm, props.o, keys[i]);
-                js_define_property_impl(&mut *vm, target.o, keys[i], &desc);
+                if !js_define_property_impl(&mut *vm, target.o,
+                                            keys[i], &desc) &&
+                   vm.flow != JS_F_THROW {
+                    js_throw_type(&mut *vm, "Cannot define property");
+                    return js_undef();
+                }
                 if vm.flow == JS_F_THROW { return js_undef(); }
                 i += 1;
             }
@@ -1221,20 +1315,17 @@ pub fn js_nat_object(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
         let target = js_arg_at(&mut *vm, base, 0, argc);
         let ov = js_to_object(&mut *vm, &target);
         if vm.flow == JS_F_THROW { return js_undef(); }
-        let proto = vm.o_proto[ov.o];
-        if proto < 0 { return js_null(); }
-        return js_objv(proto);
+        return js_obj_get_prototype_of(&mut *vm, ov.o);
     }
     if id == 114 {
         let target = js_arg_at(&mut *vm, base, 0, argc);
         let proto_arg = js_arg_at(&mut *vm, base, 1, argc);
         if target.k == 5 {
-            if proto_arg.k == 5 {
-                vm.o_proto[target.o] = proto_arg.o;
-            } else if proto_arg.k == 1 {
-                vm.o_proto[target.o] = -1;
-            } else {
-                js_throw_type(&mut *vm, "Object prototype may only be an Object or null");
+            if !js_obj_set_prototype_of(&mut *vm, target.o, &proto_arg) {
+                if vm.flow != JS_F_THROW {
+                    js_throw_type(&mut *vm,
+                        "Cannot set prototype of this object");
+                }
                 return js_undef();
             }
         }
@@ -1243,21 +1334,18 @@ pub fn js_nat_object(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
     if id == 115 || id == 116 || id == 117 {
         let target = js_arg_at(&mut *vm, base, 0, argc);
         if target.k == 5 {
-            vm.o_flags[target.o] = vm.o_flags[target.o] & (0 - 1 - 1);
-            if id == 115 {
-                vm.o_flags[target.o] = vm.o_flags[target.o] | 2;
-                let mut p = vm.o_first_prop[target.o];
-                while p >= 0 {
-                    vm.p_flags[p] = vm.p_flags[p] & (0 - 1 - JS_P_C - JS_P_W);
-                    p = vm.p_next[p];
+            let ok = if id == 117 {
+                js_obj_prevent_extensions(&mut *vm, target.o)
+            } else {
+                js_obj_set_integrity(&mut *vm, target.o,
+                                     if id == 115 { 2 } else { 1 })
+            };
+            if !ok {
+                if vm.flow != JS_F_THROW {
+                    js_throw_type(&mut *vm,
+                        "Cannot change the integrity level of this object");
                 }
-            } else if id == 116 {
-                vm.o_flags[target.o] = vm.o_flags[target.o] | 4;
-                let mut p = vm.o_first_prop[target.o];
-                while p >= 0 {
-                    vm.p_flags[p] = vm.p_flags[p] & (0 - 1 - JS_P_C);
-                    p = vm.p_next[p];
-                }
+                return js_undef();
             }
         }
         return target;
@@ -1268,23 +1356,14 @@ pub fn js_nat_object(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
             return js_bool(id != 120);
         }
         if id == 120 {
-            return js_bool((vm.o_flags[target.o] & 1) != 0);
+            let r = js_obj_is_extensible(&mut *vm, target.o);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            return js_bool(r);
         }
-        if (vm.o_flags[target.o] & 1) != 0 {
-            return js_bool(false);
-        }
-        let mut p = vm.o_first_prop[target.o];
-        while p >= 0 {
-            if (vm.p_flags[p] & JS_P_C) != 0 {
-                return js_bool(false);
-            }
-            if id == 118 && (vm.p_flags[p] & (JS_P_GET | JS_P_SET)) == 0
-                && (vm.p_flags[p] & JS_P_W) != 0 {
-                return js_bool(false);
-            }
-            p = vm.p_next[p];
-        }
-        return js_bool(true);
+        let r = js_obj_test_integrity(&mut *vm, target.o,
+                                      if id == 118 { 2 } else { 1 });
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        return js_bool(r);
     }
     if id == 121 {
         let a = js_arg_at(&mut *vm, base, 0, argc);
@@ -1336,7 +1415,10 @@ pub fn js_nat_object(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
         if tag.k == 4 {
             tag_s = vm.strings[tag.o].clone();
         } else {
-            let ok = vm.o_kind[ov.o];
+            let mut ok = vm.o_kind[ov.o];
+            if ok == JS_O_PROXY {
+                ok = vm.o_kind[vm.o_fn[ov.o]];
+            }
             if ok == JS_O_ARRAY { tag_s = String::from("Array"); }
             else if ok == JS_O_FUNC || ok == JS_O_NATIVE || ok == JS_O_BOUND { tag_s = String::from("Function"); }
             else if ok == JS_O_DATE { tag_s = String::from("Date"); }
@@ -1372,11 +1454,12 @@ pub fn js_nat_object(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
     if id == 133 {
         let arg = js_arg_at(&mut *vm, base, 0, argc);
         if arg.k != 5 || this_v.k != 5 { return js_bool(false); }
-        let mut cur = vm.o_proto[arg.o];
+        let mut cur_v = js_obj_get_prototype_of(&mut *vm, arg.o);
         let mut depth = 0;
-        while cur >= 0 && depth < 1000 {
-            if cur == this_v.o { return js_bool(true); }
-            cur = vm.o_proto[cur];
+        while cur_v.k == 5 && depth < 1000 {
+            if cur_v.o == this_v.o { return js_bool(true); }
+            cur_v = js_obj_get_prototype_of(&mut *vm, cur_v.o);
+            if vm.flow == JS_F_THROW { return js_undef(); }
             depth += 1;
         }
         return js_bool(false);
@@ -1386,9 +1469,11 @@ pub fn js_nat_object(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
         if vm.flow == JS_F_THROW { return js_undef(); }
         let key = js_arg_at(&mut *vm, base, 0, argc);
         let name = js_to_prop_key(&mut *vm, &key);
-        let p = js_prop_find(&*vm, ov.o, name);
-        if p < 0 { return js_bool(false); }
-        return js_bool((vm.p_flags[p] & JS_P_E) != 0);
+        let d = js_descriptor_object(&mut *vm, ov.o, name);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        if d.k != 5 { return js_bool(false); }
+        let en = js_get_named(&mut *vm, d.o, "enumerable");
+        return js_bool(js_to_bool(&*vm, &en));
     }
     if id == 136 {
         let ov = js_to_object(&mut *vm, this_v);
@@ -1412,13 +1497,19 @@ pub fn js_nat_object(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
             js_throw_type(&mut *vm, "Accessor must be a function");
             return js_undef();
         }
-        let existing = js_prop_find(&*vm, ov.o, name);
+        let desc = js_plain(&mut *vm);
         if id == 137 {
-            let set_id = if existing >= 0 { vm.p_set[existing] } else { -1 };
-            js_prop_define_accessor(&mut *vm, ov.o, name, f.o, set_id, JS_P_C | JS_P_E);
+            js_desc_set(&mut *vm, desc, "get", &f);
         } else {
-            let get_id = if existing >= 0 { vm.p_get[existing] } else { -1 };
-            js_prop_define_accessor(&mut *vm, ov.o, name, get_id, f.o, JS_P_C | JS_P_E);
+            js_desc_set(&mut *vm, desc, "set", &f);
+        }
+        js_desc_set_bool(&mut *vm, desc, "enumerable", true);
+        js_desc_set_bool(&mut *vm, desc, "configurable", true);
+        let desc_v = js_objv(desc);
+        if !js_define_property_impl(&mut *vm, ov.o, name, &desc_v) &&
+           vm.flow != JS_F_THROW {
+            js_throw_type(&mut *vm, "Cannot define accessor property");
+            return js_undef();
         }
         return js_undef();
     }
@@ -1427,14 +1518,18 @@ pub fn js_nat_object(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
         let key = js_arg_at(&mut *vm, base, 0, argc);
         let name = js_to_prop_key(&mut *vm, &key);
         let mut cur = this_v.o;
-        while cur >= 0 {
-            let p = js_prop_find(&*vm, cur, name);
-            if p >= 0 {
-                let fid = if id == 139 { vm.p_get[p] } else { vm.p_set[p] };
-                if fid >= 0 { return js_objv(fid); }
-                return js_undef();
+        let mut depth = 0;
+        while cur >= 0 && depth < 1000 {
+            let d = js_descriptor_object(&mut *vm, cur, name);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            if d.k == 5 {
+                return js_get_named(&mut *vm, d.o,
+                                    if id == 139 { "get" } else { "set" });
             }
-            cur = vm.o_proto[cur];
+            let pv = js_obj_get_prototype_of(&mut *vm, cur);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            cur = if pv.k == 5 { pv.o } else { -1 };
+            depth += 1;
         }
         return js_undef();
     }
@@ -1474,7 +1569,8 @@ pub fn js_nat_function(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: 
         byt_push_str(&mut buf, &body_src);
         byt_push_str(&mut buf, "\n})");
         let src = byt_to_string(&buf);
-        return js_eval_code(&mut *vm, &src, vm.decl_env, false);
+        let realm_env = js_module_realm_decl_env(&mut *vm, vm.current_realm);
+        return js_eval_code(&mut *vm, &src, realm_env, false);
     }
     if id == 201 {
         if !js_is_callable(&*vm, this_v) {

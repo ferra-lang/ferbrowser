@@ -1913,17 +1913,14 @@ pub fn js_nat_misc2(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32
             return js_undef();
         }
         let ov = js_to_object(&mut *vm, this_v);
-        let proto = vm.o_proto[ov.o];
-        if proto < 0 { return js_null(); }
-        return js_objv(proto);
+        return js_obj_get_prototype_of(&mut *vm, ov.o);
     }
     if id == 1961 {
         let arg = js_arg_at(&mut *vm, base, 0, argc);
-        if this_v.k == 5 {
-            if arg.k == 5 {
-                vm.o_proto[this_v.o] = arg.o;
-            } else if arg.k == 1 {
-                vm.o_proto[this_v.o] = -1;
+        if this_v.k == 5 && (arg.k == 5 || arg.k == 1) {
+            if !js_obj_set_prototype_of(&mut *vm, this_v.o, &arg) &&
+               vm.flow != JS_F_THROW {
+                js_throw_type(&mut *vm, "Cannot set __proto__");
             }
         }
         return js_undef();

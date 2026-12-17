@@ -750,7 +750,7 @@ pub fn web_set_control_checked(vm: &mut JsVm, node: i32, on: bool) {
 // runs target -> ... -> document -> window.
 
 pub fn web_event_types() -> Vec<String> {
-    let names = "click dblclick mousedown mouseup mouseover mouseout mouseenter mouseleave mousemove contextmenu wheel keydown keyup keypress input change submit reset focus blur focusin focusout load unload beforeunload resize scroll DOMContentLoaded readystatechange error abort select toggle play pause ended canplay loadedmetadata hashchange popstate storage online offline message animationstart animationend transitionend pointerdown pointerup pointermove pointerover pointerout touchstart touchmove touchend dragstart dragend drop dragover dragenter dragleave copy cut paste compositionstart compositionend invalid search";
+    let names = "click dblclick mousedown mouseup mouseover mouseout mouseenter mouseleave mousemove contextmenu wheel keydown keyup keypress input change submit reset focus blur focusin focusout load unload beforeunload resize scroll DOMContentLoaded readystatechange error abort select toggle play pause ended canplay loadedmetadata hashchange popstate storage online offline message animationstart animationend transitionend pointerdown pointerup pointermove pointerover pointerout touchstart touchmove touchend dragstart dragend drop dragover dragenter dragleave copy cut paste compositionstart compositionend invalid search messageerror";
     return css_split_ws(names);
 }
 
@@ -889,7 +889,14 @@ pub fn web_register_inline_handlers(vm: &mut JsVm, root: i32) {
 // (non-enumerable) properties read back during dispatch.
 pub fn web_make_event(vm: &mut JsVm, ev_type: &str, bubbles: bool,
                       cancelable: bool, trusted: bool) -> i32 {
-    let obj = js_obj_new(&mut *vm, JS_O_PLAIN, vm.host.proto_event);
+    let proto = vm.host.proto_event;
+    return web_make_event_proto(&mut *vm, ev_type, bubbles,
+                                cancelable, trusted, proto);
+}
+pub fn web_make_event_proto(vm: &mut JsVm, ev_type: &str,
+                            bubbles: bool, cancelable: bool,
+                            trusted: bool, proto: i32) -> i32 {
+    let obj = js_obj_new(&mut *vm, JS_O_PLAIN, proto);
     web_set_str(&mut *vm, obj, "type", ev_type);
     web_value(&mut *vm, obj, "bubbles", &js_bool(bubbles));
     web_value(&mut *vm, obj, "cancelable", &js_bool(cancelable));
@@ -1090,11 +1097,25 @@ pub fn web_fire_at(vm: &mut JsVm, current: i32, ev_type: &str,
                     }
                 }
                 if vm.flow == JS_F_THROW {
-                    let mut buf: Vec<u8> = Vec::new();
-                    byt_push_str(&mut buf, "Uncaught in ");
-                    byt_push_str(&mut buf, ev_type);
-                    byt_push_str(&mut buf, " listener");
-                    web_report_error(&mut *vm, &byt_to_string(&buf));
+                    if current <= -3000 && ev_type != "error" {
+                        // Uncaught in a worker handler: queue
+                        // an error task so the parent Worker
+                        // object gets an error event (spec
+                        // reporting), instead of only logging.
+                        let err = JsVal { k: vm.comp_k,
+                                          n: vm.comp_n,
+                                          o: vm.comp_o };
+                        vm.flow = JS_F_NORMAL;
+                        web_queue_worker_msg(&mut *vm,
+                            -3000 - current, 3, &err);
+                    } else {
+                        let mut buf: Vec<u8> = Vec::new();
+                        byt_push_str(&mut buf, "Uncaught in ");
+                        byt_push_str(&mut buf, ev_type);
+                        byt_push_str(&mut buf, " listener");
+                        web_report_error(&mut *vm,
+                                         &byt_to_string(&buf));
+                    }
                 }
                 vm.flow = JS_F_NORMAL;
             }
@@ -1501,8 +1522,19 @@ pub fn web_getter(vm: &mut JsVm, code: i32, this_v: &JsVal) -> JsVal {
     if this_v.k == 5 && this_v.o == vm.host.obj_navigator {
         return web_navigator_getter(&mut *vm, code);
     }
-    if this_v.k == 5 && this_v.o == vm.host.obj_location {
-        let href = vm.host.url.clone();
+    if this_v.k == 5 &&
+       web_is_instance(&*vm, this_v.o, vm.host.proto_location) {
+        // Page Location, or a WorkerLocation carrying its
+        // worker index in a hidden property.
+        let hidden = web_get_prop(&mut *vm, this_v.o,
+                                  "__ferWorkerIdx");
+        let mut href = vm.host.url.clone();
+        if hidden.k == 3 {
+            let wi = hidden.n as i32;
+            if wi >= 0 && wi < vm.host.wk_url.len() {
+                href = vm.host.wk_url[wi].clone();
+            }
+        }
         return web_location_getter(&mut *vm, code, &href);
     }
     if this_v.k == 5 && this_v.o == vm.host.obj_history {
@@ -1599,6 +1631,19 @@ pub fn web_handler_target(vm: &JsVm, this_v: &JsVal) -> i32 {
     if this_v.k == 5 && this_v.o == vm.global_obj {
         return -2;
     }
+    // Worker object (parent side) and worker global scope.
+    if this_v.k == 5 {
+        let mut wi = 0;
+        while wi < vm.host.wk_obj.len() {
+            if vm.host.wk_obj[wi] == this_v.o {
+                return -2000 - wi;
+            }
+            if vm.host.wk_global[wi] == this_v.o {
+                return -3000 - wi;
+            }
+            wi += 1;
+        }
+    }
     if this_v.k == 5 &&
        web_is_instance(&*vm, this_v.o, vm.host.proto_xhr) {
         let idx = web_xhr_index(&*vm, this_v.o);
@@ -1617,6 +1662,20 @@ pub fn web_handler_target(vm: &JsVm, this_v: &JsVal) -> i32 {
 pub fn web_target_value(vm: &mut JsVm, target: i32) -> JsVal {
     if target == -2 {
         return js_objv(vm.global_obj);
+    }
+    if target <= -3000 {
+        let idx = -3000 - target;
+        if idx >= 0 && idx < vm.host.wk_global.len() {
+            return js_objv(vm.host.wk_global[idx]);
+        }
+        return js_null();
+    }
+    if target <= -2000 {
+        let idx = -2000 - target;
+        if idx >= 0 && idx < vm.host.wk_obj.len() {
+            return js_objv(vm.host.wk_obj[idx]);
+        }
+        return js_null();
     }
     if target <= -1000 {
         let idx = -1000 - target;

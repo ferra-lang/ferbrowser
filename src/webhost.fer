@@ -81,6 +81,10 @@ pub struct WebHost {
     proto_url_params: i32,
     proto_form_data: i32,
     proto_blob: i32,
+    proto_worker: i32,
+    proto_message_event: i32,
+    proto_error_event: i32,
+    proto_worker_scope: i32,
     obj_document: i32,
     obj_navigator: i32,
     obj_location: i32,
@@ -118,6 +122,7 @@ pub struct WebHost {
     tm_src: Vec<String>,     // string-code timer source, "" none
     tm_kind: Vec<i32>,       // 0 timeout 1 interval 2 xhr 3 raf
     tm_active: Vec<i32>,
+    tm_owner: Vec<i32>,      // realm: 0 main, worker idx + 1
     next_timer: i32,
     // Storage areas.
     ls_keys: Vec<String>,
@@ -180,6 +185,29 @@ pub struct WebHost {
     // Custom elements registry (define/get only; no upgrade).
     ce_names: Vec<String>,
     ce_ctors: Vec<i32>,
+    // Web Workers (cooperative realms in this VM; see
+    // docs/JS-MODULES-PROXY-WORKERS.md). wk_state: 0 init
+    // pending, 1 running, 2 terminated/closed. wk_type:
+    // 0 classic, 1 module. Realm id = worker index + 1.
+    wk_obj: Vec<i32>,        // parent-side Worker object
+    wk_global: Vec<i32>,     // worker global object
+    wk_global_env: Vec<i32>,
+    wk_decl_env: Vec<i32>,
+    wk_url: Vec<String>,
+    wk_name: Vec<String>,
+    wk_state: Vec<i32>,
+    wk_type: Vec<i32>,
+    wk_parent_realm: Vec<i32>,
+    // Worker task queue (init + messages, FIFO).
+    // msg_dir: 0 to worker, 1 to parent, 2 init task.
+    msg_worker: Vec<i32>,
+    msg_dir: Vec<i32>,
+    msg_k: Vec<i32>, msg_n: Vec<f64>, msg_o: Vec<i32>,
+    msg_done: Vec<i32>,
+    // Blob URL registry (URL.createObjectURL).
+    bu_url: Vec<String>,
+    bu_blob: Vec<i32>,       // index into blob arena
+    bu_active: Vec<i32>,
     start_ms: f64,           // monotonic ms at install
 }
 
@@ -259,6 +287,25 @@ pub fn web_host_new() -> WebHost {
     let v_mo_rec_old: Vec<String> = Vec::new();
     let v_ce_names: Vec<String> = Vec::new();
     let v_ce_ctors: Vec<i32> = Vec::new();
+    let v_tm_owner: Vec<i32> = Vec::new();
+    let v_wk_obj: Vec<i32> = Vec::new();
+    let v_wk_global: Vec<i32> = Vec::new();
+    let v_wk_global_env: Vec<i32> = Vec::new();
+    let v_wk_decl_env: Vec<i32> = Vec::new();
+    let v_wk_url: Vec<String> = Vec::new();
+    let v_wk_name: Vec<String> = Vec::new();
+    let v_wk_state: Vec<i32> = Vec::new();
+    let v_wk_type: Vec<i32> = Vec::new();
+    let v_wk_parent_realm: Vec<i32> = Vec::new();
+    let v_msg_worker: Vec<i32> = Vec::new();
+    let v_msg_dir: Vec<i32> = Vec::new();
+    let v_msg_k: Vec<i32> = Vec::new();
+    let v_msg_n: Vec<f64> = Vec::new();
+    let v_msg_o: Vec<i32> = Vec::new();
+    let v_msg_done: Vec<i32> = Vec::new();
+    let v_bu_url: Vec<String> = Vec::new();
+    let v_bu_blob: Vec<i32> = Vec::new();
+    let v_bu_active: Vec<i32> = Vec::new();
     return WebHost {
         installed: 0, doc: dom_new(),
         client: net_client_blank(),
@@ -295,6 +342,10 @@ pub fn web_host_new() -> WebHost {
         proto_url_params: -1,
         proto_form_data: -1,
         proto_blob: -1,
+        proto_worker: -1,
+        proto_message_event: -1,
+        proto_error_event: -1,
+        proto_worker_scope: -1,
         obj_document: -1,
         obj_navigator: -1,
         obj_location: -1,
@@ -327,6 +378,7 @@ pub fn web_host_new() -> WebHost {
         tm_src: v_tm_src,
         tm_kind: v_tm_kind,
         tm_active: v_tm_active,
+        tm_owner: v_tm_owner,
         ls_keys: v_ls_keys,
         ls_vals: v_ls_vals,
         ss_keys: v_ss_keys,
@@ -380,10 +432,28 @@ pub fn web_host_new() -> WebHost {
         mo_rec_old: v_mo_rec_old,
         ce_names: v_ce_names,
         ce_ctors: v_ce_ctors,
+        wk_obj: v_wk_obj,
+        wk_global: v_wk_global,
+        wk_global_env: v_wk_global_env,
+        wk_decl_env: v_wk_decl_env,
+        wk_url: v_wk_url,
+        wk_name: v_wk_name,
+        wk_state: v_wk_state,
+        wk_type: v_wk_type,
+        wk_parent_realm: v_wk_parent_realm,
+        msg_worker: v_msg_worker,
+        msg_dir: v_msg_dir,
+        msg_k: v_msg_k,
+        msg_n: v_msg_n,
+        msg_o: v_msg_o,
+        msg_done: v_msg_done,
+        bu_url: v_bu_url,
+        bu_blob: v_bu_blob,
+        bu_active: v_bu_active,
     };
 }
 
-// web_host_set_i32 field codes: 1=ready_state, 2=installed, 3=current_script, 4=active_element, 5=scripts_run, 6=scripts_failed, 7=scripts_skipped, 8=fetch_count, 9=mutation_count, 10=lay_valid, 11=font_loaded, 12=proto_event_target, 13=proto_node, 14=proto_element, 15=proto_html_element, 16=proto_document, 17=proto_text, 18=proto_comment, 19=proto_fragment, 20=proto_window, 21=proto_event, 22=proto_class_list, 23=proto_style, 24=proto_storage, 25=proto_location, 26=proto_navigator, 27=proto_history, 28=proto_xhr, 29=proto_headers, 30=proto_response, 31=proto_url, 32=proto_url_params, 33=proto_form_data, 34=proto_blob, 35=obj_document, 36=obj_navigator, 37=obj_location, 38=obj_history, 39=obj_local_storage, 40=obj_session_storage, 41=obj_screen, 42=obj_performance, 43=obj_crypto, 44=next_timer, 45=history_state
+// web_host_set_i32 field codes: 1=ready_state, 2=installed, 3=current_script, 4=active_element, 5=scripts_run, 6=scripts_failed, 7=scripts_skipped, 8=fetch_count, 9=mutation_count, 10=lay_valid, 11=font_loaded, 12=proto_event_target, 13=proto_node, 14=proto_element, 15=proto_html_element, 16=proto_document, 17=proto_text, 18=proto_comment, 19=proto_fragment, 20=proto_window, 21=proto_event, 22=proto_class_list, 23=proto_style, 24=proto_storage, 25=proto_location, 26=proto_navigator, 27=proto_history, 28=proto_xhr, 29=proto_headers, 30=proto_response, 31=proto_url, 32=proto_url_params, 33=proto_form_data, 34=proto_blob, 35=obj_document, 36=obj_navigator, 37=obj_location, 38=obj_history, 39=obj_local_storage, 40=obj_session_storage, 41=obj_screen, 42=obj_performance, 43=obj_crypto, 44=next_timer, 45=history_state, 46=proto_worker, 47=proto_message_event, 48=proto_error_event, 49=proto_worker_scope
 
 // Nested scalar assignment through &mut JsVm (vm.host.x = v)
 // does not persist in Ferra 4.10: the nested place is written
@@ -437,6 +507,10 @@ pub fn web_host_set_i32(host: &mut WebHost, field: i32, value: i32) {
     } else if field == 43 { host.obj_crypto = value;
     } else if field == 44 { host.next_timer = value;
     } else if field == 45 { host.history_state = value;
+    } else if field == 46 { host.proto_worker = value;
+    } else if field == 47 { host.proto_message_event = value;
+    } else if field == 48 { host.proto_error_event = value;
+    } else if field == 49 { host.proto_worker_scope = value;
     }
 }
 
@@ -490,7 +564,7 @@ pub fn web_host_set_lay(host: &mut WebHost, value: Layout) {
 // Vec column writes also go through &mut WebHost: pushing
 // through vm.host.<vec> writes the length/capacity into a
 // copy and loses the push (and loops forever in grow loops).
-// web_host_push_i32 field codes: 1=sheet_nodes, 2=wrap, 3=style_obj, 4=class_obj, 5=val_node, 6=val_checked, 7=ev_target, 8=ev_fn, 9=ev_flags, 10=tm_id, 11=tm_fn, 12=tm_args, 13=tm_kind, 14=tm_active, 15=xhr_obj, 16=xhr_async, 17=xhr_state, 18=xhr_status, 19=xhr_hdr_owner, 20=xhr_rhdr_owner, 21=hd_obj, 22=hd_owner, 23=rs_obj, 24=rs_status, 25=rs_headers, 26=rs_redirected, 27=url_obj, 28=fd_obj, 29=fd_owner, 30=blob_obj, 31=mo_obj, 32=mo_cb, 33=mo_target, 34=mo_flags, 35=mo_owner, 36=mo_rec_owner, 37=mo_rec_target, 38=mo_rec_added, 39=mo_rec_removed, 40=ce_ctors
+// web_host_push_i32 field codes: 1=sheet_nodes, 2=wrap, 3=style_obj, 4=class_obj, 5=val_node, 6=val_checked, 7=ev_target, 8=ev_fn, 9=ev_flags, 10=tm_id, 11=tm_fn, 12=tm_args, 13=tm_kind, 14=tm_active, 15=xhr_obj, 16=xhr_async, 17=xhr_state, 18=xhr_status, 19=xhr_hdr_owner, 20=xhr_rhdr_owner, 21=hd_obj, 22=hd_owner, 23=rs_obj, 24=rs_status, 25=rs_headers, 26=rs_redirected, 27=url_obj, 28=fd_obj, 29=fd_owner, 30=blob_obj, 31=mo_obj, 32=mo_cb, 33=mo_target, 34=mo_flags, 35=mo_owner, 36=mo_rec_owner, 37=mo_rec_target, 38=mo_rec_added, 39=mo_rec_removed, 40=ce_ctors, 41=tm_owner, 42=wk_obj, 43=wk_global, 44=wk_global_env, 45=wk_decl_env, 46=wk_state, 47=wk_type, 48=wk_parent_realm, 49=msg_worker, 50=msg_dir, 51=msg_k, 52=msg_o, 53=msg_done, 54=bu_blob, 55=bu_active
 pub fn web_host_push_i32(host: &mut WebHost, field: i32, value: i32) {
     if field == 1 { host.sheet_nodes.push(value);
     } else if field == 2 { host.wrap.push(value);
@@ -532,17 +606,33 @@ pub fn web_host_push_i32(host: &mut WebHost, field: i32, value: i32) {
     } else if field == 38 { host.mo_rec_added.push(value);
     } else if field == 39 { host.mo_rec_removed.push(value);
     } else if field == 40 { host.ce_ctors.push(value);
+    } else if field == 41 { host.tm_owner.push(value);
+    } else if field == 42 { host.wk_obj.push(value);
+    } else if field == 43 { host.wk_global.push(value);
+    } else if field == 44 { host.wk_global_env.push(value);
+    } else if field == 45 { host.wk_decl_env.push(value);
+    } else if field == 46 { host.wk_state.push(value);
+    } else if field == 47 { host.wk_type.push(value);
+    } else if field == 48 { host.wk_parent_realm.push(value);
+    } else if field == 49 { host.msg_worker.push(value);
+    } else if field == 50 { host.msg_dir.push(value);
+    } else if field == 51 { host.msg_k.push(value);
+    } else if field == 52 { host.msg_o.push(value);
+    } else if field == 53 { host.msg_done.push(value);
+    } else if field == 54 { host.bu_blob.push(value);
+    } else if field == 55 { host.bu_active.push(value);
     }
 }
 
-// web_host_push_f64 field codes: 1=tm_due, 2=tm_interval
+// web_host_push_f64 field codes: 1=tm_due, 2=tm_interval, 3=msg_n
 pub fn web_host_push_f64(host: &mut WebHost, field: i32, value: f64) {
     if field == 1 { host.tm_due.push(value);
     } else if field == 2 { host.tm_interval.push(value);
+    } else if field == 3 { host.msg_n.push(value);
     }
 }
 
-// web_host_push_string field codes: 1=errors, 2=sheet_css, 3=val_text, 4=ev_type, 5=ev_src, 6=tm_src, 7=ls_keys, 8=ls_vals, 9=ss_keys, 10=ss_vals, 11=xhr_method, 12=xhr_url, 13=xhr_status_text, 14=xhr_body, 15=xhr_final_url, 16=xhr_hnames, 17=xhr_hvalues, 18=xhr_rhnames, 19=xhr_rhvalues, 20=hd_names, 21=hd_values, 22=rs_status_text, 23=rs_url, 24=rs_body, 25=url_href, 26=fd_names, 27=fd_values, 28=blob_body, 29=blob_type, 30=mo_rec_type, 31=mo_rec_attr, 32=mo_rec_old, 33=ce_names
+// web_host_push_string field codes: 1=errors, 2=sheet_css, 3=val_text, 4=ev_type, 5=ev_src, 6=tm_src, 7=ls_keys, 8=ls_vals, 9=ss_keys, 10=ss_vals, 11=xhr_method, 12=xhr_url, 13=xhr_status_text, 14=xhr_body, 15=xhr_final_url, 16=xhr_hnames, 17=xhr_hvalues, 18=xhr_rhnames, 19=xhr_rhvalues, 20=hd_names, 21=hd_values, 22=rs_status_text, 23=rs_url, 24=rs_body, 25=url_href, 26=fd_names, 27=fd_values, 28=blob_body, 29=blob_type, 30=mo_rec_type, 31=mo_rec_attr, 32=mo_rec_old, 33=ce_names, 34=wk_url, 35=wk_name, 36=bu_url
 pub fn web_host_push_string(host: &mut WebHost, field: i32, value: String) {
     if field == 1 { host.errors.push(value);
     } else if field == 2 { host.sheet_css.push(value);
@@ -577,6 +667,9 @@ pub fn web_host_push_string(host: &mut WebHost, field: i32, value: String) {
     } else if field == 31 { host.mo_rec_attr.push(value);
     } else if field == 32 { host.mo_rec_old.push(value);
     } else if field == 33 { host.ce_names.push(value);
+    } else if field == 34 { host.wk_url.push(value);
+    } else if field == 35 { host.wk_name.push(value);
+    } else if field == 36 { host.bu_url.push(value);
     }
 }
 
@@ -1120,6 +1213,17 @@ pub fn web_install(vm: &mut JsVm, url: &str, vw: f64, vh: f64) {
     web_host_set_i32(&mut vm.host, 33, made_proto_form_data);
     let made_proto_blob = web_make_proto(&mut *vm, proto_object);
     web_host_set_i32(&mut vm.host, 34, made_proto_blob);
+    let made_proto_worker = web_make_proto(&mut *vm, et);
+    web_host_set_i32(&mut vm.host, 46, made_proto_worker);
+    let event_proto = vm.host.proto_event;
+    let made_proto_message_event = web_make_proto(&mut *vm,
+        event_proto);
+    web_host_set_i32(&mut vm.host, 47, made_proto_message_event);
+    let made_proto_error_event = web_make_proto(&mut *vm,
+        event_proto);
+    web_host_set_i32(&mut vm.host, 48, made_proto_error_event);
+    let made_proto_worker_scope = web_make_proto(&mut *vm, et);
+    web_host_set_i32(&mut vm.host, 49, made_proto_worker_scope);
     // EventTarget / Node.
     web_define_methods(&mut *vm, et,
         "addEventListener=36=3 removeEventListener=37=3 dispatchEvent=38=1");
@@ -1227,6 +1331,19 @@ pub fn web_install(vm: &mut JsVm, url: &str, vw: f64, vh: f64) {
     web_define_accessors(&mut *vm, blob_p, "size=170 type=171");
     web_define_methods(&mut *vm, blob_p,
         "text=210=0 arrayBuffer=211=0 slice=212=3");
+    // Worker / DedicatedWorkerGlobalScope / message events.
+    let worker_p = vm.host.proto_worker;
+    web_define_methods(&mut *vm, worker_p,
+        "postMessage=930=1 terminate=931=0");
+    let scope_p = vm.host.proto_worker_scope;
+    web_define_methods(&mut *vm, scope_p,
+        "postMessage=932=1 close=933=0 importScripts=934=1");
+    js_set_tag(&mut *vm, worker_p, "Worker");
+    js_set_tag(&mut *vm, scope_p, "DedicatedWorkerGlobalScope");
+    let message_event_p = vm.host.proto_message_event;
+    js_set_tag(&mut *vm, message_event_p, "MessageEvent");
+    let error_event_p = vm.host.proto_error_event;
+    js_set_tag(&mut *vm, error_event_p, "ErrorEvent");
     // on* handler accessors on the main prototypes.
     let types = web_event_types();
     let mut ti = 0;
@@ -1240,6 +1357,14 @@ pub fn web_install(vm: &mut JsVm, url: &str, vw: f64, vh: f64) {
         web_accessor(&mut *vm, vm.host.proto_window, &prop,
                      2000 + ti, true);
         web_accessor(&mut *vm, xhr_p, &prop, 2000 + ti, true);
+        if types[ti].clone() == "message" ||
+           types[ti].clone() == "error" ||
+           types[ti].clone() == "messageerror" {
+            web_accessor(&mut *vm, vm.host.proto_worker, &prop,
+                         2000 + ti, true);
+            web_accessor(&mut *vm, vm.host.proto_worker_scope,
+                         &prop, 2000 + ti, true);
+        }
         ti += 1;
     }
     web_install_globals(&mut *vm);
@@ -1329,7 +1454,23 @@ fn web_install_globals(vm: &mut JsVm) {
     let ua_data = js_plain(&mut *vm);
     let brand = js_plain(&mut *vm);
     web_set_str(&mut *vm, brand, "brand", "FerBrowser");
-    web_set_str(&mut *vm, brand, "version", "0.6");
+    // Brand version is major.minor of NET_VERSION (single
+    // source of truth in net.fer; a hard-coded copy went
+    // stale at the 0.7.0 bump).
+    let mut brand_ver = String::from(NET_VERSION);
+    let mut dots = 0;
+    let mut bi = 0;
+    while bi < brand_ver.len() {
+        if brand_ver[bi] as i32 == 46 {
+            dots += 1;
+            if dots == 2 {
+                brand_ver = byt_substr(&brand_ver, 0, bi);
+                break;
+            }
+        }
+        bi += 1;
+    }
+    web_set_str(&mut *vm, brand, "version", &brand_ver);
     let mut brands = web_vals_new();
     web_vals_push(&mut brands, &(js_objv(brand)));
     let brands_arr = web_array(&mut *vm, brands);
@@ -1418,7 +1559,10 @@ fn web_install_globals(vm: &mut JsVm) {
                     p_response, 1);
     web_define_ctor(&mut *vm, "Response", 11,
                     p_response, 0);
-    web_define_ctor(&mut *vm, "URL", 12, p_url, 1);
+    let url_ctor = web_define_ctor(&mut *vm, "URL", 12,
+                                   p_url, 1);
+    web_method(&mut *vm, url_ctor, "createObjectURL", 936, 1);
+    web_method(&mut *vm, url_ctor, "revokeObjectURL", 937, 1);
     web_define_ctor(&mut *vm, "URLSearchParams", 13,
                     p_params, 0);
     web_define_ctor(&mut *vm, "FormData", 14,
@@ -1436,6 +1580,12 @@ fn web_install_globals(vm: &mut JsVm) {
                     p_html, 0);
     web_define_ctor(&mut *vm, "DOMException", 24,
                     p_error, 0);
+    web_define_ctor(&mut *vm, "Worker", 25,
+                    vm.host.proto_worker, 1);
+    web_define_ctor(&mut *vm, "MessageEvent", 26,
+                    vm.host.proto_message_event, 1);
+    web_define_ctor(&mut *vm, "ErrorEvent", 27,
+                    vm.host.proto_error_event, 1);
     // Illegal-constructor interfaces (instanceof still works).
     web_define_ctor(&mut *vm, "EventTarget", 40,
                     p_et, 0);
@@ -1465,6 +1615,8 @@ fn web_install_globals(vm: &mut JsVm) {
                     p_style, 0);
     web_define_ctor(&mut *vm, "DOMTokenList", 53,
                     p_class, 0);
+    web_define_ctor(&mut *vm, "DedicatedWorkerGlobalScope",
+                    54, vm.host.proto_worker_scope, 0);
     // Per-tag HTML*Element interfaces share the HTMLElement
     // prototype: instanceof is permissive (a span is also an
     // HTMLDivElement) — documented trade-off.
@@ -1564,7 +1716,9 @@ pub fn web_construct(vm: &mut JsVm, index: i32, base: i32,
         let mut credentials = String::from("same-origin");
         let mut headers_obj = web_make_headers(&mut *vm);
         if input.k == 4 {
-            url = web_resolve(&*vm, &vm.strings[input.o].clone());
+            let raw_url = vm.strings[input.o].clone();
+            let req_base = web_current_base_url(&*vm);
+            url = web_resolve_from(&*vm, &req_base, &raw_url);
         } else if input.k == 5 {
             let u = web_get_prop(&mut *vm, input.o, "url");
             url = js_to_string(&mut *vm, &u);
@@ -1836,6 +1990,101 @@ pub fn web_construct(vm: &mut JsVm, index: i32, base: i32,
         let proto = vm.proto_error;
         let obj = js_error_new(&mut *vm, proto, &name, &message);
         return js_objv(obj);
+    }
+    if index == 25 {
+        return web_construct_worker(&mut *vm, base, argc);
+    }
+    if index == 26 || index == 27 {
+        let ev_type = web_arg_str(&mut *vm, base, argc, 0);
+        let mut bubbles = false;
+        let mut cancelable = false;
+        let mut init_obj = -1;
+        if argc > 1 {
+            let init = js_arg_at(&mut *vm, base, 1, argc);
+            if init.k == 5 {
+                init_obj = init.o;
+                bubbles = web_prop_bool(&mut *vm, init.o,
+                                        "bubbles");
+                cancelable = web_prop_bool(&mut *vm, init.o,
+                                           "cancelable");
+            }
+        }
+        let proto = if index == 26 {
+            vm.host.proto_message_event
+        } else {
+            vm.host.proto_error_event
+        };
+        let ev = web_make_event_proto(&mut *vm, &ev_type,
+            bubbles, cancelable, false, proto);
+        if index == 26 {
+            let mut data = js_null();
+            let mut origin = String::from("");
+            let mut last_id = String::from("");
+            let mut source = js_null();
+            let mut ports = web_array(&mut *vm, web_vals_new());
+            if init_obj >= 0 {
+                let d = web_get_prop(&mut *vm, init_obj, "data");
+                if d.k != 0 { data = d; }
+                let o = web_get_prop(&mut *vm, init_obj,
+                                     "origin");
+                if o.k != 0 {
+                    origin = js_to_string(&mut *vm, &o);
+                }
+                let l = web_get_prop(&mut *vm, init_obj,
+                                     "lastEventId");
+                if l.k != 0 {
+                    last_id = js_to_string(&mut *vm, &l);
+                }
+                let s = web_get_prop(&mut *vm, init_obj,
+                                     "source");
+                if s.k != 0 { source = s; }
+                let p = web_get_prop(&mut *vm, init_obj,
+                                     "ports");
+                if p.k == 5 { ports = p; }
+            }
+            web_value(&mut *vm, ev, "data", &data);
+            web_set_str(&mut *vm, ev, "origin", &origin);
+            web_set_str(&mut *vm, ev, "lastEventId", &last_id);
+            web_value(&mut *vm, ev, "source", &source);
+            web_value(&mut *vm, ev, "ports", &ports);
+        } else {
+            let mut message = String::from("");
+            let mut filename = String::from("");
+            let mut lineno = 0.0;
+            let mut colno = 0.0;
+            let mut error_v = js_null();
+            if init_obj >= 0 {
+                let m = web_get_prop(&mut *vm, init_obj,
+                                     "message");
+                if m.k != 0 {
+                    message = js_to_string(&mut *vm, &m);
+                }
+                let f = web_get_prop(&mut *vm, init_obj,
+                                     "filename");
+                if f.k != 0 {
+                    filename = js_to_string(&mut *vm, &f);
+                }
+                let ln = web_get_prop(&mut *vm, init_obj,
+                                      "lineno");
+                if ln.k != 0 {
+                    lineno = js_to_number(&mut *vm, &ln);
+                }
+                let cn = web_get_prop(&mut *vm, init_obj,
+                                      "colno");
+                if cn.k != 0 {
+                    colno = js_to_number(&mut *vm, &cn);
+                }
+                let e = web_get_prop(&mut *vm, init_obj,
+                                     "error");
+                if e.k != 0 { error_v = e; }
+            }
+            web_set_str(&mut *vm, ev, "message", &message);
+            web_set_str(&mut *vm, ev, "filename", &filename);
+            web_value(&mut *vm, ev, "lineno", &js_num(lineno));
+            web_value(&mut *vm, ev, "colno", &js_num(colno));
+            web_value(&mut *vm, ev, "error", &error_v);
+        }
+        return js_objv(ev);
     }
     return web_throw(&mut *vm, "TypeError", "Unknown constructor");
 }
@@ -3277,6 +3526,8 @@ pub fn web_schedule(vm: &mut JsVm, fn_obj: i32, delay_ms: f64,
     web_host_push_string(&mut vm.host, 6, String::from(src));
     web_host_push_i32(&mut vm.host, 13, kind);
     web_host_push_i32(&mut vm.host, 14, 1);
+    let owner_realm = vm.current_realm;
+    web_host_push_i32(&mut vm.host, 41, owner_realm);
     if fn_obj >= 0 {
         web_root(&mut *vm, fn_obj);
     }
@@ -3287,9 +3538,14 @@ pub fn web_schedule(vm: &mut JsVm, fn_obj: i32, delay_ms: f64,
 }
 
 pub fn web_clear_timer(vm: &mut JsVm, id: i32) {
+    // Timer ids are per-realm: a worker cannot clear page
+    // timers and vice versa.
     let mut i = 0;
     while i < vm.host.tm_id.len() {
-        if vm.host.tm_id[i] == id {
+        let owner = if i < vm.host.tm_owner.len() {
+            vm.host.tm_owner[i]
+        } else { 0 };
+        if vm.host.tm_id[i] == id && owner == vm.current_realm {
             vm.host.tm_active[i] = 0;
         }
         i += 1;
@@ -3315,7 +3571,16 @@ pub fn web_timer_args(vm: &mut JsVm, base: i32, argc: i32,
 pub fn web_drain_microtasks(vm: &mut JsVm) {
     js_run_microtasks(&mut *vm);
     if vm.flow == JS_F_THROW {
-        web_report_error(&mut *vm, "microtask");
+        if vm.current_realm > 0 &&
+           vm.current_realm - 1 < vm.host.wk_state.len() {
+            let err = JsVal { k: vm.comp_k, n: vm.comp_n,
+                              o: vm.comp_o };
+            vm.flow = JS_F_NORMAL;
+            let worker_idx = vm.current_realm - 1;
+            web_queue_worker_msg(&mut *vm, worker_idx, 3, &err);
+        } else {
+            web_report_error(&mut *vm, "microtask");
+        }
     }
     vm.flow = JS_F_NORMAL;
 }
@@ -3334,13 +3599,34 @@ pub fn web_pump(vm: &mut JsVm, budget_ms: i32,
         if ran >= max_tasks {
             break;
         }
-        // Earliest active timer.
+        // Worker tasks (init/messages/errors) are immediate
+        // host tasks: deliver FIFO before timers, even with a
+        // zero timer budget, bounded by max_tasks.
+        let task = web_next_worker_task(&*vm);
+        if task >= 0 {
+            web_run_worker_task(&mut *vm, task);
+            ran += 1;
+            web_drain_microtasks(&mut *vm);
+            web_mo_deliver(&mut *vm);
+            web_drain_microtasks(&mut *vm);
+            continue;
+        }
+        // Earliest active timer (skipping terminated workers).
         let mut best = -1;
         let mut best_due = 0.0;
         let mut i = 0;
         while i < vm.host.tm_id.len() {
             if vm.host.tm_active[i] == 1 {
-                if best < 0 || vm.host.tm_due[i] < best_due {
+                let owner = if i < vm.host.tm_owner.len() {
+                    vm.host.tm_owner[i]
+                } else { 0 };
+                let dead = owner > 0 &&
+                    owner - 1 < vm.host.wk_state.len() &&
+                    vm.host.wk_state[owner - 1] == 2;
+                if dead {
+                    vm.host.tm_active[i] = 0;
+                } else if best < 0 ||
+                          vm.host.tm_due[i] < best_due {
                     best = i;
                     best_due = vm.host.tm_due[i];
                 }
@@ -3364,6 +3650,9 @@ pub fn web_pump(vm: &mut JsVm, budget_ms: i32,
         let fn_obj = vm.host.tm_fn[best];
         let args_arr = vm.host.tm_args[best];
         let src = vm.host.tm_src[best].clone();
+        let owner = if best < vm.host.tm_owner.len() {
+            vm.host.tm_owner[best]
+        } else { 0 };
         if kind == 1 {
             // Interval: reschedule from now (skip missed beats).
             let interval = vm.host.tm_interval[best];
@@ -3372,36 +3661,72 @@ pub fn web_pump(vm: &mut JsVm, budget_ms: i32,
             vm.host.tm_active[best] = 0;
         }
         ran += 1;
+        // Run the callback in its owning realm: worker timers
+        // see the worker global as `this`, schedule further
+        // timers as worker timers, and report uncaught errors
+        // to the parent Worker object.
+        let saved_realm = vm.current_realm;
+        vm.current_realm = owner;
         if kind == 2 {
             web_xhr_complete(&mut *vm, fn_obj);
         } else if src.len() > 0 {
-            let r = js_run(&mut *vm, &src);
-            if !r.ok {
-                web_host_push_string(&mut vm.host, 1, r.error.clone());
-                vm.console_buf.push(r.error.clone());
+            if owner > 0 &&
+               owner - 1 < vm.host.wk_decl_env.len() {
+                let decl_env = vm.host.wk_decl_env[owner - 1];
+                js_eval_code(&mut *vm, &src, decl_env, false);
+                if vm.flow == JS_F_THROW {
+                    let err = JsVal { k: vm.comp_k,
+                                      n: vm.comp_n,
+                                      o: vm.comp_o };
+                    vm.flow = JS_F_NORMAL;
+                    web_queue_worker_msg(&mut *vm, owner - 1,
+                                         3, &err);
+                }
+            } else {
+                let r = js_run(&mut *vm, &src);
+                if !r.ok {
+                    web_host_push_string(&mut vm.host, 1,
+                                         r.error.clone());
+                    vm.console_buf.push(r.error.clone());
+                }
             }
         } else if fn_obj >= 0 {
             let mut args = web_vals_new();
             if kind == 3 {
-                web_vals_push(&mut args, &(js_num(web_now_ms() - vm.host.start_ms)));
+                web_vals_push(&mut args,
+                    &(js_num(web_now_ms() - vm.host.start_ms)));
             }
             if args_arr >= 0 {
                 let len = vm.o_len[args_arr];
                 let mut k = 0;
                 while k < len {
                     let name = js_index_name(&mut *vm, k);
-                    web_vals_push(&mut args, &(js_get(&mut *vm, args_arr, name)));
+                    let arg_v = js_get(&mut *vm, args_arr, name);
+                    web_vals_push(&mut args, &arg_v);
                     k += 1;
                 }
             }
-            let this_v = js_objv(vm.global_obj);
+            let this_obj = web_realm_global_obj(&mut *vm, owner);
+            let this_v = js_objv(this_obj);
             web_call(&mut *vm, &js_objv(fn_obj), &this_v, args);
             if vm.flow == JS_F_THROW {
-                web_report_error(&mut *vm, "Uncaught in timer");
+                if owner > 0 &&
+                   owner - 1 < vm.host.wk_state.len() {
+                    let err = JsVal { k: vm.comp_k,
+                                      n: vm.comp_n,
+                                      o: vm.comp_o };
+                    vm.flow = JS_F_NORMAL;
+                    web_queue_worker_msg(&mut *vm, owner - 1,
+                                         3, &err);
+                } else {
+                    web_report_error(&mut *vm,
+                                     "Uncaught in timer");
+                }
             }
             vm.flow = JS_F_NORMAL;
         }
         web_drain_microtasks(&mut *vm);
+        vm.current_realm = saved_realm;
         web_mo_deliver(&mut *vm);
         web_drain_microtasks(&mut *vm);
     }
@@ -3560,6 +3885,21 @@ pub fn web_http_request(vm: &mut JsVm, method: &str,
         }
         return web_clone_fetch_result(&result);
     }
+    if css_starts_with(&css_lower(&resolved), "blob:") {
+        let blob_idx = web_blob_url_lookup(&*vm, &resolved);
+        if blob_idx < 0 {
+            result.error = String::from(
+                "blob URL not found or revoked");
+        } else {
+            result.status = 200;
+            result.status_text = String::from("OK");
+            result.body = vm.host.blob_body[blob_idx].clone();
+            result.hnames.push(String::from("content-type"));
+            result.hvalues.push(
+                vm.host.blob_type[blob_idx].clone());
+        }
+        return web_clone_fetch_result(&result);
+    }
     let parsed = url_parse(&resolved);
     if parsed.valid == 0 ||
        (parsed.scheme.clone() != "http" &&
@@ -3702,7 +4042,9 @@ pub fn web_fetch(vm: &mut JsVm, base: i32, argc: i32) -> JsVal {
     let mut credentialed = 0;
     let headers_obj = web_make_headers(&mut *vm);
     if input.k == 4 {
-        url = vm.strings[input.o].clone();
+        let raw_url = vm.strings[input.o].clone();
+        let fetch_base = web_current_base_url(&*vm);
+        url = web_resolve_from(&*vm, &fetch_base, &raw_url);
     } else if input.k == 5 {
         let u = web_get_prop(&mut *vm, input.o, "url");
         url = js_to_string(&mut *vm, &u);
@@ -3945,7 +4287,9 @@ pub fn web_xhr_method(vm: &mut JsVm, code: i32, obj: i32,
         };
         vm.host.xhr_method[idx] =
             String::from(&method).to_uppercase();
-        vm.host.xhr_url[idx] = url;
+        let xhr_base = web_current_base_url(&*vm);
+        vm.host.xhr_url[idx] =
+            web_resolve_from(&*vm, &xhr_base, &url);
         vm.host.xhr_async[idx] = if async_flag { 1 } else { 0 };
         vm.host.xhr_state[idx] = 1;
         vm.host.xhr_status[idx] = 0;
@@ -4189,28 +4533,9 @@ pub fn web_window_method(vm: &mut JsVm, code: i32, base: i32,
         return js_null();
     }
     if code == 96 {
-        // structuredClone via JSON round-trip (data only).
-        let value = js_arg_at(&mut *vm, base, 0, argc);
-        let json_obj = web_get_prop(&mut *vm, vm.global_obj,
-                                    "JSON");
-        if json_obj.k == 5 {
-            let stringify = web_get_prop(&mut *vm, json_obj.o,
-                                         "stringify");
-            let text_v = web_call1(&mut *vm, &stringify, &json_obj,
-                                   &value);
-            if vm.flow == JS_F_THROW {
-                return js_undef();
-            }
-            if text_v.k == 0 {
-                return js_undef();
-            }
-            let parse = web_get_prop(&mut *vm, json_obj.o,
-                                     "parse");
-            let result = web_call1(&mut *vm, &parse, &json_obj,
-                                   &text_v);
-            return result;
-        }
-        return js_clone(&value);
+        // structuredClone: real structured serialization
+        // subset (jsclone.fer), not a JSON round-trip.
+        return web_clone_arg(&mut *vm, base, argc, 1);
     }
     if code == 97 {
         let value = js_arg_at(&mut *vm, base, 0, argc);
@@ -4581,6 +4906,80 @@ pub fn web_misc_method(vm: &mut JsVm, code: i32, this_v: &JsVal,
         }
         return js_undef();
     }
+    if code == 930 {
+        // Worker.prototype.postMessage (parent side).
+        let idx = if this_v.k == 5 {
+            web_worker_index_of_obj(&*vm, this_v.o)
+        } else { -1 };
+        if idx < 0 {
+            return web_throw(&mut *vm, "TypeError",
+                "Illegal invocation: postMessage on non-Worker");
+        }
+        let cloned = web_clone_arg(&mut *vm, base, argc, 1);
+        if vm.flow == JS_F_THROW {
+            return js_undef();
+        }
+        if vm.host.wk_state[idx] != 2 {
+            web_queue_worker_msg(&mut *vm, idx, 0, &cloned);
+        }
+        return js_undef();
+    }
+    if code == 931 {
+        let idx = if this_v.k == 5 {
+            web_worker_index_of_obj(&*vm, this_v.o)
+        } else { -1 };
+        if idx < 0 {
+            return web_throw(&mut *vm, "TypeError",
+                "Illegal invocation: terminate on non-Worker");
+        }
+        web_worker_terminate(&mut *vm, idx);
+        return js_undef();
+    }
+    if code == 932 || code == 933 {
+        // DedicatedWorkerGlobalScope postMessage / close.
+        let mut idx = if this_v.k == 5 {
+            web_worker_index_of_global(&*vm, this_v.o)
+        } else { -1 };
+        if idx < 0 && vm.current_realm > 0 {
+            idx = vm.current_realm - 1;
+        }
+        if idx < 0 || idx >= vm.host.wk_state.len() {
+            return web_throw(&mut *vm, "TypeError",
+                "Illegal invocation: not in a worker scope");
+        }
+        if code == 933 {
+            web_worker_terminate(&mut *vm, idx);
+            return js_undef();
+        }
+        let cloned = web_clone_arg(&mut *vm, base, argc, 1);
+        if vm.flow == JS_F_THROW {
+            return js_undef();
+        }
+        if vm.host.wk_state[idx] != 2 {
+            web_queue_worker_msg(&mut *vm, idx, 1, &cloned);
+        }
+        return js_undef();
+    }
+    if code == 934 {
+        return web_import_scripts(&mut *vm, base, argc);
+    }
+    if code == 936 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        if arg.k != 5 {
+            return web_throw(&mut *vm, "TypeError",
+                "URL.createObjectURL: argument is not a Blob");
+        }
+        let url = web_create_object_url(&mut *vm, arg.o);
+        if vm.flow == JS_F_THROW {
+            return js_undef();
+        }
+        return web_str(&mut *vm, &url);
+    }
+    if code == 937 {
+        let url = web_arg_str(&mut *vm, base, argc, 0);
+        web_revoke_object_url(&mut *vm, &url);
+        return js_undef();
+    }
     return js_undef();
 }
 
@@ -4637,19 +5036,29 @@ pub fn web_dispatch(vm: &mut JsVm, id: i32, this_v: &JsVal,
 // ---- script execution ----------------------------------------
 // Order model (documented simplification of the spec, which
 // interleaves parsing): the document is parsed whole, then
-// classic scripts run in document order, then defer scripts
+// classic scripts run in document order (import maps are
+// registered as encountered), then defer and module scripts
 // in document order, then DOMContentLoaded, then async
-// scripts in document order, then load. External scripts are
-// fetched through the shared Stage 4 client (cookies/cache).
-// Module scripts are skipped and counted (no module loader
-// in the engine core yet); nomodule scripts therefore run.
+// scripts in document order, then load. External classic
+// scripts are fetched through the shared Stage 4 client
+// (cookies/cache, no-cors); module graphs load through the
+// jsmodule registry with CORS/MIME checks. nomodule scripts
+// are skipped now that modules run.
 
 pub fn web_script_kind(vm: &JsVm, node: i32) -> i32 {
-    // 0 classic, 1 defer, 2 async, 3 skip
+    // 0 classic, 1 defer, 2 async, 3 skip, 4 module (deferred),
+    // 5 importmap, 6 async module
     let type_attr = css_lower(&css_trim(
         &dom_get_attr(&vm.host.doc, node, "type")));
-    if type_attr == "module" || type_attr == "importmap" {
-        return 3;
+    let has_src = dom_get_attr(&vm.host.doc, node, "src").len() > 0;
+    if type_attr == "importmap" {
+        return 5;
+    }
+    if type_attr == "module" {
+        if has_src && dom_has_attr(&vm.host.doc, node, "async") {
+            return 6;
+        }
+        return 4;
     }
     if type_attr.len() > 0 && type_attr != "text/javascript" &&
        type_attr != "application/javascript" &&
@@ -4657,7 +5066,9 @@ pub fn web_script_kind(vm: &JsVm, node: i32) -> i32 {
        type_attr != "application/ecmascript" {
         return 3;
     }
-    let has_src = dom_get_attr(&vm.host.doc, node, "src").len() > 0;
+    if dom_has_attr(&vm.host.doc, node, "nomodule") {
+        return 3;
+    }
     if has_src && dom_has_attr(&vm.host.doc, node, "async") {
         return 2;
     }
@@ -4667,14 +5078,113 @@ pub fn web_script_kind(vm: &JsVm, node: i32) -> i32 {
     return 0;
 }
 
+// Execute a module or import-map script element.
+pub fn web_execute_module_script(vm: &mut JsVm, node: i32,
+                                 kind: i32) {
+    let src = dom_get_attr(&vm.host.doc, node, "src");
+    web_host_set_i32(&mut vm.host, 3, node);
+    if kind == 5 {
+        // Import map: inline JSON only (src is ignored by
+        // browsers for importmap scripts).
+        let text = dom_text_content(&vm.host.doc, node);
+        let base = vm.host.base_url.clone();
+        js_module_add_importmap(&mut *vm, &text, &base);
+        web_host_set_i32(&mut vm.host, 3, -1);
+        if vm.flow == JS_F_THROW {
+            let ev = JsVal { k: vm.comp_k, n: vm.comp_n,
+                             o: vm.comp_o };
+            vm.flow = JS_F_NORMAL;
+            let desc = js_describe(&mut *vm, &ev);
+            web_host_inc_i32(&mut vm.host, 6);
+            let line = format!("Import map error: {}", desc);
+            web_host_push_string(&mut vm.host, 1, line.clone());
+            vm.console_buf.push(line);
+            web_fire(&mut *vm, node, "error", false, false);
+        } else {
+            web_host_inc_i32(&mut vm.host, 5);
+        }
+        web_drain_microtasks(&mut *vm);
+        web_mo_deliver(&mut *vm);
+        web_drain_microtasks(&mut *vm);
+        return;
+    }
+    let mut url = String::from("");
+    if src.len() > 0 {
+        url = web_resolve(&*vm, &src);
+    } else {
+        // Inline module: synthetic URL derived from the page
+        // base so relative imports resolve against the page.
+        // The query marker keeps each element's module
+        // distinct in the registry.
+        let code = dom_text_content(&vm.host.doc, node);
+        let mut base = vm.host.base_url.clone();
+        let hash = css_find(&base, "#", 0);
+        if hash >= 0 {
+            base = byt_substr(&base, 0, hash);
+        }
+        let query = css_find(&base, "?", 0);
+        if query >= 0 {
+            base = byt_substr(&base, 0, query);
+        }
+        url = format!("{}?fer-inline-module={}", base, node);
+        js_module_define_source(&mut *vm, &url, &code);
+    }
+    let referrer = vm.host.base_url.clone();
+    js_import_module(&mut *vm, &url, &referrer, 0, false);
+    web_host_set_i32(&mut vm.host, 3, -1);
+    if vm.flow == JS_F_THROW {
+        let ev = JsVal { k: vm.comp_k, n: vm.comp_n,
+                         o: vm.comp_o };
+        vm.flow = JS_F_NORMAL;
+        let desc = js_describe(&mut *vm, &ev);
+        web_host_inc_i32(&mut vm.host, 6);
+        let line = format!("Uncaught in module {}: {}",
+                           url, desc);
+        web_host_push_string(&mut vm.host, 1, line.clone());
+        vm.console_buf.push(line);
+        web_fire(&mut *vm, node, "error", false, false);
+    } else {
+        web_host_inc_i32(&mut vm.host, 5);
+        if src.len() > 0 {
+            web_fire(&mut *vm, node, "load", false, false);
+        }
+    }
+    web_drain_microtasks(&mut *vm);
+    web_mo_deliver(&mut *vm);
+    web_drain_microtasks(&mut *vm);
+}
+
 pub fn web_execute_script(vm: &mut JsVm, node: i32) {
+    let kind = web_script_kind(&*vm, node);
+    if kind == 4 || kind == 5 || kind == 6 {
+        web_execute_module_script(&mut *vm, node, kind);
+        return;
+    }
     let src = dom_get_attr(&vm.host.doc, node, "src");
     let mut code = String::from("");
     if src.len() > 0 {
         let resolved = web_resolve(&*vm, &src);
-        if css_starts_with(&css_lower(&resolved), "data:") {
+        let lower = css_lower(&resolved);
+        if css_starts_with(&lower, "data:") {
             let parts = web_data_url(&resolved);
             code = parts[1].clone();
+        } else if css_starts_with(&lower, "blob:") ||
+                  css_starts_with(&lower, "file:") {
+            code = web_load_source(&mut *vm, &resolved, false,
+                                   false, "script");
+            if vm.flow == JS_F_THROW {
+                let ev = JsVal { k: vm.comp_k, n: vm.comp_n,
+                                 o: vm.comp_o };
+                vm.flow = JS_F_NORMAL;
+                let desc = js_describe(&mut *vm, &ev);
+                web_host_inc_i32(&mut vm.host, 6);
+                web_host_push_string(&mut vm.host, 1, desc);
+                web_fire(&mut *vm, node, "error", false, false);
+                web_drain_microtasks(&mut *vm);
+                web_mo_deliver(&mut *vm);
+                web_drain_microtasks(&mut *vm);
+                return;
+            }
         } else {
             let parsed = url_parse(&resolved);
             if parsed.valid == 0 ||
@@ -4761,9 +5271,11 @@ pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
         let kind = web_script_kind(&*vm, node);
         if kind == 3 {
             web_host_inc_i32(&mut vm.host, 7);
-        } else if kind == 1 {
+        } else if kind == 1 || kind == 4 {
+            // defer + module scripts share the deferred queue
+            // in document order, before DOMContentLoaded.
             defer_list.push(node);
-        } else if kind == 2 {
+        } else if kind == 2 || kind == 6 {
             async_list.push(node);
         } else if executed < 128 {
             web_execute_script(&mut *vm, node);
@@ -5132,7 +5644,7 @@ fn web_script_order_and_dynamic_scripts() {
     assert_eq!(page.vm.host.scripts_skipped, 1);
     let got = web_test_eval(&mut page, "window.__order.join('|')");
     assert_eq!(got,
-        "classic|external|nomodule|defer|dcl:interactive|async|load:complete");
+        "classic|external|module|defer|dcl:interactive|async|load:complete");
     let dynamic = web_test_eval(&mut page,
         "const s = document.createElement('script'); s.textContent = 'window.__dynamic = 41 + 1'; document.body.appendChild(s); document.getElementById('host').innerHTML = '<script>window.__innerHtmlScript = true</' + 'script>'; [window.__dynamic, typeof window.__innerHtmlScript].join('|')");
     assert_eq!(dynamic, "42|undefined");
@@ -5222,4 +5734,935 @@ fn web_stage7_mixed_content_and_identity() {
     let brands = web_test_eval(&mut page,
         "navigator.userAgentData.brands[0].brand + '/' + navigator.userAgentData.brands[0].version + '/' + navigator.userAgentData.platform");
     assert_eq!(brands, "FerBrowser/0.6/Linux");
+}
+
+// ---- ES modules + Web Workers host layer ----------------------
+// Module scripts/import maps/dynamic import run through the
+// jsmodule registry (realm 0 = page, realm worker+1 = worker).
+// Workers are cooperative realms in this one VM: separate
+// global object/environment and module registry per worker,
+// messages structured-cloned at send time and delivered as
+// tasks from web_pump. There is no parallelism and no hard
+// isolation boundary (intrinsics/prototypes are shared); a
+// long worker script blocks the page like a long main-thread
+// script. See docs/JS-MODULES-PROXY-WORKERS.md for the subset
+// and honest limits.
+
+pub fn web_realm_global_obj(vm: &mut JsVm, realm: i32) -> i32 {
+    if realm > 0 && realm - 1 < vm.host.wk_global.len() {
+        return vm.host.wk_global[realm - 1];
+    }
+    return vm.global_obj;
+}
+pub fn web_realm_decl_env(vm: &mut JsVm, realm: i32) -> i32 {
+    if realm > 0 && realm - 1 < vm.host.wk_decl_env.len() {
+        return vm.host.wk_decl_env[realm - 1];
+    }
+    return vm.decl_env;
+}
+// Realm whose environment chain contains `env` (worker decl /
+// global env, or the main ones). Function environments chain
+// back to their realm, so a leaked worker function still
+// resolves dynamic import()/timers against its own realm.
+pub fn web_env_realm(vm: &mut JsVm, env: i32) -> i32 {
+    let mut e = env;
+    let mut depth = 0;
+    while e >= 0 && depth < 10000 {
+        if e == vm.global_env || e == vm.decl_env {
+            return 0;
+        }
+        let mut i = 0;
+        while i < vm.host.wk_global_env.len() {
+            if e == vm.host.wk_global_env[i] ||
+               e == vm.host.wk_decl_env[i] {
+                return i + 1;
+            }
+            i += 1;
+        }
+        e = vm.en_parent[e];
+        depth += 1;
+    }
+    return vm.current_realm;
+}
+pub fn web_env_base_url(vm: &mut JsVm, env: i32) -> String {
+    let realm = web_env_realm(&mut *vm, env);
+    if realm > 0 && realm - 1 < vm.host.wk_url.len() {
+        return vm.host.wk_url[realm - 1].clone();
+    }
+    return vm.host.base_url.clone();
+}
+pub fn web_current_base_url(vm: &JsVm) -> String {
+    if vm.current_realm > 0 &&
+       vm.current_realm - 1 < vm.host.wk_url.len() {
+        return vm.host.wk_url[vm.current_realm - 1].clone();
+    }
+    return vm.host.base_url.clone();
+}
+// Resolve `raw` against an explicit base (page base, worker
+// script URL, module URL). data:/blob: workers have no path
+// hierarchy, so relative references from them resolve against
+// the page base (documented approximation of the blob origin).
+pub fn web_resolve_from(vm: &JsVm, base: &str,
+                        raw: &str) -> String {
+    let trimmed = css_trim(raw);
+    if trimmed.len() == 0 {
+        return String::from(base);
+    }
+    let lower = css_lower(&trimmed);
+    if css_starts_with(&lower, "data:") ||
+       css_starts_with(&lower, "blob:") ||
+       css_starts_with(&lower, "http:") ||
+       css_starts_with(&lower, "https:") ||
+       css_starts_with(&lower, "file:") ||
+       css_starts_with(&lower, "javascript:") ||
+       css_starts_with(&lower, "mailto:") ||
+       css_starts_with(&lower, "tel:") ||
+       css_starts_with(&lower, "about:") {
+        return trimmed.clone();
+    }
+    let mut effective = String::from(base);
+    let bl = css_lower(base);
+    if css_starts_with(&bl, "data:") ||
+       css_starts_with(&bl, "blob:") {
+        effective = vm.host.base_url.clone();
+    }
+    let parsed_base = url_parse(&effective);
+    if parsed_base.valid == 1 {
+        let resolved = url_resolve(&parsed_base, &trimmed);
+        if resolved.valid == 1 {
+            return url_to_string(&resolved);
+        }
+    }
+    return trimmed.clone();
+}
+pub fn web_worker_origin(vm: &JsVm, idx: i32) -> String {
+    if idx < 0 || idx >= vm.host.wk_url.len() {
+        return String::from("null");
+    }
+    let url = vm.host.wk_url[idx].clone();
+    let lower = css_lower(&url);
+    if css_starts_with(&lower, "blob:") {
+        // blob:<creator-origin>/<id>: origin is the creator's.
+        let inner = byt_substr(&url, 5, url.len());
+        return web_origin(&inner);
+    }
+    if css_starts_with(&lower, "data:") {
+        return String::from("null");
+    }
+    return web_origin(&url);
+}
+
+// ---- blob URLs -------------------------------------------------
+
+pub fn web_blob_url_lookup(vm: &JsVm, url: &str) -> i32 {
+    let mut i = 0;
+    while i < vm.host.bu_url.len() {
+        if vm.host.bu_active[i] == 1 &&
+           vm.host.bu_url[i].clone() == url {
+            return vm.host.bu_blob[i];
+        }
+        i += 1;
+    }
+    return -1;
+}
+pub fn web_create_object_url(vm: &mut JsVm,
+                             blob_obj: i32) -> String {
+    let idx = web_blob_index(&*vm, blob_obj);
+    if idx < 0 {
+        web_throw(&mut *vm, "TypeError",
+                  "URL.createObjectURL: argument is not a Blob");
+        return String::from("");
+    }
+    let mut origin = web_origin(&vm.host.url.clone());
+    if origin == "null" {
+        origin = String::from("ferbrowser");
+    }
+    let id = vm.host.bu_url.len() + 1;
+    let url = format!("blob:{}/{}", origin, id);
+    web_host_push_string(&mut vm.host, 36, url.clone());
+    web_host_push_i32(&mut vm.host, 54, idx);
+    web_host_push_i32(&mut vm.host, 55, 1);
+    return url;
+}
+pub fn web_revoke_object_url(vm: &mut JsVm, url: &str) {
+    let mut i = 0;
+    while i < vm.host.bu_url.len() {
+        if vm.host.bu_url[i].clone() == url {
+            vm.host.bu_active[i] = 0;
+        }
+        i += 1;
+    }
+}
+
+// ---- script/module source loading ------------------------------
+// Load source text for a module, worker script or
+// importScripts target. Throws TypeError naming the URL on
+// any failure. `json` selects JSON-module MIME rules; classic
+// worker/importScripts loads (json=false, module=false) do
+// not MIME-check (documented leniency).
+pub fn web_load_source(vm: &mut JsVm, url: &str, json: bool,
+                       module: bool, what: &str) -> String {
+    let lower = css_lower(url);
+    if css_starts_with(&lower, "data:") {
+        if module {
+            return js_module_data_url_source(&mut *vm, url, json);
+        }
+        let parts = web_data_url(url);
+        if parts[0].len() == 0 {
+            let msg = format!("Failed to load {}: bad data: URL",
+                              what);
+            js_throw_type(&mut *vm, &msg);
+            return String::from("");
+        }
+        return parts[1].clone();
+    }
+    if css_starts_with(&lower, "blob:") {
+        let idx = web_blob_url_lookup(&*vm, url);
+        if idx < 0 {
+            let msg = format!(
+                "Failed to load {} \"{}\": blob URL not found or revoked",
+                what, url);
+            js_throw_type(&mut *vm, &msg);
+            return String::from("");
+        }
+        let mime = css_lower(&css_trim(
+            &vm.host.blob_type[idx].clone()));
+        if module && mime.len() > 0 &&
+           !web_mime_ok(&mime, json) {
+            let msg = format!(
+                "Failed to load {} \"{}\": Blob type \"{}\" is not a {} media type",
+                what, url, mime,
+                if json { "JSON" } else { "JavaScript" });
+            js_throw_type(&mut *vm, &msg);
+            return String::from("");
+        }
+        return vm.host.blob_body[idx].clone();
+    }
+    if css_starts_with(&lower, "file:") {
+        // Local files only when the page itself is file: (no
+        // web page reading the local disk through a worker or
+        // module import).
+        if !css_starts_with(&css_lower(&vm.host.url.clone()),
+                            "file:") {
+            let msg = format!(
+                "Failed to load {} \"{}\": file: URLs are only available to file: pages",
+                what, url);
+            js_throw_type(&mut *vm, &msg);
+            return String::from("");
+        }
+        let parsed = url_parse(url);
+        let mut path = parsed.path.clone();
+        if path.len() == 0 {
+            path = byt_substr(url, 5, url.len());
+        }
+        let bytes = url_percent_decode(&path);
+        let fs_path = net_bytes_to_string(&bytes, 0, bytes.len());
+        match std::fs::read_to_string(&fs_path) {
+            Ok(s) => {
+                return s.clone();
+            }
+            Err(e) => {
+                let msg = format!(
+                    "Failed to load {} \"{}\": cannot read file",
+                    what, url);
+                js_throw_type(&mut *vm, &msg);
+                return String::from("");
+            },
+        }
+    }
+    if css_starts_with(&lower, "http:") ||
+       css_starts_with(&lower, "https:") {
+        let hnames: Vec<String> = Vec::new();
+        let hvalues: Vec<String> = Vec::new();
+        let result = web_http_request(&mut *vm, "GET", url,
+                                      &hnames, &hvalues, "", 0);
+        if result.error.len() > 0 {
+            let msg = format!("Failed to load {} \"{}\": {}",
+                              what, url, result.error.clone());
+            js_throw_type(&mut *vm, &msg);
+            return String::from("");
+        }
+        if result.status < 200 || result.status >= 300 {
+            let msg = format!(
+                "Failed to load {} \"{}\": status {}",
+                what, url, result.status);
+            js_throw_type(&mut *vm, &msg);
+            return String::from("");
+        }
+        if module {
+            let mut mime = String::from("");
+            let mut i = 0;
+            while i < result.hnames.len() {
+                if css_lower(&result.hnames[i].clone()) ==
+                   "content-type" {
+                    mime = css_lower(&css_trim(
+                        &result.hvalues[i].clone()));
+                }
+                i += 1;
+            }
+            let semi = css_find(&mime, ";", 0);
+            if semi >= 0 {
+                mime = css_trim(&byt_substr(&mime, 0, semi));
+            }
+            // Empty Content-Type is accepted (many static
+            // servers omit it); a present-but-wrong type is
+            // an honest error, like browsers' MIME check.
+            if mime.len() > 0 && !web_mime_ok(&mime, json) {
+                let msg = format!(
+                    "Failed to load {} \"{}\": Content-Type \"{}\" is not a {} media type",
+                    what, url, mime,
+                    if json { "JSON" } else { "JavaScript" });
+                js_throw_type(&mut *vm, &msg);
+                return String::from("");
+            }
+        }
+        return result.body.clone();
+    }
+    let msg = format!(
+        "Failed to load {} \"{}\": unsupported URL scheme",
+        what, url);
+    js_throw_type(&mut *vm, &msg);
+    return String::from("");
+}
+pub fn web_mime_ok(mime: &str, json: bool) -> bool {
+    if json {
+        return mime == "application/json" ||
+               mime == "text/json" ||
+               css_ends_with(mime, "+json");
+    }
+    return mime == "text/javascript" ||
+           mime == "application/javascript" ||
+           mime == "text/ecmascript" ||
+           mime == "application/ecmascript" ||
+           mime == "text/jscript" ||
+           mime == "application/x-javascript" ||
+           mime == "text/x-javascript";
+}
+// jsmodule host hook: fetch a resolved module URL.
+pub fn web_module_fetch(vm: &mut JsVm, url: &str,
+                        json: bool) -> String {
+    return web_load_source(&mut *vm, url, json, true, "module");
+}
+
+// ---- structured clone entry points -----------------------------
+// Reject a non-empty transfer list honestly: there are no
+// ArrayBuffer/typed-array objects in the engine core yet, so
+// nothing is transferable. `opt_idx` is the argument index of
+// the transfer array / options object.
+pub fn web_check_transfer(vm: &mut JsVm, base: i32, argc: i32,
+                          opt_idx: i32) -> bool {
+    if argc <= opt_idx {
+        return true;
+    }
+    let opt = js_arg_at(&mut *vm, base, opt_idx, argc);
+    if opt.k != 5 {
+        return true;
+    }
+    let mut transfer = js_clone(&opt);
+    // Options-object form: { transfer: [...] }.
+    let t = web_get_prop(&mut *vm, opt.o, "transfer");
+    if t.k == 5 {
+        transfer = t;
+    }
+    if transfer.k == 5 {
+        let len_v = web_get_prop(&mut *vm, transfer.o, "length");
+        let len = js_to_number(&mut *vm, &len_v);
+        if len > 0.0 {
+            web_throw(&mut *vm, "DataCloneError",
+                "Transfer is not supported in FerBrowser yet (no ArrayBuffer/typed arrays in the engine core)");
+            return false;
+        }
+    }
+    return true;
+}
+pub fn web_clone_arg(vm: &mut JsVm, base: i32, argc: i32,
+                     opt_idx: i32) -> JsVal {
+    if !web_check_transfer(&mut *vm, base, argc, opt_idx) {
+        return js_undef();
+    }
+    let value = js_arg_at(&mut *vm, base, 0, argc);
+    return js_structured_clone(&mut *vm, &value);
+}
+
+
+// ---- Web Workers ------------------------------------------------
+
+pub fn web_worker_index_of_obj(vm: &JsVm, obj: i32) -> i32 {
+    let mut i = 0;
+    while i < vm.host.wk_obj.len() {
+        if vm.host.wk_obj[i] == obj {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+pub fn web_worker_index_of_global(vm: &JsVm, obj: i32) -> i32 {
+    let mut i = 0;
+    while i < vm.host.wk_global.len() {
+        if vm.host.wk_global[i] == obj {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+pub fn web_queue_worker_msg(vm: &mut JsVm, idx: i32, dir: i32,
+                            v: &JsVal) {
+    web_host_push_i32(&mut vm.host, 49, idx);
+    web_host_push_i32(&mut vm.host, 50, dir);
+    web_host_push_i32(&mut vm.host, 51, v.k);
+    web_host_push_f64(&mut vm.host, 3, v.n);
+    web_host_push_i32(&mut vm.host, 52, v.o);
+    web_host_push_i32(&mut vm.host, 53, 0);
+    if v.k == 5 {
+        web_root(&mut *vm, v.o);
+    }
+}
+pub fn web_worker_terminate(vm: &mut JsVm, idx: i32) {
+    if idx < 0 || idx >= vm.host.wk_state.len() {
+        return;
+    }
+    vm.host.wk_state[idx] = 2;
+    // Drop queued init/messages TO this worker and cancel
+    // its timers (spec: terminate discards the worker event
+    // loop; close() is the same from inside). Replies and
+    // error reports already queued for the parent are in the
+    // parent's queue and still deliver.
+    let mut i = 0;
+    while i < vm.host.msg_worker.len() {
+        if vm.host.msg_worker[i] == idx &&
+           vm.host.msg_dir[i] != 1 && vm.host.msg_dir[i] != 3 {
+            vm.host.msg_done[i] = 1;
+        }
+        i += 1;
+    }
+    let mut t = 0;
+    while t < vm.host.tm_id.len() {
+        if t < vm.host.tm_owner.len() &&
+           vm.host.tm_owner[t] == idx + 1 {
+            vm.host.tm_active[t] = 0;
+        }
+        t += 1;
+    }
+}
+// new Worker(url, options?) — constructor only queues the
+// init task; the script runs from web_pump, so messages
+// posted immediately after construction are delivered after
+// the worker script has run, in FIFO order.
+pub fn web_construct_worker(vm: &mut JsVm, base: i32,
+                            argc: i32) -> JsVal {
+    if argc < 1 {
+        return web_throw(&mut *vm, "TypeError",
+            "Failed to construct 'Worker': 1 argument required");
+    }
+    let raw = web_arg_str(&mut *vm, base, argc, 0);
+    let mut wk_type = 0;
+    let mut name = String::from("");
+    if argc > 1 {
+        let opts = js_arg_at(&mut *vm, base, 1, argc);
+        if opts.k == 5 {
+            let t = web_get_prop(&mut *vm, opts.o, "type");
+            if t.k != 0 {
+                let ts = js_to_string(&mut *vm, &t);
+                if ts == "module" {
+                    wk_type = 1;
+                } else if ts == "classic" {
+                    wk_type = 0;
+                } else {
+                    let msg = format!(
+                        "Failed to construct 'Worker': invalid type \"{}\" (expected \"classic\" or \"module\")",
+                        ts);
+                    return web_throw(&mut *vm, "TypeError", &msg);
+                }
+            }
+            let n = web_get_prop(&mut *vm, opts.o, "name");
+            if n.k != 0 {
+                name = js_to_string(&mut *vm, &n);
+            }
+            // options.credentials is accepted and ignored:
+            // worker scripts load same-origin with cookies
+            // like other same-origin subresources here.
+        }
+    }
+    let parent_realm = vm.current_realm;
+    // Nesting depth cap (documented): page -> worker ->
+    // worker -> worker -> worker is the deepest chain.
+    let mut depth = 1;
+    let mut realm = parent_realm;
+    while realm > 0 && realm - 1 < vm.host.wk_parent_realm.len() {
+        depth += 1;
+        realm = vm.host.wk_parent_realm[realm - 1];
+    }
+    if depth > 4 {
+        return web_throw(&mut *vm, "TypeError",
+            "Failed to construct 'Worker': nested worker depth limit (4) exceeded in FerBrowser");
+    }
+    if vm.host.wk_obj.len() >= 32 {
+        return web_throw(&mut *vm, "TypeError",
+            "Failed to construct 'Worker': worker limit (32) exceeded in FerBrowser");
+    }
+    let base_url = web_current_base_url(&*vm);
+    let resolved = web_resolve_from(&*vm, &base_url, &raw);
+    let lower = css_lower(&resolved);
+    let page_url = vm.host.url.clone();
+    if css_starts_with(&lower, "http:") ||
+       css_starts_with(&lower, "https:") {
+        if cmp_is_mixed_content(&page_url, &resolved) {
+            return web_throw(&mut *vm, "SecurityError",
+                "Failed to construct 'Worker': mixed content blocked (https page, http worker)");
+        }
+        if !cmp_same_origin(&page_url, &resolved) {
+            let msg = format!(
+                "Failed to construct 'Worker': Script at '{}' cannot be accessed from origin '{}'",
+                resolved, cmp_origin(&page_url));
+            return web_throw(&mut *vm, "SecurityError", &msg);
+        }
+    } else if css_starts_with(&lower, "file:") {
+        if !css_starts_with(&css_lower(&page_url), "file:") {
+            return web_throw(&mut *vm, "SecurityError",
+                "Failed to construct 'Worker': file: workers are only available to file: pages");
+        }
+    } else if !css_starts_with(&lower, "data:") &&
+              !css_starts_with(&lower, "blob:") {
+        let msg = format!(
+            "Failed to construct 'Worker': unsupported worker URL '{}'",
+            resolved);
+        return web_throw(&mut *vm, "TypeError", &msg);
+    }
+    let obj = js_obj_new(&mut *vm, JS_O_PLAIN,
+                         vm.host.proto_worker);
+    web_root(&mut *vm, obj);
+    let global = js_obj_new(&mut *vm, JS_O_PLAIN,
+                            vm.host.proto_worker_scope);
+    web_root(&mut *vm, global);
+    // Realm environments: global env (var/function scope,
+    // parentless so lookup never falls through to the page
+    // realm) + declarative env for let/const/class.
+    let global_env = js_env_new(&mut *vm, -1, global, 1 + 2);
+    vm.en_this_k[global_env] = 5;
+    vm.en_this_n[global_env] = 0.0;
+    vm.en_this_o[global_env] = global;
+    let decl_obj = js_plain(&mut *vm);
+    web_root(&mut *vm, decl_obj);
+    let decl_env = js_env_new(&mut *vm, global_env, decl_obj, 0);
+    vm.root_envs.push(global_env);
+    vm.root_envs.push(decl_env);
+    let idx = vm.host.wk_obj.len();
+    web_host_push_i32(&mut vm.host, 42, obj);
+    web_host_push_i32(&mut vm.host, 43, global);
+    web_host_push_i32(&mut vm.host, 44, global_env);
+    web_host_push_i32(&mut vm.host, 45, decl_env);
+    web_host_push_string(&mut vm.host, 34, resolved.clone());
+    web_host_push_string(&mut vm.host, 35, name.clone());
+    web_host_push_i32(&mut vm.host, 46, 0);
+    web_host_push_i32(&mut vm.host, 47, wk_type);
+    web_host_push_i32(&mut vm.host, 48, parent_realm);
+    web_worker_install_globals(&mut *vm, idx);
+    let undef = js_undef();
+    web_queue_worker_msg(&mut *vm, idx, 2, &undef);
+    return js_objv(obj);
+}
+// Populate a worker global scope: ECMAScript intrinsics and
+// the worker web APIs, explicitly copied by name from the
+// page global so window/document/storage never leak in.
+// Intrinsics are shared with the page realm (cooperative
+// model), so prototype pollution crosses realms — documented.
+pub fn web_worker_install_globals(vm: &mut JsVm, idx: i32) {
+    let global = vm.host.wk_global[idx];
+    let page_global = vm.global_obj;
+    let es_names = "Object Function Array String Number Boolean Symbol Error TypeError RangeError ReferenceError SyntaxError URIError EvalError AggregateError Promise Map Set WeakMap WeakSet Date RegExp Math JSON console parseInt parseFloat isNaN isFinite encodeURI encodeURIComponent decodeURI decodeURIComponent eval queueMicrotask Proxy Reflect";
+    let names = css_split_ws(es_names);
+    let mut i = 0;
+    while i < names.len() {
+        let v = web_get_prop(&mut *vm, page_global,
+                             &names[i].clone());
+        if v.k != 0 {
+            web_value(&mut *vm, global, &names[i].clone(), &v);
+        }
+        i += 1;
+    }
+    // undefined / NaN / Infinity are non-writable,
+    // non-configurable globals.
+    let undef = js_undef();
+    let undef_name = js_intern(&mut *vm, "undefined");
+    js_prop_define(&mut *vm, global, undef_name, &undef, 0);
+    let nan_v = js_num(js_nan());
+    let nan_name = js_intern(&mut *vm, "NaN");
+    js_prop_define(&mut *vm, global, nan_name, &nan_v, 0);
+    let inf_v = js_num(js_inf());
+    let inf_name = js_intern(&mut *vm, "Infinity");
+    js_prop_define(&mut *vm, global, inf_name, &inf_v, 0);
+    // Web constructors available in a dedicated worker scope.
+    let ctor_names = "Event CustomEvent MouseEvent KeyboardEvent FocusEvent InputEvent PointerEvent WheelEvent MessageEvent ErrorEvent XMLHttpRequest Headers Request Response URL URLSearchParams FormData Blob TextEncoder TextDecoder AbortController DOMException Worker EventTarget DedicatedWorkerGlobalScope";
+    let cnames = css_split_ws(ctor_names);
+    let mut c = 0;
+    while c < cnames.len() {
+        let v = web_get_prop(&mut *vm, page_global,
+                             &cnames[c].clone());
+        if v.k != 0 {
+            web_value(&mut *vm, global, &cnames[c].clone(), &v);
+        }
+        c += 1;
+    }
+    // Scope identity and worker APIs.
+    web_value(&mut *vm, global, "self", &js_objv(global));
+    web_value(&mut *vm, global, "globalThis", &js_objv(global));
+    let wk_name = vm.host.wk_name[idx].clone();
+    web_set_str(&mut *vm, global, "name", &wk_name);
+    let origin = web_worker_origin(&*vm, idx);
+    web_set_str(&mut *vm, global, "origin", &origin);
+    let wk_url = vm.host.wk_url[idx].clone();
+    let secure = css_starts_with(&css_lower(&wk_url), "https:") ||
+        css_starts_with(&css_lower(&wk_url), "file:") ||
+        css_starts_with(&css_lower(&wk_url), "blob:") ||
+        css_starts_with(&css_lower(&wk_url), "data:");
+    web_value(&mut *vm, global, "isSecureContext",
+              &js_bool(secure));
+    web_value(&mut *vm, global, "crossOriginIsolated",
+              &js_bool(false));
+    web_define_methods(&mut *vm, global,
+        "postMessage=932=1 close=933=0 importScripts=934=1 setTimeout=81=2 setInterval=82=2 clearTimeout=83=1 clearInterval=84=1 fetch=89=2 structuredClone=96=1 atob=79=1 btoa=80=1 reportError=97=1 addEventListener=36=3 removeEventListener=37=3 dispatchEvent=38=1");
+    // WorkerNavigator subset (shared prototype accessors).
+    let nav = js_obj_new(&mut *vm, JS_O_PLAIN,
+                         vm.host.proto_navigator);
+    web_root(&mut *vm, nav);
+    // Cooperative single-thread execution: 1 is truthful here.
+    web_value(&mut *vm, nav, "hardwareConcurrency",
+              &js_num(1.0));
+    web_value(&mut *vm, global, "navigator", &js_objv(nav));
+    // WorkerLocation subset; the worker index rides in a
+    // hidden property read by the location getter.
+    let loc = js_obj_new(&mut *vm, JS_O_PLAIN,
+                         vm.host.proto_location);
+    web_root(&mut *vm, loc);
+    let hidden = js_intern(&mut *vm, "__ferWorkerIdx");
+    js_prop_define(&mut *vm, loc, hidden,
+                   &js_num(idx as f64), JS_P_W | JS_P_C);
+    web_value(&mut *vm, global, "location", &js_objv(loc));
+    // performance / crypto are realm-neutral; share them.
+    let perf = web_get_prop(&mut *vm, page_global,
+                            "performance");
+    if perf.k != 0 {
+        web_value(&mut *vm, global, "performance", &perf);
+    }
+    let crypto = web_get_prop(&mut *vm, page_global, "crypto");
+    if crypto.k != 0 {
+        web_value(&mut *vm, global, "crypto", &crypto);
+    }
+}
+// MessageEvent object for delivery (trusted).
+pub fn web_make_message_event(vm: &mut JsVm, data: &JsVal,
+                              origin: &str,
+                              source: &JsVal) -> i32 {
+    let ev = web_make_event_proto(&mut *vm, "message", false,
+        false, true, vm.host.proto_message_event);
+    web_value(&mut *vm, ev, "data", data);
+    web_set_str(&mut *vm, ev, "origin", origin);
+    web_set_str(&mut *vm, ev, "lastEventId", "");
+    web_value(&mut *vm, ev, "source", source);
+    let ports = web_array(&mut *vm, web_vals_new());
+    web_value(&mut *vm, ev, "ports", &ports);
+    return ev;
+}
+pub fn web_make_error_event(vm: &mut JsVm, err: &JsVal,
+                            filename: &str) -> i32 {
+    let mut message = js_describe(&mut *vm, err);
+    if err.k == 5 {
+        let m = web_get_prop(&mut *vm, err.o, "message");
+        if m.k == 4 {
+            message = vm.strings[m.o].clone();
+        }
+    }
+    let ev = web_make_event_proto(&mut *vm, "error", false,
+        true, true, vm.host.proto_error_event);
+    web_set_str(&mut *vm, ev, "message", &message);
+    web_set_str(&mut *vm, ev, "filename", filename);
+    web_value(&mut *vm, ev, "lineno", &js_num(0.0));
+    web_value(&mut *vm, ev, "colno", &js_num(0.0));
+    web_value(&mut *vm, ev, "error", err);
+    return ev;
+}
+// Uncaught worker error: error event at the worker scope,
+// then at the parent Worker object unless preventDefaulted;
+// recorded like other uncaught errors when nobody cancels.
+pub fn web_worker_report_error(vm: &mut JsVm, idx: i32,
+                               err: &JsVal, filename: &str) {
+    let saved_realm = vm.current_realm;
+    vm.current_realm = idx + 1;
+    let ev1 = web_make_error_event(&mut *vm, err, filename);
+    web_dispatch_event(&mut *vm, -3000 - idx, ev1);
+    let prevented1 = web_event_flag(&mut *vm, ev1,
+                                    "defaultPrevented");
+    vm.flow = JS_F_NORMAL;
+    if prevented1 {
+        vm.current_realm = saved_realm;
+        return;
+    }
+    vm.current_realm = vm.host.wk_parent_realm[idx];
+    let ev2 = web_make_error_event(&mut *vm, err, filename);
+    web_dispatch_event(&mut *vm, -2000 - idx, ev2);
+    let prevented2 = web_event_flag(&mut *vm, ev2,
+                                    "defaultPrevented");
+    vm.flow = JS_F_NORMAL;
+    vm.current_realm = saved_realm;
+    if !prevented2 {
+        let desc = js_describe(&mut *vm, err);
+        let line = format!("Uncaught in worker {}: {}",
+                           filename, desc);
+        web_host_push_string(&mut vm.host, 1, line.clone());
+        vm.console_buf.push(line);
+    }
+}
+// Run one queued worker task (init / message / error).
+// Called from web_pump; counts as one host task.
+pub fn web_run_worker_task(vm: &mut JsVm, task: i32) {
+    vm.host.msg_done[task] = 1;
+    let idx = vm.host.msg_worker[task];
+    let dir = vm.host.msg_dir[task];
+    let data = JsVal { k: vm.host.msg_k[task],
+                       n: vm.host.msg_n[task],
+                       o: vm.host.msg_o[task] };
+    if idx < 0 || idx >= vm.host.wk_state.len() {
+        return;
+    }
+    if dir == 2 {
+        // Init: fetch + evaluate the worker script.
+        if vm.host.wk_state[idx] != 0 {
+            return;
+        }
+        vm.host.wk_state[idx] = 1;
+        let saved_realm = vm.current_realm;
+        vm.current_realm = idx + 1;
+        let wk_url = vm.host.wk_url[idx].clone();
+        if vm.host.wk_type[idx] == 1 {
+            let referrer = vm.host.base_url.clone();
+            js_import_module(&mut *vm, &wk_url, &referrer,
+                             idx + 1, false);
+        } else {
+            let src = web_load_source(&mut *vm, &wk_url, false,
+                                      false, "worker script");
+            if vm.flow != JS_F_THROW {
+                let decl_env = vm.host.wk_decl_env[idx];
+                js_eval_code(&mut *vm, &src, decl_env, false);
+            }
+        }
+        let mut err = js_undef();
+        let mut has_err = false;
+        if vm.flow == JS_F_THROW {
+            err = JsVal { k: vm.comp_k, n: vm.comp_n,
+                          o: vm.comp_o };
+            has_err = true;
+            vm.flow = JS_F_NORMAL;
+        }
+        web_drain_microtasks(&mut *vm);
+        vm.current_realm = saved_realm;
+        if has_err {
+            web_worker_report_error(&mut *vm, idx, &err,
+                                    &wk_url);
+        }
+        return;
+    }
+    if dir == 0 {
+        // Parent -> worker message.
+        if vm.host.wk_state[idx] == 2 {
+            return;
+        }
+        let saved_realm = vm.current_realm;
+        vm.current_realm = idx + 1;
+        let parent_realm = vm.host.wk_parent_realm[idx];
+        let origin = if parent_realm > 0 {
+            web_worker_origin(&*vm, parent_realm - 1)
+        } else {
+            web_origin(&vm.host.url.clone())
+        };
+        let null_v = js_null();
+        let ev = web_make_message_event(&mut *vm, &data,
+                                        &origin, &null_v);
+        web_dispatch_event(&mut *vm, -3000 - idx, ev);
+        vm.flow = JS_F_NORMAL;
+        web_drain_microtasks(&mut *vm);
+        vm.current_realm = saved_realm;
+        return;
+    }
+    if dir == 1 {
+        // Worker -> parent message.
+        let saved_realm = vm.current_realm;
+        vm.current_realm = vm.host.wk_parent_realm[idx];
+        let origin = web_worker_origin(&*vm, idx);
+        let source = js_objv(vm.host.wk_obj[idx]);
+        let ev = web_make_message_event(&mut *vm, &data,
+                                        &origin, &source);
+        web_dispatch_event(&mut *vm, -2000 - idx, ev);
+        vm.flow = JS_F_NORMAL;
+        web_drain_microtasks(&mut *vm);
+        vm.current_realm = saved_realm;
+        return;
+    }
+    if dir == 3 {
+        // Uncaught error captured inside the worker (handler,
+        // timer or microtask); data is the thrown value.
+        let wk_url = vm.host.wk_url[idx].clone();
+        web_worker_report_error(&mut *vm, idx, &data, &wk_url);
+        return;
+    }
+}
+pub fn web_next_worker_task(vm: &JsVm) -> i32 {
+    let mut i = 0;
+    while i < vm.host.msg_done.len() {
+        if vm.host.msg_done[i] == 0 {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+// importScripts(...urls): classic workers only, evaluated
+// synchronously in the worker scope in argument order.
+pub fn web_import_scripts(vm: &mut JsVm, base: i32,
+                          argc: i32) -> JsVal {
+    let realm = vm.current_realm;
+    if realm <= 0 || realm - 1 >= vm.host.wk_type.len() {
+        return web_throw(&mut *vm, "TypeError",
+            "importScripts is only available inside a worker");
+    }
+    let idx = realm - 1;
+    if vm.host.wk_type[idx] == 1 {
+        return web_throw(&mut *vm, "TypeError",
+            "importScripts is not available in module workers; use import instead");
+    }
+    let wk_url = vm.host.wk_url[idx].clone();
+    let mut i = 0;
+    while i < argc {
+        let raw = web_arg_str(&mut *vm, base, argc, i);
+        let resolved = web_resolve_from(&*vm, &wk_url, &raw);
+        let src = web_load_source(&mut *vm, &resolved, false,
+                                  false, "importScripts script");
+        if vm.flow == JS_F_THROW {
+            return js_undef();
+        }
+        let decl_env = vm.host.wk_decl_env[idx];
+        js_eval_code(&mut *vm, &src, decl_env, false);
+        if vm.flow == JS_F_THROW {
+            return js_undef();
+        }
+        i += 1;
+    }
+    return js_undef();
+}
+
+// ---- module / Proxy / worker tests -----------------------------
+
+#[test]
+fn web_module_scripts_importmap_dynamic() {
+    let mut page = web_test_page(
+        "<body><script>window.__o = ['classic']; document.addEventListener('DOMContentLoaded', () => window.__o.push('dcl'));</script> <script type=importmap>{\"imports\": {\"greeter\": \"data:text/javascript,export const v = 7;\"}}</script> <script type=module>import { v } from 'greeter'; window.__o.push('module:' + v); import('data:text/javascript,export default 9').then(ns => window.__o.push('dyn:' + ns.default)); window.__meta = import.meta.url;</script> <script nomodule>window.__o.push('nomodule');</script></body>");
+    assert_eq!(page.vm.host.scripts_run, 3);
+    assert_eq!(page.vm.host.scripts_failed, 0);
+    assert_eq!(page.vm.host.scripts_skipped, 1);
+    let got = web_test_eval(&mut page,
+        "window.__o.join('|') + ' @ ' + window.__meta.includes('fer-inline-module')");
+    assert_eq!(got, "classic|module:7|dyn:9|dcl @ true");
+    // Dynamic module script insertion executes through the
+    // module loader.
+    let dyn = web_test_eval(&mut page,
+        "const s = document.createElement('script'); s.type = 'module'; s.textContent = \"import { v } from 'greeter'; window.__dynModule = v * 6;\"; document.body.appendChild(s); String(window.__dynModule)");
+    assert_eq!(dyn, "42");
+}
+
+#[test]
+fn web_worker_roundtrip_clone_importscripts() {
+    let mut page = web_test_page(
+        "<body><div id=out>waiting</div><script> window.__msgs = []; const src = [\"importScripts('data:text/javascript,self.triple = function (n) { return n * 3; };');\", \"setTimeout(function () { postMessage({ timer: true }); }, 5);\", \"onmessage = function (e) { var d = e.data; postMessage({ result: triple(d.n), hasCycle: d.cyc.self === d.cyc, mapVal: d.m.get('k'), when: d.when.getTime(), scope: typeof document + '/' + typeof window + '/' + typeof self.postMessage, name: self.name, href: location.href.slice(0, 5) }); };\"] .join('\\n'); const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' })); window.__workerUrl = url; const w = new Worker(url, { name: 'w1' }); w.onmessage = function (e) { window.__msgs.push(e.data.timer ? 'timer' : 'reply'); if (!e.data.timer) { window.__reply = e.data; window.__origin = e.origin; document.getElementById('out').textContent = 'result:' + e.data.result; } }; const cyc = {}; cyc.self = cyc; w.postMessage({ n: 14, cyc: cyc, m: new Map([['k', 3]]), when: new Date(123) }); </script></body>");
+    assert_eq!(page.vm.host.scripts_failed, 0);
+    let got = web_test_eval(&mut page,
+        "[window.__msgs.join(','), window.__reply.result, window.__reply.hasCycle, window.__reply.mapVal, window.__reply.when, window.__reply.scope, window.__reply.name, window.__reply.href, window.__origin, document.getElementById('out').textContent, window.__workerUrl.startsWith('blob:https://example.test/')].join('|')");
+    assert_eq!(got,
+        "reply,timer|42|true|3|123|undefined/undefined/function|w1|blob:|https://example.test|result:42|true");
+}
+
+#[test]
+fn web_worker_module_nested_error_terminate() {
+    let mut page = web_test_page("<body><div id=out></div></body>");
+    // Module worker with a static data: import.
+    let setup = web_test_eval(&mut page,
+        "window.__log = []; const mw = new Worker(URL.createObjectURL(new Blob([\"import { v } from 'data:text/javascript,export const v = 20'; self.onmessage = function (e) { postMessage(v + e.data); };\"], { type: 'text/javascript' })), { type: 'module' }); mw.onmessage = e => window.__log.push('module:' + e.data); mw.onerror = e => window.__log.push('module-error:' + e.message); mw.postMessage(22); 'started'");
+    assert_eq!(setup, "started");
+    web_pump(&mut page.vm, 200, 1000);
+    assert_eq!(web_test_eval(&mut page, "window.__log.join('|')"),
+               "module:42");
+    // importScripts is rejected in module workers (error event).
+    let setup2 = web_test_eval(&mut page,
+        "const bad = new Worker(URL.createObjectURL(new Blob([\"importScripts('data:text/javascript,1');\"], { type: 'text/javascript' })), { type: 'module' }); bad.onerror = e => window.__log.push('importscripts-error:' + e.message.includes('module workers')); 'started'");
+    assert_eq!(setup2, "started");
+    web_pump(&mut page.vm, 200, 1000);
+    assert_eq!(web_test_eval(&mut page, "window.__log.join('|')"),
+               "module:42|importscripts-error:true");
+    // Nested worker: outer creates inner and forwards.
+    let setup3 = web_test_eval(&mut page,
+        "const outerSrc = \"const inner = new Worker(URL.createObjectURL(new Blob(['onmessage = function (e) { postMessage(e.data * 2); };'], { type: 'text/javascript' }))); inner.onmessage = function (e) { postMessage('inner:' + e.data); }; onmessage = function (e) { inner.postMessage(e.data); };\"; const outer = new Worker(URL.createObjectURL(new Blob([outerSrc], { type: 'text/javascript' }))); outer.onmessage = e => window.__log.push(e.data); outer.onerror = e => window.__log.push('outer-error:' + e.message); outer.postMessage(21); 'started'");
+    assert_eq!(setup3, "started");
+    web_pump(&mut page.vm, 200, 1000);
+    assert_eq!(web_test_eval(&mut page, "window.__log.join('|')"),
+               "module:42|importscripts-error:true|inner:42");
+    // Init error and handler error both reach onerror.
+    let setup4 = web_test_eval(&mut page,
+        "const boom = new Worker(URL.createObjectURL(new Blob([\"throw new Error('worker boom');\"], { type: 'text/javascript' }))); boom.onerror = e => { window.__log.push('init-error:' + e.message); e.preventDefault(); }; const thrower = new Worker(URL.createObjectURL(new Blob(['onmessage = function () { throw new Error(\\'handler boom\\'); };'], { type: 'text/javascript' }))); thrower.onerror = e => { window.__log.push('handler-error:' + e.message); e.preventDefault(); }; thrower.postMessage(1); 'started'");
+    assert_eq!(setup4, "started");
+    web_pump(&mut page.vm, 200, 1000);
+    let log4 = web_test_eval(&mut page, "window.__log.join('|')");
+    assert!(log4.contains("init-error:worker boom"));
+    assert!(log4.contains("handler-error:handler boom"));
+    // Terminate before init: nothing runs, messages dropped.
+    let setup5 = web_test_eval(&mut page,
+        "const dead = new Worker(URL.createObjectURL(new Blob([\"postMessage('should-not-arrive');\"], { type: 'text/javascript' }))); dead.onmessage = e => window.__log.push(e.data); dead.terminate(); dead.postMessage(1); 'started'");
+    assert_eq!(setup5, "started");
+    web_pump(&mut page.vm, 200, 1000);
+    let log5 = web_test_eval(&mut page, "window.__log.join('|')");
+    assert!(!log5.contains("should-not-arrive"));
+    // close() inside the worker drops later posts.
+    let setup6 = web_test_eval(&mut page,
+        "const closer = new Worker(URL.createObjectURL(new Blob([\"onmessage = function () { postMessage('before-close'); close(); postMessage('after-close'); };\"], { type: 'text/javascript' }))); closer.onmessage = e => window.__log.push(e.data); closer.postMessage(1); 'started'");
+    assert_eq!(setup6, "started");
+    web_pump(&mut page.vm, 200, 1000);
+    let log6 = web_test_eval(&mut page, "window.__log.join('|')");
+    assert!(log6.contains("before-close"));
+    assert!(!log6.contains("after-close"));
+    // Classic worker: dynamic import() resolves in the
+    // worker realm; scope identity checks hold.
+    let setup7 = web_test_eval(&mut page,
+        "const dyn = new Worker(URL.createObjectURL(new Blob([\"import('data:text/javascript,export const v = 6').then(ns => postMessage('dyn:' + ns.v + ':' + (self instanceof DedicatedWorkerGlobalScope) + ':' + (typeof Worker)));\"], { type: 'text/javascript' }))); dyn.onmessage = e => window.__log.push(e.data); dyn.onerror = e => window.__log.push('dyn-error:' + e.message); 'started'");
+    assert_eq!(setup7, "started");
+    web_pump(&mut page.vm, 200, 1000);
+    let log7 = web_test_eval(&mut page, "window.__log.join('|')");
+    assert!(log7.contains("dyn:6:true:function"));
+    // Cross-origin and invalid-type workers are rejected.
+    let rejected = web_test_eval(&mut page,
+        "let out = []; try { new Worker('https://other.example/w.js'); } catch (e) { out.push(e.name); } try { new Worker('data:text/javascript,1', { type: 'weird' }); } catch (e) { out.push(e.name); } out.join('|')");
+    assert_eq!(rejected, "SecurityError|TypeError");
+}
+
+#[test]
+fn web_structured_clone_proxy_blob_url() {
+    let mut page = web_test_page(
+        "<body><div id=out>init</div></body>");
+    let got = web_test_eval(&mut page,
+        "const o = { a: 1 }; o.self = o; const c = structuredClone(o); const shared = { n: 5 }; const c2 = structuredClone({ x: shared, y: shared }); const cause = { code: 7 }; const ce = structuredClone(new Error('m', { cause: cause })); const re = /ab/gi; re.lastIndex = 2; const cr = structuredClone(re); const cm = structuredClone(new Map([['k', new Set([1, 2])]])); [c !== o, c.self === c, c2.x === c2.y, ce.message, ce.cause.code, ce instanceof Error, cr.source, cr.flags, cr.lastIndex, Array.from(cm.get('k')).join(',')].join('|')");
+    assert_eq!(got, "true|true|true|m|7|true|ab|gi|0|1,2");
+    let throws = web_test_eval(&mut page,
+        "function nameOf(fn) { try { fn(); return 'no-throw'; } catch (e) { return e.name; } } [nameOf(() => structuredClone(() => 1)), nameOf(() => structuredClone(Symbol('s'))), nameOf(() => structuredClone(document.body)), nameOf(() => structuredClone(new Proxy({}, {}))), nameOf(() => structuredClone({}, { transfer: [{}] })), nameOf(() => structuredClone(Promise.resolve(1)))].join('|')");
+    assert_eq!(throws,
+        "DataCloneError|DataCloneError|DataCloneError|DataCloneError|DataCloneError|DataCloneError");
+    // Blob clone + blob URL fetch + revoke.
+    let blob = web_test_eval(&mut page,
+        "const b = new Blob(['hello'], { type: 'text/plain' }); const cb = structuredClone(b); window.__blobText = 'pending'; cb.text().then(t => { window.__blobText = t; }); const url = URL.createObjectURL(b); window.__fetchText = 'pending'; fetch(url).then(r => r.text()).then(t => { window.__fetchText = t; }); URL.revokeObjectURL(url); window.__revoked = 'pending'; fetch(url).then(() => { window.__revoked = 'loaded'; }).catch(e => { window.__revoked = 'rejected'; }); [cb !== b, cb.size, cb.type, url.startsWith('blob:https://example.test/')].join('|')");
+    assert_eq!(blob, "true|5|text/plain|true");
+    web_pump(&mut page.vm, 100, 1000);
+    let async_out = web_test_eval(&mut page,
+        "[window.__blobText, window.__fetchText, window.__revoked].join('|')");
+    assert_eq!(async_out, "hello|hello|rejected");
+    // Proxy-backed state driving the DOM.
+    let proxy = web_test_eval(&mut page,
+        "const out = document.getElementById('out'); const state = new Proxy({ count: 0 }, { set(t, k, v, r) { const ok = Reflect.set(t, k, v, r); out.textContent = 'count:' + t.count; return ok; } }); state.count = 42; out.textContent + ':' + state.count");
+    assert_eq!(proxy, "count:42:42");
 }

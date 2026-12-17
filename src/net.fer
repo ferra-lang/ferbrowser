@@ -9,9 +9,20 @@
 // request context for mixed-content/CORS enforcement in the
 // loader and web host, and persistent cookies/cache under a
 // profile directory (FERBROWSER_PROFILE, Linux).
-// ALPN: the tls package offers exactly `http/1.1`; the
-// selected protocol is recorded on the response. No HTTP/2,
-// no Brotli (Accept-Encoding: gzip only).
+// ALPN: HTTPS offers `h2,http/1.1` (tls::connect_alpn);
+// when the server selects `h2` the request runs on the
+// HTTP/2 client (src/http2.fer + src/hpack.fer), otherwise
+// it falls back to HTTP/1.1 on the same connection. The
+// selected protocol is recorded on the response. HTTP/2
+// connections are pooled per origin (4 slots in the
+// client, 60 s idle) and reused for later requests —
+// document, subresources and fetch/XHR alike — with
+// retry-once semantics for GOAWAY/REFUSED_STREAM (not
+// processed) and stale pooled connections (idempotent
+// methods only). Plain HTTP stays HTTP/1.1 (no h2c).
+// FERBROWSER_NO_H2=1 (or client.h2_enabled = 0) forces
+// HTTP/1.1, which is also the corpus comparison mode.
+// No Brotli (Accept-Encoding: gzip only).
 //
 // Proxy: HTTP_PROXY / HTTPS_PROXY / NO_PROXY are read from
 // the process environment. Ferra has no env API yet, so on
@@ -42,6 +53,11 @@ pub struct HttpResponse {
     from_cache: i32, // 1 = served/revalidated from cache
     alpn: String, // selected ALPN protocol, "" = none/plain
     error: String,
+    // Internal HTTP/2 retry signal for net_fetch_once:
+    // 0 = none, 1 = not processed (retry any method),
+    // 2 = stale connection (retry idempotent only),
+    // -1 = pool miss (no pooled connection was tried).
+    h2_retry: i32,
 }
 
 fn net_blank_response() -> HttpResponse {
@@ -52,6 +68,7 @@ fn net_blank_response() -> HttpResponse {
         status: 0, header_names: hn, header_values: hv, body: body,
         final_url: String::from(""), redirects: 0, from_cache: 0,
         alpn: String::from(""), error: String::from(""),
+        h2_retry: 0,
     };
 }
 
@@ -76,6 +93,7 @@ pub fn net_clone_response(resp: &HttpResponse) -> HttpResponse {
         body: body, final_url: resp.final_url.clone(),
         redirects: resp.redirects, from_cache: resp.from_cache,
         alpn: resp.alpn.clone(), error: resp.error.clone(),
+        h2_retry: resp.h2_retry,
     };
 }
 
@@ -927,11 +945,29 @@ pub struct HttpClient {
     req_mixed_guard: i32,
     // Persistent profile directory ("" = in-memory only).
     profile_dir: String,
+    // HTTP/2 connection pool: 4 fixed slots (plain-data
+    // H2Slot) plus the raw TcpStreams in a channel, in
+    // h2_pool_queue order (slot indices, oldest first).
+    // Ferra cannot store an H2Conn in a Vec/Option; see
+    // http2.fer pool-slot notes. h2_enabled = 0 forces
+    // HTTP/1.1 (ALPN offers http/1.1 only, pool unused).
+    h2_enabled: i32,
+    h2_slot0: H2Slot,
+    h2_slot1: H2Slot,
+    h2_slot2: H2Slot,
+    h2_slot3: H2Slot,
+    h2_pool_tx: Sender<TcpStream>,
+    h2_pool_rx: Receiver<TcpStream>,
+    h2_pool_queue: Vec<i32>,
 }
 
 pub fn net_client_new() -> HttpClient {
     let hn: Vec<String> = Vec::new();
     let hv: Vec<String> = Vec::new();
+    let (h2_tx, h2_rx): (Sender<TcpStream>,
+                         Receiver<TcpStream>) =
+        std::sync::mpsc::channel(8);
+    let h2_queue: Vec<i32> = Vec::new();
     let mut client = HttpClient {
         jar: net_jar_new(),
         cache: net_cache_new(),
@@ -954,6 +990,18 @@ pub fn net_client_new() -> HttpClient {
         req_no_cookies: 0,
         req_mixed_guard: 0,
         profile_dir: String::from(""),
+        h2_enabled: if net_env("FERBROWSER_NO_H2").len() > 0 {
+            0
+        } else {
+            1
+        },
+        h2_slot0: h2_slot_new(),
+        h2_slot1: h2_slot_new(),
+        h2_slot2: h2_slot_new(),
+        h2_slot3: h2_slot_new(),
+        h2_pool_tx: h2_tx,
+        h2_pool_rx: h2_rx,
+        h2_pool_queue: h2_queue,
     };
     // Persistent cookies/cache are opt-in via the profile
     // directory so tests and one-off fetches stay hermetic.
@@ -989,6 +1037,10 @@ pub fn net_client_clear_context(client: &mut HttpClient) {
 pub fn net_client_blank() -> HttpClient {
     let hn: Vec<String> = Vec::new();
     let hv: Vec<String> = Vec::new();
+    let (h2_tx, h2_rx): (Sender<TcpStream>,
+                         Receiver<TcpStream>) =
+        std::sync::mpsc::channel(8);
+    let h2_queue: Vec<i32> = Vec::new();
     return HttpClient {
         jar: net_jar_new(),
         cache: net_cache_new(),
@@ -1011,6 +1063,14 @@ pub fn net_client_blank() -> HttpClient {
         req_no_cookies: 0,
         req_mixed_guard: 0,
         profile_dir: String::from(""),
+        h2_enabled: 1,
+        h2_slot0: h2_slot_new(),
+        h2_slot1: h2_slot_new(),
+        h2_slot2: h2_slot_new(),
+        h2_slot3: h2_slot_new(),
+        h2_pool_tx: h2_tx,
+        h2_pool_rx: h2_rx,
+        h2_pool_queue: h2_queue,
     };
 }
 
@@ -1188,8 +1248,17 @@ fn net_read_all_plain(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
                 }
             }
             Err(e) => {
-                if raw.len() > 0 && net_find_header_end(&raw) >= 0 {
+                // A read error after a complete response is
+                // just an abrupt close; before that it is a
+                // truncated body and must not be masked as
+                // EOF (a cut gzip stream then surfaced as a
+                // bogus decode error with status lost).
+                if net_response_complete(&raw) {
                     break;
+                }
+                if raw.len() > 0 && net_find_header_end(&raw) >= 0 {
+                    return Err(format!(
+                        "truncated response ({})", e));
                 }
                 return Err(e);
             },
@@ -1219,8 +1288,17 @@ fn net_read_all_tls(ts: &mut tls::TlsStream) -> Result<Vec<u8>, String> {
                 }
             }
             Err(e) => {
-                if raw.len() > 0 && net_find_header_end(&raw) >= 0 {
+                // A read error after a complete response is
+                // just an abrupt close; before that it is a
+                // truncated body and must not be masked as
+                // EOF (a cut gzip stream then surfaced as a
+                // bogus decode error with status lost).
+                if net_response_complete(&raw) {
                     break;
+                }
+                if raw.len() > 0 && net_find_header_end(&raw) >= 0 {
+                    return Err(format!(
+                        "truncated response ({})", e));
                 }
                 return Err(e);
             },
@@ -1276,25 +1354,41 @@ fn net_accept_value(dest: &str) -> String {
     return String::from("*/*");
 }
 
-fn net_build_request(client: &HttpClient, url: &Url, absolute_form: bool,
-                     proxy_auth: &str, etag: &str,
-                     last_modified: &str) -> String {
-    let mut req = String::from("");
-    let method = if client.req_method.len() > 0 {
-        client.req_method.clone()
-    } else {
-        String::from("GET")
-    };
-    req.push_str(&method);
-    req.push_str(" ");
-    if absolute_form {
-        req.push_str(&url_to_string(url));
-    } else {
-        req.push_str(&url_request_target(url));
+// Request header list shared by HTTP/1.1 serialization
+// and the HTTP/2 client. Names are canonical-case here;
+// HTTP/2 lowercases them and prepends pseudo-headers.
+// `never[i] == 1` marks sensitive fields (cookie,
+// authorization) for HPACK never-indexed encoding.
+struct NetHeaders {
+    names: Vec<String>,
+    values: Vec<String>,
+    never: Vec<i32>,
+}
+
+fn net_headers_push(h: &mut NetHeaders, name: &str,
+                    value: &str, never: i32) {
+    h.names.push(String::from(name));
+    h.values.push(String::from(value));
+    h.never.push(never);
+}
+
+fn net_method(client: &HttpClient) -> String {
+    if client.req_method.len() > 0 {
+        return client.req_method.clone();
     }
-    req.push_str(" HTTP/1.1\r\n");
-    req.push_str(&format!("Host: {}\r\n", url_host_header(url)));
-    req.push_str(&format!("User-Agent: {}\r\n", client.user_agent.clone()));
+    return String::from("GET");
+}
+
+fn net_build_headers(client: &HttpClient, url: &Url,
+                     proxy_auth: &str, etag: &str,
+                     last_modified: &str) -> NetHeaders {
+    let n: Vec<String> = Vec::new();
+    let v: Vec<String> = Vec::new();
+    let nv: Vec<i32> = Vec::new();
+    let mut h = NetHeaders { names: n, values: v, never: nv };
+    let method = net_method(client);
+    net_headers_push(&mut h, "User-Agent",
+                     &client.user_agent.clone(), 0);
     let dest = if client.req_dest.len() > 0 {
         client.req_dest.clone()
     } else {
@@ -1310,26 +1404,27 @@ fn net_build_request(client: &HttpClient, url: &Url, absolute_form: bool,
         ai += 1;
     }
     if !has_accept {
-        req.push_str(&format!("Accept: {}\r\n",
-                              net_accept_value(&dest)));
+        net_headers_push(&mut h, "Accept",
+                         &net_accept_value(&dest), 0);
     }
-    req.push_str("Accept-Language: en\r\n");
+    net_headers_push(&mut h, "Accept-Language", "en", 0);
     // Truthful: gzip only, no Brotli decoder yet.
-    req.push_str("Accept-Encoding: gzip\r\n");
+    net_headers_push(&mut h, "Accept-Encoding", "gzip", 0);
     let referer = net_referer_value(client, url);
     if referer.len() > 0 {
-        req.push_str(&format!("Referer: {}\r\n", referer));
+        net_headers_push(&mut h, "Referer", &referer, 0);
     }
     // Origin: CORS requests and non-GET/HEAD requests.
     if client.req_origin.len() > 0 &&
        client.req_origin.clone() != "null" &&
        (client.req_mode.clone() == "cors" ||
         (method != "GET" && method != "HEAD")) {
-        req.push_str(&format!("Origin: {}\r\n",
-                              client.req_origin.clone()));
+        net_headers_push(&mut h, "Origin",
+                         &client.req_origin.clone(), 0);
     }
     if dest == "document" {
-        req.push_str("Upgrade-Insecure-Requests: 1\r\n");
+        net_headers_push(&mut h, "Upgrade-Insecure-Requests",
+                         "1", 0);
     }
     // Fetch Metadata (truthful values; same-site is not
     // distinguished from cross-site without a public-suffix
@@ -1353,36 +1448,43 @@ fn net_build_request(client: &HttpClient, url: &Url, absolute_form: bool,
     } else {
         String::from("cross-site")
     };
-    req.push_str(&format!("Sec-Fetch-Dest: {}\r\n", dest));
-    req.push_str(&format!("Sec-Fetch-Mode: {}\r\n", mode));
-    req.push_str(&format!("Sec-Fetch-Site: {}\r\n", site));
+    net_headers_push(&mut h, "Sec-Fetch-Dest", &dest, 0);
+    net_headers_push(&mut h, "Sec-Fetch-Mode", &mode, 0);
+    net_headers_push(&mut h, "Sec-Fetch-Site", &site, 0);
     if mode == "navigate" && dest == "document" {
-        req.push_str("Sec-Fetch-User: ?1\r\n");
+        net_headers_push(&mut h, "Sec-Fetch-User", "?1", 0);
     }
     if client.req_no_cookies == 0 {
         let cookie = net_jar_header(&client.jar, url);
         if cookie.len() > 0 {
-            req.push_str(&format!("Cookie: {}\r\n", cookie));
+            net_headers_push(&mut h, "Cookie", &cookie, 1);
         }
     }
     if etag.len() > 0 {
-        req.push_str(&format!("If-None-Match: {}\r\n", etag));
+        net_headers_push(&mut h, "If-None-Match", etag, 0);
     }
     if last_modified.len() > 0 {
-        req.push_str(&format!("If-Modified-Since: {}\r\n", last_modified));
+        net_headers_push(&mut h, "If-Modified-Since",
+                         last_modified, 0);
     }
     if proxy_auth.len() > 0 {
-        req.push_str(&format!("Proxy-Authorization: Basic {}\r\n", proxy_auth));
+        net_headers_push(&mut h, "Proxy-Authorization",
+                         &format!("Basic {}", proxy_auth), 1);
     }
-    // Stage 5b fetch/XHR extra headers + body. Header names and
+    // Stage 5b fetch/XHR extra headers. Header names and
     // values were validated by the caller (no CR/LF, and the
     // forbidden-header filter keeps identity headers ours).
     let mut hi = 0;
     while hi < client.req_hnames.len() {
-        req.push_str(&client.req_hnames[hi].clone());
-        req.push_str(": ");
-        req.push_str(&client.req_hvalues[hi].clone());
-        req.push_str("\r\n");
+        let lower = css_lower(&client.req_hnames[hi].clone());
+        let never = if lower == "authorization" ||
+                       lower == "cookie" {
+            1
+        } else {
+            0
+        };
+        net_headers_push(&mut h, &client.req_hnames[hi].clone(),
+                         &client.req_hvalues[hi].clone(), never);
         hi += 1;
     }
     if client.req_body.len() > 0 ||
@@ -1390,11 +1492,37 @@ fn net_build_request(client: &HttpClient, url: &Url, absolute_form: bool,
         (client.req_method.clone() == "POST" ||
          client.req_method.clone() == "PUT" ||
          client.req_method.clone() == "PATCH")) {
-        req.push_str(&format!("Content-Length: {}\r\n",
-                              client.req_body.len()));
+        net_headers_push(&mut h, "Content-Length",
+                         &format!("{}", client.req_body.len()), 0);
     }
-    // Truthful: no connection pooling yet (Stage 7 design
-    // note in docs/HTTP2.md), one connection per request.
+    return h;
+}
+
+fn net_build_request(client: &HttpClient, url: &Url, absolute_form: bool,
+                     proxy_auth: &str, etag: &str,
+                     last_modified: &str) -> String {
+    let mut req = String::from("");
+    req.push_str(&net_method(client));
+    req.push_str(" ");
+    if absolute_form {
+        req.push_str(&url_to_string(url));
+    } else {
+        req.push_str(&url_request_target(url));
+    }
+    req.push_str(" HTTP/1.1\r\n");
+    req.push_str(&format!("Host: {}\r\n", url_host_header(url)));
+    let h = net_build_headers(client, url, proxy_auth, etag,
+                              last_modified);
+    let mut i = 0;
+    while i < h.names.len() {
+        req.push_str(&h.names[i].clone());
+        req.push_str(": ");
+        req.push_str(&h.values[i].clone());
+        req.push_str("\r\n");
+        i += 1;
+    }
+    // Truthful for HTTP/1.1: one connection per request
+    // (pooling is HTTP/2-only; see docs/HTTP2.md).
     req.push_str("Connection: close\r\n");
     req.push_str("\r\n");
     if client.req_body.len() > 0 {
@@ -1403,9 +1531,359 @@ fn net_build_request(client: &HttpClient, url: &Url, absolute_form: bool,
     return req;
 }
 
+// HTTP/2 header list: pseudo-headers first, then the
+// shared regular fields lowercased, minus
+// connection-specific fields (RFC 9113 Section 8.2.2).
+// A page-supplied Content-Length that disagrees with the
+// actual body is dropped in favour of ours (the last
+// Content-Length in the shared list, when present).
+fn net_build_h2_headers(client: &HttpClient, url: &Url,
+                        etag: &str,
+                        last_modified: &str) -> NetHeaders {
+    let n: Vec<String> = Vec::new();
+    let v: Vec<String> = Vec::new();
+    let nv: Vec<i32> = Vec::new();
+    let mut h = NetHeaders { names: n, values: v, never: nv };
+    net_headers_push(&mut h, ":method", &net_method(client), 0);
+    net_headers_push(&mut h, ":scheme", &url.scheme.clone(), 0);
+    net_headers_push(&mut h, ":path",
+                     &url_request_target(url), 0);
+    net_headers_push(&mut h, ":authority",
+                     &url_host_header(url), 0);
+    let shared = net_build_headers(client, url, "", etag,
+                                   last_modified);
+    // Find our Content-Length (last one) if any.
+    let mut our_cl = -1;
+    let mut ci = 0;
+    while ci < shared.names.len() {
+        if css_lower(&shared.names[ci].clone()) ==
+           "content-length" {
+            our_cl = ci;
+        }
+        ci += 1;
+    }
+    let mut i = 0;
+    while i < shared.names.len() {
+        let lower = css_lower(&shared.names[i].clone());
+        let drop = lower == "host" || lower == "connection" ||
+            lower == "keep-alive" ||
+            lower == "proxy-connection" ||
+            lower == "transfer-encoding" ||
+            lower == "upgrade" ||
+            lower == "proxy-authorization" ||
+            (lower.len() > 0 && (lower[0] as i32) == 58) ||
+            (lower == "te" &&
+             shared.values[i].clone() != "trailers") ||
+            (lower == "content-length" && i != our_cl);
+        if !drop {
+            net_headers_push(&mut h, &lower,
+                             &shared.values[i].clone(),
+                             shared.never[i]);
+        }
+        i += 1;
+    }
+    return h;
+}
+
+
+// ---- HTTP/2 connection pool ----
+//
+// 4 slots keyed by exact origin ("https://host[:port]").
+// TcpStreams live in a channel in h2_pool_queue order;
+// slot state (HPACK tables, windows, TLS state) lives in
+// the H2Slot fields. Checkout rotates the channel at most
+// queue-length times. Idle connections older than 60 s
+// and GOAWAY'd connections are closed instead of reused;
+// a connection the server closed while idle is detected
+// on use and retried (see net_fetch_once).
+
+const NET_H2_POOL_IDLE_MS: i64 = 60000;
+
+fn net_h2_origin(url: &Url) -> String {
+    return format!("https://{}", url_host_header(url));
+}
+
+fn net_h2_slot_mut(client: &mut HttpClient,
+                   idx: i32) -> &mut H2Slot {
+    if idx == 0 {
+        return &mut client.h2_slot0;
+    }
+    if idx == 1 {
+        return &mut client.h2_slot1;
+    }
+    if idx == 2 {
+        return &mut client.h2_slot2;
+    }
+    return &mut client.h2_slot3;
+}
+
+fn net_h2_queue_shift(client: &mut HttpClient) -> i32 {
+    if client.h2_pool_queue.len() == 0 {
+        return -1;
+    }
+    let front = client.h2_pool_queue[0];
+    let mut i = 0;
+    while i + 1 < client.h2_pool_queue.len() {
+        client.h2_pool_queue[i] = client.h2_pool_queue[i + 1];
+        i += 1;
+    }
+    let n = client.h2_pool_queue.len();
+    client.h2_pool_queue.truncate(n - 1);
+    return front;
+}
+
+// Close a pooled stream (TLS close_notify via a rebuilt
+// connection) and invalidate its slot.
+fn net_h2_close_pooled(client: &mut HttpClient, idx: i32,
+                       stream: TcpStream) {
+    let slot = net_h2_slot_mut(&mut *client, idx);
+    let mut conn = h2_conn_from_slot(&*slot, stream);
+    slot.valid = 0;
+    slot.origin = String::from("");
+    h2_conn_close(&mut conn);
+}
+
+// Run one exchange on a live HTTP/2 connection and shape
+// it as an HttpResponse (alpn "h2", h2_retry from the
+// HTTP/2 layer).
+fn net_h2_exchange(client: &mut HttpClient,
+                   conn: &mut H2Conn, url: &Url,
+                   etag: &str,
+                   last_modified: &str) -> HttpResponse {
+    let h = net_build_h2_headers(&*client, url, etag,
+                                 last_modified);
+    let mut body: Vec<u8> = Vec::new();
+    byt_push_str(&mut body, &client.req_body.clone());
+    let is_head = if net_method(&*client) == "HEAD" {
+        1
+    } else {
+        0
+    };
+    let h2resp = h2_request(&mut *conn, &h.names, &h.values,
+                            &h.never, &body, is_head,
+                            NET_MAX_BODY);
+    let mut resp = net_blank_response();
+    resp.final_url = url_to_string(url);
+    resp.alpn = String::from("h2");
+    resp.h2_retry = h2resp.retry;
+    if h2resp.ok == 1 {
+        resp.status = h2resp.status;
+        let mut i = 0;
+        while i < h2resp.names.len() {
+            resp.header_names.push(h2resp.names[i].clone());
+            resp.header_values.push(h2resp.values[i].clone());
+            i += 1;
+        }
+        i = 0;
+        while i < h2resp.body.len() {
+            resp.body.push(h2resp.body[i]);
+            i += 1;
+        }
+    } else {
+        resp.error = h2resp.error.clone();
+        resp.status = 0;
+    }
+    return net_clone_response(&resp);
+}
+
+// One pooled-connection candidate: use it when the slot
+// matches the origin and is fresh, close it when stale
+// or GOAWAY'd, rotate it to the back otherwise. Returns
+// h2_retry == -2 for "keep looking" (rotated/closed);
+// any other value is the exchange result. Split out of
+// the rotation loop because Ferra's borrow checker
+// rejects moving the stream in loop branches.
+fn net_h2_pool_try_one(client: &mut HttpClient, url: &Url,
+                       origin: &str, etag: &str,
+                       last_modified: &str, stream: TcpStream,
+                       idx: i32, now: i64) -> HttpResponse {
+    let mut resp = net_blank_response();
+    resp.final_url = url_to_string(url);
+    resp.h2_retry = -2;
+    // Rebuild the connection first and move it exactly
+    // once at the end: Ferra's borrow checker rejects
+    // moving `stream`/`conn` in disjoint branches.
+    let slot = net_h2_slot_mut(&mut *client, idx);
+    let valid = slot.valid;
+    let slot_origin = slot.origin.clone();
+    let goaway = slot.goaway;
+    let idle_ms = now - slot.last_used_ms;
+    let mut conn = h2_conn_from_slot(&*slot, stream);
+    let mut pool_it = 0;
+    if valid == 0 || goaway == 1 ||
+       idle_ms > NET_H2_POOL_IDLE_MS {
+        h2_conn_close(&mut conn);
+    } else if slot_origin != origin {
+        // Another origin: rotate to the back.
+        pool_it = 1;
+    } else {
+        // Hit: exchange, check back in if still usable.
+        resp = net_h2_exchange(&mut *client, &mut conn,
+                               url, etag, last_modified);
+        if conn.dead == 0 && conn.goaway == 0 {
+            pool_it = 1;
+        } else {
+            h2_conn_close(&mut conn);
+        }
+    }
+    let slot2 = net_h2_slot_mut(&mut *client, idx);
+    let tcp = h2_conn_into_slot(conn, slot2);
+    if pool_it == 1 {
+        client.h2_pool_tx.send(tcp);
+        client.h2_pool_queue.push(idx);
+    } else {
+        // TLS close_notify already sent; dropping the
+        // TcpStream closes the socket.
+        let slot3 = net_h2_slot_mut(&mut *client, idx);
+        slot3.valid = 0;
+        slot3.origin = String::from("");
+        let _ = tcp;
+    }
+    return resp;
+}
+
+// Try a pooled connection for this origin. A pool miss
+// returns h2_retry == -1 (caller connects fresh).
+fn net_h2_pool_request(client: &mut HttpClient, url: &Url,
+                       etag: &str,
+                       last_modified: &str) -> HttpResponse {
+    let mut miss = net_blank_response();
+    miss.final_url = url_to_string(url);
+    miss.h2_retry = -1;
+    let origin = net_h2_origin(url);
+    let now = std::time::unix_now_millis();
+    let mut rotations = client.h2_pool_queue.len();
+    while rotations > 0 {
+        rotations -= 1;
+        let stream = match client.h2_pool_rx.try_recv() {
+            Some(v) => v,
+            None => {
+                // Queue/channel desync should not happen;
+                // reset the queue rather than wedge.
+                client.h2_pool_queue.truncate(0);
+                return net_clone_response(&miss);
+            }
+        };
+        let idx = net_h2_queue_shift(&mut *client);
+        if idx < 0 {
+            // Stream without a slot: drop it (closes).
+            continue;
+        }
+        let resp = net_h2_pool_try_one(&mut *client, url,
+                                       &origin, etag,
+                                       last_modified, stream,
+                                       idx, now);
+        if resp.h2_retry != -2 {
+            return resp;
+        }
+    }
+    return net_clone_response(&miss);
+}
+
+// Pool a fresh HTTP/2 connection after a successful
+// exchange. Evicts the oldest pooled connection when all
+// slots are taken; closes the new one instead when its
+// origin is already pooled.
+fn net_h2_pool_checkin(client: &mut HttpClient, conn: H2Conn) {
+    let mut conn = conn;
+    // Already pooled for this origin?
+    let mut i = 0;
+    while i < 4 {
+        let slot = net_h2_slot_mut(&mut *client, i);
+        if slot.valid == 1 && slot.origin.clone() ==
+           conn.origin.clone() {
+            h2_conn_close(&mut conn);
+            return;
+        }
+        i += 1;
+    }
+    // Free slot?
+    let mut free_idx = -1;
+    i = 0;
+    while i < 4 {
+        let slot = net_h2_slot_mut(&mut *client, i);
+        if slot.valid == 0 {
+            free_idx = i;
+            break;
+        }
+        i += 1;
+    }
+    if free_idx < 0 {
+        // Evict the oldest pooled connection.
+        if client.h2_pool_queue.len() == 0 {
+            h2_conn_close(&mut conn);
+            return;
+        }
+        let stream = match client.h2_pool_rx.try_recv() {
+            Some(v) => v,
+            None => {
+                client.h2_pool_queue.truncate(0);
+                h2_conn_close(&mut conn);
+                return;
+            }
+        };
+        let idx = net_h2_queue_shift(&mut *client);
+        if idx < 0 {
+            h2_conn_close(&mut conn);
+            return;
+        }
+        net_h2_close_pooled(&mut *client, idx, stream);
+        free_idx = idx;
+    }
+    let slot = net_h2_slot_mut(&mut *client, free_idx);
+    let tcp = h2_conn_into_slot(conn, slot);
+    client.h2_pool_tx.send(tcp);
+    client.h2_pool_queue.push(free_idx);
+}
+
+fn net_idempotent(client: &HttpClient) -> bool {
+    let method = net_method(client);
+    return method == "GET" || method == "HEAD" ||
+           method == "PUT" || method == "DELETE" ||
+           method == "OPTIONS" || method == "TRACE";
+}
+
 // One request/response exchange (no redirect following).
+// HTTPS with HTTP/2 enabled tries the connection pool
+// first, then a fresh connection (ALPN h2,http/1.1 with
+// HTTP/1.1 fallback). One retry is allowed when the
+// HTTP/2 layer reports the request was definitely not
+// processed (GOAWAY/REFUSED_STREAM, any method) or the
+// connection was stale with no response bytes
+// (idempotent methods only).
 fn net_fetch_once(client: &mut HttpClient, url: &Url, etag: &str,
                   last_modified: &str) -> HttpResponse {
+    let is_https = url.scheme.clone() == "https";
+    let mut attempt = 0;
+    loop {
+        if is_https && client.h2_enabled == 1 && attempt == 0 {
+            let pooled = net_h2_pool_request(&mut *client, url,
+                                             etag, last_modified);
+            if pooled.h2_retry != -1 {
+                let retryable = pooled.h2_retry == 1 ||
+                    (pooled.h2_retry == 2 &&
+                     net_idempotent(&*client));
+                if retryable {
+                    attempt += 1;
+                    continue;
+                }
+                return pooled;
+            }
+        }
+        let fresh = net_fetch_fresh(&mut *client, url, etag,
+                                    last_modified);
+        let retryable = fresh.h2_retry == 1 ||
+            (fresh.h2_retry == 2 && net_idempotent(&*client));
+        if retryable && attempt < 1 {
+            attempt += 1;
+            continue;
+        }
+        return fresh;
+    }
+}
+
+fn net_fetch_fresh(client: &mut HttpClient, url: &Url, etag: &str,
+                   last_modified: &str) -> HttpResponse {
     let mut resp = net_blank_response();
     resp.final_url = url_to_string(url);
     let is_https = url.scheme.clone() == "https";
@@ -1471,6 +1949,63 @@ fn net_fetch_addrs(client: &mut HttpClient, url: &Url,
             return net_clone_response(&resp);
         },
     }
+}
+
+
+// Fresh HTTP/2 connection exchange + pool checkin.
+fn net_fetch_h2_fresh(client: &mut HttpClient, url: &Url,
+                      ts: tls::TlsStream, etag: &str,
+                      last_modified: &str) -> HttpResponse {
+    let origin = net_h2_origin(url);
+    let mut h2conn = h2_conn_new(ts, &origin);
+    if h2_conn_open(&mut h2conn) == 0 {
+        let mut resp = net_blank_response();
+        resp.final_url = url_to_string(url);
+        resp.alpn = String::from("h2");
+        resp.error = h2conn.open_error.clone();
+        resp.h2_retry = 2;
+        return net_clone_response(&resp);
+    }
+    let h2resp = net_h2_exchange(&mut *client, &mut h2conn,
+                                 url, etag, last_modified);
+    if h2conn.dead == 0 && h2conn.goaway == 0 {
+        net_h2_pool_checkin(&mut *client, h2conn);
+    } else {
+        h2_conn_close(&mut h2conn);
+    }
+    return h2resp;
+}
+
+
+// HTTP/1.1 exchange on an established TLS connection.
+fn net_fetch_h1_tls(client: &mut HttpClient, url: &Url,
+                    ts_in: tls::TlsStream, alpn: &str,
+                    etag: &str,
+                    last_modified: &str) -> HttpResponse {
+    let mut resp = net_blank_response();
+    resp.final_url = url_to_string(url);
+    let mut ts = ts_in;
+    let req = net_build_request(&*client, url, false, "", etag,
+                                last_modified);
+    match ts.write_str(&req) {
+        Ok(()) => {},
+        Err(e) => {
+            resp.error = e;
+            return net_clone_response(&resp);
+        },
+    }
+    let raw = match net_read_all_tls(&mut ts) {
+        Ok(v) => v,
+        Err(e) => {
+            resp.error = e;
+            return net_clone_response(&resp);
+        },
+    };
+    let _ = ts.close();
+    resp = net_parse_response(&raw);
+    resp.alpn = String::from(alpn);
+    resp.final_url = url_to_string(url);
+    return net_clone_response(&resp);
 }
 
 fn net_fetch_on_stream(client: &mut HttpClient, url: &Url,
@@ -1552,7 +2087,13 @@ fn net_fetch_on_stream(client: &mut HttpClient, url: &Url,
         }
         let ca = client.ca_pem.clone();
         let mut ts = tls::new_stream(stream);
-        let conn = tls::connect(&mut ts, &url.host.clone(), &ca);
+        let alpn_offer = if client.h2_enabled == 1 {
+            "h2,http/1.1"
+        } else {
+            "http/1.1"
+        };
+        let conn = tls::connect_alpn(&mut ts, &url.host.clone(),
+                                     &ca, alpn_offer);
         match conn {
             Ok(()) => {},
             Err(e) => {
@@ -1561,28 +2102,29 @@ fn net_fetch_on_stream(client: &mut HttpClient, url: &Url,
             },
         }
         resp.alpn = ts.alpn();
-        let req = net_build_request(&*client, url, false, "", etag,
-                                    last_modified);
-        match ts.write_str(&req) {
-            Ok(()) => {},
-            Err(e) => {
-                resp.error = e;
-                return net_clone_response(&resp);
-            },
+        // HTTP/2 on this fresh connection when the server
+        // selected h2 (never an HTTP/1.1 request on an h2
+        // connection); pooled afterwards if still usable.
+        // Match form: Ferra's borrow checker rejects moving
+        // `ts` in an if-branch that the HTTP/1.1 path below
+        // also uses.
+        // Both arms move `ts` and return: Ferra's borrow
+        // checker rejects moving it in one branch while a
+        // later path also uses it.
+        match resp.alpn.clone() == "h2" {
+            true => {
+                return net_fetch_h2_fresh(&mut *client, url,
+                                          ts, etag,
+                                          last_modified);
+            }
+            false => {
+                // HTTP/1.1 fallback: server selected
+                // http/1.1 or no ALPN at all.
+                return net_fetch_h1_tls(&mut *client, url,
+                                        ts, &resp.alpn.clone(),
+                                        etag, last_modified);
+            }
         }
-        let raw = match net_read_all_tls(&mut ts) {
-            Ok(v) => v,
-            Err(e) => {
-                resp.error = e;
-                return net_clone_response(&resp);
-            },
-        };
-        let _ = ts.close();
-        let alpn = resp.alpn.clone();
-        resp = net_parse_response(&raw);
-        resp.alpn = alpn;
-        resp.final_url = url_to_string(url);
-        return net_clone_response(&resp);
     } else {
     // Plain HTTP (absolute-form through a proxy).
     let proxy_auth = if use_proxy {
@@ -1652,6 +2194,11 @@ pub fn net_fetch(client: &mut HttpClient, raw_url: &str) -> HttpResponse {
 pub fn net_fetch_url(client: &mut HttpClient, start: &Url) -> HttpResponse {
     let mut url = url_clone(start);
     let mut redirects = 0;
+    // One retry for an idempotent GET whose body arrived
+    // truncated (observed live: Cloudflare challenge page
+    // cut mid-gzip through the egress proxy; a refetch
+    // served the whole page). Browsers retry these too.
+    let mut retried = 0;
     loop {
         if url.scheme.clone() != "http" && url.scheme.clone() != "https" {
             let mut resp = net_blank_response();
@@ -1684,6 +2231,18 @@ pub fn net_fetch_url(client: &mut HttpClient, start: &Url) -> HttpResponse {
         let mut resp = net_fetch_once(&mut *client, &url, &etag, &last_modified);
         resp.redirects = redirects;
         if resp.status == 0 {
+            if is_get && retried == 0 &&
+               (css_find(&resp.error.clone(),
+                         "truncated response", 0) >= 0 ||
+                resp.error.clone() ==
+                    "tls handshake failed") {
+                // "tls handshake failed" is the tls
+                // package's collapsed transport-reset error
+                // (also returned by reads); a reset before
+                // a complete response is retryable for GET.
+                retried = 1;
+                continue;
+            }
             return net_clone_response(&resp);
         }
         // Store cookies from every response in the chain
@@ -1752,8 +2311,16 @@ pub fn net_fetch_url(client: &mut HttpClient, start: &Url) -> HttpResponse {
                     resp.body = decoded;
                 }
                 Err(e) => {
+                    if is_get && retried == 0 {
+                        retried = 1;
+                        continue;
+                    }
+                    // Keep status and headers (a 403
+                    // challenge page must stay a 403
+                    // challenge page); the undecodable
+                    // body is dropped, not parsed as HTML.
                     resp.error = format!("gzip: {}", e);
-                    resp.status = 0;
+                    resp.body.truncate(0);
                     return net_clone_response(&resp);
                 },
             }
@@ -2369,4 +2936,76 @@ fn net_profile_persistence_round_trip() {
     // Malformed profile text is skipped, never fatal.
     let mut jar3 = net_jar_new();
     assert_eq!(net_jar_deserialize(&mut jar3, "garbage\n\t\t\n"), 0);
+}
+
+#[test]
+fn net_h2_headers_shape() {
+    let mut client = net_client_blank();
+    let url = url_parse("https://example.com:8443/a?b=1");
+    net_jar_store(&mut client.jar, &url,
+                  "sid=xyz; Path=/; Secure");
+    // Page-supplied connection-specific headers must be
+    // dropped for HTTP/2; authorization is never-indexed.
+    client.req_method = String::from("POST");
+    client.req_body = String::from("hello");
+    client.req_hnames.push(String::from("Connection"));
+    client.req_hvalues.push(String::from("keep-alive"));
+    client.req_hnames.push(String::from("Authorization"));
+    client.req_hvalues.push(String::from("Bearer secret"));
+    client.req_hnames.push(String::from("Content-Length"));
+    client.req_hvalues.push(String::from("999"));
+    client.req_hnames.push(String::from("X-Custom"));
+    client.req_hvalues.push(String::from("v"));
+    let h = net_build_h2_headers(&client, &url, "", "");
+    assert_eq!(h.names[0].clone(), ":method");
+    assert_eq!(h.values[0].clone(), "POST");
+    assert_eq!(h.names[1].clone(), ":scheme");
+    assert_eq!(h.values[1].clone(), "https");
+    assert_eq!(h.names[2].clone(), ":path");
+    assert_eq!(h.values[2].clone(), "/a?b=1");
+    assert_eq!(h.names[3].clone(), ":authority");
+    assert_eq!(h.values[3].clone(), "example.com:8443");
+    let mut saw_cookie = 0;
+    let mut saw_auth = 0;
+    let mut saw_custom = 0;
+    let mut cl_count = 0;
+    let mut i = 4;
+    while i < h.names.len() {
+        let name = h.names[i].clone();
+        // All regular names lowercase, none connection-
+        // specific, no host (authority covers it).
+        assert_eq!(name, css_lower(&name));
+        assert!(name != "connection");
+        assert!(name != "host");
+        if name == "cookie" {
+            saw_cookie = 1;
+            assert_eq!(h.never[i], 1);
+            assert_eq!(h.values[i].clone(), "sid=xyz");
+        }
+        if name == "authorization" {
+            saw_auth = 1;
+            assert_eq!(h.never[i], 1);
+        }
+        if name == "x-custom" {
+            saw_custom = 1;
+        }
+        if name == "content-length" {
+            cl_count += 1;
+            // Ours (body length), not the page's 999.
+            assert_eq!(h.values[i].clone(), "5");
+        }
+        i += 1;
+    }
+    assert_eq!(saw_cookie, 1);
+    assert_eq!(saw_auth, 1);
+    assert_eq!(saw_custom, 1);
+    assert_eq!(cl_count, 1);
+    // Pool starts empty; origin key omits default port.
+    assert_eq!(client.h2_pool_queue.len(), 0);
+    assert_eq!(client.h2_enabled, 1);
+    let url2 = url_parse("https://example.com/x");
+    assert_eq!(net_h2_origin(&url2), "https://example.com");
+    assert!(net_idempotent(&client) == false);
+    client.req_method = String::from("GET");
+    assert!(net_idempotent(&client));
 }

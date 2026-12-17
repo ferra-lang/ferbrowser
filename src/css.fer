@@ -1481,6 +1481,57 @@ fn css_add_declaration(sheet: &mut Stylesheet, prop: &str, value: &str, importan
         if !done {
             css_push_decl(&mut *sheet, "list-style-type", "disc", important);
         }
+    } else if prop == "grid-column" || prop == "grid-row" {
+        // <start> [ / <end> ]
+        let parts = css_split_top(value, 47);
+        let start = if parts.len() >= 1 { css_trim(&parts[0].clone()) } else { String::from("auto") };
+        let end = if parts.len() >= 2 { css_trim(&parts[1].clone()) } else { String::from("auto") };
+        let mut n1: Vec<u8> = Vec::new();
+        byt_push_str(&mut n1, prop);
+        byt_push_str(&mut n1, "-start");
+        css_push_decl(&mut *sheet, &byt_to_string(&n1), &start, important);
+        let mut n2: Vec<u8> = Vec::new();
+        byt_push_str(&mut n2, prop);
+        byt_push_str(&mut n2, "-end");
+        css_push_decl(&mut *sheet, &byt_to_string(&n2), &end, important);
+    } else if prop == "grid-template" {
+        // Subset: <rows> / <columns>, or a lone track list /
+        // areas block. The areas+track-size form
+        // ("a a" 1fr "b b" 2fr / 1fr 1fr) keeps only the areas
+        // and columns; row sizes from that form are dropped.
+        let parts = css_split_top(value, 47);
+        if parts.len() >= 2 {
+            let left = css_trim(&parts[0].clone());
+            let right = css_trim(&parts[1].clone());
+            if css_find(&left, "\"", 0) >= 0 {
+                css_push_decl(&mut *sheet, "grid-template-areas", &left, important);
+            } else {
+                css_push_decl(&mut *sheet, "grid-template-rows", &left, important);
+            }
+            css_push_decl(&mut *sheet, "grid-template-columns", &right, important);
+        } else if css_find(value, "\"", 0) >= 0 {
+            css_push_decl(&mut *sheet, "grid-template-areas", value, important);
+        } else {
+            css_push_decl(&mut *sheet, "grid-template-rows", value, important);
+        }
+    } else if prop == "place-items" || prop == "place-content" ||
+              prop == "place-self" {
+        // <align> [ <justify> ]
+        let parts = css_split_ws(value);
+        if parts.len() >= 1 {
+            let align = parts[0].clone();
+            let justify = if parts.len() >= 2 { parts[1].clone() } else { align.clone() };
+            if prop == "place-items" {
+                css_push_decl(&mut *sheet, "align-items", &align, important);
+                css_push_decl(&mut *sheet, "justify-items", &justify, important);
+            } else if prop == "place-self" {
+                css_push_decl(&mut *sheet, "align-self", &align, important);
+                css_push_decl(&mut *sheet, "justify-self", &justify, important);
+            } else {
+                css_push_decl(&mut *sheet, "align-content", &align, important);
+                css_push_decl(&mut *sheet, "justify-content", &justify, important);
+            }
+        }
     } else {
         css_push_decl(&mut *sheet, prop, value, important);
     }
@@ -2427,7 +2478,7 @@ fn css_supports_ok(prelude: &str) -> bool {
 }
 
 pub fn css_known_property(prop: &str) -> bool {
-    let known = "display visibility color background-color font-size font-weight font-family font-style line-height text-align white-space list-style-type direction width height max-width max-height min-width min-height box-sizing position float clear overflow overflow-x overflow-y opacity text-decoration text-decoration-line vertical-align margin margin-top margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom padding-left border border-width border-style border-color background font flex grid gap transform transition animation content cursor top right bottom left flex-direction flex-wrap justify-content align-items align-self align-content flex-grow flex-shrink flex-basis row-gap column-gap order z-index border-radius text-indent inset flex-flow place-items place-content";
+    let known = "display visibility color background-color font-size font-weight font-family font-style line-height text-align white-space list-style-type direction width height max-width max-height min-width min-height box-sizing position float clear overflow overflow-x overflow-y opacity text-decoration text-decoration-line vertical-align margin margin-top margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom padding-left border border-width border-style border-color background font flex grid gap transform transition animation content cursor top right bottom left flex-direction flex-wrap justify-content align-items align-self align-content flex-grow flex-shrink flex-basis row-gap column-gap order z-index border-radius text-indent inset flex-flow place-items place-content place-self justify-items justify-self grid-template-columns grid-template-rows grid-template-areas grid-auto-columns grid-auto-rows grid-auto-flow grid-column grid-column-start grid-column-end grid-row grid-row-start grid-row-end grid-area grid-template";
     return css_token_contains(known, prop);
 }
 

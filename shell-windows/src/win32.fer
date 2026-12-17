@@ -1,0 +1,1094 @@
+// win32 — Win32 access from pure Ferra, with no FFI and no C.
+//
+// Ferra has no foreign-function interface and the asm!
+// whitelist has no segment-register operands, so there is
+// no PEB walk and no declared import of user32/gdi32.
+// This module bootstraps the Win32 API from first
+// principles instead:
+//
+//   1. A bare Ferra fn coerces to a fn value whose slot
+//      holds the function's code address. Reading that
+//      slot gives an address inside our own .text.
+//   2. Scanning down page by page from there finds our
+//      image base (MZ + PE signature + PE32+ optional
+//      header + SizeOfImage covering the code address,
+//      so a stray "MZ" inside the image cannot match).
+//      The scan never leaves the image: every page
+//      between the code and the base is mapped, and the
+//      base page itself validates, so the scan stops
+//      before reading below the image.
+//   3. Our own PE import directory names kernel32.dll
+//      (the Ferra Windows runtime always imports it) and
+//      its IAT holds live function addresses. Some of
+//      those functions are forwarded and actually live
+//      in kernelbase.dll, so each distinct IAT target
+//      module is scanned for its base the same way and
+//      its export table is searched for LoadLibraryA
+//      and GetProcAddress; whichever module (kernel32
+//      proper or kernelbase) exports them wins.
+//   4. LoadLibraryA("user32.dll" / "gdi32.dll") plus
+//      GetProcAddress resolve everything else.
+//
+// Calls go through win_call: one asm! block that pins
+// rcx/rdx/r8/r9 to arguments 1-4, copies arguments 5-12
+// from an argument block to [rsp+32..rsp+88] (past the
+// 32-byte shadow space), dynamically 16-aligns rsp
+// (the same trick the Ferra runtime itself uses before
+// calling an import), and calls the target in r10.
+// Callee-saved registers Ferra may hold values in
+// (rbx, rsi, rdi, r12-r15) are pushed before and popped
+// after; rbp is the Ferra frame pointer and Win64
+// callees preserve it, so it is left alone. The asm!
+// spill rule also keeps Ferra locals in stack slots
+// across the block, so the only registers the block
+// must restore are the ones it pushed itself.
+//
+// One encoder quirk is worked around here: the direct
+// asm! encoder emits the displacement byte before the
+// SIB byte for [rsp+disp] operands, which decodes as a
+// different instruction entirely (verified by
+// disassembling a probe .exe). Stack-argument stores
+// therefore go through rsi, loaded with `lea rsi, [rsp]`
+// (no displacement, encodes correctly). rsi is safe to
+// clobber because it was pushed above.
+//
+// Packed Win32 structures (MSG, WNDCLASSEXA, BITMAPINFO,
+// C strings, the framebuffer) cannot live in a Vec<u8>
+// or Vec<u32>: Ferra Vec elements are uniform 8-byte
+// slots. They live in Vec<i64> word buffers instead,
+// where each slot is exactly 8 packed bytes in memory,
+// addressed with the win_words_* helpers below.
+
+// ---- raw memory -------------------------------------------------
+
+pub fn win_peek_u8(addr: i64) -> i32 {
+    let p = addr as *mut u8;
+    unsafe {
+        return p.read_volatile() as i32;
+    }
+}
+
+pub fn win_peek_u16(addr: i64) -> i32 {
+    let p = addr as *mut u16;
+    unsafe {
+        return p.read_volatile() as i32;
+    }
+}
+
+pub fn win_peek_u32(addr: i64) -> i64 {
+    let p = addr as *mut u32;
+    unsafe {
+        return p.read_volatile() as i64;
+    }
+}
+
+pub fn win_peek_u64(addr: i64) -> i64 {
+    let p = addr as *mut i64;
+    unsafe {
+        return p.read_volatile();
+    }
+}
+
+pub fn win_poke_u8(addr: i64, v: i32) {
+    let p = addr as *mut u8;
+    unsafe {
+        p.write_volatile(v as u8);
+    }
+}
+
+pub fn win_poke_u16(addr: i64, v: i32) {
+    let p = addr as *mut u16;
+    unsafe {
+        p.write_volatile(v as u16);
+    }
+}
+
+pub fn win_poke_u32(addr: i64, v: i32) {
+    let p = addr as *mut u32;
+    unsafe {
+        p.write_volatile(v as u32);
+    }
+}
+
+pub fn win_poke_u64(addr: i64, v: i64) {
+    let p = addr as *mut i64;
+    unsafe {
+        p.write_volatile(v);
+    }
+}
+
+// Read a NUL-terminated ASCII string at addr (bounded).
+pub fn win_read_cstr(addr: i64, max_len: i32) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < max_len {
+        let c = win_peek_u8(addr + (i as i64));
+        if c == 0 {
+            break;
+        }
+        buf.push(c as u8);
+        i += 1;
+    }
+    return ferbrowser::bytes::byt_to_string(&buf);
+}
+
+fn win_lower(c: i32) -> i32 {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    return c;
+}
+
+// Case-insensitive compare of a C string at addr with s.
+pub fn win_cstr_eq_ci(addr: i64, s: &str) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        let c = win_peek_u8(addr + (i as i64));
+        if win_lower(c) != win_lower(s[i] as i32) {
+            return false;
+        }
+        i += 1;
+    }
+    return win_peek_u8(addr + (s.len() as i64)) == 0;
+}
+
+// Exact compare of a C string at addr with s (export
+// names are case-sensitive).
+pub fn win_cstr_eq(addr: i64, s: &str) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        if win_peek_u8(addr + (i as i64)) != (s[i] as i32) {
+            return false;
+        }
+        i += 1;
+    }
+    return win_peek_u8(addr + (s.len() as i64)) == 0;
+}
+
+// ---- packed word buffers ----------------------------------------
+
+// A zeroed buffer of at least nbytes packed bytes.
+pub fn win_words_new(nbytes: i32) -> Vec<i64> {
+    let mut words: Vec<i64> = Vec::new();
+    let n = (nbytes + 7) / 8;
+    words.reserve(n);
+    let mut i = 0;
+    while i < n {
+        words.push(0 as i64);
+        i += 1;
+    }
+    return words;
+}
+
+// Address of the packed bytes. Retake this after any
+// operation that could grow the Vec; the shell never
+// grows a word buffer after creation.
+pub fn win_words_addr(words: &mut Vec<i64>) -> i64 {
+    if words.len() == 0 {
+        return 0;
+    }
+    // &raw of a Vec element through a &mut Vec is a
+    // codegen error; a reference asm operand is passed
+    // as its address, which is the same thing.
+    let first = &words[0];
+    let mut addr: i64 = 0;
+    unsafe {
+        asm!("mov {0}, {1}", out(reg) addr, in (reg) first);
+    }
+    return addr;
+}
+
+pub fn win_words_zero(words: &mut Vec<i64>) {
+    let mut i = 0;
+    while i < words.len() {
+        words[i] = 0 as i64;
+        i += 1;
+    }
+}
+
+pub fn win_words_poke32(words: &mut Vec<i64>, off: i32, v: i32) {
+    let base = win_words_addr(&mut *words);
+    win_poke_u32(base + (off as i64), v);
+}
+
+pub fn win_words_poke16(words: &mut Vec<i64>, off: i32, v: i32) {
+    let base = win_words_addr(&mut *words);
+    win_poke_u16(base + (off as i64), v);
+}
+
+pub fn win_words_poke64(words: &mut Vec<i64>, off: i32, v: i64) {
+    let base = win_words_addr(&mut *words);
+    win_poke_u64(base + (off as i64), v);
+}
+
+pub fn win_words_peek32(words: &mut Vec<i64>, off: i32) -> i64 {
+    let base = win_words_addr(&mut *words);
+    return win_peek_u32(base + (off as i64));
+}
+
+pub fn win_words_peek64(words: &mut Vec<i64>, off: i32) -> i64 {
+    let base = win_words_addr(&mut *words);
+    return win_peek_u64(base + (off as i64));
+}
+
+// Write s plus a NUL terminator at byte offset off.
+// Returns the C string address.
+pub fn win_words_put_cstr(
+    words: &mut Vec<i64>,
+    off: i32,
+    s: &str,
+) -> i64 {
+    let base = win_words_addr(&mut *words);
+    let mut i = 0;
+    while i < s.len() {
+        win_poke_u8(base + (off as i64) + (i as i64), s[i] as i32);
+        i += 1;
+    }
+    win_poke_u8(base + (off as i64) + (s.len() as i64), 0);
+    return base + (off as i64);
+}
+
+// Signed 16-bit halves of an lParam/wParam value.
+pub fn win_lo_word(v: i64) -> i32 {
+    let w = (v & 65535) as i32;
+    if w >= 32768 {
+        return w - 65536;
+    }
+    return w;
+}
+
+pub fn win_hi_word(v: i64) -> i32 {
+    return win_lo_word(v >> 16);
+}
+
+// ---- the generic Win64 call -------------------------------------
+
+// Call f with up to 12 integer/pointer arguments using
+// the Win64 ABI. args is padded with zeros to 12.
+pub fn win_call(f: i64, args: &Vec<i64>) -> i64 {
+    let mut block: Vec<i64> = Vec::new();
+    block.reserve(12);
+    let mut i = 0;
+    while i < 12 {
+        if i < args.len() {
+            block.push(args[i]);
+        } else {
+            block.push(0 as i64);
+        }
+        i += 1;
+    }
+    let a1 = block[0];
+    let a2 = block[1];
+    let a3 = block[2];
+    let a4 = block[3];
+    let bp: *mut i64 = unsafe {
+        &raw mut block[0]
+    };
+    let baddr = bp as i64;
+    let mut ret: i64 = 0;
+    unsafe {
+        asm!(
+            "push rbx\npush rsi\npush rdi\npush r12\npush r13\npush r14\npush r15\nmov rbx, rsp\nand rsp, -16\nsub rsp, 96\nlea rsi, [rsp]\nmov rax, [r11 + 32]\nmov [rsi + 32], rax\nmov rax, [r11 + 40]\nmov [rsi + 40], rax\nmov rax, [r11 + 48]\nmov [rsi + 48], rax\nmov rax, [r11 + 56]\nmov [rsi + 56], rax\nmov rax, [r11 + 64]\nmov [rsi + 64], rax\nmov rax, [r11 + 72]\nmov [rsi + 72], rax\nmov rax, [r11 + 80]\nmov [rsi + 80], rax\nmov rax, [r11 + 88]\nmov [rsi + 88], rax\ncall r10\nmov rsp, rbx\npop r15\npop r14\npop r13\npop r12\npop rdi\npop rsi\npop rbx",
+            in ("rcx") a1,
+            in ("rdx") a2,
+            in ("r8") a3,
+            in ("r9") a4,
+            in ("r10") f,
+            in ("r11") baddr,
+            out("rax") ret,
+        );
+    }
+    return ret;
+}
+
+pub fn win_call0(f: i64) -> i64 {
+    let args: Vec<i64> = Vec::new();
+    return win_call(f, &args);
+}
+
+pub fn win_call1(f: i64, a1: i64) -> i64 {
+    let mut args: Vec<i64> = Vec::new();
+    args.push(a1);
+    return win_call(f, &args);
+}
+
+pub fn win_call2(f: i64, a1: i64, a2: i64) -> i64 {
+    let mut args: Vec<i64> = Vec::new();
+    args.push(a1);
+    args.push(a2);
+    return win_call(f, &args);
+}
+
+pub fn win_call3(f: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    let mut args: Vec<i64> = Vec::new();
+    args.push(a1);
+    args.push(a2);
+    args.push(a3);
+    return win_call(f, &args);
+}
+
+pub fn win_call4(
+    f: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+) -> i64 {
+    let mut args: Vec<i64> = Vec::new();
+    args.push(a1);
+    args.push(a2);
+    args.push(a3);
+    args.push(a4);
+    return win_call(f, &args);
+}
+
+// ---- PE parsing ---------------------------------------------------
+
+fn win_anchor() -> i64 {
+    return 0;
+}
+
+// Code address of a Ferra function in this module.
+pub fn win_own_code_addr() -> i64 {
+    let mut slot: fn() -> i64 = win_anchor;
+    let pf: *mut fn() -> i64 = unsafe {
+        &raw mut slot
+    };
+    let p = (pf as usize) as *mut i64;
+    unsafe {
+        return p.read_volatile();
+    }
+}
+
+// Optional-header address, or 0 when base is not a
+// PE32+ image header.
+fn win_opt_header(base: i64) -> i64 {
+    if win_peek_u16(base) != 23117 {
+        return 0;
+    }
+    let lfanew = win_peek_u32(base + 60);
+    if lfanew < 64 || lfanew > 4096 {
+        return 0;
+    }
+    let pe = base + lfanew;
+    if win_peek_u32(pe) != 17744 {
+        return 0;
+    }
+    // COFF header is 20 bytes after the signature.
+    let opt = pe + 24;
+    if win_peek_u16(opt) != 523 {
+        return 0;
+    }
+    return opt;
+}
+
+pub fn win_pe_valid(base: i64) -> bool {
+    return win_opt_header(base) != 0;
+}
+
+fn win_size_of_image(base: i64) -> i64 {
+    let opt = win_opt_header(base);
+    if opt == 0 {
+        return 0;
+    }
+    return win_peek_u32(opt + 56);
+}
+
+// Data directory entry: index 0 = export, 1 = import.
+// Returns the RVA, 0 when absent.
+fn win_data_dir_rva(base: i64, index: i32) -> i64 {
+    let opt = win_opt_header(base);
+    if opt == 0 {
+        return 0;
+    }
+    if win_peek_u32(opt + 108) <= (index as i64) {
+        return 0;
+    }
+    return win_peek_u32(opt + 112 + (index as i64) * 8);
+}
+
+fn win_data_dir_size(base: i64, index: i32) -> i64 {
+    let opt = win_opt_header(base);
+    if opt == 0 {
+        return 0;
+    }
+    if win_peek_u32(opt + 108) <= (index as i64) {
+        return 0;
+    }
+    return win_peek_u32(opt + 112 + (index as i64) * 8 + 4);
+}
+
+// Image base of the module containing addr, found by
+// scanning down page by page. The candidate page must
+// hold a valid PE32+ header whose SizeOfImage covers
+// addr. Bounded to 512 MiB of scanning; returns 0 when
+// no base is found. Callers only pass addresses inside
+// a loaded image, so the scan stays on mapped pages
+// and stops at the base page.
+pub fn win_image_base_from(addr: i64) -> i64 {
+    let mut page = addr & -4096i64;
+    let mut steps = 0;
+    while steps < 131072 {
+        if win_pe_valid(page) {
+            let size = win_size_of_image(page);
+            if size > 0 && addr >= page && addr < page + size {
+                return page;
+            }
+        }
+        page -= 4096;
+        steps += 1;
+    }
+    return 0;
+}
+
+// Address of an exported function by exact name, or 0
+// when the module does not export it (or exports it as
+// a forwarder to another DLL, which only
+// GetProcAddress can chase; the bootstrap tries the
+// next candidate module in that case).
+pub fn win_export_lookup(base: i64, name: &str) -> i64 {
+    let rva = win_data_dir_rva(base, 0);
+    let size = win_data_dir_size(base, 0);
+    if rva == 0 || size < 40 {
+        return 0;
+    }
+    let dir = base + rva;
+    let n_names = win_peek_u32(dir + 24);
+    let n_funcs = win_peek_u32(dir + 20);
+    let funcs_rva = win_peek_u32(dir + 28);
+    let names_rva = win_peek_u32(dir + 32);
+    let ords_rva = win_peek_u32(dir + 36);
+    if funcs_rva == 0 || names_rva == 0 || ords_rva == 0 {
+        return 0;
+    }
+    let mut i: i64 = 0;
+    while i < n_names {
+        let name_rva = win_peek_u32(base + names_rva + i * 4);
+        if name_rva != 0 && win_cstr_eq(base + name_rva, name) {
+            let ord = win_peek_u16(base + ords_rva + i * 2) as i64;
+            if ord < 0 || ord >= n_funcs {
+                return 0;
+            }
+            let func_rva = win_peek_u32(base + funcs_rva + ord * 4);
+            if func_rva == 0 {
+                return 0;
+            }
+            if func_rva >= rva && func_rva < rva + size {
+                // Forwarder string, not code.
+                return 0;
+            }
+            return base + func_rva;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+pub struct WinImports {
+    names: Vec<String>,
+    addrs: Vec<i64>,
+}
+
+// Named imports of dll_name (case-insensitive) from the
+// image at base: parallel name / IAT-value lists.
+// Ordinal imports are skipped (the Ferra runtime only
+// emits named kernel32 imports).
+pub fn win_import_scan(base: i64, dll_name: &str) -> WinImports {
+    let mut names: Vec<String> = Vec::new();
+    let mut addrs: Vec<i64> = Vec::new();
+    let rva = win_data_dir_rva(base, 1);
+    if rva == 0 {
+        let empty_names: Vec<String> = Vec::new();
+        let empty_addrs: Vec<i64> = Vec::new();
+        return WinImports {
+            names: empty_names,
+            addrs: empty_addrs,
+        };
+    }
+    let mut d: i64 = 0;
+    while d < 256 {
+        let desc = base + rva + d * 20;
+        let ilt_rva = win_peek_u32(desc);
+        let name_rva = win_peek_u32(desc + 12);
+        let iat_rva = win_peek_u32(desc + 16);
+        if ilt_rva == 0 && name_rva == 0 && iat_rva == 0 {
+            break;
+        }
+        if name_rva != 0 && iat_rva != 0 && win_cstr_eq_ci(base + name_rva, dll_name) {
+            // OriginalFirstThunk may be 0 in some images;
+            // then the IAT doubles as the lookup table
+            // (but its entries are already resolved, so
+            // names would be lost). Ferra emits both.
+            let lookup_rva = if ilt_rva != 0 {
+                ilt_rva
+            } else {
+                iat_rva
+            };
+            let mut i: i64 = 0;
+            while i < 4096 {
+                let entry = win_peek_u64(base + lookup_rva + i * 8);
+                if entry == 0 {
+                    break;
+                }
+                if entry >= 0 {
+                    // Hint/name: u16 hint, then the name.
+                    let fname = win_read_cstr(base + entry + 2, 128);
+                    let faddr = win_peek_u64(base + iat_rva + i * 8);
+                    if fname.len() > 0 && faddr != 0 {
+                        names.push(fname);
+                        addrs.push(faddr);
+                    }
+                }
+                i += 1;
+            }
+        }
+        d += 1;
+    }
+    return WinImports { names: names, addrs: addrs };
+}
+
+fn win_import_find(imports: &WinImports, name: &str) -> i64 {
+    let mut i = 0;
+    while i < imports.names.len() {
+        if imports.names[i].clone() == name {
+            return imports.addrs[i];
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+// ---- bootstrap ----------------------------------------------------
+
+pub struct WinApi {
+    // kernel32 (via export search / LoadLibrary)
+    load_library: i64,
+    get_proc: i64,
+    get_module_handle: i64,
+    sleep: i64,
+    get_tick_count64: i64,
+    // user32
+    register_class_ex: i64,
+    create_window_ex: i64,
+    def_window_proc: i64,
+    peek_message: i64,
+    translate_message: i64,
+    dispatch_message: i64,
+    show_window: i64,
+    update_window: i64,
+    get_dc: i64,
+    release_dc: i64,
+    set_window_text: i64,
+    destroy_window: i64,
+    get_client_rect: i64,
+    validate_rect: i64,
+    load_cursor: i64,
+    set_cursor: i64,
+    set_focus: i64,
+    get_key_state: i64,
+    set_process_dpi_aware: i64, // optional, may be 0
+    // gdi32
+    set_dibits_to_device: i64,
+    // Diagnostics: what the bootstrap found / missed.
+    own_base: i64,
+    kernel_base: i64,
+    error: String,
+}
+
+fn win_api_blank() -> WinApi {
+    return WinApi {
+        load_library: 0,
+        get_proc: 0,
+        get_module_handle: 0,
+        sleep: 0,
+        get_tick_count64: 0,
+        register_class_ex: 0,
+        create_window_ex: 0,
+        def_window_proc: 0,
+        peek_message: 0,
+        translate_message: 0,
+        dispatch_message: 0,
+        show_window: 0,
+        update_window: 0,
+        get_dc: 0,
+        release_dc: 0,
+        set_window_text: 0,
+        destroy_window: 0,
+        get_client_rect: 0,
+        validate_rect: 0,
+        load_cursor: 0,
+        set_cursor: 0,
+        set_focus: 0,
+        get_key_state: 0,
+        set_process_dpi_aware: 0,
+        set_dibits_to_device: 0,
+        own_base: 0,
+        kernel_base: 0,
+        error: String::from(""),
+    };
+}
+
+// Field copy (Ferra move checking treats an early
+// `return win_api_copy(&api);` as moving api for the whole function,
+// so bootstrap error exits return a copy).
+fn win_api_copy(api: &WinApi) -> WinApi {
+    return WinApi {
+        load_library: api.load_library,
+        get_proc: api.get_proc,
+        get_module_handle: api.get_module_handle,
+        sleep: api.sleep,
+        get_tick_count64: api.get_tick_count64,
+        register_class_ex: api.register_class_ex,
+        create_window_ex: api.create_window_ex,
+        def_window_proc: api.def_window_proc,
+        peek_message: api.peek_message,
+        translate_message: api.translate_message,
+        dispatch_message: api.dispatch_message,
+        show_window: api.show_window,
+        update_window: api.update_window,
+        get_dc: api.get_dc,
+        release_dc: api.release_dc,
+        set_window_text: api.set_window_text,
+        destroy_window: api.destroy_window,
+        get_client_rect: api.get_client_rect,
+        validate_rect: api.validate_rect,
+        load_cursor: api.load_cursor,
+        set_cursor: api.set_cursor,
+        set_focus: api.set_focus,
+        get_key_state: api.get_key_state,
+        set_process_dpi_aware: api.set_process_dpi_aware,
+        set_dibits_to_device: api.set_dibits_to_device,
+        own_base: api.own_base,
+        kernel_base: api.kernel_base,
+        error: api.error.clone(),
+    };
+}
+
+// GetProcAddress(module, name) with the name packed
+// into scratch (offset 0, overwritten per call).
+fn win_resolve(
+    api: &WinApi,
+    scratch: &mut Vec<i64>,
+    module: i64,
+    name: &str,
+) -> i64 {
+    if api.get_proc == 0 || module == 0 {
+        return 0;
+    }
+    let name_addr = win_words_put_cstr(&mut *scratch, 0, name);
+    return win_call2(api.get_proc, module, name_addr);
+}
+
+fn win_require(
+    api: &mut WinApi,
+    scratch: &mut Vec<i64>,
+    module: i64,
+    name: &str,
+) -> i64 {
+    let f = win_resolve(&*api, &mut *scratch, module, name);
+    if f == 0 {
+        if api.error.len() > 0 {
+            api.error.push_str(", ");
+        }
+        api.error.push_str(name);
+    }
+    return f;
+}
+
+// Resolve the whole Win32 surface the shell needs.
+// On failure api.error names what was missing (or the
+// stage that failed) and the shell exits with that
+// message; partial addresses are not used.
+pub fn win_bootstrap() -> WinApi {
+    let mut api = win_api_blank();
+    println!("ferbrowser: bootstrap: own code address");
+    let code = win_own_code_addr();
+    if code == 0 {
+        api.error = String::from("could not read own code address");
+        return win_api_copy(&api);
+    }
+    println!("ferbrowser: bootstrap: scan for own image base");
+    let own_base = win_image_base_from(code);
+    if own_base == 0 {
+        api.error = String::from("could not find own PE image base");
+        return win_api_copy(&api);
+    }
+    api.own_base = own_base;
+    println!("ferbrowser: bootstrap: own image base {}", own_base);
+    let imports = win_import_scan(own_base, "kernel32.dll");
+    if imports.addrs.len() == 0 {
+        api.error = String::from(
+            "no kernel32.dll imports in own import directory",
+        );
+        return win_api_copy(&api);
+    }
+    api.sleep = win_import_find(&imports, "Sleep");
+
+    println!(
+        "ferbrowser: bootstrap: {} kernel32 imports",
+        imports.addrs.len(),
+    );
+    // Candidate modules behind the kernel32 IAT entries
+    // (kernel32 proper and/or kernelbase, depending on
+    // forwarding). Search each module's exports for
+    // LoadLibraryA / GetProcAddress.
+    let mut tried: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < imports.addrs.len() {
+        let target = imports.addrs[i];
+        i += 1;
+        if target == 0 {
+            continue;
+        }
+        let base = win_image_base_from(target);
+        if base == 0 {
+            continue;
+        }
+        let mut seen = false;
+        let mut j = 0;
+        while j < tried.len() {
+            if tried[j] == base {
+                seen = true;
+            }
+            j += 1;
+        }
+        if seen {
+            continue;
+        }
+        tried.push(base);
+        if api.load_library == 0 {
+            api.load_library = win_export_lookup(base, "LoadLibraryA");
+            if api.load_library != 0 {
+                api.kernel_base = base;
+            }
+        }
+        if api.get_proc == 0 {
+            api.get_proc = win_export_lookup(base, "GetProcAddress");
+            if api.get_proc != 0 && api.kernel_base == 0 {
+                api.kernel_base = base;
+            }
+        }
+        if api.load_library != 0 && api.get_proc != 0 {
+            break;
+        }
+    }
+    if api.load_library == 0 || api.get_proc == 0 {
+        api.error = "LoadLibraryA/GetProcAddress not found " + "in any module behind the kernel32 IAT";
+        return win_api_copy(&api);
+    }
+
+    println!(
+        "ferbrowser: bootstrap: LoadLibraryA {} GetProcAddress {}",
+        api.load_library,
+        api.get_proc,
+    );
+    let mut scratch = win_words_new(512);
+    let kernel32_name = win_words_put_cstr(&mut scratch, 0, "kernel32.dll");
+    let kernel32 = win_call1(api.load_library, kernel32_name);
+    let user32_name = win_words_put_cstr(&mut scratch, 0, "user32.dll");
+    let user32 = win_call1(api.load_library, user32_name);
+    let gdi32_name = win_words_put_cstr(&mut scratch, 0, "gdi32.dll");
+    let gdi32 = win_call1(api.load_library, gdi32_name);
+    println!(
+        "ferbrowser: bootstrap: kernel32 {} user32 {} gdi32 {}",
+        kernel32,
+        user32,
+        gdi32,
+    );
+    if kernel32 == 0 || user32 == 0 || gdi32 == 0 {
+        api.error = String::from(
+            "LoadLibraryA failed for kernel32/user32/gdi32",
+        );
+        return win_api_copy(&api);
+    }
+
+    println!("ferbrowser: bootstrap: resolve functions");
+    api.get_module_handle = win_require(
+        &mut api,
+        &mut scratch,
+        kernel32,
+        "GetModuleHandleA",
+    );
+    let sleep = win_resolve(&api, &mut scratch, kernel32, "Sleep");
+    if sleep != 0 {
+        api.sleep = sleep;
+    }
+    if api.sleep == 0 {
+        if api.error.len() > 0 {
+            api.error.push_str(", ");
+        }
+        api.error.push_str("Sleep");
+    }
+    api.get_tick_count64 = win_require(
+        &mut api,
+        &mut scratch,
+        kernel32,
+        "GetTickCount64",
+    );
+
+    api.register_class_ex = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "RegisterClassExA",
+    );
+    api.create_window_ex = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "CreateWindowExA",
+    );
+    api.def_window_proc = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "DefWindowProcA",
+    );
+    api.peek_message = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "PeekMessageA",
+    );
+    api.translate_message = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "TranslateMessage",
+    );
+    api.dispatch_message = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "DispatchMessageA",
+    );
+    api.show_window = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "ShowWindow",
+    );
+    api.update_window = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "UpdateWindow",
+    );
+    api.get_dc = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "GetDC",
+    );
+    api.release_dc = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "ReleaseDC",
+    );
+    api.set_window_text = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "SetWindowTextA",
+    );
+    api.destroy_window = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "DestroyWindow",
+    );
+    api.get_client_rect = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "GetClientRect",
+    );
+    api.validate_rect = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "ValidateRect",
+    );
+    api.load_cursor = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "LoadCursorA",
+    );
+    api.set_cursor = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "SetCursor",
+    );
+    api.set_focus = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "SetFocus",
+    );
+    api.get_key_state = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "GetKeyState",
+    );
+    // Optional: absent on very old Windows, ignore.
+    api.set_process_dpi_aware = win_resolve(
+        &api,
+        &mut scratch,
+        user32,
+        "SetProcessDPIAware",
+    );
+
+    api.set_dibits_to_device = win_require(
+        &mut api,
+        &mut scratch,
+        gdi32,
+        "SetDIBitsToDevice",
+    );
+
+    println!("ferbrowser: bootstrap: resolve done");
+    if api.error.len() > 0 {
+        let mut msg = String::from("unresolved Win32 functions: ");
+        msg.push_str(&api.error.clone());
+        api.error = msg;
+    }
+    return api;
+}
+
+// ---- tests ----------------------------------------------------------
+// The PE parsers run against a synthetic in-memory
+// image, so they are exercised on Linux too. win_call
+// itself is only meaningful on Windows (the encoding
+// was verified by disassembly; see README).
+
+fn win_test_put_cstr(base: i64, off: i64, s: &str) {
+    let mut i = 0;
+    while i < s.len() {
+        win_poke_u8(base + off + (i as i64), s[i] as i32);
+        i += 1;
+    }
+    win_poke_u8(base + off + (s.len() as i64), 0);
+}
+
+// Build a synthetic PE32+ image at a page-aligned
+// address inside words; returns the image base.
+// Layout (offsets decimal, hex in comments):
+//   0x80 PE signature, 0x98 optional header,
+//   0x1000 export directory, 0x2000 import directory.
+fn win_test_image(words: &mut Vec<i64>) -> i64 {
+    let raw = win_words_addr(&mut *words);
+    let base = (raw + 4095) & -4096i64;
+    win_poke_u16(base, 23117); // "MZ"
+    win_poke_u32(base + 60, 128); // e_lfanew
+    win_poke_u32(base + 128, 17744); // "PE\0\0"
+    win_poke_u16(base + 132, 34404); // machine x86-64
+    let opt = base + 152;
+    win_poke_u16(opt, 523); // PE32+ magic
+    win_poke_u32(opt + 56, 16384); // SizeOfImage
+    win_poke_u32(opt + 108, 16); // NumberOfRvaAndSizes
+    win_poke_u32(opt + 112, 4096); // export RVA
+    win_poke_u32(opt + 116, 512); // export size
+    win_poke_u32(opt + 120, 8192); // import RVA
+    win_poke_u32(opt + 124, 1024); // import size
+    // Export directory at 4096.
+    let dir = base + 4096;
+    win_poke_u32(dir + 12, 4352); // Name RVA
+    win_poke_u32(dir + 16, 1); // Base
+    win_poke_u32(dir + 20, 3); // NumberOfFunctions
+    win_poke_u32(dir + 24, 3); // NumberOfNames
+    win_poke_u32(dir + 28, 4136); // AddressOfFunctions
+    win_poke_u32(dir + 32, 4152); // AddressOfNames
+    win_poke_u32(dir + 36, 4168); // AddressOfNameOrdinals
+    win_poke_u32(base + 4136, 5376);
+    win_poke_u32(base + 4140, 5392);
+    win_poke_u32(base + 4144, 4176); // forwarder RVA
+    win_poke_u32(base + 4152, 4368);
+    win_poke_u32(base + 4156, 4384);
+    win_poke_u32(base + 4160, 4400);
+    win_poke_u16(base + 4168, 1);
+    win_poke_u16(base + 4170, 0);
+    win_poke_u16(base + 4172, 2);
+    win_test_put_cstr(base, 4352, "KERNEL32.dll");
+    win_test_put_cstr(base, 4368, "GetProcAddress");
+    win_test_put_cstr(base, 4384, "LoadLibraryA");
+    win_test_put_cstr(base, 4400, "ForwardedFn");
+    win_test_put_cstr(base, 4176, "NTDLL.RtlForwarded");
+    // Import directory at 8192: one kernel32 descriptor.
+    let desc = base + 8192;
+    win_poke_u32(desc, 8448); // OriginalFirstThunk
+    win_poke_u32(desc + 12, 8704); // Name
+    win_poke_u32(desc + 16, 8576); // FirstThunk
+    win_test_put_cstr(base, 8704, "kernel32.dll");
+    win_poke_u64(base + 8448, 8960i64);
+    win_poke_u64(base + 8456, 8976i64);
+    win_poke_u64(base + 8464, 0i64);
+    win_poke_u64(base + 8576, 140668768882688i64);
+    win_poke_u64(base + 8584, 140668768886784i64);
+    win_poke_u16(base + 8960, 0);
+    win_test_put_cstr(base, 8962, "Sleep");
+    win_poke_u16(base + 8976, 0);
+    win_test_put_cstr(base, 8978, "VirtualAlloc");
+    return base;
+}
+
+#[test]
+fn win_pe_parse_synthetic() {
+    let mut words = win_words_new(36864);
+    let base = win_test_image(&mut words);
+    assert!(win_pe_valid(base));
+    assert!(!win_pe_valid(base + 4096));
+    assert_eq!(win_image_base_from(base + 15020), base);
+    assert_eq!(
+        win_export_lookup(base, "LoadLibraryA"),
+        base + 5376,
+    );
+    assert_eq!(
+        win_export_lookup(base, "GetProcAddress"),
+        base + 5392,
+    );
+    // Forwarder and missing names resolve to 0.
+    assert_eq!(win_export_lookup(base, "ForwardedFn"), 0);
+    assert_eq!(win_export_lookup(base, "NoSuchFn"), 0);
+    let imports = win_import_scan(base, "KERNEL32.DLL");
+    assert_eq!(imports.names.len(), 2);
+    assert_eq!(
+        win_import_find(&imports, "Sleep"),
+        140668768882688i64,
+    );
+    assert_eq!(
+        win_import_find(&imports, "VirtualAlloc"),
+        140668768886784i64,
+    );
+    assert_eq!(win_import_find(&imports, "Missing"), 0);
+    let none = win_import_scan(base, "user32.dll");
+    assert_eq!(none.names.len(), 0);
+}
+
+#[test]
+fn win_words_helpers() {
+    let mut words = win_words_new(64);
+    win_words_poke32(&mut words, 0, 40);
+    win_words_poke32(&mut words, 4, 1280);
+    win_words_poke32(&mut words, 8, -860);
+    win_words_poke16(&mut words, 12, 1);
+    win_words_poke16(&mut words, 14, 32);
+    assert_eq!(win_words_peek32(&mut words, 0), 40);
+    assert_eq!(win_words_peek32(&mut words, 4), 1280);
+    // Negative values come back as unsigned u32 reads.
+    assert_eq!(
+        win_words_peek32(&mut words, 8),
+        4294967296i64 - 860,
+    );
+    let addr = win_words_put_cstr(&mut words, 32, "user32.dll");
+    assert!(win_cstr_eq(addr, "user32.dll"));
+    assert!(win_cstr_eq_ci(addr, "USER32.DLL"));
+    assert!(!win_cstr_eq(addr, "user32.dl"));
+    assert_eq!(win_read_cstr(addr, 64), "user32.dll");
+    assert_eq!(win_lo_word(131075), 3);
+    assert_eq!(win_hi_word(131075), 2);
+    assert_eq!(win_lo_word(65535), -1);
+    assert_eq!(win_hi_word(4287102976i64), -120);
+}
