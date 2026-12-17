@@ -1668,12 +1668,42 @@ fn sty_index_rule(cache: &mut StyleCache, r: i32, entry: i32) {
     cache.rule_entry.push(entry);
     cache.idx_next.push(-1);
     cache.anc_first.push(cache.anc_hash.len());
-    let anc = 0;
+    let mut anc = 0;
     if cache.sheet.rule_dropped[r] == 0 {
-        // ponytail: 1a scans every live rule linearly (one chain);
-        // 1b replaces this with key buckets + ancestor bloom.
-        cache.idx_next[r] = cache.idx_any;
-        cache.idx_any = r;
+        let kind = cache.sheet.rule_key_kind[r];
+        if kind == 0 {
+            cache.idx_next[r] = cache.idx_any;
+            cache.idx_any = r;
+        } else {
+            let name = cache.sheet.rule_key_name[r].clone();
+            let b = sty_idx_bucket(&mut *cache, kind, &name);
+            cache.idx_next[r] = cache.idx_head[b];
+            cache.idx_head[b] = r;
+        }
+        // Compounds left of descendant/child combinators must
+        // match ancestors: collect their tag/class/id keys.
+        let n = cache.sheet.rule_sel_count[r];
+        let sf = cache.sheet.rule_sel_first[r];
+        let mut k = n - 1;
+        while k >= 1 && anc < 4 {
+            let comb = cache.sheet.comp_combinator[sf + k];
+            if comb != 1 && comb != 2 {
+                break;
+            }
+            let comp = sf + k - 1;
+            let mut si = 0;
+            while si < cache.sheet.comp_count[comp] {
+                let idx = cache.sheet.comp_first[comp] + si;
+                let sk = cache.sheet.simp_kind[idx];
+                if (sk == 1 || sk == 2 || sk == 3) && anc < 4 {
+                    let nm = cache.sheet.simp_name[idx].clone();
+                    cache.anc_hash.push(sty_key_hash(sk, &nm));
+                    anc += 1;
+                }
+                si += 1;
+            }
+            k -= 1;
+        }
     }
     cache.anc_count.push(anc);
 }
@@ -1760,9 +1790,6 @@ fn sty_visit_chain(
     cache: &StyleCache,
     doc: &Document,
     node: i32,
-    tag: &String,
-    classes: &Vec<String>,
-    id_attr: &String,
     pbase: i32,
     bl: &Vec<i32>,
     rule_active: &mut Vec<i32>,
@@ -1783,26 +1810,6 @@ fn sty_visit_chain(
     while r >= 0 {
         let rule = r;
         r = cache.idx_next[r];
-        // Rightmost-compound key reject before full matching.
-        let key_kind = cache.sheet.rule_key_kind[rule];
-        let mut key_ok = true;
-        if key_kind == 1 {
-            key_ok = cache.sheet.rule_key_name[rule] == tag.clone();
-        } else if key_kind == 2 {
-            key_ok = false;
-            let mut ci = 0;
-            while ci < classes.len() {
-                if classes[ci] == cache.sheet.rule_key_name[rule] {
-                    key_ok = true;
-                }
-                ci += 1;
-            }
-        } else if key_kind == 3 {
-            key_ok = cache.sheet.rule_key_name[rule] == id_attr.clone() && id_attr.len() > 0;
-        }
-        if !key_ok {
-            continue;
-        }
         let e = cache.rule_entry[rule];
         let first_use = ent_first_use[e];
         if first_use < 0 {
@@ -2053,10 +2060,69 @@ fn sty_resolve_element(
     let classes = css_split_tokens(&class_attr);
     let id_attr = dom_get_attr(doc, node, "id");
 
-    // ponytail: 1a scans the single all-rules chain (key reject only).
-    let pbase = -1;
-    let bl: Vec<i32> = Vec::new();
-    sty_visit_chain(cache.idx_any, &mut *cs, cache, doc, node, &tag, &classes, &id_attr, pbase, &bl, &mut *rule_active, ent_first_use, seg_next, seg_base, vw, vh,
+    // Node's own bloom words: parent's (ancestors incl. parent)
+    // plus this element's tag/id/classes (1b).
+    let pbase = if parent >= 0 { parent * STY_BW } else { -1 };
+    let nbase = node * STY_BW;
+    if pbase >= 0 {
+        let mut w = 0;
+        while w < STY_BW {
+            bl[nbase + w] = bl[pbase + w];
+            w += 1;
+        }
+    }
+    sty_bloom_set(&mut *bl, nbase, sty_key_hash(1, &tag));
+    if id_attr.len() > 0 {
+        sty_bloom_set(&mut *bl, nbase, sty_key_hash(3, &id_attr));
+    }
+    let mut cb = 0;
+    while cb < classes.len() {
+        sty_bloom_set(&mut *bl, nbase, sty_key_hash(2, &classes[cb]));
+        cb += 1;
+    }
+
+    // Candidate rules by rightmost-compound key bucket: tag,
+    // id, each distinct class, and the keyless list. Any visit
+    // order gives the same cascade (keys carry specificity and
+    // source order).
+    let mut head = -1;
+    match cache.idx_tags.get(&tag) {
+        Some(b) => { head = cache.idx_head[b]; }
+        None => {}
+    }
+    sty_visit_chain(head, &mut *cs, cache, doc, node, pbase, &*bl, &mut *rule_active, ent_first_use, seg_next, seg_base, vw, vh,
+        &mut best_key, &mut best_val, &mut has, &mut cust_w_names, &mut cust_w_vals, &mut cust_w_keys, &mut cust_w_idx);
+    if id_attr.len() > 0 {
+        head = -1;
+        match cache.idx_ids.get(&id_attr) {
+            Some(b) => { head = cache.idx_head[b]; }
+            None => {}
+        }
+        sty_visit_chain(head, &mut *cs, cache, doc, node, pbase, &*bl, &mut *rule_active, ent_first_use, seg_next, seg_base, vw, vh,
+            &mut best_key, &mut best_val, &mut has, &mut cust_w_names, &mut cust_w_vals, &mut cust_w_keys, &mut cust_w_idx);
+    }
+    let mut cj = 0;
+    while cj < classes.len() {
+        let mut dup = false;
+        let mut ck = 0;
+        while ck < cj {
+            if classes[ck] == classes[cj] {
+                dup = true;
+            }
+            ck += 1;
+        }
+        if !dup {
+            head = -1;
+            match cache.idx_classes.get(&classes[cj]) {
+                Some(b) => { head = cache.idx_head[b]; }
+                None => {}
+            }
+            sty_visit_chain(head, &mut *cs, cache, doc, node, pbase, &*bl, &mut *rule_active, ent_first_use, seg_next, seg_base, vw, vh,
+                &mut best_key, &mut best_val, &mut has, &mut cust_w_names, &mut cust_w_vals, &mut cust_w_keys, &mut cust_w_idx);
+        }
+        cj += 1;
+    }
+    sty_visit_chain(cache.idx_any, &mut *cs, cache, doc, node, pbase, &*bl, &mut *rule_active, ent_first_use, seg_next, seg_base, vw, vh,
         &mut best_key, &mut best_val, &mut has, &mut cust_w_names, &mut cust_w_vals, &mut cust_w_keys, &mut cust_w_idx);
 
     // Inline style attribute.
