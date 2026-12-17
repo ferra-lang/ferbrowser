@@ -354,6 +354,21 @@ pub fn win_call5(f: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
 
 // ---- system root certificates ------------------------------------
 
+// Frame lock shared by the UI thread and the app thread: a
+// kernel mutex whose handle sits in the shared block
+// (CreateMutexA by the UI thread). Waiting is bounded so a
+// wedged peer cannot hang the other side; true = we hold it.
+pub fn win_lock(api: &WinApi, mutex: i64, max_ms: i32) -> bool {
+    let r = win_call2(api.wait_single, mutex, max_ms as i64);
+    // WAIT_OBJECT_0 = 0, WAIT_ABANDONED = 0x80 (still ours).
+    return r == 0 || r == 128;
+}
+
+pub fn win_unlock(api: &WinApi, mutex: i64) {
+    let _r = win_call1(api.release_mutex, mutex);
+}
+
+
 // The Windows ROOT certificate store as one PEM bundle for the
 // TLS client (the core only probes Linux bundle paths). ""
 // when crypt32 or the store is unavailable.
@@ -658,11 +673,20 @@ pub struct WinApi {
     get_module_handle: i64,
     sleep: i64,
     get_tick_count64: i64,
+    get_current_thread_id: i64,
+    create_mutex: i64,
+    wait_single: i64,
+    release_mutex: i64,
+    is_window: i64,
+    rtl_move_memory: i64,
     // user32
     register_class_ex: i64,
     create_window_ex: i64,
     def_window_proc: i64,
     peek_message: i64,
+    post_message: i64,
+    post_thread_message: i64,
+    send_message: i64,
     translate_message: i64,
     dispatch_message: i64,
     show_window: i64,
@@ -693,10 +717,19 @@ fn win_api_blank() -> WinApi {
         get_module_handle: 0,
         sleep: 0,
         get_tick_count64: 0,
+        get_current_thread_id: 0,
+        create_mutex: 0,
+        wait_single: 0,
+        release_mutex: 0,
+        is_window: 0,
+        rtl_move_memory: 0,
         register_class_ex: 0,
         create_window_ex: 0,
         def_window_proc: 0,
         peek_message: 0,
+        post_message: 0,
+        post_thread_message: 0,
+        send_message: 0,
         translate_message: 0,
         dispatch_message: 0,
         show_window: 0,
@@ -729,10 +762,19 @@ fn win_api_copy(api: &WinApi) -> WinApi {
         get_module_handle: api.get_module_handle,
         sleep: api.sleep,
         get_tick_count64: api.get_tick_count64,
+        get_current_thread_id: api.get_current_thread_id,
+        create_mutex: api.create_mutex,
+        wait_single: api.wait_single,
+        release_mutex: api.release_mutex,
+        is_window: api.is_window,
+        rtl_move_memory: api.rtl_move_memory,
         register_class_ex: api.register_class_ex,
         create_window_ex: api.create_window_ex,
         def_window_proc: api.def_window_proc,
         peek_message: api.peek_message,
+        post_message: api.post_message,
+        post_thread_message: api.post_thread_message,
+        send_message: api.send_message,
         translate_message: api.translate_message,
         dispatch_message: api.dispatch_message,
         show_window: api.show_window,
@@ -917,6 +959,60 @@ pub fn win_bootstrap() -> WinApi {
         "GetTickCount64",
     );
 
+    api.get_current_thread_id = win_require(
+        &mut api,
+        &mut scratch,
+        kernel32,
+        "GetCurrentThreadId",
+    );
+    api.rtl_move_memory = win_require(
+        &mut api,
+        &mut scratch,
+        kernel32,
+        "RtlMoveMemory",
+    );
+    api.create_mutex = win_require(
+        &mut api,
+        &mut scratch,
+        kernel32,
+        "CreateMutexA",
+    );
+    api.wait_single = win_require(
+        &mut api,
+        &mut scratch,
+        kernel32,
+        "WaitForSingleObject",
+    );
+    api.release_mutex = win_require(
+        &mut api,
+        &mut scratch,
+        kernel32,
+        "ReleaseMutex",
+    );
+    api.is_window = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "IsWindow",
+    );
+    api.post_message = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "PostMessageA",
+    );
+    api.post_thread_message = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "PostThreadMessageA",
+    );
+    api.send_message = win_require(
+        &mut api,
+        &mut scratch,
+        user32,
+        "SendMessageA",
+    );
     api.register_class_ex = win_require(
         &mut api,
         &mut scratch,

@@ -43,6 +43,22 @@ const MAX_HIST: i32 = 32;
 
 const PUMP_MS: i32 = 1500;
 
+// UI thread <-> app thread shared block (byte offsets into a
+// Vec<i64> owned by the UI thread; its address is the spawn
+// argument). The UI thread only creates the window, pumps
+// messages and blits; everything else (load, JS, layout,
+// raster, compose) runs on the app thread, which publishes the
+// finished framebuffer here under the SH_LOCK mutex.
+const SH_HWND: i64 = 0;
+const SH_TID: i64 = 8; // app thread id (0 until its queue exists)
+const SH_HAND: i64 = 16; // 1 = show the hand cursor
+const SH_SEQ: i64 = 24; // bumped per published frame
+const SH_FB_ADDR: i64 = 32;
+const SH_FB_W: i64 = 40;
+const SH_FB_H: i64 = 48;
+const SH_LOCK: i64 = 56; // kernel mutex handle around the framebuffer
+const SH_QUIT: i64 = 64; // set by the app thread: close the window
+
 // Win32 constants.
 const WS_OVERLAPPEDWINDOW: i64 = 13565952; // 0xCF0000
 const CW_USEDEFAULT: i64 = -2147483648i64;
@@ -153,6 +169,7 @@ struct Shell {
     pending_since: i64,
     ca_pem: String, // Windows ROOT store as PEM ("" = core default)
     t0: i64,        // process start (ms), for timestamped log lines
+    shared: i64,    // address of the UI<->app shared block (see SH_*)
 }
 
 fn sh_page_blank(vp_w: i32, vp_h: i32) -> Page {
@@ -188,7 +205,7 @@ fn sh_page_blank(vp_w: i32, vp_h: i32) -> Page {
     };
 }
 
-fn sh_shell_new(api: win32::WinApi) -> Shell {
+fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
     let mut tab_url: Vec<String> = Vec::new();
     let mut tab_title: Vec<String> = Vec::new();
     let mut tab_scroll: Vec<i32> = Vec::new();
@@ -211,18 +228,20 @@ fn sh_shell_new(api: win32::WinApi) -> Shell {
     }
     // Windows fills its ROOT store on demand, so add the Mozilla
     // bundle install.ps1 puts in the install dir.
-    // Next to the exe first, so launching from any directory works.
-    let mut ca_pem = win32::win_root_certs_pem(&api);
-    let mut ca_path = win32::win_exe_dir(&api);
-    ca_path.push_str("cacert.pem");
-    let bundle = match std::fs::read_to_string(&ca_path) {
-        Ok(s) => s,
-        Err(_) => match std::fs::read_to_string("cacert.pem") {
+    let mut ca_pem = String::from("");
+    if load_ca {
+        ca_pem = win32::win_root_certs_pem(&api);
+        let mut ca_path = win32::win_exe_dir(&api);
+        ca_path.push_str("cacert.pem");
+        let bundle = match std::fs::read_to_string(&ca_path) {
             Ok(s) => s,
-            Err(_) => String::from(""),
-        },
-    };
-    ca_pem.push_str(&bundle);
+            Err(_) => match std::fs::read_to_string("cacert.pem") {
+                Ok(s) => s,
+                Err(_) => String::from(""),
+            },
+        };
+        ca_pem.push_str(&bundle);
+    }
     println!("ferbrowser: system root certs {} bytes", ca_pem.len());
     return Shell {
         api: api,
@@ -263,6 +282,7 @@ fn sh_shell_new(api: win32::WinApi) -> Shell {
         pending_since: 0,
         ca_pem: ca_pem,
         t0: std::time::unix_now_millis(),
+        shared: 0,
     };
 }
 
@@ -951,8 +971,7 @@ fn sh_navigate_inner(
     sh.dirty = true;
     // Repaint the chrome with the loading status before
     // the synchronous load blocks the message loop.
-    sh_compose(&mut *sh, &*page, font);
-    sh_blit(&mut *sh);
+    sh_frame(&mut *sh, &*page, font);
     *page = sh_page_blank(sh.vp_w, sh.vp_h);
     sh_log_t(&*sh, "load-start");
     let mut final_url = url.clone();
@@ -1679,13 +1698,25 @@ fn sh_compose(
     }
 }
 
-// Blit the framebuffer to the window client area.
+// UI thread: blit the app thread's last published framebuffer
+// to the window client area. Holds SH_LOCK for the duration,
+// so the app thread never composes into or frees the buffer
+// mid-blit; gives up after 250 ms (the next frame retries).
 fn sh_blit(sh: &mut Shell) {
-    if sh.hwnd == 0 || sh.fb_w <= 0 || sh.fb_h <= 0 {
+    if sh.hwnd == 0 || sh.shared == 0 {
         return;
     }
-    let fb_w = sh.fb_w;
-    let fb_h = sh.fb_h;
+    let lock = win32::win_peek_u64(sh.shared + SH_LOCK);
+    if !win32::win_lock(&sh.api, lock, 250) {
+        return;
+    }
+    let fb_addr = win32::win_peek_u64(sh.shared + SH_FB_ADDR);
+    let fb_w = win32::win_peek_u64(sh.shared + SH_FB_W) as i32;
+    let fb_h = win32::win_peek_u64(sh.shared + SH_FB_H) as i32;
+    if fb_addr == 0 || fb_w <= 0 || fb_h <= 0 {
+        win32::win_unlock(&sh.api, lock);
+        return;
+    }
     win32::win_words_zero(&mut sh.bmi);
     win32::win_words_poke32(&mut sh.bmi, 0, 40);
     win32::win_words_poke32(&mut sh.bmi, 4, fb_w);
@@ -1699,21 +1730,21 @@ fn sh_blit(sh: &mut Shell) {
         fb_w * fb_h * 4,
     );
     let bmi_addr = win32::win_words_addr(&mut sh.bmi);
-    let fb_addr = win32::win_words_addr(&mut sh.fb);
     let hdc = win32::win_call1(sh.api.get_dc, sh.hwnd);
     if hdc == 0 {
+        win32::win_unlock(&sh.api, lock);
         return;
     }
     let mut args: Vec<i64> = Vec::new();
     args.push(hdc);
     args.push(0);
     args.push(0);
-    args.push(sh.fb_w as i64);
-    args.push(sh.fb_h as i64);
+    args.push(fb_w as i64);
+    args.push(fb_h as i64);
     args.push(0);
     args.push(0);
     args.push(0);
-    args.push(sh.fb_h as i64);
+    args.push(fb_h as i64);
     args.push(fb_addr);
     args.push(bmi_addr);
     args.push(DIB_RGB_COLORS);
@@ -1722,6 +1753,30 @@ fn sh_blit(sh: &mut Shell) {
         &args,
     );
     let _rel = win32::win_call2(sh.api.release_dc, sh.hwnd, hdc);
+    win32::win_unlock(&sh.api, lock);
+}
+
+// App thread: compose the frame and publish it to the UI
+// thread. The lock covers compose (which may reallocate fb)
+// and the pointer publish, so a blit never sees a half-built
+// or freed buffer.
+fn sh_frame(
+    sh: &mut Shell,
+    page: &Page,
+    font: &ferbrowser::font::Font,
+) {
+    let lock = win32::win_peek_u64(sh.shared + SH_LOCK);
+    let got = win32::win_lock(&sh.api, lock, 2000);
+    sh_compose(&mut *sh, page, font);
+    let fb_addr = win32::win_words_addr(&mut sh.fb);
+    win32::win_poke_u64(sh.shared + SH_FB_ADDR, fb_addr);
+    win32::win_poke_u64(sh.shared + SH_FB_W, sh.fb_w as i64);
+    win32::win_poke_u64(sh.shared + SH_FB_H, sh.fb_h as i64);
+    let seq = win32::win_peek_u64(sh.shared + SH_SEQ);
+    win32::win_poke_u64(sh.shared + SH_SEQ, seq + 1);
+    if got {
+        win32::win_unlock(&sh.api, lock);
+    }
 }
 
 fn sh_update_window_title(sh: &mut Shell) {
@@ -1850,7 +1905,12 @@ fn sh_create_window(sh: &mut Shell) -> bool {
     );
     let _upd = win32::win_call1(sh.api.update_window, sh.hwnd);
     let _focus = win32::win_call1(sh.api.set_focus, sh.hwnd);
-    // Actual client size (frame metrics vary).
+    sh_read_client(&mut *sh);
+    return true;
+}
+
+// Actual client size (frame metrics vary).
+fn sh_read_client(sh: &mut Shell) {
     let rect_addr = win32::win_words_addr(&mut sh.scratch) + 2200;
     let ok = win32::win_call2(
         sh.api.get_client_rect,
@@ -1873,7 +1933,6 @@ fn sh_create_window(sh: &mut Shell) -> bool {
     if sh.vp_h < 50 {
         sh.vp_h = 50;
     }
-    return true;
 }
 
 fn sh_apply_resize(
@@ -2250,17 +2309,10 @@ fn sh_handle_message(
             if href != sh.hover_href {
                 sh.hover_href = href;
                 sh.dirty = true;
-                let cursor = if sh.hover_href.len() > 0 {
-                    sh.cursor_hand
-                } else {
-                    sh.cursor_arrow
-                };
-                if cursor != 0 {
-                    let _c = win32::win_call1(
-                        sh.api.set_cursor,
-                        cursor,
-                    );
-                }
+                // The UI thread owns the cursor: it reads
+                // this flag on the next mouse move.
+                let hand: i64 = if sh.hover_href.len() > 0 { 1 } else { 0 };
+                win32::win_poke_u64(sh.shared + SH_HAND, hand);
             }
         }
         return true;
@@ -2295,46 +2347,53 @@ fn sh_handle_message(
     return false;
 }
 
-// ---- main -----------------------------------------------------------
+// ---- app thread -----------------------------------------------------
+// Everything except window creation, message pumping and the
+// final blit runs here: page load (network, parse, style,
+// layout), JS timers, raster, compose. It receives the input
+// messages the UI thread forwards with PostThreadMessage and
+// publishes frames through the shared block, so a slow load
+// can never make the window stop responding.
 
-fn main() {
-    // First line out: if the console build shows nothing
-    // at all, the crash is before main (runtime/entry);
-    // each step after this names where it stopped.
-    println!("ferbrowser: start");
+fn sh_app_main(shared: i64) -> i32 {
+    let api = win32::win_bootstrap();
+    if api.error.len() > 0 {
+        eprintln!(
+            "ferbrowser: app thread: Win32 bootstrap failed: {}",
+            api.error.clone(),
+        );
+        win32::win_poke_u64(shared + SH_QUIT, 1);
+        return 1;
+    }
+    let mut sh = sh_shell_new(api, true);
+    sh.shared = shared;
+    sh.hwnd = win32::win_peek_u64(shared + SH_HWND);
+    sh_read_client(&mut sh);
+    println!("ferbrowser: load font");
+    let font = ferbrowser::font::fnt_load();
+    // First PeekMessage creates this thread's message queue;
+    // only then may the UI thread PostThreadMessage to us.
+    let _q = win32::win_call5(
+        sh.api.peek_message,
+        win32::win_words_addr(&mut sh.msg),
+        0,
+        0,
+        0,
+        0,
+    );
+    let tid = win32::win_call0(sh.api.get_current_thread_id);
+    win32::win_poke_u64(shared + SH_TID, tid);
     let args = std::env::args();
     let mut start_url = String::from("https://example.com/");
     if args.len() > 1 {
         start_url = args[1].clone();
     }
-    println!("ferbrowser: bootstrap Win32");
-    let api = win32::win_bootstrap();
-    if api.error.len() > 0 {
-        eprintln!(
-            "ferbrowser: Win32 bootstrap failed: {}",
-            api.error.clone(),
-        );
-        return;
-    }
-    println!(
-        "ferbrowser: Win32 bootstrap ok (own image {}, kernel module {})",
-        api.own_base,
-        api.kernel_base,
-    );
-    println!("ferbrowser: load font");
-    let font = ferbrowser::font::fnt_load();
-    let mut sh = sh_shell_new(api);
-    println!("ferbrowser: create window");
-    if !sh_create_window(&mut sh) {
-        return;
-    }
-    println!("ferbrowser: window created");
     let mut page = sh_page_blank(sh.vp_w, sh.vp_h);
+    sh_frame(&mut sh, &page, &font);
     println!("ferbrowser: first navigate");
     sh_navigate(&mut sh, &mut page, &font, &start_url, true);
     println!("ferbrowser: first page loaded, entering message loop");
-    sh_compose(&mut sh, &page, &font);
-    sh_blit(&mut sh);
+    sh_frame(&mut sh, &page, &font);
     sh_log_t(&sh, "first-paint");
     sh.dirty = false;
 
@@ -2342,7 +2401,6 @@ fn main() {
         let mut drained = false;
         loop {
             let msg_addr = win32::win_words_addr(&mut sh.msg);
-            // PeekMessageA takes 5 args: (msg, hwnd, min, max, remove).
             let got = win32::win_call5(
                 sh.api.peek_message,
                 msg_addr,
@@ -2358,14 +2416,7 @@ fn main() {
             let message = win32::win_words_peek32(&mut sh.msg, 8);
             let wparam = win32::win_words_peek64(&mut sh.msg, 16);
             let lparam = win32::win_words_peek64(&mut sh.msg, 24);
-            if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
-                // Generates WM_CHAR for text input.
-                let _t = win32::win_call1(
-                    sh.api.translate_message,
-                    msg_addr,
-                );
-            }
-            let handled = sh_handle_message(
+            let _h = sh_handle_message(
                 &mut sh,
                 &mut page,
                 &font,
@@ -2373,12 +2424,6 @@ fn main() {
                 wparam,
                 lparam,
             );
-            if !handled {
-                let _d = win32::win_call1(
-                    sh.api.dispatch_message,
-                    msg_addr,
-                );
-            }
             if sh.quit {
                 break;
             }
@@ -2439,8 +2484,7 @@ fn main() {
         }
         if sh.dirty {
             let t_frame = std::time::unix_now_millis();
-            sh_compose(&mut sh, &page, &font);
-            sh_blit(&mut sh);
+            sh_frame(&mut sh, &page, &font);
             println!(
                 "ferbrowser: frame_ms={}",
                 std::time::unix_now_millis() - t_frame,
@@ -2452,8 +2496,200 @@ fn main() {
             let _s = win32::win_call1(sh.api.sleep, 8);
         }
     }
+    // Ask the UI thread to close the window and exit.
+    win32::win_poke_u64(shared + SH_QUIT, 1);
+    return 0;
+}
+
+// ---- UI thread (main) -----------------------------------------------
+
+// Messages worth forwarding to the app thread.
+fn sh_forwarded(message: i64) -> bool {
+    return message == WM_LBUTTONDOWN
+        || message == WM_MOUSEMOVE
+        || message == WM_MOUSEWHEEL
+        || message == WM_KEYDOWN
+        || message == WM_SYSKEYDOWN
+        || message == WM_CHAR;
+}
+
+fn main() {
+    // First line out: if the console build shows nothing
+    // at all, the crash is before main (runtime/entry);
+    // each step after this names where it stopped.
+    println!("ferbrowser: start");
+    println!("ferbrowser: bootstrap Win32");
+    let api = win32::win_bootstrap();
+    if api.error.len() > 0 {
+        eprintln!(
+            "ferbrowser: Win32 bootstrap failed: {}",
+            api.error.clone(),
+        );
+        return;
+    }
+    println!(
+        "ferbrowser: Win32 bootstrap ok (own image {}, kernel module {})",
+        api.own_base,
+        api.kernel_base,
+    );
+    // The UI thread needs no root certs (the app thread loads them).
+    let mut sh = sh_shell_new(api, false);
+    println!("ferbrowser: create window");
+    if !sh_create_window(&mut sh) {
+        return;
+    }
+    println!("ferbrowser: window created");
+    sh_log_t(&sh, "window-created");
+    let mut shared = win32::win_words_new(256);
+    let shared_addr = win32::win_words_addr(&mut shared);
+    sh.shared = shared_addr;
+    win32::win_poke_u64(shared_addr + SH_HWND, sh.hwnd);
+    let mutex = win32::win_call3(sh.api.create_mutex, 0, 0, 0);
+    win32::win_poke_u64(shared_addr + SH_LOCK, mutex);
+    let app = std::thread::spawn(sh_app_main, shared_addr);
+
+    let mut last_seq: i64 = 0;
+    let mut last_hand: i64 = 0;
+    let mut last_w = sh.win_w;
+    let mut last_h = sh.win_h;
+    let mut last_poll: i64 = 0;
+    while !sh.quit {
+        let mut drained = false;
+        loop {
+            let msg_addr = win32::win_words_addr(&mut sh.msg);
+            let got = win32::win_call5(
+                sh.api.peek_message,
+                msg_addr,
+                0,
+                0,
+                0,
+                PM_REMOVE,
+            );
+            if got == 0 {
+                break;
+            }
+            drained = true;
+            let message = win32::win_words_peek32(&mut sh.msg, 8);
+            let wparam = win32::win_words_peek64(&mut sh.msg, 16);
+            let lparam = win32::win_words_peek64(&mut sh.msg, 24);
+            if message == WM_PAINT {
+                let _v = win32::win_call2(
+                    sh.api.validate_rect,
+                    sh.hwnd,
+                    0,
+                );
+                sh_blit(&mut sh);
+                continue;
+            }
+            if message == WM_CLOSE || message == WM_DESTROY {
+                sh.quit = true;
+                break;
+            }
+            if message == WM_ERASEBKGND {
+                continue;
+            }
+            if sh_forwarded(message) {
+                if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
+                    // Generates WM_CHAR for text input (posted
+                    // back to this thread, then forwarded).
+                    let _t = win32::win_call1(
+                        sh.api.translate_message,
+                        msg_addr,
+                    );
+                }
+                let tid = win32::win_peek_u64(shared_addr + SH_TID);
+                if tid != 0 {
+                    let _p = win32::win_call4(
+                        sh.api.post_thread_message,
+                        tid,
+                        message,
+                        wparam,
+                        lparam,
+                    );
+                }
+                if message == WM_MOUSEMOVE {
+                    let hand = win32::win_peek_u64(shared_addr + SH_HAND);
+                    let cursor = if hand != 0 {
+                        sh.cursor_hand
+                    } else {
+                        sh.cursor_arrow
+                    };
+                    if cursor != 0 {
+                        let _c = win32::win_call1(
+                            sh.api.set_cursor,
+                            cursor,
+                        );
+                    }
+                }
+                continue;
+            }
+            let _d = win32::win_call1(sh.api.dispatch_message, msg_addr);
+        }
+        if sh.quit {
+            break;
+        }
+        // Window closed by the system, or the app thread is done.
+        if win32::win_call1(sh.api.is_window, sh.hwnd) == 0
+            || win32::win_peek_u64(shared_addr + SH_QUIT) != 0 {
+            break;
+        }
+        // Resize: WM_SIZE is sent (not queued) to the default
+        // window procedure, so poll the client rect and
+        // forward the change as a synthetic WM_SIZE.
+        let tick = win32::win_call0(sh.api.get_tick_count64);
+        if tick - last_poll >= 30 {
+            last_poll = tick;
+            let rect_addr = win32::win_words_addr(&mut sh.scratch) + 2200;
+            let ok = win32::win_call2(
+                sh.api.get_client_rect,
+                sh.hwnd,
+                rect_addr,
+            );
+            if ok != 0 {
+                let w = win32::win_words_peek32(&mut sh.scratch, 2208) as i32;
+                let h = win32::win_words_peek32(&mut sh.scratch, 2212) as i32;
+                if w > 0 && h > 0 && (w != last_w || h != last_h) {
+                    last_w = w;
+                    last_h = h;
+                    let tid = win32::win_peek_u64(shared_addr + SH_TID);
+                    if tid != 0 {
+                        let packed = (w as i64) + ((h as i64) << 16);
+                        let _p = win32::win_call4(
+                            sh.api.post_thread_message,
+                            tid,
+                            WM_SIZE,
+                            0,
+                            packed,
+                        );
+                    }
+                }
+            }
+        }
+        let seq = win32::win_peek_u64(shared_addr + SH_SEQ);
+        if seq != last_seq {
+            last_seq = seq;
+            sh_blit(&mut sh);
+        }
+        let hand = win32::win_peek_u64(shared_addr + SH_HAND);
+        if hand != last_hand {
+            last_hand = hand;
+            let cursor = if hand != 0 {
+                sh.cursor_hand
+            } else {
+                sh.cursor_arrow
+            };
+            if cursor != 0 {
+                let _c = win32::win_call1(sh.api.set_cursor, cursor);
+            }
+        }
+        if !drained {
+            let _s = win32::win_call1(sh.api.sleep, 4);
+        }
+    }
     if sh.hwnd != 0 {
         let _d = win32::win_call1(sh.api.destroy_window, sh.hwnd);
     }
+    // The app thread may be mid-load; process exit ends it.
     println!("ferbrowser: exit");
+    let _keep = app;
 }
