@@ -365,10 +365,16 @@ fn pai_fill_rect(fb: &mut Framebuffer, x: f64, y: f64, w: f64, h: f64,
     let r = css_color_r(color);
     let g = css_color_g(color);
     let b = css_color_b(color);
-    let x0 = lay_max(x, clip_x).floor() as i32;
-    let y0 = lay_max(y, clip_y).floor() as i32;
-    let x1 = lay_min(x + w, clip_x + clip_w).ceil() as i32;
-    let y1 = lay_min(y + h, clip_y + clip_h).ceil() as i32;
+    let mut x0 = lay_max(x, clip_x).floor() as i32;
+    let mut y0 = lay_max(y, clip_y).floor() as i32;
+    let mut x1 = lay_min(x + w, clip_x + clip_w).ceil() as i32;
+    let mut y1 = lay_min(y + h, clip_y + clip_h).ceil() as i32;
+    // pai_blend drops pixels outside the framebuffer; a page-tall
+    // background must not iterate millions of them per raster.
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 > fb.w { x1 = fb.w; }
+    if y1 > fb.h { y1 = fb.h; }
     let rad = lay_min(radius, lay_min(w, h) / 2.0);
     let mut py = y0;
     while py < y1 {
