@@ -185,6 +185,11 @@ pub struct ComputedStyles {
     invalid_decls: i32,
     external_sheet_count: i32,
     element_count: i32,
+    // Incremental restyle bookkeeping: position/epoch in the host's
+    // dirty log this table is current to, nodes the last pass visited.
+    sync_pos: i32,
+    sync_epoch: i32,
+    last_restyle: i32,
     matched_rule_hits: i32,
 }
 
@@ -1506,6 +1511,9 @@ fn sty_new(n: i32, vw: f64, vh: f64) -> ComputedStyles {
         invalid_decls: 0,
         external_sheet_count: 0,
         element_count: 0,
+        sync_pos: 0,
+        sync_epoch: -1,
+        last_restyle: 0,
         matched_rule_hits: 0,
     };
 }
@@ -1524,6 +1532,124 @@ fn sty_new(n: i32, vw: f64, vh: f64) -> ComputedStyles {
 // ponytail: content is not compared, ~2^-60 collision odds;
 // store texts and compare if that ever matters. The cache lives on
 // the page/host and is reset once it passes 64 entries.
+// Extend every per-node column to n entries with the defaults
+// sty_new uses (nodes appended by script after the last pass).
+// Generated from sty_new's column list; keep both in step.
+pub fn sty_grow(cs: &mut ComputedStyles, n: i32) {
+    while cs.display.len() < n { cs.display.push(0); }
+    while cs.visibility.len() < n { cs.visibility.push(0); }
+    while cs.color.len() < n { cs.color.push(255); }
+    while cs.background_color.len() < n { cs.background_color.push(0); }
+    while cs.font_size.len() < n { cs.font_size.push(16.0); }
+    while cs.font_weight.len() < n { cs.font_weight.push(400); }
+    while cs.font_family.len() < n { cs.font_family.push(String::from("serif")); }
+    while cs.font_style.len() < n { cs.font_style.push(0); }
+    while cs.line_height.len() < n { cs.line_height.push(19.2); }
+    while cs.line_height_factor.len() < n { cs.line_height_factor.push(1.2); }
+    while cs.text_align.len() < n { cs.text_align.push(0); }
+    while cs.white_space.len() < n { cs.white_space.push(0); }
+    while cs.list_style_type.len() < n { cs.list_style_type.push(1); }
+    while cs.direction.len() < n { cs.direction.push(0); }
+    while cs.margin_top.len() < n { cs.margin_top.push(0.0); }
+    while cs.margin_top_pct.len() < n { cs.margin_top_pct.push(0.0); }
+    while cs.margin_top_auto.len() < n { cs.margin_top_auto.push(0); }
+    while cs.margin_right.len() < n { cs.margin_right.push(0.0); }
+    while cs.margin_right_pct.len() < n { cs.margin_right_pct.push(0.0); }
+    while cs.margin_right_auto.len() < n { cs.margin_right_auto.push(0); }
+    while cs.margin_bottom.len() < n { cs.margin_bottom.push(0.0); }
+    while cs.margin_bottom_pct.len() < n { cs.margin_bottom_pct.push(0.0); }
+    while cs.margin_bottom_auto.len() < n { cs.margin_bottom_auto.push(0); }
+    while cs.margin_left.len() < n { cs.margin_left.push(0.0); }
+    while cs.margin_left_pct.len() < n { cs.margin_left_pct.push(0.0); }
+    while cs.margin_left_auto.len() < n { cs.margin_left_auto.push(0); }
+    while cs.padding_top.len() < n { cs.padding_top.push(0.0); }
+    while cs.padding_top_pct.len() < n { cs.padding_top_pct.push(0.0); }
+    while cs.padding_right.len() < n { cs.padding_right.push(0.0); }
+    while cs.padding_right_pct.len() < n { cs.padding_right_pct.push(0.0); }
+    while cs.padding_bottom.len() < n { cs.padding_bottom.push(0.0); }
+    while cs.padding_bottom_pct.len() < n { cs.padding_bottom_pct.push(0.0); }
+    while cs.padding_left.len() < n { cs.padding_left.push(0.0); }
+    while cs.padding_left_pct.len() < n { cs.padding_left_pct.push(0.0); }
+    while cs.border_top_width.len() < n { cs.border_top_width.push(0.0); }
+    while cs.border_top_style.len() < n { cs.border_top_style.push(0); }
+    while cs.border_top_color.len() < n { cs.border_top_color.push(255); }
+    while cs.border_right_width.len() < n { cs.border_right_width.push(0.0); }
+    while cs.border_right_style.len() < n { cs.border_right_style.push(0); }
+    while cs.border_right_color.len() < n { cs.border_right_color.push(255); }
+    while cs.border_bottom_width.len() < n { cs.border_bottom_width.push(0.0); }
+    while cs.border_bottom_style.len() < n { cs.border_bottom_style.push(0); }
+    while cs.border_bottom_color.len() < n { cs.border_bottom_color.push(255); }
+    while cs.border_left_width.len() < n { cs.border_left_width.push(0.0); }
+    while cs.border_left_style.len() < n { cs.border_left_style.push(0); }
+    while cs.border_left_color.len() < n { cs.border_left_color.push(255); }
+    while cs.width.len() < n { cs.width.push(-1.0); }
+    while cs.width_pct.len() < n { cs.width_pct.push(0.0); }
+    while cs.height.len() < n { cs.height.push(-1.0); }
+    while cs.height_pct.len() < n { cs.height_pct.push(0.0); }
+    while cs.max_width.len() < n { cs.max_width.push(-1.0); }
+    while cs.max_width_pct.len() < n { cs.max_width_pct.push(0.0); }
+    while cs.max_height.len() < n { cs.max_height.push(-1.0); }
+    while cs.max_height_pct.len() < n { cs.max_height_pct.push(0.0); }
+    while cs.min_width.len() < n { cs.min_width.push(0.0); }
+    while cs.min_width_pct.len() < n { cs.min_width_pct.push(0.0); }
+    while cs.min_height.len() < n { cs.min_height.push(0.0); }
+    while cs.min_height_pct.len() < n { cs.min_height_pct.push(0.0); }
+    while cs.box_sizing.len() < n { cs.box_sizing.push(0); }
+    while cs.position.len() < n { cs.position.push(0); }
+    while cs.float_kind.len() < n { cs.float_kind.push(0); }
+    while cs.clear_kind.len() < n { cs.clear_kind.push(0); }
+    while cs.overflow_x.len() < n { cs.overflow_x.push(0); }
+    while cs.overflow_y.len() < n { cs.overflow_y.push(0); }
+    while cs.opacity.len() < n { cs.opacity.push(1.0); }
+    while cs.text_decoration.len() < n { cs.text_decoration.push(0); }
+    while cs.vertical_align.len() < n { cs.vertical_align.push(0); }
+    while cs.offset_top.len() < n { cs.offset_top.push(-1.0); }
+    while cs.offset_top_pct.len() < n { cs.offset_top_pct.push(0.0); }
+    while cs.offset_top_auto.len() < n { cs.offset_top_auto.push(1); }
+    while cs.offset_right.len() < n { cs.offset_right.push(-1.0); }
+    while cs.offset_right_pct.len() < n { cs.offset_right_pct.push(0.0); }
+    while cs.offset_right_auto.len() < n { cs.offset_right_auto.push(1); }
+    while cs.offset_bottom.len() < n { cs.offset_bottom.push(-1.0); }
+    while cs.offset_bottom_pct.len() < n { cs.offset_bottom_pct.push(0.0); }
+    while cs.offset_bottom_auto.len() < n { cs.offset_bottom_auto.push(1); }
+    while cs.offset_left.len() < n { cs.offset_left.push(-1.0); }
+    while cs.offset_left_pct.len() < n { cs.offset_left_pct.push(0.0); }
+    while cs.offset_left_auto.len() < n { cs.offset_left_auto.push(1); }
+    while cs.flex_direction.len() < n { cs.flex_direction.push(0); }
+    while cs.flex_wrap.len() < n { cs.flex_wrap.push(0); }
+    while cs.justify_content.len() < n { cs.justify_content.push(6); }
+    while cs.align_items.len() < n { cs.align_items.push(0); }
+    while cs.align_self.len() < n { cs.align_self.push(0); }
+    while cs.align_content.len() < n { cs.align_content.push(6); }
+    while cs.flex_grow.len() < n { cs.flex_grow.push(0.0); }
+    while cs.flex_shrink.len() < n { cs.flex_shrink.push(1.0); }
+    while cs.flex_basis.len() < n { cs.flex_basis.push(-1.0); }
+    while cs.flex_basis_pct.len() < n { cs.flex_basis_pct.push(0.0); }
+    while cs.row_gap.len() < n { cs.row_gap.push(0.0); }
+    while cs.row_gap_pct.len() < n { cs.row_gap_pct.push(0.0); }
+    while cs.column_gap.len() < n { cs.column_gap.push(0.0); }
+    while cs.column_gap_pct.len() < n { cs.column_gap_pct.push(0.0); }
+    while cs.order.len() < n { cs.order.push(0); }
+    while cs.z_index.len() < n { cs.z_index.push(0); }
+    while cs.border_radius.len() < n { cs.border_radius.push(0.0); }
+    while cs.text_indent.len() < n { cs.text_indent.push(0.0); }
+    while cs.text_indent_pct.len() < n { cs.text_indent_pct.push(0.0); }
+    while cs.grid_template_columns.len() < n { cs.grid_template_columns.push(String::from("")); }
+    while cs.grid_template_rows.len() < n { cs.grid_template_rows.push(String::from("")); }
+    while cs.grid_auto_columns.len() < n { cs.grid_auto_columns.push(String::from("")); }
+    while cs.grid_auto_rows.len() < n { cs.grid_auto_rows.push(String::from("")); }
+    while cs.grid_template_areas.len() < n { cs.grid_template_areas.push(String::from("")); }
+    while cs.grid_column_start.len() < n { cs.grid_column_start.push(String::from("")); }
+    while cs.grid_column_end.len() < n { cs.grid_column_end.push(String::from("")); }
+    while cs.grid_row_start.len() < n { cs.grid_row_start.push(String::from("")); }
+    while cs.grid_row_end.len() < n { cs.grid_row_end.push(String::from("")); }
+    while cs.grid_area.len() < n { cs.grid_area.push(String::from("")); }
+    while cs.grid_auto_flow.len() < n { cs.grid_auto_flow.push(String::from("")); }
+    while cs.justify_items.len() < n { cs.justify_items.push(0); }
+    while cs.justify_self.len() < n { cs.justify_self.push(0); }
+    while cs.cust_scope.len() < n { cs.cust_scope.push(-1); }
+}
+
 pub struct StyleCache {
     sheet: Stylesheet,
     e_len: Vec<i32>,
@@ -1553,6 +1679,15 @@ pub struct StyleCache {
     anc_first: Vec<i32>,
     anc_count: Vec<i32>,
     anc_hash: Vec<i32>,
+    // Last full pass (3a): segment lists + lazily evaluated media
+    // activity, reused by sty_restyle while the sheet set holds.
+    p_valid: i32,
+    p_ent_first_use: Vec<i32>,
+    p_seg_next: Vec<i32>,
+    p_seg_base: Vec<i32>,
+    p_rule_active: Vec<i32>,
+    p_sib_len: i32,
+    p_sib: i32,
 }
 
 pub fn sty_cache_new() -> StyleCache {
@@ -1588,6 +1723,13 @@ pub fn sty_cache_new() -> StyleCache {
         anc_first: Vec::new(),
         anc_count: Vec::new(),
         anc_hash: Vec::new(),
+        p_valid: 0,
+        p_ent_first_use: Vec::new(),
+        p_seg_next: Vec::new(),
+        p_seg_base: Vec::new(),
+        p_rule_active: Vec::new(),
+        p_sib_len: -1,
+        p_sib: 0,
     };
 }
 
@@ -2734,6 +2876,200 @@ fn sty_copy_parent(cs: &mut ComputedStyles, node: i32, parent: i32) {
     cs.cust_scope[node] = cs.cust_scope[parent];
 }
 
+fn sty_copy_i32(v: &Vec<i32>) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        out.push(v[i]);
+        i += 1;
+    }
+    return out;
+}
+
+// Preorder walk of the subtree at `start`: parents compute before
+// children, however the arena was built. Explicit stack, no
+// recursion on DOM depth. Returns elements resolved and adds the
+// nodes visited to cs.last_restyle. `start`'s parent must already
+// hold current values (the walk reads them).
+fn sty_walk(doc: &Document, cs: &mut ComputedStyles, start: i32, cache: &StyleCache,
+            bl: &mut Vec<i32>, rule_active: &mut Vec<i32>, ent_first_use: &Vec<i32>,
+            seg_next: &Vec<i32>, seg_base: &Vec<i32>, vw: f64, vh: f64, root_fs0: f64) -> i32 {
+    let mut stack: Vec<i32> = Vec::new();
+    let mut top = 0;
+    stack.push(start);
+    top = 1;
+    let mut root_fs = root_fs0;
+    let mut elements = 0;
+    let mut visited = 0;
+    while top > 0 {
+        top -= 1;
+        let node = stack[top];
+        let parent = doc.parents[node];
+        visited += 1;
+        if doc.kinds[node] == 2 {
+            elements += 1;
+            let fs = sty_resolve_element(&mut *cs, doc, node, parent, cache, &mut *bl, &mut *rule_active, ent_first_use, seg_next, seg_base, vw, vh, root_fs);
+            if node == doc.html {
+                root_fs = fs;
+            }
+        } else if parent >= 0 {
+            sty_copy_parent(&mut *cs, node, parent);
+        }
+        // Push children reversed so they pop in document order.
+        let mut kids: Vec<i32> = Vec::new();
+        let mut child = doc.first_child[node];
+        while child >= 0 {
+            kids.push(child);
+            child = doc.next_sibling[child];
+        }
+        let mut k = kids.len() - 1;
+        while k >= 0 {
+            if top < stack.len() {
+                stack[top] = kids[k];
+            } else {
+                stack.push(kids[k]);
+            }
+            top += 1;
+            k -= 1;
+        }
+    }
+    cs.last_restyle += visited;
+    return elements;
+}
+
+// Own bloom words of an element (parent's + tag/id/classes); the
+// same words sty_resolve_element sets, for ancestors of a restyle
+// root whose own style is not recomputed.
+fn sty_bloom_node(bl: &mut Vec<i32>, doc: &Document, node: i32, parent: i32) {
+    let nbase = node * STY_BW;
+    if parent >= 0 {
+        let pbase = parent * STY_BW;
+        let mut w = 0;
+        while w < STY_BW {
+            bl[nbase + w] = bl[pbase + w];
+            w += 1;
+        }
+    }
+    if doc.kinds[node] != 2 {
+        return;
+    }
+    sty_bloom_set(&mut *bl, nbase, sty_key_hash(1, &doc.names[node].clone()));
+    let id_attr = dom_get_attr(doc, node, "id");
+    if id_attr.len() > 0 {
+        sty_bloom_set(&mut *bl, nbase, sty_key_hash(3, &id_attr));
+    }
+    let classes = css_split_tokens(&dom_get_attr(doc, node, "class"));
+    let mut cb = 0;
+    while cb < classes.len() {
+        sty_bloom_set(&mut *bl, nbase, sty_key_hash(2, &classes[cb]));
+        cb += 1;
+    }
+}
+
+// True when some selector can see siblings or child position
+// (+ ~ combinators, :first/:last/:only/:nth-child, :empty, ...):
+// then a mutation can restyle the node's siblings, not just its
+// subtree. ponytail: the whole parent subtree is restyled in that
+// case; narrow to the affected sibling range when it shows in a profile.
+pub fn sty_sibling_sensitive(cache: &mut StyleCache) -> bool {
+    let len = cache.sheet.comp_combinator.len() + cache.sheet.simp_kind.len() + cache.sheet.not_kind.len();
+    if len == cache.p_sib_len {
+        return cache.p_sib == 1;
+    }
+    let mut hit = 0;
+    let mut i = 0;
+    while i < cache.sheet.comp_combinator.len() {
+        let c = cache.sheet.comp_combinator[i];
+        if c == 3 || c == 4 { hit = 1; }
+        i += 1;
+    }
+    i = 0;
+    while i < cache.sheet.simp_kind.len() {
+        let k = cache.sheet.simp_kind[i];
+        if k == 11 || k == 12 || k == 13 || k == 15 || k == 17 || k == 18 || k == 19 || k == 20 { hit = 1; }
+        i += 1;
+    }
+    i = 0;
+    while i < cache.sheet.not_kind.len() {
+        let k = cache.sheet.not_kind[i];
+        if k == 11 || k == 12 || k == 13 || k == 15 || k == 17 || k == 18 || k == 19 || k == 20 { hit = 1; }
+        i += 1;
+    }
+    cache.p_sib_len = len;
+    cache.p_sib = hit;
+    return hit == 1;
+}
+
+// Recompute only the subtrees under `roots` in an existing table,
+// leaving every other node's computed style as it was (3a).
+// Preconditions the caller guarantees: `cs` came from a pass over
+// this same sheet set and viewport (cache.p_valid), and every
+// mutation since is covered by `roots` (detached roots are skipped,
+// `doc.root`/`<html>` as root needs a full pass: returns -1).
+// Returns the number of nodes visited.
+pub fn sty_restyle(doc: &Document, cs: &mut ComputedStyles, roots: &Vec<i32>,
+                   vw: f64, vh: f64, cache: &mut StyleCache) -> i32 {
+    let n = doc.kinds.len();
+    sty_grow(&mut *cs, n);
+    cs.last_restyle = 0;
+    let mut bl: Vec<i32> = Vec::new();
+    let mut bi = 0;
+    while bi < n * STY_BW {
+        bl.push(0);
+        bi += 1;
+    }
+    let mut done: Vec<i32> = Vec::new();
+    bi = 0;
+    while bi < n {
+        done.push(0);
+        bi += 1;
+    }
+    let mut rule_active = sty_copy_i32(&cache.p_rule_active);
+    let ent_first_use = sty_copy_i32(&cache.p_ent_first_use);
+    let seg_next = sty_copy_i32(&cache.p_seg_next);
+    let seg_base = sty_copy_i32(&cache.p_seg_base);
+    let root_fs = if doc.html >= 0 { cs.font_size[doc.html] } else { 16.0 };
+    let mut ri = 0;
+    while ri < roots.len() {
+        let r = roots[ri];
+        ri += 1;
+        if r < 0 || r >= n {
+            continue;
+        }
+        if r == doc.root || r == doc.html {
+            return -1;
+        }
+        // Ancestor chain, root first; stop if a covering root was
+        // already done or the node is detached from the document.
+        let mut chain: Vec<i32> = Vec::new();
+        let mut a = doc.parents[r];
+        let mut covered = false;
+        while a >= 0 {
+            if done[a] == 1 {
+                covered = true;
+            }
+            chain.push(a);
+            a = doc.parents[a];
+        }
+        if covered {
+            continue;
+        }
+        if chain.len() == 0 || chain[chain.len() - 1] != doc.root {
+            continue;
+        }
+        let mut ci = chain.len() - 1;
+        while ci >= 0 {
+            let node = chain[ci];
+            sty_bloom_node(&mut bl, doc, node, doc.parents[node]);
+            ci -= 1;
+        }
+        done[r] = 1;
+        let _el = sty_walk(doc, &mut *cs, r, &*cache, &mut bl, &mut rule_active, &ent_first_use, &seg_next, &seg_base, vw, vh, root_fs);
+    }
+    cache.p_rule_active = rule_active;
+    return cs.last_restyle;
+}
+
 // Compute styles for a document: UA sheet + author sheets in
 // document order + extra author CSS (may be "") + inline
 // styles. Fetched external stylesheets are passed as parallel
@@ -2879,46 +3215,13 @@ pub fn sty_compute_cached(doc: &Document, sheet_nodes: &Vec<i32>,
         imp += 1;
     }
 
-    // Iterative preorder walk: parents compute before children,
-    // however the arena was built. Explicit stack, no recursion
-    // on DOM depth.
-    let mut stack: Vec<i32> = Vec::new();
-    let mut top = 0;
-    stack.push(doc.root);
-    top = 1;
-    let mut root_fs = 16.0;
-    let mut elements = 0;
-    while top > 0 {
-        top -= 1;
-        let node = stack[top];
-        let parent = doc.parents[node];
-        if doc.kinds[node] == 2 {
-            elements += 1;
-            let fs = sty_resolve_element(&mut cs, doc, node, parent, &*cache, &mut bl, &mut rule_active, &ent_first_use, &seg_next, &seg_base, vw, vh, root_fs);
-            if node == doc.html {
-                root_fs = fs;
-            }
-        } else if parent >= 0 {
-            sty_copy_parent(&mut cs, node, parent);
-        }
-        // Push children reversed so they pop in document order.
-        let mut kids: Vec<i32> = Vec::new();
-        let mut child = doc.first_child[node];
-        while child >= 0 {
-            kids.push(child);
-            child = doc.next_sibling[child];
-        }
-        let mut k = kids.len() - 1;
-        while k >= 0 {
-            if top < stack.len() {
-                stack[top] = kids[k];
-            } else {
-                stack.push(kids[k]);
-            }
-            top += 1;
-            k -= 1;
-        }
-    }
+    cs.last_restyle = 0;
+    let elements = sty_walk(doc, &mut cs, doc.root, &*cache, &mut bl, &mut rule_active, &ent_first_use, &seg_next, &seg_base, vw, vh, 16.0);
+    cache.p_valid = 1;
+    cache.p_ent_first_use = sty_copy_i32(&ent_first_use);
+    cache.p_seg_next = sty_copy_i32(&seg_next);
+    cache.p_seg_base = sty_copy_i32(&seg_base);
+    cache.p_rule_active = sty_copy_i32(&rule_active);
     cs.element_count = elements;
     return cs;
 }
@@ -3293,4 +3596,82 @@ fn sty_flex_and_offset_properties() {
     assert_eq!(cs.offset_right_auto[divs[1]], 1);
     assert_eq!(cs.z_index[divs[1]], 7);
     assert!(sty_near(cs.border_radius[divs[1]], 6.0));
+}
+
+// 3a: restyling only the dirty subtree gives the same table as a
+// full pass, and visits exactly that subtree.
+pub fn sty_test_same(doc: &Document, a: &ComputedStyles, b: &ComputedStyles) {
+    let mut i = 0;
+    while i < doc.kinds.len() {
+        if doc.kinds[i] == 2 {
+            assert_eq!(sty_dump_node(doc, a, i), sty_dump_node(doc, b, i));
+            assert_eq!(a.font_weight[i], b.font_weight[i]);
+            assert_eq!(a.width[i], b.width[i]);
+            assert_eq!(a.cust_scope[i] >= 0, b.cust_scope[i] >= 0);
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn sty_restyle_matches_full_and_visits_subtree() {
+    let mut doc = html_parse("<html><head><style>.x{color:#010203} .z{color:#0a0b0c;font-size:30px} .z p{font-weight:700} .y{margin-top:7px}</style></head><body><div id=a class=x><p>1</p><span>2</span></div><div id=b class=y><p>3</p></div></body></html>");
+    let nodes: Vec<i32> = Vec::new();
+    let css: Vec<String> = Vec::new();
+    let mut cache = sty_cache_new();
+    let mut cs = sty_compute_cached(&doc, &nodes, &css, "", 800.0, 600.0, &mut cache);
+    assert_eq!(cache.p_valid, 1);
+    let a = dom_by_id(&doc, "a");
+    let b = dom_by_id(&doc, "b");
+    let pb = dom_by_tag(&doc, "p")[1];
+    let before_pb = sty_dump_node(&doc, &cs, pb);
+    dom_set_attr(&mut doc, a, "class", "z");
+    let mut roots: Vec<i32> = Vec::new();
+    roots.push(a);
+    let visited = sty_restyle(&doc, &mut cs, &roots, 800.0, 600.0, &mut cache);
+    assert_eq!(visited, dom_subtree(&doc, a).len());
+    assert!(visited < doc.kinds.len() / 2);
+    let full = sty_compute_cached(&doc, &nodes, &css, "", 800.0, 600.0, &mut cache);
+    sty_test_same(&doc, &cs, &full);
+    let pa = dom_by_tag(&doc, "p")[0];
+    assert_eq!(cs.font_weight[pa], 700);
+    assert_eq!(cs.font_size[pa], 30.0);
+    // the untouched sibling subtree kept its table entries
+    assert_eq!(sty_dump_node(&doc, &cs, pb), before_pb);
+    // a node appended after the pass: table grows, only it is visited
+    let np = dom_add_node(&mut doc, 2, "p", "");
+    dom_add_attr(&mut doc, np, "class", "z");
+    dom_append_child(&mut doc, b, np);
+    let mut roots2: Vec<i32> = Vec::new();
+    roots2.push(np);
+    let v2 = sty_restyle(&doc, &mut cs, &roots2, 800.0, 600.0, &mut cache);
+    assert_eq!(v2, 1);
+    assert_eq!(cs.display.len(), doc.kinds.len());
+    let full2 = sty_compute_cached(&doc, &nodes, &css, "", 800.0, 600.0, &mut cache);
+    sty_test_same(&doc, &cs, &full2);
+    assert_eq!(cs.font_size[np], 30.0);
+    // roots at <html> need a full pass
+    let mut roots3: Vec<i32> = Vec::new();
+    roots3.push(doc.html);
+    assert_eq!(sty_restyle(&doc, &mut cs, &roots3, 800.0, 600.0, &mut cache), -1);
+}
+
+#[test]
+fn sty_sibling_sensitive_flag() {
+    let doc = html_parse("<html><body><p>t</p></body></html>");
+    let mut c1 = sty_cache_new();
+    let _a = sty_compute_css_cached_for_test(&doc, "p{color:red} .a .b{color:blue}", &mut c1);
+    assert!(!sty_sibling_sensitive(&mut c1));
+    let mut c2 = sty_cache_new();
+    let _b = sty_compute_css_cached_for_test(&doc, "p{color:red} .a + .b{color:blue}", &mut c2);
+    assert!(sty_sibling_sensitive(&mut c2));
+    let mut c3 = sty_cache_new();
+    let _c = sty_compute_css_cached_for_test(&doc, "li:first-child{color:blue}", &mut c3);
+    assert!(sty_sibling_sensitive(&mut c3));
+}
+
+fn sty_compute_css_cached_for_test(doc: &Document, extra: &str, cache: &mut StyleCache) -> ComputedStyles {
+    let nodes: Vec<i32> = Vec::new();
+    let css: Vec<String> = Vec::new();
+    return sty_compute_cached(doc, &nodes, &css, extra, 800.0, 600.0, cache);
 }
