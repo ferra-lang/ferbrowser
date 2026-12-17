@@ -10,6 +10,14 @@ $dstDir = Join-Path $env:LOCALAPPDATA "FerBrowser"
 New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
 $dst = Join-Path $dstDir "ferbrowser.exe"
 Copy-Item -Force $src $dst
+# Mozilla CA bundle for HTTPS (the Windows ROOT store is filled on demand).
+$ca = Join-Path $PSScriptRoot "cacert.pem"
+$caDst = Join-Path $dstDir "cacert.pem"
+if (Test-Path $ca) { Copy-Item -Force $ca $caDst }
+else {
+    try { Invoke-WebRequest -UseBasicParsing "https://curl.se/ca/cacert.pem" -OutFile $caDst }
+    catch { Write-Warning "Could not download cacert.pem; HTTPS sites whose root CA is missing from the Windows store will fail." }
+}
 $shell = New-Object -ComObject WScript.Shell
 foreach ($dir in @([Environment]::GetFolderPath("Desktop"),
                    (Join-Path ([Environment]::GetFolderPath("StartMenu")) "Programs"))) {

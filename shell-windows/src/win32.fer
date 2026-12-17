@@ -342,6 +342,57 @@ pub fn win_call4(
     return win_call(f, &args);
 }
 
+// ---- system root certificates ------------------------------------
+
+// The Windows ROOT certificate store as one PEM bundle for the
+// TLS client (the core only probes Linux bundle paths). ""
+// when crypt32 or the store is unavailable.
+pub fn win_root_certs_pem(api: &WinApi) -> String {
+    let mut pem = String::from("");
+    if api.load_library == 0 || api.get_proc == 0 {
+        return String::from("");
+    }
+    let mut scratch = win_words_new(64);
+    let crypt32 = win_call1(
+        api.load_library,
+        win_words_put_cstr(&mut scratch, 0, "crypt32.dll"),
+    );
+    let open = win_resolve(api, &mut scratch, crypt32, "CertOpenSystemStoreA");
+    let next = win_resolve(api, &mut scratch, crypt32, "CertEnumCertificatesInStore");
+    let close = win_resolve(api, &mut scratch, crypt32, "CertCloseStore");
+    if open == 0 || next == 0 || close == 0 {
+        return String::from("");
+    }
+    let store = win_call2(open, 0, win_words_put_cstr(&mut scratch, 0, "ROOT"));
+    if store == 0 {
+        return String::from("");
+    }
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut ctx = win_call2(next, store, 0);
+    while ctx != 0 {
+        // CERT_CONTEXT: pbCertEncoded at +8, cbCertEncoded (DWORD) at +16.
+        let data = win_peek_u64(ctx + 8);
+        let len = win_peek_u32(ctx + 16);
+        pem.push_str("-----BEGIN CERTIFICATE-----\n");
+        let mut i: i64 = 0;
+        while i < len {
+            let b0 = win_peek_u8(data + i) as i64;
+            let b1 = if i + 1 < len { win_peek_u8(data + i + 1) as i64 } else { 0 as i64 };
+            let b2 = if i + 2 < len { win_peek_u8(data + i + 2) as i64 } else { 0 as i64 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            pem.push(alpha[((n >> 18) & 63) as i32]);
+            pem.push(alpha[((n >> 12) & 63) as i32]);
+            if i + 1 < len { pem.push(alpha[((n >> 6) & 63) as i32]); } else { pem.push('='); }
+            if i + 2 < len { pem.push(alpha[(n & 63) as i32]); } else { pem.push('='); }
+            i += 3;
+        }
+        pem.push_str("\n-----END CERTIFICATE-----\n");
+        ctx = win_call2(next, store, ctx); // frees the previous context
+    }
+    win_call2(close, store, 0);
+    return pem;
+}
+
 // ---- PE parsing ---------------------------------------------------
 
 fn win_anchor() -> i64 {

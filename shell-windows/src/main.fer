@@ -151,6 +151,7 @@ struct Shell {
     pending_w: i32,
     pending_h: i32,
     pending_since: i64,
+    ca_pem: String, // Windows ROOT store as PEM ("" = core default)
 }
 
 fn sh_page_blank(vp_w: i32, vp_h: i32) -> Page {
@@ -207,6 +208,17 @@ fn sh_shell_new(api: win32::WinApi) -> Shell {
         hist.push(String::from(""));
         i += 1;
     }
+    // Windows fills its ROOT store on demand, so add the Mozilla
+    // bundle install.ps1 puts in the install dir.
+    // ponytail: read relative to the working dir (the shortcuts set it
+    // to the install dir); use GetModuleFileNameA if launched elsewhere.
+    let mut ca_pem = win32::win_root_certs_pem(&api);
+    let bundle = match std::fs::read_to_string("cacert.pem") {
+        Ok(s) => s,
+        Err(_) => String::from(""),
+    };
+    ca_pem.push_str(&bundle);
+    println!("ferbrowser: system root certs {} bytes", ca_pem.len());
     return Shell {
         api: api,
         hwnd: 0,
@@ -244,6 +256,7 @@ fn sh_shell_new(api: win32::WinApi) -> Shell {
         pending_w: 0,
         pending_h: 0,
         pending_since: 0,
+        ca_pem: ca_pem,
     };
 }
 
@@ -928,7 +941,10 @@ fn sh_navigate_inner(
     let mut final_url = url.clone();
     let mut base_status = String::from("");
     if sh_starts_with(&url, "http://") || sh_starts_with(&url, "https://") {
-        page.wp = ferbrowser::webhost::web_page_load(
+        let mut client = ferbrowser::net::net_client_new();
+        client.ca_pem = sh.ca_pem.clone();
+        page.wp = ferbrowser::webhost::web_page_load_client(
+            client,
             &url,
             sh.vp_w as f64,
             sh.vp_h as f64,
