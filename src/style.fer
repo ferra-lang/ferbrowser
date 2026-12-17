@@ -684,6 +684,7 @@ fn sty_resolve_vars(value: &str, names: &Vec<String>, values: &Vec<String>,
             if overlay_names[i] == name {
                 replacement = overlay_values[i].clone();
                 found = true;
+                break;
             }
             i += 1;
         }
@@ -693,6 +694,7 @@ fn sty_resolve_vars(value: &str, names: &Vec<String>, values: &Vec<String>,
                 if names[first + k] == name {
                     replacement = values[first + k].clone();
                     found = true;
+                    break;
                 }
                 k += 1;
             }
@@ -1683,6 +1685,7 @@ fn sty_resolve_element(
     let mut cust_w_names: Vec<String> = Vec::new();
     let mut cust_w_vals: Vec<String> = Vec::new();
     let mut cust_w_keys: Vec<i64> = Vec::new();
+    let mut cust_w_idx: HashMap<String, i32> = HashMap::new();
 
     let tag = doc.names[node].clone();
     let class_attr = dom_get_attr(doc, node, "class");
@@ -1729,7 +1732,7 @@ fn sty_resolve_element(
                             has[pid] = 1;
                         }
                     } else if css_starts_with(&sheet.decl_prop[di].clone(), "--") {
-                        sty_consider_custom(&mut cust_w_names, &mut cust_w_vals, &mut cust_w_keys, &sheet.decl_prop[di].clone(), &sheet.decl_value[di].clone(), key);
+                        sty_consider_custom(&mut cust_w_names, &mut cust_w_vals, &mut cust_w_keys, &mut cust_w_idx, &sheet.decl_prop[di].clone(), &sheet.decl_value[di].clone(), key);
                     }
                     d += 1;
                 }
@@ -1749,7 +1752,7 @@ fn sty_resolve_element(
             let important = inline.decl_important[d];
             let key = sty_cascade_key(sty_tier(1, important, 1), 0, 0, 0, d);
             if css_starts_with(&prop, "--") {
-                sty_consider_custom(&mut cust_w_names, &mut cust_w_vals, &mut cust_w_keys, &prop, &value, key);
+                sty_consider_custom(&mut cust_w_names, &mut cust_w_vals, &mut cust_w_keys, &mut cust_w_idx, &prop, &value, key);
             } else {
                 let pid = sty_prop_id(&prop);
                 if pid >= 0 && sty_value_ok(pid, &value) && key >= best_key[pid] {
@@ -1772,42 +1775,32 @@ fn sty_resolve_element(
         cs.cust_first[node] = inh_first;
         cs.cust_count[node] = inh_count;
     } else {
-        let mut cust_names: Vec<String> = Vec::new();
-        let mut cust_values: Vec<String> = Vec::new();
+        // Inherited entries not shadowed by own winners, then own.
+        let start = cs.cust_names.len();
         if inh_first >= 0 {
             let mut ci = 0;
             while ci < inh_count {
-                cust_names.push(cs.cust_names[inh_first + ci].clone());
-                cust_values.push(cs.cust_values[inh_first + ci].clone());
+                let shadowed = match cust_w_idx.get(&cs.cust_names[inh_first + ci]) {
+                    Some(_) => true,
+                    None => false,
+                };
+                if !shadowed {
+                    let nm = cs.cust_names[inh_first + ci].clone();
+                    let vl = cs.cust_values[inh_first + ci].clone();
+                    cs.cust_names.push(nm);
+                    cs.cust_values.push(vl);
+                }
                 ci += 1;
             }
         }
         let mut wi = 0;
         while wi < cust_w_names.len() {
-            let name = cust_w_names[wi].clone();
-            let mut replaced = false;
-            let mut ci = 0;
-            while ci < cust_names.len() {
-                if cust_names[ci] == name {
-                    cust_values[ci] = cust_w_vals[wi].clone();
-                    replaced = true;
-                }
-                ci += 1;
-            }
-            if !replaced {
-                cust_names.push(name.clone());
-                cust_values.push(cust_w_vals[wi].clone());
-            }
+            cs.cust_names.push(cust_w_names[wi].clone());
+            cs.cust_values.push(cust_w_vals[wi].clone());
             wi += 1;
         }
-        cs.cust_first[node] = cs.cust_names.len();
-        cs.cust_count[node] = cust_names.len();
-        let mut ci = 0;
-        while ci < cust_names.len() {
-            cs.cust_names.push(cust_names[ci].clone());
-            cs.cust_values.push(cust_values[ci].clone());
-            ci += 1;
-        }
+        cs.cust_first[node] = start;
+        cs.cust_count[node] = cs.cust_names.len() - start;
     }
 
     // Substitute var() in winning values; unresolvable = unset.
@@ -2242,18 +2235,20 @@ fn sty_resolve_element(
     return font_size;
 }
 
-fn sty_consider_custom(names: &mut Vec<String>, vals: &mut Vec<String>, keys: &mut Vec<i64>, name: &str, value: &str, key: i64) {
-    let mut i = 0;
-    while i < names.len() {
-        if names[i].clone() == name {
+// idx maps name -> slot: github's :root theme rules carry
+// ~30k custom declarations, so a linear scan was O(n^2).
+fn sty_consider_custom(names: &mut Vec<String>, vals: &mut Vec<String>, keys: &mut Vec<i64>, idx: &mut HashMap<String, i32>, name: &str, value: &str, key: i64) {
+    match idx.get(name) {
+        Some(i) => {
             if key >= keys[i] {
                 keys[i] = key;
                 vals[i] = String::from(value);
             }
             return;
         }
-        i += 1;
+        None => {}
     }
+    idx.insert(String::from(name), names.len());
     names.push(String::from(name));
     vals.push(String::from(value));
     keys.push(key);
