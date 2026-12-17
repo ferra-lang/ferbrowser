@@ -412,6 +412,53 @@ pub fn js_module_find(vm: &JsVm, realm: i32, url: &str,
 // module it statically imports or re-exports from. Cycles
 // return the in-progress record. Returns module index or
 // -1 with vm.flow == throw.
+// Prefetch this module's http(s) static deps together (one h2
+// connection) before the depth-first recursion fetches them
+// one by one.
+fn js_module_prefetch_deps(vm: &mut JsVm, first: i32, url: &str) {
+    if vm.host.installed == 0 {
+        return;
+    }
+    let mut urls: Vec<String> = Vec::new();
+    let mut s = first;
+    while s >= 0 {
+        let kind = vm.a_kind[s];
+        let mut spec_id = -1;
+        if kind == JS_A_IMPORT {
+            spec_id = vm.a_str[s];
+        } else if kind == JS_A_EXPORT &&
+                  (vm.a_flags[s] & (4 | 8 | 16)) != 0 &&
+                  vm.a_b[s] >= 0 {
+            spec_id = vm.a_b[s];
+        }
+        if spec_id >= 0 {
+            let spec = vm.strings[spec_id].clone();
+            let resolved = js_module_resolve_specifier(
+                &mut *vm, &spec, url);
+            if vm.flow == JS_F_THROW {
+                // The recursion below resolves again and
+                // reports it properly.
+                vm.flow = JS_F_NORMAL;
+            } else if css_starts_with(&resolved, "http") &&
+                      !css_ends_with(&css_lower(&resolved), ".json") {
+                let mut known = false;
+                let mut m = 0;
+                while m < vm.mod_url.len() {
+                    if vm.mod_url[m].clone() == resolved {
+                        known = true;
+                    }
+                    m += 1;
+                }
+                if !known {
+                    urls.push(resolved);
+                }
+            }
+        }
+        s = vm.a_next[s];
+    }
+    web_prefetch_urls(&mut *vm, &urls, true);
+}
+
 pub fn js_module_load_graph(vm: &mut JsVm, realm: i32, url: &str,
                             json: bool) -> i32 {
     let existing = js_module_find(&*vm, realm, url, json);
@@ -476,6 +523,7 @@ pub fn js_module_load_graph(vm: &mut JsVm, realm: i32, url: &str,
         return js_module_fail(&mut *vm, mod_idx);
     }
     vm.mod_ast[mod_idx] = first;
+    js_module_prefetch_deps(&mut *vm, first, url);
     // Recurse into static dependencies in source order.
     let mut s = first;
     while s >= 0 {

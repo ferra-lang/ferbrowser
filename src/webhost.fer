@@ -5468,6 +5468,24 @@ pub fn web_execute_script(vm: &mut JsVm, node: i32) {
 // then pump timers for the given budget.
 pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
     let scripts = dom_by_tag(&vm.host.doc, "script");
+    let mut pf_classic: Vec<String> = Vec::new();
+    let mut pf_module: Vec<String> = Vec::new();
+    let mut pi = 0;
+    while pi < scripts.len() && pi < 128 {
+        let pk = web_script_kind(&*vm, scripts[pi]);
+        let psrc = dom_get_attr(&vm.host.doc, scripts[pi], "src");
+        if psrc.len() > 0 && pk != 3 && pk != 5 {
+            let pu = web_resolve(&*vm, &psrc);
+            if pk == 4 || pk == 6 {
+                pf_module.push(pu);
+            } else {
+                pf_classic.push(pu);
+            }
+        }
+        pi += 1;
+    }
+    web_prefetch_urls(&mut *vm, &pf_classic, false);
+    web_prefetch_urls(&mut *vm, &pf_module, true);
     let mut defer_list: Vec<i32> = Vec::new();
     let mut async_list: Vec<i32> = Vec::new();
     let mut executed = 0;
@@ -5515,6 +5533,7 @@ pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
     web_drain_microtasks(&mut *vm);
     web_mo_deliver(&mut *vm);
     web_drain_microtasks(&mut *vm);
+    web_host_prefetch_clear(&mut vm.host);
     web_pump(&mut *vm, pump_budget_ms, 10000);
 }
 
@@ -5704,10 +5723,7 @@ pub fn web_page_load_finish(page: &mut WebPage, pump_budget_ms: i32) {
         sets.push(dom_get_attr(&page.vm.host.doc, imgs[k], "srcset"));
         k += 1;
     }
-    // ponytail: no h2 image prefetch here. On the Windows shell (the only
-    // caller of the early path) it segfaulted github.com on the first image;
-    // cause not isolated. Linux/page-demo prefetch in lod_load_opts. Re-enable
-    // once the Windows crash is found.
+    web_vm_prefetch_images(&mut page.vm, &base, &page_url);
     let mut stats: Vec<i32> = Vec::new();
     stats.push(0);
     stats.push(0);
@@ -6521,6 +6537,62 @@ pub fn web_mime_ok(mime: &str, json: bool) -> bool {
            mime == "application/x-javascript" ||
            mime == "text/x-javascript";
 }
+// h2 prefetch goes through &mut WebHost (and &mut JsVm -> &mut vm.host, one
+// hop each): &mut vm.host.client / &mut page.vm.host.client are nested
+// places whose writes are lost (Ferra codegen, see tests/fb nested-mut repro).
+fn web_host_prefetch(host: &mut WebHost, urls: &Vec<String>) {
+    net_prefetch(&mut host.client, urls);
+}
+
+fn web_host_prefetch_clear(host: &mut WebHost) {
+    net_prefetch_clear(&mut host.client);
+}
+
+fn web_host_prefetch_images(host: &mut WebHost, base: &Url, page_url: &str) {
+    lod_prefetch_images(&mut host.client, &host.doc, base, page_url);
+}
+
+fn web_vm_prefetch_images(vm: &mut JsVm, base: &Url, page_url: &str) {
+    web_host_prefetch_images(&mut vm.host, base, page_url);
+}
+
+// Fetch many script/module URLs ahead on one h2 connection
+// (same request contexts as the later sequential fetches).
+pub fn web_prefetch_urls(vm: &mut JsVm, urls: &Vec<String>,
+                         module: bool) {
+    if urls.len() < 2 || vm.host.installed == 0 {
+        return;
+    }
+    let page_url = vm.host.url.clone();
+    let origin = cmp_origin(&page_url);
+    if !module {
+        web_client_context(&mut vm.host, &page_url, &origin,
+                           "script", "no-cors", 0, 1);
+        web_host_prefetch(&mut vm.host, urls);
+        web_client_clear_context(&mut vm.host);
+        return;
+    }
+    let mut same: Vec<String> = Vec::new();
+    let mut cross: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < urls.len() {
+        if cmp_same_origin(&page_url, &urls[i]) {
+            same.push(urls[i].clone());
+        } else {
+            cross.push(urls[i].clone());
+        }
+        i += 1;
+    }
+    web_client_context(&mut vm.host, &page_url, &origin,
+                       "empty", "cors", 0, 1);
+    web_host_prefetch(&mut vm.host, &same);
+    web_client_clear_context(&mut vm.host);
+    web_client_context(&mut vm.host, &page_url, &origin,
+                       "empty", "cors", 1, 1);
+    web_host_prefetch(&mut vm.host, &cross);
+    web_client_clear_context(&mut vm.host);
+}
+
 // jsmodule host hook: fetch a resolved module URL.
 pub fn web_module_fetch(vm: &mut JsVm, url: &str,
                         json: bool) -> String {
