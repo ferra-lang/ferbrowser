@@ -1,0 +1,103 @@
+// ferbrowser — a web browser core in pure Ferra (see PLAN.md).
+//
+// Stage 1: HTML parsing + DOM. Stage 2: CSS + cascade +
+// computed styles. Stage 3: layout + paint to PNG.
+// Stage 4: networking (URL, HTTP/1.1 + HTTPS via ecosystem
+// tls, redirects, cookies, gzip, cache, proxy), external
+// CSS/images, PNG/GIF/BMP decoding.
+// Stage 5a: host-agnostic JavaScript engine core (lexer/
+// parser/AST arena, interpreter, closures/prototypes/classes,
+// exceptions, promises/microtasks, core builtins, backtracking
+// RegExp, mark-sweep GC). Hosts register native functions by
+// integer id.
+// Stage 5b: browser host layer (webhost/webdom) — window/
+// document/navigator/location, DOM bindings, events, timers,
+// fetch/XHR over the Stage 4 client, script execution order,
+// re-render after mutation. The engine core stays DOM-free.
+// Dependents address items as
+// `ferbrowser::<module>::<item>` (there is no `pub use` in Ferra):
+//   bytes      — byte-buffer helpers (byt_*)
+//   entities   — character reference decoding (ent_*)
+//   dom        — DOM arena + queries (Document, dom_*)
+//   tokenizer  — HTML tokenizer -> token arena (Tokens, tok_*)
+//   parser     — tree construction (html_parse)
+//   serialize  — DOM -> HTML (ser_*)
+//   css        — CSS parser + selector arena + matching
+//                (Stylesheet, css_*)
+//   style      — cascade + computed styles (ComputedStyles,
+//                sty_compute / sty_compute_css)
+//   fontdata   — generated Inter glyph atlas (hex, OFL)
+//   font       — text measurement over the atlas (fnt_*)
+//   layout     — box tree + block/inline/flex/table (lay_*)
+//   paint      — display list + rasterizer (pai_*)
+//   png        — PNG encoder, fixed-Huffman DEFLATE (png_*)
+//   url        — URL parsing + relative resolution (url_*)
+//   net        — HTTP client, cookies, cache (net_*)
+//   compat     — Stage 7 policy: origin/mixed-content/CORS,
+//                challenge detection (cmp_*)
+//   image      — PNG/GIF/BMP decoding to RGBA (img_*)
+//   loader     — page + subresource loading (lod_*)
+//   js         — JS VM arenas, values, conversions, GC (js_*)
+//   jsparse    — JS lexer/parser -> AST arena (jsp_*)
+//   jsinterp   — JS interpreter, classes, promises
+//   jsbuiltins — ECMAScript library install + Object/Function/
+//                Array/String/Number/Math/JSON/Error/console
+//   jsbuiltin2 — more builtins (Array/String methods)
+//   jsbuiltin3 — Promise/Map/Set/Date/Symbol/JSON/inspect
+//   jsregexp   — backtracking RegExp engine
+//   jshost     — public host API (js_new / js_run /
+//                js_host_define_fn / js_console_drain)
+//   webhost    — browser host: install, window/timers/fetch/
+//                XHR, script loading, page API (web_*)
+//   webdom     — DOM bindings: wrappers, queries, mutation,
+//                classList/style, events (web_*)
+//   jstest     — Stage 5a JS corpus gate (133 fixtures)
+//
+// Typical use:
+//   let doc = ferbrowser::parser::html_parse(html);
+//   let title = ferbrowser::dom::dom_title(&doc);
+//   let cs = ferbrowser::style::sty_compute(&doc, 1024.0, 800.0);
+//   let body_display = cs.display[doc.body];
+//   let font = ferbrowser::font::fnt_load();
+//   let lay = ferbrowser::layout::lay_document(&doc, &cs, &font, 1024.0, 800.0);
+//   let png = ferbrowser::paint::pai_render_png(&doc, &cs, &font, &lay, 1024, 800, 0.0);
+// Or fetch a live page with subresources:
+//   let mut client = ferbrowser::net::net_client_new();
+//   let page = ferbrowser::loader::lod_load(&mut client, "https://example.com/", 1280.0, 800.0);
+// Or run JavaScript in the Stage 5a engine core:
+//   let mut vm = ferbrowser::jshost::js_new();
+//   let result = ferbrowser::jshost::js_run(&mut vm, "6 * 7;");
+//   let lines = ferbrowser::jshost::js_console_drain(&mut vm);
+//
+// Function names are prefixed by module because bare names must
+// be unique across the package.
+
+mod bytes;
+mod entities;
+mod dom;
+mod tokenizer;
+mod parser;
+mod serialize;
+mod css;
+mod style;
+mod fontdata;
+mod font;
+mod layout;
+mod png;
+mod url;
+mod net;
+mod compat;
+mod image;
+mod paint;
+mod loader;
+mod js;
+mod jsparse;
+mod jsinterp;
+mod jsbuiltins;
+mod jsbuiltin2;
+mod jsbuiltin3;
+mod jsregexp;
+mod jshost;
+mod webhost;
+mod webdom;
+mod jstest;

@@ -1,0 +1,26 @@
+<!doctype html>
+<title>Malformed &amp; proud</title>
+<p>First paragraph
+<p>Second with <b>bold <i>and italic</b> misnested</i> text
+<ul>
+<li>one
+<li>two
+<li>three
+</ul>
+<table>
+<tr><td>a<td>b
+<tr><td>c<td>d
+</table>
+<div id=main class=wrap hidden>
+  <img src="x.png" alt="A &quot;quoted&quot; alt">
+  <input type=checkbox checked>
+  <a href=/unquoted/path>link</a>
+  <script>if (a < b) { document.write("</p>"); }</script>
+  <pre>
+preformatted
+  </pre>
+</div>
+stray text</article></p>
+</body>
+<p>after body</p>
+</html>

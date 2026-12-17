@@ -1,0 +1,1457 @@
+// jsregexp — backtracking RegExp engine (the plan calls for
+// one: Ferra's own regex is a linear-time NFA without
+// backreferences/lookahead). Pattern parses to a small arena;
+// matching is recursive with an explicit continuation frame
+// list and capture save/restore. Operates on code points.
+// Supported: literals, ., classes (ranges, negation, \d\w\s
+// and negations, nested escapes), anchors ^ $ \b \B,
+// quantifiers * + ? {n} {n,} {n,m} greedy+lazy, capturing
+// and non-capturing groups, named groups (?<name>...),
+// alternation, backreferences \1-\9 and \k<name>,
+// lookahead (?=) (?!), lookbehind (?<=) (?<!) approximated
+// by trying start positions, flags g i m s y u d v.
+// Unicode property escapes \p{...} are not supported.
+
+pub fn js_regexp_has_flag(vm: &mut JsVm, obj: i32, flag: i32) -> bool {
+    if vm.o_str2[obj] < 0 { return false; }
+    let flags = vm.strings[vm.o_str2[obj]].clone();
+    let mut i = 0;
+    while i < flags.len() {
+        if (flags[i] as i32) == flag { return true; }
+        i += 1;
+    }
+    return false;
+}
+pub fn js_regexp_new(vm: &mut JsVm, pat_id: i32, flags_id: i32) -> JsVal {
+    let flags = vm.strings[flags_id].clone();
+    let mut i = 0;
+    while i < flags.len() {
+        let c = flags[i] as i32;
+        if c != 103 && c != 105 && c != 109 && c != 115
+            && c != 121 && c != 117 && c != 100 && c != 118 {
+            js_throw_syntax(&mut *vm, "Invalid regular expression flags");
+            return js_undef();
+        }
+        let mut j = i + 1;
+        while j < flags.len() {
+            if (flags[j] as i32) == c {
+                js_throw_syntax(&mut *vm, "Duplicate regular expression flag");
+                return js_undef();
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    // Validate pattern compiles.
+    let pattern = vm.strings[pat_id].clone();
+    let mut re = js_re_compile(&pattern);
+    if re.error.len() > 0 {
+        let msg = re.error.clone();
+        js_throw_syntax(&mut *vm, &msg);
+        return js_undef();
+    }
+    let obj = js_obj_new(&mut *vm, JS_O_REGEXP, vm.proto_regexp);
+    vm.o_str[obj] = pat_id;
+    vm.o_str2[obj] = flags_id;
+    let zero = js_num(0.0);
+    let li = js_intern(&mut *vm, "lastIndex");
+    js_prop_define(&mut *vm, obj, li, &zero, JS_P_W);
+    return js_objv(obj);
+}
+
+// Pattern AST arena. Kinds:
+// 1 char (a=cp) 2 dot 3 class (a=class id) 4 anchor-start
+// 5 anchor-end 6 word-boundary (a=1 negated) 7 group
+// (a=capture idx or -1, b=child seq) 8 alt (a=first branch
+// seq, branches chained by next) 9 quant (a=child, b=min,
+// c=max -1=inf, flags 1=lazy) 10 backref (a=group idx)
+// 11 lookahead (a=child seq, flags 1=neg, 2=behind)
+// Seq nodes: kind 12, a=first item, items chained by next.
+pub struct JsRe {
+    kind: Vec<i32>,
+    a: Vec<i32>,
+    b: Vec<i32>,
+    c: Vec<i32>,
+    next: Vec<i32>,
+    flags: Vec<i32>,
+    // Character classes: ranges in cls_lo/cls_hi, class row =
+    // (first range, count, negated, builtin mask).
+    cls_first: Vec<i32>,
+    cls_count: Vec<i32>,
+    cls_neg: Vec<i32>,
+    cls_builtin: Vec<i32>, // bits: 1 digit 2 nondigit 4 word 8 nonword 16 space 32 nonspace
+    cls_lo: Vec<i32>,
+    cls_hi: Vec<i32>,
+    group_count: i32,
+    group_names: Vec<String>,
+    error: String,
+    src: String,
+    pos: i32,
+}
+pub fn js_re_new(src: &str) -> JsRe {
+    let kind: Vec<i32> = Vec::new();
+    let a: Vec<i32> = Vec::new();
+    let b: Vec<i32> = Vec::new();
+    let c: Vec<i32> = Vec::new();
+    let next: Vec<i32> = Vec::new();
+    let flags: Vec<i32> = Vec::new();
+    let cls_first: Vec<i32> = Vec::new();
+    let cls_count: Vec<i32> = Vec::new();
+    let cls_neg: Vec<i32> = Vec::new();
+    let cls_builtin: Vec<i32> = Vec::new();
+    let cls_lo: Vec<i32> = Vec::new();
+    let cls_hi: Vec<i32> = Vec::new();
+    let group_names: Vec<String> = Vec::new();
+    return JsRe {
+        kind: kind, a: a, b: b, c: c, next: next, flags: flags,
+        cls_first: cls_first, cls_count: cls_count,
+        cls_neg: cls_neg, cls_builtin: cls_builtin,
+        cls_lo: cls_lo, cls_hi: cls_hi,
+        group_count: 0, group_names: group_names,
+        error: String::from(""), src: src.clone(), pos: 0,
+    };
+}
+pub fn js_re_node(re: &mut JsRe, kind: i32, a: i32, b: i32, c: i32, flags: i32) -> i32 {
+    re.kind.push(kind);
+    re.a.push(a); re.b.push(b); re.c.push(c);
+    re.next.push(-1); re.flags.push(flags);
+    return re.kind.len() - 1;
+}
+pub fn js_re_compile(pattern: &str) -> JsRe {
+    let mut re = js_re_new(pattern);
+    let root = js_re_parse_alt(&mut re);
+    if re.pos < re.src.len() && re.error.len() == 0 {
+        re.error = String::from("Invalid regular expression: unexpected character");
+    }
+    // Root stored as node 0 wrapper: append seq holder.
+    let holder = js_re_node(&mut re, 12, root, -1, -1, 0);
+    re.c[holder] = root;
+    return re;
+}
+pub fn js_re_root(re: &JsRe) -> i32 {
+    return re.c[re.kind.len() - 1];
+}
+pub fn js_re_peek(re: &JsRe) -> i32 {
+    if re.pos >= re.src.len() { return -1; }
+    return js_cp_at(&re.src.clone(), re.pos);
+}
+pub fn js_re_advance(re: &mut JsRe) -> i32 {
+    let cp = js_re_peek(&*re);
+    if cp >= 0 {
+        re.pos += js_cp_len(&re.src.clone(), re.pos);
+    }
+    return cp;
+}
+pub fn js_re_parse_alt(re: &mut JsRe) -> i32 {
+    let first = js_re_parse_seq(&mut *re);
+    if js_re_peek(&*re) != 124 {
+        return first;
+    }
+    let mut branches: Vec<i32> = Vec::new();
+    branches.push(first);
+    while js_re_peek(&*re) == 124 {
+        js_re_advance(&mut *re);
+        branches.push(js_re_parse_seq(&mut *re));
+    }
+    let mut i = 0;
+    while i < branches.len() {
+        re.next[branches[i]] = if i + 1 < branches.len() { branches[i + 1] } else { -1 };
+        i += 1;
+    }
+    return js_re_node(&mut *re, 8, branches[0], -1, -1, 0);
+}
+pub fn js_re_parse_seq(re: &mut JsRe) -> i32 {
+    let mut items: Vec<i32> = Vec::new();
+    while re.pos < re.src.len() {
+        let cp = js_re_peek(&*re);
+        if cp == 124 || cp == 41 { break; }
+        let atom = js_re_parse_atom(&mut *re);
+        if re.error.len() > 0 { break; }
+        let quantified = js_re_parse_quant(&mut *re, atom);
+        items.push(quantified);
+    }
+    let mut i = 0;
+    while i < items.len() {
+        re.next[items[i]] = if i + 1 < items.len() { items[i + 1] } else { -1 };
+        i += 1;
+    }
+    let first = if items.len() > 0 { items[0] } else { -1 };
+    return js_re_node(&mut *re, 12, first, -1, -1, 0);
+}
+pub fn js_re_parse_quant(re: &mut JsRe, atom: i32) -> i32 {
+    let cp = js_re_peek(&*re);
+    let mut min = -1;
+    let mut max = -1;
+    if cp == 42 { min = 0; max = -1; js_re_advance(&mut *re); }
+    else if cp == 43 { min = 1; max = -1; js_re_advance(&mut *re); }
+    else if cp == 63 { min = 0; max = 1; js_re_advance(&mut *re); }
+    else if cp == 123 {
+        // {n} {n,} {n,m} — only if well-formed.
+        let save = re.pos;
+        js_re_advance(&mut *re);
+        let mut n = -1;
+        let mut m = -2;
+        let mut acc = 0;
+        let mut any = false;
+        while js_is_digit(js_re_peek(&*re)) {
+            acc = acc * 10 + (js_re_advance(&mut *re) - 48);
+            any = true;
+        }
+        if any {
+            n = acc;
+            if js_re_peek(&*re) == 44 {
+                js_re_advance(&mut *re);
+                acc = 0;
+                any = false;
+                while js_is_digit(js_re_peek(&*re)) {
+                    acc = acc * 10 + (js_re_advance(&mut *re) - 48);
+                    any = true;
+                }
+                m = if any { acc } else { -1 };
+            } else {
+                m = n;
+            }
+        }
+        if n >= 0 && js_re_peek(&*re) == 125 {
+            js_re_advance(&mut *re);
+            min = n;
+            max = m;
+            if max >= 0 && max < min {
+                re.error = String::from("Invalid regular expression: numbers out of order in quantifier");
+            }
+        } else {
+            re.pos = save;
+            return atom;
+        }
+    } else {
+        return atom;
+    }
+    let mut flags = 0;
+    if js_re_peek(&*re) == 63 {
+        flags = 1;
+        js_re_advance(&mut *re);
+    }
+    return js_re_node(&mut *re, 9, atom, min, max, flags);
+}
+
+pub fn js_re_parse_atom(re: &mut JsRe) -> i32 {
+    let cp = js_re_advance(&mut *re);
+    if cp == 46 { return js_re_node(&mut *re, 2, -1, -1, -1, 0); }
+    if cp == 94 { return js_re_node(&mut *re, 4, -1, -1, -1, 0); }
+    if cp == 36 { return js_re_node(&mut *re, 5, -1, -1, -1, 0); }
+    if cp == 40 {
+        // Group variants.
+        let mut capture = -2;
+        let mut look_flags = -1;
+        if js_re_peek(&*re) == 63 {
+            js_re_advance(&mut *re);
+            let c2 = js_re_peek(&*re);
+            if c2 == 58 {
+                js_re_advance(&mut *re);
+                capture = -1;
+            } else if c2 == 61 {
+                js_re_advance(&mut *re);
+                look_flags = 0;
+            } else if c2 == 33 {
+                js_re_advance(&mut *re);
+                look_flags = 1;
+            } else if c2 == 60 {
+                js_re_advance(&mut *re);
+                let c3 = js_re_peek(&*re);
+                if c3 == 61 {
+                    js_re_advance(&mut *re);
+                    look_flags = 2;
+                } else if c3 == 33 {
+                    js_re_advance(&mut *re);
+                    look_flags = 3;
+                } else {
+                    // Named capture (?<name>...)
+                    let mut name_buf: Vec<u8> = Vec::new();
+                    while js_re_peek(&*re) != 62 && re.pos < re.src.len() {
+                        let ch = js_re_advance(&mut *re);
+                        byt_push_cp(&mut name_buf, ch);
+                    }
+                    js_re_advance(&mut *re); // >
+                    re.group_count += 1;
+                    capture = re.group_count;
+                    while re.group_names.len() < capture {
+                        re.group_names.push(String::from(""));
+                    }
+                    re.group_names.push(byt_to_string(&name_buf));
+                }
+            } else {
+                re.error = String::from("Invalid regular expression group");
+                capture = -1;
+            }
+        } else {
+            re.group_count += 1;
+            capture = re.group_count;
+            while re.group_names.len() <= capture {
+                re.group_names.push(String::from(""));
+            }
+        }
+        let inner = js_re_parse_alt(&mut *re);
+        if js_re_peek(&*re) == 41 {
+            js_re_advance(&mut *re);
+        } else {
+            re.error = String::from("Unterminated group in regular expression");
+        }
+        if look_flags >= 0 {
+            return js_re_node(&mut *re, 11, inner, -1, -1, look_flags);
+        }
+        return js_re_node(&mut *re, 7, capture, inner, -1, 0);
+    }
+    if cp == 91 {
+        return js_re_parse_class(&mut *re);
+    }
+    if cp == 92 {
+        return js_re_parse_escape(&mut *re, false);
+    }
+    if cp == 42 || cp == 43 || cp == 63 {
+        re.error = String::from("Nothing to repeat in regular expression");
+        return js_re_node(&mut *re, 1, cp, -1, -1, 0);
+    }
+    return js_re_node(&mut *re, 1, cp, -1, -1, 0);
+}
+pub fn js_re_builtin_bit(cp: i32) -> i32 {
+    if cp == 100 { return 1; }
+    if cp == 68 { return 2; }
+    if cp == 119 { return 4; }
+    if cp == 87 { return 8; }
+    if cp == 115 { return 16; }
+    if cp == 83 { return 32; }
+    return 0;
+}
+pub fn js_re_escape_char(re: &mut JsRe) -> i32 {
+    // After backslash; returns code point or -2 for class escapes
+    // handled by caller via peek before calling.
+    let cp = js_re_advance(&mut *re);
+    if cp == 110 { return 10; }
+    if cp == 114 { return 13; }
+    if cp == 116 { return 9; }
+    if cp == 102 { return 12; }
+    if cp == 118 { return 11; }
+    if cp == 48 { return 0; }
+    if cp == 120 {
+        let mut v = 0;
+        let mut i = 0;
+        while i < 2 {
+            let d = js_digit_val(js_re_peek(&*re));
+            if d < 0 || d > 15 { break; }
+            v = v * 16 + d;
+            js_re_advance(&mut *re);
+            i += 1;
+        }
+        return v;
+    }
+    if cp == 117 {
+        if js_re_peek(&*re) == 123 {
+            js_re_advance(&mut *re);
+            let mut v = 0;
+            while js_re_peek(&*re) != 125 && re.pos < re.src.len() {
+                let d = js_digit_val(js_re_peek(&*re));
+                if d < 0 || d > 15 { break; }
+                v = v * 16 + d;
+                js_re_advance(&mut *re);
+            }
+            js_re_advance(&mut *re);
+            return v;
+        }
+        let mut v = 0;
+        let mut i = 0;
+        while i < 4 {
+            let d = js_digit_val(js_re_peek(&*re));
+            if d < 0 || d > 15 { break; }
+            v = v * 16 + d;
+            js_re_advance(&mut *re);
+            i += 1;
+        }
+        return v;
+    }
+    if cp == 99 {
+        // \cX control letter.
+        let letter = js_re_advance(&mut *re);
+        return letter % 32;
+    }
+    return cp;
+}
+pub fn js_re_parse_escape(re: &mut JsRe, in_class: bool) -> i32 {
+    let cp = js_re_peek(&*re);
+    if !in_class && cp == 98 {
+        js_re_advance(&mut *re);
+        return js_re_node(&mut *re, 6, 0, -1, -1, 0);
+    }
+    if !in_class && cp == 66 {
+        js_re_advance(&mut *re);
+        return js_re_node(&mut *re, 6, 1, -1, -1, 0);
+    }
+    let bit = js_re_builtin_bit(cp);
+    if bit != 0 {
+        js_re_advance(&mut *re);
+        let cls = js_re_class_new(&mut *re, 0, bit);
+        return js_re_node(&mut *re, 3, cls, -1, -1, 0);
+    }
+    if !in_class && cp >= 49 && cp <= 57 {
+        js_re_advance(&mut *re);
+        return js_re_node(&mut *re, 10, cp - 48, -1, -1, 0);
+    }
+    if !in_class && cp == 107 {
+        // \k<name>
+        js_re_advance(&mut *re);
+        if js_re_peek(&*re) == 60 {
+            js_re_advance(&mut *re);
+            let mut name_buf: Vec<u8> = Vec::new();
+            while js_re_peek(&*re) != 62 && re.pos < re.src.len() {
+                byt_push_cp(&mut name_buf, js_re_advance(&mut *re));
+            }
+            js_re_advance(&mut *re);
+            let name = byt_to_string(&name_buf);
+            let mut i = 1;
+            while i < re.group_names.len() {
+                if re.group_names[i] == name {
+                    return js_re_node(&mut *re, 10, i, -1, -1, 0);
+                }
+                i += 1;
+            }
+            re.error = String::from("Invalid named reference in regular expression");
+            return js_re_node(&mut *re, 10, 0, -1, -1, 0);
+        }
+        return js_re_node(&mut *re, 1, 107, -1, -1, 0);
+    }
+    if cp == 112 || cp == 80 {
+        re.error = String::from("Unicode property escapes are not supported in Stage 5a");
+        js_re_advance(&mut *re);
+        return js_re_node(&mut *re, 1, cp, -1, -1, 0);
+    }
+    let ch = js_re_escape_char(&mut *re);
+    return js_re_node(&mut *re, 1, ch, -1, -1, 0);
+}
+pub fn js_re_class_new(re: &mut JsRe, neg: i32, builtin: i32) -> i32 {
+    re.cls_first.push(re.cls_lo.len());
+    re.cls_count.push(0);
+    re.cls_neg.push(neg);
+    re.cls_builtin.push(builtin);
+    return re.cls_first.len() - 1;
+}
+pub fn js_re_parse_class(re: &mut JsRe) -> i32 {
+    let mut neg = 0;
+    if js_re_peek(&*re) == 94 {
+        neg = 1;
+        js_re_advance(&mut *re);
+    }
+    let cls = js_re_class_new(&mut *re, neg, 0);
+    let mut first = true;
+    while re.pos < re.src.len() {
+        let cp = js_re_peek(&*re);
+        if cp == 93 && !first {
+            js_re_advance(&mut *re);
+            return js_re_node(&mut *re, 3, cls, -1, -1, 0);
+        }
+        first = false;
+        let mut lo = -1;
+        if cp == 92 {
+            js_re_advance(&mut *re);
+            let ecp = js_re_peek(&*re);
+            let bit = js_re_builtin_bit(ecp);
+            if bit != 0 {
+                js_re_advance(&mut *re);
+                re.cls_builtin[cls] = re.cls_builtin[cls] | bit;
+                continue;
+            }
+            if ecp == 98 {
+                js_re_advance(&mut *re);
+                lo = 8;
+            } else {
+                lo = js_re_escape_char(&mut *re);
+            }
+        } else {
+            lo = js_re_advance(&mut *re);
+        }
+        // Range?
+        if js_re_peek(&*re) == 45 {
+            let save = re.pos;
+            js_re_advance(&mut *re);
+            if js_re_peek(&*re) == 93 {
+                re.pos = save;
+                re.cls_lo.push(lo);
+                re.cls_hi.push(lo);
+                re.cls_count[cls] += 1;
+                continue;
+            }
+            let mut hi = -1;
+            if js_re_peek(&*re) == 92 {
+                js_re_advance(&mut *re);
+                hi = js_re_escape_char(&mut *re);
+            } else {
+                hi = js_re_advance(&mut *re);
+            }
+            if hi < lo {
+                re.error = String::from("Range out of order in character class");
+            }
+            re.cls_lo.push(lo);
+            re.cls_hi.push(hi);
+            re.cls_count[cls] += 1;
+        } else {
+            re.cls_lo.push(lo);
+            re.cls_hi.push(lo);
+            re.cls_count[cls] += 1;
+        }
+    }
+    re.error = String::from("Unterminated character class in regular expression");
+    return js_re_node(&mut *re, 3, cls, -1, -1, 0);
+}
+
+// ---- matcher -----------------------------------------------------------
+// Continuation frames: kind 0 = seq item chain (a=item node),
+// 1 = group end (a=capture idx), 2 = quantifier again
+// (a=quant node, b=count so far, c=start pos of last iter).
+pub struct JsReFrame {
+    kind: Vec<i32>,
+    a: Vec<i32>,
+    b: Vec<i32>,
+    c: Vec<i32>,
+}
+pub fn js_re_frames_new() -> JsReFrame {
+    let kind: Vec<i32> = Vec::new();
+    let a: Vec<i32> = Vec::new();
+    let b: Vec<i32> = Vec::new();
+    let c: Vec<i32> = Vec::new();
+    return JsReFrame { kind: kind, a: a, b: b, c: c };
+}
+pub fn js_re_frames_clone(f: &JsReFrame) -> JsReFrame {
+    let mut out = js_re_frames_new();
+    let mut i = 0;
+    while i < f.kind.len() {
+        out.kind.push(f.kind[i]);
+        out.a.push(f.a[i]);
+        out.b.push(f.b[i]);
+        out.c.push(f.c[i]);
+        i += 1;
+    }
+    return out;
+}
+pub fn js_re_frames_push(f: &mut JsReFrame, kind: i32, a: i32, b: i32, c: i32) {
+    f.kind.push(kind);
+    f.a.push(a);
+    f.b.push(b);
+    f.c.push(c);
+}
+pub struct JsReMatch {
+    input: Vec<i32>,
+    ignore_case: bool,
+    multiline: bool,
+    dot_all: bool,
+    steps: i64,
+}
+pub fn js_re_is_word(cp: i32) -> bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+        || (cp >= 48 && cp <= 57) || cp == 95;
+}
+pub fn js_re_fold(cp: i32) -> i32 {
+    if cp >= 65 && cp <= 90 { return cp + 32; }
+    if cp >= 192 && cp <= 222 && cp != 215 { return cp + 32; }
+    return cp;
+}
+pub fn js_re_class_match(re: &JsRe, m: &JsReMatch, cls: i32, cp: i32) -> bool {
+    let mut matched = false;
+    let first = re.cls_first[cls];
+    let count = re.cls_count[cls];
+    let mut i = 0;
+    while i < count {
+        let lo = re.cls_lo[first + i];
+        let hi = re.cls_hi[first + i];
+        if cp >= lo && cp <= hi { matched = true; }
+        if m.ignore_case {
+            let f = js_re_fold(cp);
+            if f >= js_re_fold(lo) && f <= js_re_fold(hi) { matched = true; }
+        }
+        i += 1;
+    }
+    let builtin = re.cls_builtin[cls];
+    if (builtin & 1) != 0 && cp >= 48 && cp <= 57 { matched = true; }
+    if (builtin & 2) != 0 && !(cp >= 48 && cp <= 57) { matched = true; }
+    if (builtin & 4) != 0 && js_re_is_word(cp) { matched = true; }
+    if (builtin & 8) != 0 && !js_re_is_word(cp) { matched = true; }
+    if (builtin & 16) != 0 && js_is_space(cp) { matched = true; }
+    if (builtin & 32) != 0 && !js_is_space(cp) { matched = true; }
+    if re.cls_neg[cls] != 0 { return !matched; }
+    return matched;
+}
+pub fn js_re_caps_clone(caps: &Vec<i32>) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < caps.len() {
+        out.push(caps[i]);
+        i += 1;
+    }
+    return out;
+}
+// Match node at pos; on success returns end pos and writes caps
+// into out_caps. cont is the continuation frame stack (top =
+// last). Recursive backtracking.
+pub fn js_re_match_node(re: &JsRe, m: &mut JsReMatch, node: i32, pos: i32, caps: &Vec<i32>, cont: &JsReFrame, out_caps: &mut Vec<i32>) -> i32 {
+    m.steps += 1;
+    if m.steps > 2000000 { return -1; }
+    let kind = re.kind[node];
+    if kind == 12 {
+        // Sequence: push items in reverse as one frame chain:
+        // frame a = next item to match.
+        let first = re.a[node];
+        if first < 0 {
+            return js_re_match_cont(&*re, &mut *m, pos, caps, cont, &mut *out_caps);
+        }
+        let mut ncont = js_re_frames_clone(cont);
+        js_re_frames_push(&mut ncont, 0, re.next[first], -1, -1);
+        return js_re_match_node(&*re, &mut *m, first, pos, caps, &ncont, &mut *out_caps);
+    }
+    if kind == 8 {
+        let mut branch = re.a[node];
+        while branch >= 0 {
+            let mut caps2 = js_re_caps_clone(caps);
+            let mut out2: Vec<i32> = Vec::new();
+            let r = js_re_match_node(&*re, &mut *m, branch, pos, &caps2, cont, &mut out2);
+            if r >= 0 {
+                js_re_caps_assign(&mut *out_caps, &out2);
+                return r;
+            }
+            branch = re.next[branch];
+        }
+        return -1;
+    }
+    if kind == 7 {
+        let capture = re.a[node];
+        let mut caps2 = js_re_caps_clone(caps);
+        if capture > 0 {
+            while caps2.len() <= capture * 2 + 1 { caps2.push(-1); }
+            caps2[capture * 2] = pos;
+            caps2[capture * 2 + 1] = -1;
+        }
+        let mut ncont = js_re_frames_clone(cont);
+        if capture > 0 {
+            js_re_frames_push(&mut ncont, 1, capture, -1, -1);
+        }
+        return js_re_match_node(&*re, &mut *m, re.b[node], pos, &caps2, &ncont, &mut *out_caps);
+    }
+    if kind == 9 {
+        return js_re_match_quant(&*re, &mut *m, node, 0, pos, caps, cont, &mut *out_caps);
+    }
+    if kind == 11 {
+        let flags = re.flags[node];
+        let neg = (flags & 1) != 0;
+        let behind = (flags & 2) != 0;
+        let empty = js_re_frames_new();
+        let mut found = false;
+        let mut found_caps: Vec<i32> = Vec::new();
+        if behind {
+            let mut start = pos;
+            while start >= 0 && !found {
+                let mut out2: Vec<i32> = Vec::new();
+                let r = js_re_match_node(&*re, &mut *m, re.a[node], start, caps, &empty, &mut out2);
+                if r == pos {
+                    found = true;
+                    found_caps = out2;
+                }
+                start -= 1;
+            }
+        } else {
+            let mut out2: Vec<i32> = Vec::new();
+            let r = js_re_match_node(&*re, &mut *m, re.a[node], pos, caps, &empty, &mut out2);
+            if r >= 0 {
+                found = true;
+                found_caps = out2;
+            }
+        }
+        if found == neg {
+            return -1;
+        }
+        let use_caps = if neg { js_re_caps_clone(caps) } else { found_caps };
+        return js_re_match_cont(&*re, &mut *m, pos, &use_caps, cont, &mut *out_caps);
+    }
+    if kind == 1 {
+        if pos < m.input.len() {
+            let cp = m.input[pos];
+            let want = re.a[node];
+            let eq = if m.ignore_case {
+                js_re_fold(cp) == js_re_fold(want)
+            } else {
+                cp == want
+            };
+            if eq {
+                return js_re_match_cont(&*re, &mut *m, pos + 1, caps, cont, &mut *out_caps);
+            }
+        }
+        return -1;
+    }
+    if kind == 2 {
+        if pos < m.input.len() {
+            let cp = m.input[pos];
+            if m.dot_all || (cp != 10 && cp != 13 && cp != 8232 && cp != 8233) {
+                return js_re_match_cont(&*re, &mut *m, pos + 1, caps, cont, &mut *out_caps);
+            }
+        }
+        return -1;
+    }
+    if kind == 3 {
+        if pos < m.input.len() && js_re_class_match(&*re, &*m, re.a[node], m.input[pos]) {
+            return js_re_match_cont(&*re, &mut *m, pos + 1, caps, cont, &mut *out_caps);
+        }
+        return -1;
+    }
+    if kind == 4 {
+        if pos == 0 || (m.multiline && pos > 0 && m.input[pos - 1] == 10) {
+            return js_re_match_cont(&*re, &mut *m, pos, caps, cont, &mut *out_caps);
+        }
+        return -1;
+    }
+    if kind == 5 {
+        if pos == m.input.len()
+            || (m.multiline && pos < m.input.len() && m.input[pos] == 10) {
+            return js_re_match_cont(&*re, &mut *m, pos, caps, cont, &mut *out_caps);
+        }
+        return -1;
+    }
+    if kind == 6 {
+        let before = if pos > 0 { js_re_is_word(m.input[pos - 1]) } else { false };
+        let after = if pos < m.input.len() { js_re_is_word(m.input[pos]) } else { false };
+        let boundary = before != after;
+        if boundary != (re.a[node] != 0) {
+            return js_re_match_cont(&*re, &mut *m, pos, caps, cont, &mut *out_caps);
+        }
+        return -1;
+    }
+    if kind == 10 {
+        let group = re.a[node];
+        if group * 2 + 1 >= caps.len()
+            || caps[group * 2] < 0 || caps[group * 2 + 1] < 0 {
+            return js_re_match_cont(&*re, &mut *m, pos, caps, cont, &mut *out_caps);
+        }
+        let start = caps[group * 2];
+        let end = caps[group * 2 + 1];
+        let len = end - start;
+        if pos + len > m.input.len() { return -1; }
+        let mut i = 0;
+        while i < len {
+            let a = m.input[pos + i];
+            let b = m.input[start + i];
+            let eq = if m.ignore_case {
+                js_re_fold(a) == js_re_fold(b)
+            } else {
+                a == b
+            };
+            if !eq { return -1; }
+            i += 1;
+        }
+        return js_re_match_cont(&*re, &mut *m, pos + len, caps, cont, &mut *out_caps);
+    }
+    return -1;
+}
+pub fn js_re_caps_assign(dst: &mut Vec<i32>, src: &Vec<i32>) {
+    dst.truncate(0);
+    let mut i = 0;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+}
+pub fn js_re_match_quant(re: &JsRe, m: &mut JsReMatch, node: i32, count: i32, pos: i32, caps: &Vec<i32>, cont: &JsReFrame, out_caps: &mut Vec<i32>) -> i32 {
+    let min = re.b[node];
+    let max = re.c[node];
+    let lazy = (re.flags[node] & 1) != 0;
+    let can_more = max < 0 || count < max;
+    if lazy && count >= min {
+        let mut out2: Vec<i32> = Vec::new();
+        let r = js_re_match_cont(&*re, &mut *m, pos, caps, cont, &mut out2);
+        if r >= 0 {
+            js_re_caps_assign(&mut *out_caps, &out2);
+            return r;
+        }
+    }
+    if can_more {
+        let mut ncont = js_re_frames_clone(cont);
+        js_re_frames_push(&mut ncont, 2, node, count + 1, pos);
+        let mut out2: Vec<i32> = Vec::new();
+        let r = js_re_match_node(&*re, &mut *m, re.a[node], pos, caps, &ncont, &mut out2);
+        if r >= 0 {
+            js_re_caps_assign(&mut *out_caps, &out2);
+            return r;
+        }
+    }
+    if !lazy && count >= min {
+        return js_re_match_cont(&*re, &mut *m, pos, caps, cont, &mut *out_caps);
+    }
+    return -1;
+}
+pub fn js_re_match_cont(re: &JsRe, m: &mut JsReMatch, pos: i32, caps: &Vec<i32>, cont: &JsReFrame, out_caps: &mut Vec<i32>) -> i32 {
+    if cont.kind.len() == 0 {
+        js_re_caps_assign(&mut *out_caps, caps);
+        return pos;
+    }
+    let top = cont.kind.len() - 1;
+    let fkind = cont.kind[top];
+    let fa = cont.a[top];
+    let fb = cont.b[top];
+    let fc = cont.c[top];
+    let mut rest = js_re_frames_clone(cont);
+    rest.kind.truncate(top);
+    rest.a.truncate(top);
+    rest.b.truncate(top);
+    rest.c.truncate(top);
+    if fkind == 0 {
+        // Next seq item (fa), or done.
+        if fa < 0 {
+            return js_re_match_cont(&*re, &mut *m, pos, caps, &rest, &mut *out_caps);
+        }
+        let mut ncont = js_re_frames_clone(&rest);
+        js_re_frames_push(&mut ncont, 0, re.next[fa], -1, -1);
+        return js_re_match_node(&*re, &mut *m, fa, pos, caps, &ncont, &mut *out_caps);
+    }
+    if fkind == 1 {
+        let mut caps2 = js_re_caps_clone(caps);
+        while caps2.len() <= fa * 2 + 1 { caps2.push(-1); }
+        caps2[fa * 2 + 1] = pos;
+        return js_re_match_cont(&*re, &mut *m, pos, &caps2, &rest, &mut *out_caps);
+    }
+    if fkind == 2 {
+        // Quantifier iteration finished; fb = count, fc = start.
+        if pos == fc && fb > re.b[fa] {
+            // Empty iteration beyond minimum: stop looping.
+            return js_re_match_cont(&*re, &mut *m, pos, caps, &rest, &mut *out_caps);
+        }
+        return js_re_match_quant(&*re, &mut *m, fa, fb, pos, caps, &rest, &mut *out_caps);
+    }
+    return -1;
+}
+// Search from `from` (code-point index). Returns
+// (match_start, match_end, caps) via out params packed in a
+// Vec: [start, end, cap0s, cap0e, cap1s, ...] or empty.
+pub fn js_re_search(re: &JsRe, input: &str, from: i32, sticky: bool, ignore_case: bool, multiline: bool, dot_all: bool) -> Vec<i32> {
+    let mut cps: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < input.len() {
+        cps.push(js_cp_at(input, i));
+        i += js_cp_len(input, i);
+    }
+    let mut m = JsReMatch {
+        input: cps, ignore_case: ignore_case,
+        multiline: multiline, dot_all: dot_all, steps: 0,
+    };
+    let root = js_re_root(&*re);
+    let mut start = from;
+    if start < 0 { start = 0; }
+    while start <= m.input.len() {
+        let mut caps: Vec<i32> = Vec::new();
+        let mut j = 0;
+        while j <= re.group_count {
+            caps.push(-1);
+            caps.push(-1);
+            j += 1;
+        }
+        let empty = js_re_frames_new();
+        let mut out_caps: Vec<i32> = Vec::new();
+        let r = js_re_match_node(&*re, &mut m, root, start, &caps, &empty, &mut out_caps);
+        if r >= 0 {
+            let mut result: Vec<i32> = Vec::new();
+            result.push(start);
+            result.push(r);
+            let mut k = 2;
+            while k < out_caps.len() {
+                result.push(out_caps[k]);
+                k += 1;
+            }
+            while result.len() < 2 + re.group_count * 2 {
+                result.push(-1);
+            }
+            return result;
+        }
+        if sticky { break; }
+        start += 1;
+    }
+    let empty: Vec<i32> = Vec::new();
+    return empty;
+}
+
+// exec against input; honours lastIndex for g/y. Returns
+// result array value or null.
+pub fn js_regexp_exec(vm: &mut JsVm, obj: i32, input: &str) -> JsVal {
+    let pattern = vm.strings[vm.o_str[obj]].clone();
+    let global = js_regexp_has_flag(&mut *vm, obj, 103);
+    let sticky = js_regexp_has_flag(&mut *vm, obj, 121);
+    let li_name = js_intern(&mut *vm, "lastIndex");
+    let mut from = 0;
+    if global || sticky {
+        let li = js_get(&mut *vm, obj, li_name);
+        from = js_to_length(&mut *vm, &li);
+    }
+    let re = js_re_compile(&pattern);
+    if re.error.len() > 0 {
+        let msg = re.error.clone();
+        js_throw_syntax(&mut *vm, &msg);
+        return js_undef();
+    }
+    let f_i = js_regexp_has_flag(&mut *vm, obj, 105);
+    let f_m = js_regexp_has_flag(&mut *vm, obj, 109);
+    let f_s = js_regexp_has_flag(&mut *vm, obj, 115);
+    let result = js_re_search(&re, input, from, sticky, f_i, f_m, f_s);
+    if result.len() == 0 {
+        if global || sticky {
+            let zero = js_num(0.0);
+            js_set(&mut *vm, obj, li_name, &zero, false);
+        }
+        return js_null();
+    }
+    if global || sticky {
+        let lv = js_num(result[1] as f64);
+        js_set(&mut *vm, obj, li_name, &lv, false);
+    }
+    return js_re_result_array(&mut *vm, &re, input, &result);
+}
+pub fn js_re_result_array(vm: &mut JsVm, re: &JsRe, input: &str, result: &Vec<i32>) -> JsVal {
+    let arr = js_array_new(&mut *vm, 0);
+    let full = js_str_slice_cp(input, result[0], result[1]);
+    let fv = js_str_val(&mut *vm, full);
+    js_set_index(&mut *vm, arr, 0, &fv);
+    let mut g = 1;
+    while g <= re.group_count {
+        let s = result[2 + (g - 1) * 2];
+        let e = result[2 + (g - 1) * 2 + 1];
+        if s < 0 || e < 0 {
+            let undef = js_undef();
+            js_set_index(&mut *vm, arr, g, &undef);
+        } else {
+            let text = js_str_slice_cp(input, s, e);
+            let v = js_str_val(&mut *vm, text);
+            js_set_index(&mut *vm, arr, g, &v);
+        }
+        g += 1;
+    }
+    vm.o_len[arr] = re.group_count + 1;
+    let index_v = js_num(result[0] as f64);
+    let index_name = js_intern(&mut *vm, "index");
+    js_prop_define(&mut *vm, arr, index_name, &index_v, JS_P_DEF);
+    let input_v = js_str_val(&mut *vm, String::from(input));
+    let input_name = js_intern(&mut *vm, "input");
+    js_prop_define(&mut *vm, arr, input_name, &input_v, JS_P_DEF);
+    // Named groups.
+    let mut has_names = false;
+    let mut i = 1;
+    while i < re.group_names.len() {
+        if re.group_names[i].len() > 0 { has_names = true; }
+        i += 1;
+    }
+    let groups_name = js_intern(&mut *vm, "groups");
+    if has_names {
+        let groups = js_obj_new(&mut *vm, JS_O_PLAIN, -1);
+        i = 1;
+        while i < re.group_names.len() && i <= re.group_count {
+            if re.group_names[i].len() > 0 {
+                let s = result[2 + (i - 1) * 2];
+                let e = result[2 + (i - 1) * 2 + 1];
+                let name_id = js_intern(&mut *vm, &re.group_names[i].clone());
+                if s < 0 || e < 0 {
+                    let undef = js_undef();
+                    js_prop_define(&mut *vm, groups, name_id, &undef, JS_P_DEF);
+                } else {
+                    let text = js_str_slice_cp(input, s, e);
+                    let v = js_str_val(&mut *vm, text);
+                    js_prop_define(&mut *vm, groups, name_id, &v, JS_P_DEF);
+                }
+            }
+            i += 1;
+        }
+        let gv = js_objv(groups);
+        js_prop_define(&mut *vm, arr, groups_name, &gv, JS_P_DEF);
+    } else {
+        let undef = js_undef();
+        js_prop_define(&mut *vm, arr, groups_name, &undef, JS_P_DEF);
+    }
+    return js_objv(arr);
+}
+pub fn js_nat_regexp(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32, fn_obj: i32) -> JsVal {
+    let _ = fn_obj;
+    if id == 1400 {
+        let pat_arg = js_arg_at(&mut *vm, base, 0, argc);
+        let flags_arg = js_arg_at(&mut *vm, base, 1, argc);
+        let mut pattern = String::from("");
+        let mut flags = String::from("");
+        if pat_arg.k == 5 && vm.o_kind[pat_arg.o] == JS_O_REGEXP {
+            pattern = vm.strings[vm.o_str[pat_arg.o]].clone();
+            flags = vm.strings[vm.o_str2[pat_arg.o]].clone();
+            if flags_arg.k != 0 {
+                flags = js_to_string(&mut *vm, &flags_arg);
+            }
+        } else {
+            if pat_arg.k != 0 {
+                pattern = js_to_string(&mut *vm, &pat_arg);
+            }
+            if flags_arg.k != 0 {
+                flags = js_to_string(&mut *vm, &flags_arg);
+            }
+        }
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        // Canonical flag order: d g i m s u v y.
+        let order = "dgimsuvy";
+        let mut canon: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < order.len() {
+            let c = order[i] as i32;
+            let mut j = 0;
+            while j < flags.len() {
+                if (flags[j] as i32) == c {
+                    canon.push(c as u8);
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        // Unknown flags pass through for validation error.
+        let mut j = 0;
+        while j < flags.len() {
+            let c = flags[j] as i32;
+            let mut known = false;
+            let mut i2 = 0;
+            while i2 < order.len() {
+                if (order[i2] as i32) == c { known = true; }
+                i2 += 1;
+            }
+            if !known { canon.push(c as u8); }
+            j += 1;
+        }
+        let pat_id = js_str_new(&mut *vm, pattern);
+        let flags_id = js_str_new(&mut *vm, byt_to_string(&canon));
+        let r = js_regexp_new(&mut *vm, pat_id, flags_id);
+        if new_target >= 0 && new_target != vm.ctor_regexp && r.k == 5 {
+            let pn = vm.nm_prototype;
+            let p = js_get(&mut *vm, new_target, pn);
+            if p.k == 5 { vm.o_proto[r.o] = p.o; }
+        }
+        return r;
+    }
+    if this_v.k != 5 || vm.o_kind[this_v.o] != JS_O_REGEXP {
+        js_throw_type(&mut *vm, "RegExp method called on incompatible receiver");
+        return js_undef();
+    }
+    if id == 1401 {
+        let input = js_arg_str(&mut *vm, base, 0, argc);
+        let r = js_regexp_exec(&mut *vm, this_v.o, &input);
+        return js_bool(r.k == 5);
+    }
+    if id == 1402 {
+        let input = js_arg_str(&mut *vm, base, 0, argc);
+        return js_regexp_exec(&mut *vm, this_v.o, &input);
+    }
+    if id == 1403 {
+        let mut buf: Vec<u8> = Vec::new();
+        buf.push(47);
+        byt_push_str(&mut buf, &vm.strings[vm.o_str[this_v.o]]);
+        buf.push(47);
+        byt_push_str(&mut buf, &vm.strings[vm.o_str2[this_v.o]]);
+        return js_str_val(&mut *vm, byt_to_string(&buf));
+    }
+    return js_undef();
+}
+// ---- String.prototype regex integration ----------------------------------
+pub fn js_str_regex_op(vm: &mut JsVm, s: &str, base: i32, argc: i32, id: i32) -> JsVal {
+    let arg = js_arg_at(&mut *vm, base, 0, argc);
+    let re_obj = js_to_regexp(&mut *vm, &arg, if id == 436 { "g" } else { "" });
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    if id == 437 {
+        let li_name = js_intern(&mut *vm, "lastIndex");
+        let zero = js_num(0.0);
+        js_set(&mut *vm, re_obj, li_name, &zero, false);
+        let r = js_regexp_exec(&mut *vm, re_obj, s);
+        if r.k != 5 { return js_num(-1.0); }
+        let index_v = js_get_named(&mut *vm, r.o, "index");
+        return index_v;
+    }
+    if id == 435 {
+        let global = js_regexp_has_flag(&mut *vm, re_obj, 103);
+        if !global {
+            return js_regexp_exec(&mut *vm, re_obj, s);
+        }
+        let li_name = js_intern(&mut *vm, "lastIndex");
+        let zero = js_num(0.0);
+        js_set(&mut *vm, re_obj, li_name, &zero, false);
+        let arr = js_array_new(&mut *vm, 0);
+        let mut n = 0;
+        let mut guard = 0;
+        while guard < 100000 {
+            guard += 1;
+            let r = js_regexp_exec(&mut *vm, re_obj, s);
+            if r.k != 5 { break; }
+            let full = js_get_index(&mut *vm, r.o, 0);
+            js_set_index(&mut *vm, arr, n, &full);
+            n += 1;
+            vm.o_len[arr] = n;
+            if full.k == 4 && vm.strings[full.o].len() == 0 {
+                // Advance lastIndex past empty match.
+                let li = js_get(&mut *vm, re_obj, li_name);
+                let nv = js_num(li.n + 1.0);
+                js_set(&mut *vm, re_obj, li_name, &nv, false);
+            }
+        }
+        if n == 0 { return js_null(); }
+        return js_objv(arr);
+    }
+    // matchAll: snapshot iterator.
+    if !js_regexp_has_flag(&mut *vm, re_obj, 103) {
+        js_throw_type(&mut *vm, "String.prototype.matchAll called with a non-global RegExp");
+        return js_undef();
+    }
+    let holder = js_array_new(&mut *vm, 0);
+    let mut n = 0;
+    let mut guard = 0;
+    let li_name = js_intern(&mut *vm, "lastIndex");
+    while guard < 100000 {
+        guard += 1;
+        let r = js_regexp_exec(&mut *vm, re_obj, s);
+        if r.k != 5 { break; }
+        js_set_index(&mut *vm, holder, n, &r);
+        n += 1;
+        vm.o_len[holder] = n;
+        let full = js_get_index(&mut *vm, r.o, 0);
+        if full.k == 4 && vm.strings[full.o].len() == 0 {
+            let li = js_get(&mut *vm, re_obj, li_name);
+            let nv = js_num(li.n + 1.0);
+            js_set(&mut *vm, re_obj, li_name, &nv, false);
+        }
+    }
+    let hv = js_objv(holder);
+    return js_make_iterator(&mut *vm, &hv, 1, "array");
+}
+pub fn js_to_regexp(vm: &mut JsVm, arg: &JsVal, extra_flags: &str) -> i32 {
+    if arg.k == 5 && vm.o_kind[arg.o] == JS_O_REGEXP {
+        if extra_flags.len() == 0 {
+            return arg.o;
+        }
+        let pattern = vm.strings[vm.o_str[arg.o]].clone();
+        let mut flags = vm.strings[vm.o_str2[arg.o]].clone();
+        let mut i = 0;
+        while i < extra_flags.len() {
+            let c = extra_flags[i] as i32;
+            let mut present = false;
+            let mut j = 0;
+            while j < flags.len() {
+                if (flags[j] as i32) == c { present = true; }
+                j += 1;
+            }
+            if !present {
+                let mut buf: Vec<u8> = Vec::new();
+                byt_push_str(&mut buf, &flags);
+                buf.push(c as u8);
+                flags = byt_to_string(&buf);
+            }
+            i += 1;
+        }
+        let pat_id = js_str_new(&mut *vm, pattern);
+        let flags_id = js_str_new(&mut *vm, flags);
+        let r = js_regexp_new(&mut *vm, pat_id, flags_id);
+        if r.k == 5 { return r.o; }
+        return -1;
+    }
+    let pattern = if arg.k == 0 {
+        String::from("")
+    } else {
+        js_to_string(&mut *vm, arg)
+    };
+    let pat_id = js_str_new(&mut *vm, pattern);
+    let flags_id = js_str_new(&mut *vm, String::from(extra_flags));
+    let r = js_regexp_new(&mut *vm, pat_id, flags_id);
+    if r.k == 5 { return r.o; }
+    return -1;
+}
+
+pub fn js_str_split(vm: &mut JsVm, s: &str, base: i32, argc: i32) -> JsVal {
+    let sep_arg = js_arg_at(&mut *vm, base, 0, argc);
+    let limit = if argc > 1 && js_arg_at(&mut *vm, base, 1, argc).k != 0 {
+        js_to_uint32(js_arg_num(&mut *vm, base, 1, argc)) as i32
+    } else {
+        2147483647
+    };
+    let arr = js_array_new(&mut *vm, 0);
+    if limit == 0 { return js_objv(arr); }
+    if sep_arg.k == 0 {
+        let v = js_str_val(&mut *vm, String::from(s));
+        js_set_index(&mut *vm, arr, 0, &v);
+        vm.o_len[arr] = 1;
+        return js_objv(arr);
+    }
+    let clen = js_str_cp_len(s);
+    if sep_arg.k == 5 && vm.o_kind[sep_arg.o] == JS_O_REGEXP {
+        // Split with a sticky clone.
+        let re_obj = js_to_regexp(&mut *vm, &sep_arg, "y");
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let li_name = js_intern(&mut *vm, "lastIndex");
+        let mut n = 0;
+        let mut last_end = 0;
+        let mut pos = 0;
+        while pos <= clen {
+            let pv = js_num(pos as f64);
+            js_set(&mut *vm, re_obj, li_name, &pv, false);
+            let r = js_regexp_exec(&mut *vm, re_obj, s);
+            if r.k == 5 {
+                let index_v = js_get_named(&mut *vm, r.o, "index");
+                let match_start = index_v.n as i32;
+                let full = js_get_index(&mut *vm, r.o, 0);
+                let full_len = if full.k == 4 { js_str_cp_len(&vm.strings[full.o].clone()) } else { 0 };
+                let match_end = match_start + full_len;
+                if match_end == last_end && full_len == 0 {
+                    pos += 1;
+                    continue;
+                }
+                let piece = js_str_slice_cp(s, last_end, match_start);
+                let pv2 = js_str_val(&mut *vm, piece);
+                js_set_index(&mut *vm, arr, n, &pv2);
+                n += 1;
+                vm.o_len[arr] = n;
+                if n >= limit { return js_objv(arr); }
+                // Captures.
+                let rlen = js_array_length(&mut *vm, r.o);
+                let mut g = 1;
+                while g < rlen {
+                    let cap = js_get_index(&mut *vm, r.o, g);
+                    js_set_index(&mut *vm, arr, n, &cap);
+                    n += 1;
+                    vm.o_len[arr] = n;
+                    if n >= limit { return js_objv(arr); }
+                    g += 1;
+                }
+                last_end = match_end;
+                pos = match_end;
+                if pos > clen { break; }
+            } else {
+                pos += 1;
+            }
+        }
+        let piece = js_str_slice_cp(s, last_end, clen);
+        let pv2 = js_str_val(&mut *vm, piece);
+        js_set_index(&mut *vm, arr, n, &pv2);
+        n += 1;
+        vm.o_len[arr] = n;
+        return js_objv(arr);
+    }
+    let sep = js_to_string(&mut *vm, &sep_arg);
+    if sep.len() == 0 {
+        let mut n = 0;
+        let mut i = 0;
+        while i < clen && n < limit {
+            let b = js_str_byte_of(s, i);
+            let cp = js_cp_at(s, b);
+            let v = js_str_val(&mut *vm, js_cp_string(cp));
+            js_set_index(&mut *vm, arr, n, &v);
+            n += 1;
+            i += 1;
+        }
+        vm.o_len[arr] = n;
+        return js_objv(arr);
+    }
+    let sep_len = js_str_cp_len(&sep);
+    let mut n = 0;
+    let mut last = 0;
+    let mut pos = 0;
+    while true {
+        let idx = js_str_index_of_pub(s, &sep, pos);
+        if idx < 0 { break; }
+        let piece = js_str_slice_cp(s, last, idx);
+        let v = js_str_val(&mut *vm, piece);
+        js_set_index(&mut *vm, arr, n, &v);
+        n += 1;
+        vm.o_len[arr] = n;
+        if n >= limit { return js_objv(arr); }
+        last = idx + sep_len;
+        pos = last;
+    }
+    let piece = js_str_slice_cp(s, last, clen);
+    let v = js_str_val(&mut *vm, piece);
+    js_set_index(&mut *vm, arr, n, &v);
+    n += 1;
+    vm.o_len[arr] = n;
+    return js_objv(arr);
+}
+pub fn js_str_index_of_pub(s: &str, needle: &str, from_cp: i32) -> i32 {
+    if needle.len() == 0 { return from_cp; }
+    let start_byte = js_str_byte_of(s, from_cp);
+    let mut i = start_byte;
+    while i + needle.len() <= s.len() {
+        if byt_substr(s, i, i + needle.len()) == needle {
+            return js_str_cp_len(&byt_substr(s, 0, i));
+        }
+        i += js_cp_len(s, i);
+    }
+    return -1;
+}
+pub fn js_str_replace(vm: &mut JsVm, s: &str, base: i32, argc: i32, all: bool) -> JsVal {
+    let search = js_arg_at(&mut *vm, base, 0, argc);
+    let replacement = js_arg_at(&mut *vm, base, 1, argc);
+    let clen = js_str_cp_len(s);
+    // Collect matches: (start, end, result array or -1).
+    let mut match_starts: Vec<i32> = Vec::new();
+    let mut match_ends: Vec<i32> = Vec::new();
+    let mut match_results: Vec<i32> = Vec::new();
+    if search.k == 5 && vm.o_kind[search.o] == JS_O_REGEXP {
+        let global = js_regexp_has_flag(&mut *vm, search.o, 103);
+        if all && !global {
+            js_throw_type(&mut *vm, "String.prototype.replaceAll called with a non-global RegExp");
+            return js_undef();
+        }
+        let li_name = js_intern(&mut *vm, "lastIndex");
+        if global {
+            let zero = js_num(0.0);
+            js_set(&mut *vm, search.o, li_name, &zero, false);
+        }
+        let mut guard = 0;
+        while guard < 100000 {
+            guard += 1;
+            let r = js_regexp_exec(&mut *vm, search.o, s);
+            if r.k != 5 { break; }
+            let index_v = js_get_named(&mut *vm, r.o, "index");
+            let full = js_get_index(&mut *vm, r.o, 0);
+            let full_len = if full.k == 4 { js_str_cp_len(&vm.strings[full.o].clone()) } else { 0 };
+            match_starts.push(index_v.n as i32);
+            match_ends.push((index_v.n as i32) + full_len);
+            match_results.push(r.o);
+            if !global { break; }
+            if full_len == 0 {
+                let li = js_get(&mut *vm, search.o, li_name);
+                let nv = js_num(li.n + 1.0);
+                js_set(&mut *vm, search.o, li_name, &nv, false);
+            }
+        }
+    } else {
+        let needle = js_to_string(&mut *vm, &search);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let needle_len = js_str_cp_len(&needle);
+        let mut pos = 0;
+        while true {
+            let idx = js_str_index_of_pub(s, &needle, pos);
+            if idx < 0 { break; }
+            match_starts.push(idx);
+            match_ends.push(idx + needle_len);
+            match_results.push(-1);
+            if !all { break; }
+            pos = idx + if needle_len == 0 { 1 } else { needle_len };
+            if pos > clen { break; }
+        }
+    }
+    if match_starts.len() == 0 {
+        return js_str_val(&mut *vm, String::from(s));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut last = 0;
+    let mut i = 0;
+    while i < match_starts.len() {
+        byt_push_str(&mut buf, &js_str_slice_cp(s, last, match_starts[i]));
+        let matched = js_str_slice_cp(s, match_starts[i], match_ends[i]);
+        if js_is_callable(&*vm, &replacement) {
+            let nbase = vm.arg_k.len();
+            let mv = js_str_val(&mut *vm, matched.clone());
+            js_arg_push(&mut *vm, &mv);
+            if match_results[i] >= 0 {
+                let rlen = js_array_length(&mut *vm, match_results[i]);
+                let mut g = 1;
+                while g < rlen {
+                    let cap = js_get_index(&mut *vm, match_results[i], g);
+                    js_arg_push(&mut *vm, &cap);
+                    g += 1;
+                }
+            }
+            let offset_v = js_num(match_starts[i] as f64);
+            js_arg_push(&mut *vm, &offset_v);
+            let input_v = js_str_val(&mut *vm, String::from(s));
+            js_arg_push(&mut *vm, &input_v);
+            if match_results[i] >= 0 {
+                let groups = js_get_named(&mut *vm, match_results[i], "groups");
+                if groups.k == 5 {
+                    js_arg_push(&mut *vm, &groups);
+                }
+            }
+            let nargc = vm.arg_k.len() - nbase;
+            let undef = js_undef();
+            let r = js_call(&mut *vm, &replacement, &undef, nbase, nargc, -1);
+            vm.arg_k.truncate(nbase); vm.arg_n.truncate(nbase); vm.arg_o.truncate(nbase);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            let rs = js_to_string(&mut *vm, &r);
+            byt_push_str(&mut buf, &rs);
+        } else {
+            let repl = js_to_string(&mut *vm, &replacement);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            let expanded = js_expand_replacement(&mut *vm, &repl, s, match_starts[i], match_ends[i], match_results[i]);
+            byt_push_str(&mut buf, &expanded);
+        }
+        last = match_ends[i];
+        i += 1;
+    }
+    byt_push_str(&mut buf, &js_str_slice_cp(s, last, clen));
+    return js_str_val(&mut *vm, byt_to_string(&buf));
+}
+pub fn js_expand_replacement(vm: &mut JsVm, repl: &str, input: &str, start: i32, end: i32, result_obj: i32) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < repl.len() {
+        let c = repl[i] as i32;
+        if c == 36 && i + 1 < repl.len() {
+            let n = repl[i + 1] as i32;
+            if n == 36 {
+                buf.push(36);
+                i += 2;
+                continue;
+            }
+            if n == 38 {
+                byt_push_str(&mut buf, &js_str_slice_cp(input, start, end));
+                i += 2;
+                continue;
+            }
+            if n == 96 {
+                byt_push_str(&mut buf, &js_str_slice_cp(input, 0, start));
+                i += 2;
+                continue;
+            }
+            if n == 39 {
+                byt_push_str(&mut buf, &js_str_slice_cp(input, end, js_str_cp_len(input)));
+                i += 2;
+                continue;
+            }
+            if n >= 49 && n <= 57 && result_obj >= 0 {
+                let mut group = n - 48;
+                let mut consumed = 2;
+                if i + 2 < repl.len() && js_is_digit(repl[i + 2] as i32) {
+                    let two = group * 10 + (repl[i + 2] as i32 - 48);
+                    let rlen = js_array_length(&mut *vm, result_obj);
+                    if two < rlen {
+                        group = two;
+                        consumed = 3;
+                    }
+                }
+                let cap = js_get_index(&mut *vm, result_obj, group);
+                if cap.k == 4 {
+                    byt_push_str(&mut buf, &vm.strings[cap.o].clone());
+                }
+                i += consumed;
+                continue;
+            }
+            if n == 60 && result_obj >= 0 {
+                // $<name>
+                let mut j = i + 2;
+                let mut name_buf: Vec<u8> = Vec::new();
+                while j < repl.len() && (repl[j] as i32) != 62 {
+                    name_buf.push(repl[j] as u8);
+                    j += 1;
+                }
+                if j < repl.len() {
+                    let groups = js_get_named(&mut *vm, result_obj, "groups");
+                    if groups.k == 5 {
+                        let name = byt_to_string(&name_buf);
+                        let cap = js_get_named(&mut *vm, groups.o, &name);
+                        if cap.k == 4 {
+                            byt_push_str(&mut buf, &vm.strings[cap.o].clone());
+                        }
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        buf.push(c as u8);
+        i += 1;
+    }
+    return byt_to_string(&buf);
+}

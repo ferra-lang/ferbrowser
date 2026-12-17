@@ -1,0 +1,172 @@
+// page-demo — Stage 5b gate example: load a page, run its
+// scripts against the DOM bindings, optionally click an
+// element, pump timers, then re-render the mutated DOM to PNG.
+//
+// Usage (from repo root):
+//   page-demo [target] [out.png] [width] [height]
+//             [click-selector] [click-count]
+// Target is an http(s) URL or a local HTML file. Defaults:
+// tests/fixtures/interactive.html, screenshots/js-interactive.png,
+// 1280x800, click #inc twice. Pass an empty click selector ("")
+// to skip clicking. The User-Agent is honestly FerBrowser.
+
+fn parse_int(s: &str, fallback: i32) -> i32 {
+    let mut v = 0;
+    let mut i = 0;
+    let mut any = false;
+    let mut neg = false;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 45 && i == 0 {
+            neg = true;
+            i += 1;
+            continue;
+        }
+        if c < 48 || c > 57 {
+            return fallback;
+        }
+        v = v * 10 + (c - 48);
+        any = true;
+        i += 1;
+    }
+    if !any {
+        return fallback;
+    }
+    if neg {
+        return -v;
+    }
+    return v;
+}
+
+fn is_url(s: &str) -> bool {
+    return ferbrowser::css::css_starts_with(s, "http://") ||
+        ferbrowser::css::css_starts_with(s, "https://");
+}
+
+fn main() {
+    let args = std::env::args();
+    let mut target = String::from("tests/fixtures/interactive.html");
+    let mut out = String::from("screenshots/js-interactive.png");
+    let mut vw = 1280;
+    let mut vh = 800;
+    let mut click_sel = String::from("#inc");
+    let mut click_count = 2;
+    if args.len() > 1 {
+        target = args[1].clone();
+    }
+    if args.len() > 2 {
+        out = args[2].clone();
+    }
+    if args.len() > 3 {
+        vw = parse_int(&args[3].clone(), 1280);
+    }
+    if args.len() > 4 {
+        vh = parse_int(&args[4].clone(), 800);
+    }
+    if args.len() > 5 {
+        click_sel = args[5].clone();
+    }
+    if args.len() > 6 {
+        click_count = parse_int(&args[6].clone(), 2);
+    }
+
+    let started = std::time::unix_now();
+    let mut page = if is_url(&target) {
+        ferbrowser::webhost::web_page_load(
+            &target, vw as f64, vh as f64, 3000)
+    } else {
+        let html = match std::fs::read_to_string(&target) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cannot read {}: {}", target, e);
+                let _ = std::process::exit(1);
+                String::from("")
+            },
+        };
+        let page_url = format!("file:///{}", target);
+        ferbrowser::webhost::web_page_from_html(
+            &html, &page_url, vw as f64, vh as f64, 3000)
+    };
+
+    let mut clicked = 0;
+    if click_sel.len() > 0 {
+        let mut i = 0;
+        while i < click_count {
+            if ferbrowser::webhost::web_page_click_selector(
+                &mut page, &click_sel) {
+                clicked += 1;
+            }
+            i += 1;
+        }
+    }
+
+    let png = ferbrowser::webhost::web_page_render_png(
+        &mut page, vw, vh, 0.0);
+    match std::fs::write_bytes(&out, &png) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("cannot write {}: {}", out, e);
+            let _ = std::process::exit(1);
+        },
+    }
+
+    println!("target:      {}", target);
+    println!("final url:   {}", page.final_url.clone());
+    println!("status:      {}", page.status);
+    if page.error.len() > 0 {
+        println!("load error:  {}", page.error.clone());
+    }
+    println!("title:       {}",
+             ferbrowser::webhost::web_page_title(&page));
+    println!("html bytes:  {}", page.html_bytes);
+    println!("css:         {} fetched, {} failed",
+             page.css_fetched, page.css_failed);
+    println!("images:      {} fetched, {} decoded, {} failed",
+             page.img_fetched, page.img_decoded, page.img_failed);
+    println!("scripts:     {} run, {} failed, {} skipped",
+             page.vm.host.scripts_run,
+             page.vm.host.scripts_failed,
+             page.vm.host.scripts_skipped);
+    println!("fetches:     {}", page.vm.host.fetch_count);
+    if page.challenge.len() > 0 {
+        println!("challenge:   {} (shown for the user to solve)",
+                 page.challenge.clone());
+    }
+    if page.mixed_blocked > 0 {
+        println!("mixed:       {} subresource(s) blocked",
+                 page.mixed_blocked);
+    }
+    println!("mutations:   {}", page.vm.host.mutation_count);
+    println!("clicked:     {} x {}", clicked, click_sel);
+    if page.vm.host.nav_url.len() > 0 {
+        println!("navigation:  {} (recorded, not performed)",
+                 page.vm.host.nav_url.clone());
+    }
+    let console = ferbrowser::jshost::js_console_drain(&mut page.vm);
+    let mut ci = 0;
+    while ci < console.len() && ci < 20 {
+        println!("console:     {}", console[ci].clone());
+        ci += 1;
+    }
+    if console.len() > 20 {
+        println!("console:     ... {} more lines",
+                 console.len() - 20);
+    }
+    let mut ei = 0;
+    while ei < page.vm.host.errors.len() && ei < 20 {
+        println!("js error:    {}",
+                 page.vm.host.errors[ei].clone());
+        ei += 1;
+    }
+    if page.vm.host.errors.len() > 20 {
+        println!("js error:    ... {} more errors",
+                 page.vm.host.errors.len() - 20);
+    }
+    println!("elapsed:     {}s (1s resolution)",
+             std::time::unix_now() - started);
+    println!("png:         {} ({} bytes, {}x{})",
+             out, png.len(), vw, vh);
+    if page.error.len() > 0 {
+        let _ = std::process::exit(1);
+    }
+}

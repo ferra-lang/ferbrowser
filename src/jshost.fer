@@ -1,0 +1,129 @@
+// jshost — the host-agnostic engine's public API and the
+// pluggable host binding table.
+//
+// A host (FerBrowser Stage 5b DOM bindings, a Node-like
+// runtime later) registers native functions by integer id:
+//   js_host_define_fn(&mut vm, "setTimeout", 1, 2);
+// and implements them by adding arms to js_host_dispatch
+// below (Ferra has no function pointers, so dispatch is a
+// match on id — the packages/web name-dispatch pattern).
+// Host ids are offset by 100000 internally. Arguments are
+// read with js_arg_at(&vm, base, i, argc); callbacks into JS
+// use js_call. console.* output accumulates in a buffer the
+// host drains with js_console_drain (or prints directly when
+// js_console_set_print is on).
+//
+// Timers, fetch, DOM, fs etc. are host concerns and are NOT
+// installed by the core; only ECMAScript + console +
+// queueMicrotask are.
+
+pub struct JsResult {
+    ok: bool,
+    value: JsVal,
+    error: String,
+}
+
+pub fn js_new() -> JsVm {
+    let mut vm = js_vm_new();
+    js_install_builtins(&mut vm);
+    return vm;
+}
+// Run a script in the global scope, then drain microtasks.
+// Uncaught exceptions (including from microtasks, which are
+// reported through the console buffer) come back as
+// ok=false with a described error; the VM stays usable.
+pub fn js_run(vm: &mut JsVm, src: &str) -> JsResult {
+    vm.steps = 0;
+    vm.flow = JS_F_NORMAL;
+    vm.flow_label = -1;
+    let decl_env = vm.global_env;
+    let value = js_eval_code(&mut *vm, src, decl_env, false);
+    if vm.flow == JS_F_THROW {
+        let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
+        vm.flow = JS_F_NORMAL;
+        let error = js_describe(&mut *vm, &ev);
+        vm.last_result_k = ev.k;
+        vm.last_result_n = ev.n;
+        vm.last_result_o = ev.o;
+        return JsResult { ok: false, value: ev, error: error };
+    }
+    vm.flow = JS_F_NORMAL;
+    js_run_microtasks(&mut *vm);
+    vm.last_result_k = value.k;
+    vm.last_result_n = value.n;
+    vm.last_result_o = value.o;
+    if vm.alloc_since_gc > 20000 {
+        js_collect(&mut *vm);
+    }
+    return JsResult { ok: true, value: value, error: String::from("") };
+}
+// Evaluate an expression and describe the result (host/test
+// convenience; strings come back unquoted).
+pub fn js_eval_describe(vm: &mut JsVm, src: &str) -> String {
+    let r = js_run(&mut *vm, src);
+    if !r.ok {
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "Error: ");
+        byt_push_str(&mut buf, &r.error.clone());
+        return byt_to_string(&buf);
+    }
+    return js_inspect(&mut *vm, &r.value, 0);
+}
+pub fn js_host_define_fn(vm: &mut JsVm, name: &str, host_id: i32, len: i32) {
+    let g = vm.global_obj;
+    js_host_define_on(&mut *vm, g, name, host_id, len);
+}
+pub fn js_host_define_on(vm: &mut JsVm, obj: i32, name: &str, host_id: i32, len: i32) {
+    let f = js_make_native(&mut *vm, name, 100000 + host_id, len);
+    let fv = js_objv(f);
+    let name_id = js_intern(&mut *vm, name);
+    js_prop_define(&mut *vm, obj, name_id, &fv, JS_P_W | JS_P_C);
+}
+pub fn js_host_define_value(vm: &mut JsVm, name: &str, v: &JsVal) {
+    js_global_define(&mut *vm, name, v, JS_P_W | JS_P_C);
+}
+pub fn js_global_get(vm: &mut JsVm, name: &str) -> JsVal {
+    let name_id = js_intern(&mut *vm, name);
+    let g = vm.global_obj;
+    return js_get(&mut *vm, g, name_id);
+}
+pub fn js_global_set(vm: &mut JsVm, name: &str, v: &JsVal) {
+    let name_id = js_intern(&mut *vm, name);
+    let g = vm.global_obj;
+    js_set(&mut *vm, g, name_id, v, false);
+}
+pub fn js_console_drain(vm: &mut JsVm) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < vm.console_buf.len() {
+        out.push(vm.console_buf[i].clone());
+        i += 1;
+    }
+    vm.console_buf.truncate(0);
+    return out;
+}
+pub fn js_console_set_print(vm: &mut JsVm, on: bool) {
+    vm.console_print = on;
+}
+pub fn js_set_step_limit(vm: &mut JsVm, limit: i64) {
+    vm.step_limit = limit;
+}
+// Host native dispatch. The Stage 5b browser host implements
+// ids 1 (getter), 2 (setter) and 3 (method/constructor) in
+// web_dispatch (webhost.fer), with the specific property or
+// method in the native function's o_fn. A Node-like host
+// would add its own arms here; ids are host-allocated.
+pub fn js_host_dispatch(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32, fn_obj: i32) -> JsVal {
+    if vm.host.installed == 1 {
+        return web_dispatch(&mut *vm, id, this_v, base, argc,
+                            new_target, fn_obj);
+    }
+    let _ = this_v; let _ = base; let _ = argc;
+    let _ = new_target; let _ = fn_obj;
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, "Unknown host function id ");
+    byt_push_str(&mut buf, &format!("{}", id));
+    let msg = byt_to_string(&buf);
+    js_throw_type(&mut *vm, &msg);
+    return js_undef();
+}

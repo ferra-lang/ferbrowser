@@ -1,0 +1,57 @@
+// parse-demo — Stage 1 gate example: parse an HTML file and
+// print DOM statistics plus an indented tree dump.
+//
+// Usage: parse-demo [file.html] [--tree]
+// Default file: tests/fixtures/example.html (run from repo root).
+// The tree is printed for small documents, or with --tree.
+
+fn count_kind(doc: &ferbrowser::dom::Document, kind: i32) -> i32 {
+    let mut n = 0;
+    let mut i = 0;
+    while i < ferbrowser::dom::dom_node_count(doc) {
+        if ferbrowser::dom::dom_kind(doc, i) == kind {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn main() {
+    let args = std::env::args();
+    let mut path = String::from("tests/fixtures/example.html");
+    let mut show_tree = false;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i].clone() == "--tree" {
+            show_tree = true;
+        } else {
+            path = args[i].clone();
+        }
+        i += 1;
+    }
+    let html = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cannot read {}: {}", path, e);
+            let _ = std::process::exit(1);
+            String::from("")
+        },
+    };
+    let doc = ferbrowser::parser::html_parse(&html);
+    println!("file:        {}", path);
+    println!("input bytes: {}", html.len());
+    println!("title:       {}", ferbrowser::dom::dom_title(&doc));
+    println!("nodes:       {}", ferbrowser::dom::dom_node_count(&doc));
+    println!("elements:    {}", count_kind(&doc, 2));
+    println!("text nodes:  {}", count_kind(&doc, 3));
+    println!("comments:    {}", count_kind(&doc, 4));
+    println!("links <a>:   {}", ferbrowser::dom::dom_by_tag(&doc, "a").len());
+    println!("paragraphs:  {}", ferbrowser::dom::dom_by_tag(&doc, "p").len());
+    let serialized = ferbrowser::serialize::ser_serialize(&doc);
+    println!("serialized:  {} bytes", serialized.len());
+    if show_tree || ferbrowser::dom::dom_node_count(&doc) < 200 {
+        println!("--- DOM tree ---");
+        print!("{}", ferbrowser::dom::dom_dump(&doc));
+    }
+}

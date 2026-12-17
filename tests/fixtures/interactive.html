@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FerBrowser interactive fixture</title>
+<style>
+  body { font-family: sans-serif; margin: 0; background: #eef2f7; color: #16202e; }
+  header { background: #1d4ed8; color: white; padding: 28px 40px; }
+  header h1 { margin: 0; font-size: 34px; }
+  header p { margin: 8px 0 0; font-size: 17px; }
+  main { max-width: 760px; margin: 28px auto; background: white;
+         border-radius: 12px; padding: 28px 36px; }
+  #count { font-size: 64px; font-weight: bold; color: #1d4ed8; }
+  button { background: #1d4ed8; color: white; border: 0;
+           border-radius: 8px; padding: 10px 22px; font-size: 16px; }
+  .done { color: #15803d; font-weight: bold; }
+  li { margin: 6px 0; font-size: 17px; }
+  #status { background: #fef9c3; padding: 10px 14px; border-radius: 8px; }
+</style>
+<script>
+  window.__order = ['head'];
+</script>
+</head>
+<body>
+<header>
+  <h1 id="headline">Static headline</h1>
+  <p id="sub">JavaScript has not run yet.</p>
+</header>
+<main>
+  <p>Counter: <span id="count">0</span></p>
+  <button id="inc">Increment</button>
+  <button id="reset">Reset</button>
+  <h2>Built by script</h2>
+  <ul id="list"></ul>
+  <p id="status">waiting for timer and fetch...</p>
+  <p><label><input type="checkbox" id="agree"> I agree</label>
+     <span id="agree-state">unchecked</span></p>
+</main>
+<script>
+  __order.push('body');
+  document.getElementById('headline').textContent =
+    'FerBrowser runs JavaScript';
+  document.querySelector('#sub').textContent =
+    'DOM bindings, events, timers and fetch from pure Ferra.';
+  var count = 0;
+  var countEl = document.getElementById('count');
+  document.getElementById('inc').addEventListener('click', function () {
+    count += 1;
+    countEl.textContent = String(count);
+    if (count >= 2) {
+      countEl.classList.add('done');
+      document.getElementById('status').textContent =
+        'Clicked ' + count + ' times (event + classList + re-render).';
+    }
+  });
+  document.getElementById('reset').addEventListener('click', function () {
+    count = 0;
+    countEl.textContent = '0';
+    countEl.classList.remove('done');
+  });
+  var items = ['querySelector and getElementById',
+               'createElement + appendChild',
+               'classList and inline style',
+               'setTimeout and fetch (data: URL)'];
+  var list = document.getElementById('list');
+  items.forEach(function (text, i) {
+    var li = document.createElement('li');
+    li.textContent = (i + 1) + '. ' + text;
+    if (i === 1) { li.style.color = '#b45309'; }
+    list.appendChild(li);
+  });
+  document.getElementById('agree').addEventListener('change', function (e) {
+    document.getElementById('agree-state').textContent =
+      e.target.checked ? 'checked' : 'unchecked';
+  });
+  setTimeout(function () {
+    fetch('data:text/plain,fetch%20works')
+      .then(function (r) { return r.text(); })
+      .then(function (text) {
+        if (count < 2) {
+          document.getElementById('status').textContent =
+            'Timer fired, ' + text + '. Click Increment twice.';
+        }
+      });
+  }, 30);
+  document.addEventListener('DOMContentLoaded', function () {
+    __order.push('dcl');
+    console.log('order:', __order.join(','));
+  });
+</script>
+</body>
+</html>

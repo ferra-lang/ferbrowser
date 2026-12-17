@@ -1,0 +1,691 @@
+// parser — HTML tree construction (WHATWG subset) + public entry.
+//
+// Consumes the token arena from tokenizer.fer and builds the DOM
+// arena from dom.fer, with the error recovery real pages rely on:
+// implied html/head/body, auto-closing (p, li, dt/dd, tr, td/th,
+// option, headings, a, button), implied table sections, misnested
+// end tags (pop-through), stray end tags ignored, </br> as <br>,
+// </p> with no open p inserting an empty p, void elements,
+// self-closing ignored on HTML elements but honored in svg/math.
+//
+// Known gaps vs WHATWG (see README.md): no adoption agency for
+// formatting elements, no foster parenting for table content, no
+// active-formatting reconstruction, no template contents, no
+// frameset/select insertion modes, no foreign-content adjustments
+// (SVG/MathML names are lowercased by the tokenizer), scripting
+// flag assumed off for noscript.
+
+pub fn html_is_void(name: &str) -> bool {
+    return name == "area" || name == "base" || name == "br" || name == "col" || name == "embed" || name == "hr" || name == "img" || name == "input" || name == "link" || name == "meta" || name == "param" || name == "source" || name == "track" || name == "wbr";
+}
+
+fn html_is_head_element(name: &str) -> bool {
+    return name == "base" || name == "basefont" || name == "bgsound" || name == "link" || name == "meta" || name == "title" || name == "noscript" || name == "noframes" || name == "script" || name == "style" || name == "template";
+}
+
+// Start tags that close an open <p> ("close a p element" list).
+fn html_closes_p(name: &str) -> bool {
+    return name == "address" || name == "article" || name == "aside" || name == "blockquote" || name == "center" || name == "details" || name == "dialog" || name == "dir" || name == "div" || name == "dl" || name == "fieldset" || name == "figcaption" || name == "figure" || name == "footer" || name == "header" || name == "hgroup" || name == "main" || name == "menu" || name == "nav" || name == "ol" || name == "p" || name == "section" || name == "summary" || name == "ul" || name == "pre" || name == "listing" || name == "form" || name == "hr" || name == "table" || name == "xmp" || name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6" || name == "search" || name == "plaintext";
+}
+
+fn html_is_heading(name: &str) -> bool {
+    return name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6";
+}
+
+// Parser state threaded through helpers (no mutable globals in
+// Ferra, and one &mut struct beats a dozen &mut parameters).
+pub struct HtmlParser {
+    stack: Vec<i32>, // open element ids; only [0..top] are live
+    top: i32,
+    body_closed: i32, // saw </body> or </html>
+    skip_newline: i32, // next text token loses one leading LF
+    form_open: i32,
+}
+
+fn html_current(doc: &Document, p: &HtmlParser) -> i32 {
+    if p.top > 0 {
+        return p.stack[p.top - 1];
+    }
+    return doc.root;
+}
+
+fn html_push(p: &mut HtmlParser, id: i32) {
+    if p.top < p.stack.len() {
+        p.stack[p.top] = id;
+    } else {
+        p.stack.push(id);
+    }
+    p.top += 1;
+}
+
+fn html_pop_one(p: &mut HtmlParser) {
+    if p.top > 0 {
+        p.top -= 1;
+    }
+}
+
+// Index in the open stack of the nearest element with this tag,
+// searching from the top; -1 if absent. `boundaries` (a
+// space-separated tag list, "" for none) stops the search: scope.
+fn html_find_open(doc: &Document, p: &HtmlParser, tag: &str, boundaries: &str) -> i32 {
+    let mut i = p.top - 1;
+    while i >= 0 {
+        let name = doc.names[p.stack[i]].clone();
+        if name == tag {
+            return i;
+        }
+        if boundaries.len() > 0 && html_in_list(&name, boundaries) {
+            return -1;
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn html_in_list(name: &str, list: &str) -> bool {
+    // list is space-separated, e.g. "table td th".
+    let mut i = 0;
+    while i < list.len() {
+        let mut j = i;
+        while j < list.len() && list[j] as i32 != 32 {
+            j += 1;
+        }
+        if byt_substr(list, i, j) == name {
+            return true;
+        }
+        i = j + 1;
+    }
+    return false;
+}
+
+// Pop elements until the stack has `new_top` entries.
+fn html_pop_to(doc: &Document, p: &mut HtmlParser, new_top: i32) {
+    while p.top > new_top {
+        p.top -= 1;
+        if doc.names[p.stack[p.top]].clone() == "form" {
+            p.form_open = 0;
+        }
+    }
+}
+
+// Close the nearest open `tag` (and everything above it) if one is
+// in scope. Returns true if it closed something.
+fn html_close(doc: &Document, p: &mut HtmlParser, tag: &str, boundaries: &str) -> bool {
+    let idx = html_find_open(doc, &*p, tag, boundaries);
+    if idx < 0 {
+        return false;
+    }
+    html_pop_to(doc, &mut *p, idx);
+    return true;
+}
+
+fn html_copy_attrs(doc: &mut Document, node: i32, toks: &Tokens, tok: i32, merge: bool) {
+    let mut i = 0;
+    while i < toks.attr_count[tok] {
+        let name = toks.attr_names[toks.attr_first[tok] + i].clone();
+        let value = toks.attr_values[toks.attr_first[tok] + i].clone();
+        if !merge || !dom_has_attr(&*doc, node, &name) {
+            dom_add_attr(&mut *doc, node, &name, &value);
+        }
+        i += 1;
+    }
+}
+
+fn html_ensure_html(doc: &mut Document, p: &mut HtmlParser, toks: &Tokens, tok: i32) {
+    if doc.html < 0 {
+        let id = dom_add_node(&mut *doc, 2, "html", "");
+        if tok >= 0 {
+            html_copy_attrs(&mut *doc, id, toks, tok, false);
+        }
+        dom_append_child(&mut *doc, 0, id);
+        doc.html = id;
+        html_push(&mut *p, id);
+    } else if tok >= 0 {
+        let html_id = doc.html;
+        html_copy_attrs(&mut *doc, html_id, toks, tok, true);
+    }
+}
+
+fn html_ensure_head(doc: &mut Document, p: &mut HtmlParser, toks: &Tokens, tok: i32) {
+    html_ensure_html(&mut *doc, &mut *p, toks, -1);
+    if doc.head < 0 {
+        let id = dom_add_node(&mut *doc, 2, "head", "");
+        if tok >= 0 {
+            html_copy_attrs(&mut *doc, id, toks, tok, false);
+        }
+        let html_id = doc.html;
+        dom_append_child(&mut *doc, html_id, id);
+        doc.head = id;
+        html_push(&mut *p, id);
+    }
+}
+
+// Close the head (if open) and make sure body exists and is open.
+fn html_ensure_body(doc: &mut Document, p: &mut HtmlParser, toks: &Tokens, tok: i32) {
+    html_ensure_head(&mut *doc, &mut *p, toks, -1);
+    if doc.body < 0 {
+        // Pop back to <html>, then open <body>.
+        let idx = html_find_open(&*doc, &*p, "html", "");
+        if idx >= 0 {
+            html_pop_to(&*doc, &mut *p, idx + 1);
+        }
+        let id = dom_add_node(&mut *doc, 2, "body", "");
+        if tok >= 0 {
+            html_copy_attrs(&mut *doc, id, toks, tok, false);
+        }
+        let html_id = doc.html;
+        dom_append_child(&mut *doc, html_id, id);
+        doc.body = id;
+        html_push(&mut *p, id);
+    } else {
+        if tok >= 0 {
+            let body_id = doc.body;
+            html_copy_attrs(&mut *doc, body_id, toks, tok, true);
+        }
+        if p.body_closed != 0 {
+            // Content after </body>: browsers reprocess it in body.
+            p.body_closed = 0;
+            if html_find_open(&*doc, &*p, "body", "") < 0 {
+                html_push(&mut *p, doc.body);
+            }
+        }
+    }
+}
+
+fn html_in_foreign(doc: &Document, p: &HtmlParser) -> bool {
+    let mut i = p.top - 1;
+    while i >= 0 {
+        let name = doc.names[p.stack[i]].clone();
+        if name == "svg" || name == "math" {
+            return true;
+        }
+        if name == "foreignobject" || name == "desc" || name == "title" {
+            return false;
+        }
+        i -= 1;
+    }
+    return false;
+}
+
+// Insert an element for a start-tag token under `parent`.
+// Pushes it unless void or (foreign and self-closing).
+fn html_insert_element(
+    doc: &mut Document,
+    p: &mut HtmlParser,
+    toks: &Tokens,
+    tok: i32,
+    parent: i32,
+) -> i32 {
+    let name = toks.names[tok].clone();
+    let id = dom_add_node(&mut *doc, 2, &name, "");
+    html_copy_attrs(&mut *doc, id, toks, tok, false);
+    dom_append_child(&mut *doc, parent, id);
+    let foreign = html_in_foreign(&*doc, &*p) || name == "svg" || name == "math";
+    if html_is_void(&name) && !foreign {
+        return id;
+    }
+    if toks.self_closing[tok] != 0 && foreign {
+        return id;
+    }
+    // Self-closing flag on ordinary HTML elements is ignored.
+    html_push(&mut *p, id);
+    if name == "pre" || name == "listing" || name == "textarea" {
+        p.skip_newline = 1;
+    }
+    if name == "form" {
+        p.form_open = 1;
+    }
+    return id;
+}
+
+fn html_insert_text(doc: &mut Document, p: &mut HtmlParser, text: &str) {
+    if text.len() == 0 {
+        return;
+    }
+    let parent = html_current(&*doc, &*p);
+    // Merge with a previous text sibling (spec: character tokens
+    // coalesce into one text node).
+    let last = doc.last_child[parent];
+    if last >= 0 && doc.kinds[last] == 3 {
+        let merged = doc.texts[last].clone() + text;
+        doc.texts[last] = merged;
+        return;
+    }
+    let id = dom_add_node(&mut *doc, 3, "", text);
+    dom_append_child(&mut *doc, parent, id);
+}
+
+fn html_start_tag(doc: &mut Document, p: &mut HtmlParser, toks: &Tokens, tok: i32) {
+    let name = toks.names[tok].clone();
+    if name == "html" {
+        html_ensure_html(&mut *doc, &mut *p, toks, tok);
+        return;
+    }
+    if name == "head" {
+        if doc.body < 0 {
+            html_ensure_head(&mut *doc, &mut *p, toks, tok);
+        }
+        return;
+    }
+    if name == "body" {
+        html_ensure_body(&mut *doc, &mut *p, toks, tok);
+        return;
+    }
+    if html_is_head_element(&name) && doc.body < 0 {
+        html_ensure_head(&mut *doc, &mut *p, toks, -1);
+        // If head was already closed, the element still goes into
+        // the head element (spec "after head" behavior).
+        let head_id = doc.head;
+        html_insert_element(&mut *doc, &mut *p, toks, tok, head_id);
+        return;
+    }
+    html_ensure_body(&mut *doc, &mut *p, toks, -1);
+
+    // --- auto-closing / implied-end-tag rules ---
+    if name == "form" && p.form_open != 0 {
+        return; // nested form start tag is ignored
+    }
+    if html_closes_p(&name) {
+        html_close(&*doc, &mut *p, "p", "button table td th caption object marquee applet template");
+    }
+    if name == "li" {
+        html_close(&*doc, &mut *p, "li", "ul ol table td th caption template");
+    } else if name == "dt" || name == "dd" {
+        if !html_close(&*doc, &mut *p, "dt", "dl table td th caption template") {
+            html_close(&*doc, &mut *p, "dd", "dl table td th caption template");
+        }
+    } else if name == "option" {
+        if doc.names[html_current(&*doc, &*p)].clone() == "option" {
+            let new_top = p.top - 1;
+            html_pop_to(&*doc, &mut *p, new_top);
+        }
+    } else if name == "optgroup" {
+        if doc.names[html_current(&*doc, &*p)].clone() == "option" {
+            let new_top = p.top - 1;
+            html_pop_to(&*doc, &mut *p, new_top);
+        }
+        if doc.names[html_current(&*doc, &*p)].clone() == "optgroup" {
+            let new_top = p.top - 1;
+            html_pop_to(&*doc, &mut *p, new_top);
+        }
+    } else if name == "a" {
+        // Simplified adoption agency: a new <a> closes an open one.
+        html_close(&*doc, &mut *p, "a", "table td th caption template");
+    } else if name == "button" {
+        html_close(&*doc, &mut *p, "button", "table td th caption template");
+    } else if html_is_heading(&name) {
+        if html_is_heading(&doc.names[html_current(&*doc, &*p)].clone()) {
+            let new_top = p.top - 1;
+            html_pop_to(&*doc, &mut *p, new_top);
+        }
+    } else if name == "table" {
+        // A table start inside a table but outside a cell closes
+        // the previous table (spec).
+        let t = html_find_open(&*doc, &*p, "table", "");
+        if t >= 0 {
+            let cell = html_find_open(&*doc, &*p, "td", "table");
+            let cell2 = html_find_open(&*doc, &*p, "th", "table");
+            let cap = html_find_open(&*doc, &*p, "caption", "table");
+            if cell < 0 && cell2 < 0 && cap < 0 {
+                html_pop_to(&*doc, &mut *p, t);
+            }
+        }
+    }
+
+    // --- implied table structure ---
+    if name == "tr" || name == "td" || name == "th" || name == "thead" || name == "tbody" || name == "tfoot" {
+        if name == "tr" {
+            html_close(&*doc, &mut *p, "tr", "table template");
+        } else if name == "td" || name == "th" {
+            if !html_close(&*doc, &mut *p, "td", "tr table template") {
+                html_close(&*doc, &mut *p, "th", "tr table template");
+            }
+        } else {
+            // New table section closes the previous one.
+            html_close(&*doc, &mut *p, "thead", "table template");
+            html_close(&*doc, &mut *p, "tbody", "table template");
+            html_close(&*doc, &mut *p, "tfoot", "table template");
+        }
+        let parent_name = doc.names[html_current(&*doc, &*p)].clone();
+        if name == "tr" && parent_name == "table" {
+            let tbody = dom_add_node(&mut *doc, 2, "tbody", "");
+            let cur = html_current(&*doc, &*p);
+            dom_append_child(&mut *doc, cur, tbody);
+            html_push(&mut *p, tbody);
+        } else if (name == "td" || name == "th") && parent_name == "table" {
+            let tbody = dom_add_node(&mut *doc, 2, "tbody", "");
+            let cur = html_current(&*doc, &*p);
+            dom_append_child(&mut *doc, cur, tbody);
+            html_push(&mut *p, tbody);
+            let tr = dom_add_node(&mut *doc, 2, "tr", "");
+            dom_append_child(&mut *doc, tbody, tr);
+            html_push(&mut *p, tr);
+        } else if (name == "td" || name == "th") && (parent_name == "thead" || parent_name == "tbody" || parent_name == "tfoot") {
+            let tr = dom_add_node(&mut *doc, 2, "tr", "");
+            let cur = html_current(&*doc, &*p);
+            dom_append_child(&mut *doc, cur, tr);
+            html_push(&mut *p, tr);
+        }
+    }
+
+    let parent = html_current(&*doc, &*p);
+    html_insert_element(&mut *doc, &mut *p, toks, tok, parent);
+}
+
+fn html_end_tag(doc: &mut Document, p: &mut HtmlParser, toks: &Tokens, tok: i32) {
+    let name = toks.names[tok].clone();
+    if name == "br" {
+        // </br> is treated as <br> (spec quirk).
+        html_ensure_body(&mut *doc, &mut *p, toks, -1);
+        let id = dom_add_node(&mut *doc, 2, "br", "");
+        let cur = html_current(&*doc, &*p);
+        dom_append_child(&mut *doc, cur, id);
+        return;
+    }
+    if html_is_void(&name) {
+        return;
+    }
+    if name == "body" || name == "html" {
+        if doc.body >= 0 {
+            let idx = html_find_open(&*doc, &*p, "html", "");
+            if idx >= 0 {
+                html_pop_to(&*doc, &mut *p, idx + 1);
+            }
+            p.body_closed = 1;
+        }
+        return;
+    }
+    if name == "head" {
+        let idx = html_find_open(&*doc, &*p, "html", "");
+        if idx >= 0 {
+            html_pop_to(&*doc, &mut *p, idx + 1);
+        }
+        return;
+    }
+    if name == "p" && html_find_open(&*doc, &*p, "p", "button table td th caption template") < 0 {
+        // </p> with no open p inserts an empty p element (spec).
+        html_ensure_body(&mut *doc, &mut *p, toks, -1);
+        let id = dom_add_node(&mut *doc, 2, "p", "");
+        let cur = html_current(&*doc, &*p);
+        dom_append_child(&mut *doc, cur, id);
+        return;
+    }
+    if name == "form" {
+        p.form_open = 0;
+    }
+    // Generic: pop through the matching open element; stray end
+    // tags (no match) are ignored.
+    html_close(&*doc, &mut *p, &name, "");
+}
+
+// Parse a full HTML document. Never fails: like a browser, every
+// input produces a DOM (error recovery instead of errors).
+pub fn html_parse(input: &str) -> Document {
+    let toks = tok_tokenize(input);
+    let mut doc = dom_new();
+    let stack: Vec<i32> = Vec::new();
+    let mut p = HtmlParser {
+        stack: stack,
+        top: 0,
+        body_closed: 0,
+        skip_newline: 0,
+        form_open: 0,
+    };
+    let mut saw_doctype = false;
+    let mut i = 0;
+    while i < toks.kinds.len() {
+        let kind = toks.kinds[i];
+        if kind == 0 {
+            // Doctype: only before <html>, only the first one.
+            if doc.html < 0 && !saw_doctype {
+                saw_doctype = true;
+                let name = toks.names[i].clone();
+                let id = dom_add_node(&mut doc, 1, &name, "");
+                dom_append_child(&mut doc, 0, id);
+            }
+        } else if kind == 4 {
+            let text = toks.texts[i].clone();
+            let id = dom_add_node(&mut doc, 4, "", &text);
+            let parent = html_current(&doc, &p);
+            dom_append_child(&mut doc, parent, id);
+        } else if kind == 3 {
+            let mut text = toks.texts[i].clone();
+            if p.skip_newline != 0 {
+                p.skip_newline = 0;
+                if text.len() > 0 && text[0] as i32 == 10 {
+                    text = byt_substr(&text, 1, text.len());
+                }
+            }
+            if doc.body < 0 {
+                // Before body: text inside title/style/script/etc.
+                // belongs to that element; whitespace elsewhere is
+                // dropped; other text implies the body.
+                let cur = html_current(&doc, &p);
+                let html_id = doc.html;
+                let head_id = doc.head;
+                if cur != 0 && cur != html_id && cur != head_id {
+                    html_insert_text(&mut doc, &mut p, &text);
+                } else if !byt_all_ws(&text) {
+                    html_ensure_body(&mut doc, &mut p, &toks, -1);
+                    html_insert_text(&mut doc, &mut p, &text);
+                } else if cur == head_id && head_id >= 0 {
+                    html_insert_text(&mut doc, &mut p, &text);
+                }
+            } else {
+                let closed = p.body_closed != 0;
+                let body_id = doc.body;
+                if closed && !byt_all_ws(&text) {
+                    html_ensure_body(&mut doc, &mut p, &toks, -1);
+                    html_insert_text(&mut doc, &mut p, &text);
+                } else if closed {
+                    // Trailing whitespace still lands in <body>.
+                    html_push(&mut p, body_id);
+                    html_insert_text(&mut doc, &mut p, &text);
+                    html_pop_one(&mut p);
+                } else {
+                    html_insert_text(&mut doc, &mut p, &text);
+                }
+            }
+        } else if kind == 1 {
+            p.skip_newline = 0;
+            html_start_tag(&mut doc, &mut p, &toks, i);
+        } else if kind == 2 {
+            p.skip_newline = 0;
+            html_end_tag(&mut doc, &mut p, &toks, i);
+        }
+        i += 1;
+    }
+    // Every document ends up with html > head, body.
+    html_ensure_body(&mut doc, &mut p, &toks, -1);
+    return doc;
+}
+
+#[test]
+fn html_implied_structure() {
+    let doc = html_parse("hello");
+    assert!(doc.html >= 0 && doc.head >= 0 && doc.body >= 0);
+    assert_eq!(dom_text_content(&doc, doc.body), "hello");
+    let doc2 = html_parse("");
+    assert_eq!(dom_children(&doc2, doc2.html).len(), 2);
+}
+
+#[test]
+fn html_head_elements_routed() {
+    let doc = html_parse("<title>T</title><meta charset=utf-8><p>body text");
+    assert_eq!(dom_title(&doc), "T");
+    assert_eq!(dom_by_tag(&doc, "meta").len(), 1);
+    assert_eq!(dom_parent(&doc, dom_by_tag(&doc, "meta")[0]), doc.head);
+    assert_eq!(dom_parent(&doc, dom_by_tag(&doc, "p")[0]), doc.body);
+}
+
+#[test]
+fn html_auto_close_p_and_li() {
+    let doc = html_parse("<p>one<p>two<div>three</div><ul><li>a<li>b<li>c</ul>");
+    let ps = dom_by_tag(&doc, "p");
+    assert_eq!(ps.len(), 2);
+    assert_eq!(dom_text_content(&doc, ps[0]), "one");
+    assert_eq!(dom_text_content(&doc, ps[1]), "two");
+    let lis = dom_by_tag(&doc, "li");
+    assert_eq!(lis.len(), 3);
+    assert_eq!(dom_text_content(&doc, lis[2]), "c");
+}
+
+#[test]
+fn html_table_implied_sections() {
+    let doc = html_parse("<table><tr><td>a<td>b<tr><td>c</table>");
+    assert_eq!(dom_by_tag(&doc, "tbody").len(), 1);
+    assert_eq!(dom_by_tag(&doc, "tr").len(), 2);
+    let tds = dom_by_tag(&doc, "td");
+    assert_eq!(tds.len(), 3);
+    assert_eq!(dom_text_content(&doc, tds[1]), "b");
+    let doc2 = html_parse("<table><td>loose</table>");
+    assert_eq!(dom_by_tag(&doc2, "tbody").len(), 1);
+    assert_eq!(dom_by_tag(&doc2, "tr").len(), 1);
+}
+
+#[test]
+fn html_misnested_and_stray() {
+    let doc = html_parse("<div><span>x</div>y</span></article>");
+    let div = dom_by_tag(&doc, "div")[0];
+    assert_eq!(dom_text_content(&doc, div), "x");
+    assert_eq!(dom_text_content(&doc, doc.body), "xy");
+    assert_eq!(dom_by_tag(&doc, "article").len(), 0);
+}
+
+#[test]
+fn html_quirks_br_and_p() {
+    let doc = html_parse("a</br>b</p>c");
+    assert_eq!(dom_by_tag(&doc, "br").len(), 1);
+    assert_eq!(dom_by_tag(&doc, "p").len(), 1); // empty p inserted
+    assert_eq!(dom_text_content(&doc, doc.body), "abc");
+}
+
+#[test]
+fn html_void_and_self_closing() {
+    let doc = html_parse("<p>a<br>b<img src=\"i.png\">c</p><div/>inside");
+    assert_eq!(dom_by_tag(&doc, "br").len(), 1);
+    assert_eq!(dom_children(&doc, dom_by_tag(&doc, "img")[0]).len(), 0);
+    // <div/> stays open in HTML: "inside" is its child.
+    assert_eq!(dom_text_content(&doc, dom_by_tag(&doc, "div")[0]), "inside");
+    let doc2 = html_parse("<svg><circle r=\"1\"/><rect/></svg>after");
+    assert_eq!(dom_children(&doc2, dom_by_tag(&doc2, "circle")[0]).len(), 0);
+    assert_eq!(dom_text_content(&doc2, doc2.body), "after");
+}
+
+#[test]
+fn html_script_style_textarea() {
+    let doc = html_parse(
+        "<script>if (a<b) x();</script><style>p > a { color: red }</style><textarea>\nhello &amp; bye</textarea>",
+    );
+    assert_eq!(dom_text_content(&doc, dom_by_tag(&doc, "script")[0]), "if (a<b) x();");
+    assert_eq!(dom_text_content(&doc, dom_by_tag(&doc, "style")[0]), "p > a { color: red }");
+    // Leading newline stripped, reference decoded.
+    assert_eq!(dom_text_content(&doc, dom_by_tag(&doc, "textarea")[0]), "hello & bye");
+}
+
+#[test]
+fn html_attrs_and_id_query() {
+    let doc = html_parse("<div ID=Main class=\"a b\" hidden>x</div>");
+    let div = dom_by_id(&doc, "Main");
+    assert!(div >= 0);
+    assert_eq!(dom_get_attr(&doc, div, "class"), "a b");
+    assert!(dom_has_attr(&doc, div, "hidden"));
+    assert_eq!(dom_get_attr(&doc, div, "hidden"), "");
+}
+
+#[test]
+fn html_comments_and_doctype() {
+    let doc = html_parse("<!doctype html><!-- top --><p>x<!-- inner --></p>");
+    assert_eq!(dom_kind(&doc, dom_children(&doc, doc.root)[0]), 1);
+    assert_eq!(dom_by_tag(&doc, "p").len(), 1);
+    let dump = dom_dump(&doc);
+    assert!(dump.contains("<!-- top -->"));
+    assert!(dump.contains("<!-- inner -->"));
+}
+
+#[test]
+fn html_nested_a_and_heading() {
+    let doc = html_parse("<a href=\"1\">one<a href=\"2\">two</a><h1>title<h2>sub");
+    let anchors = dom_by_tag(&doc, "a");
+    assert_eq!(anchors.len(), 2);
+    assert_eq!(dom_text_content(&doc, anchors[0]), "one");
+    assert_eq!(dom_parent(&doc, dom_by_tag(&doc, "h2")[0]), doc.body);
+}
+
+// ---- fixture tests: real saved pages + hand-written fixtures ----
+// Fixture provenance: example.html is https://example.com/ and
+// wikipedia-web-browser.html is https://en.wikipedia.org/wiki/Web_browser,
+// both fetched 2026-12-16 and saved verbatim. Paths are relative to
+// the package root, where `ferra test` runs.
+
+fn html_read_fixture(path: &str) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(s) => {
+            return s;
+        }
+        Err(e) => {
+            return String::from("");
+        },
+    }
+}
+
+#[test]
+fn html_fixture_example_com() {
+    let html = html_read_fixture("tests/fixtures/example.html");
+    assert!(html.len() > 400);
+    let doc = html_parse(&html);
+    assert_eq!(dom_title(&doc), "Example Domain");
+    assert_eq!(dom_by_tag(&doc, "p").len(), 1);
+    assert_eq!(dom_by_tag(&doc, "meta").len(), 2);
+    assert_eq!(dom_get_attr(&doc, dom_by_tag(&doc, "script")[0], "src"), "/s.js");
+    assert_eq!(dom_get_attr(&doc, doc.html, "lang"), "en");
+    assert!(dom_text_content(&doc, doc.body).contains("This domain is for use"));
+    // Round-trip fixed point on a real page.
+    let out = ser_serialize(&doc);
+    assert_eq!(ser_serialize(&html_parse(&out)), out);
+}
+
+#[test]
+fn html_fixture_wikipedia() {
+    let html = html_read_fixture("tests/fixtures/wikipedia-web-browser.html");
+    assert!(html.len() > 300000);
+    let doc = html_parse(&html);
+    assert_eq!(dom_title(&doc), "Web browser - Wikipedia");
+    assert!(dom_by_tag(&doc, "p").len() > 20);
+    assert!(dom_by_tag(&doc, "a").len() > 100);
+    assert!(dom_by_id(&doc, "firstHeading") >= 0);
+    assert!(dom_node_count(&doc) > 2000);
+    let out = ser_serialize(&doc);
+    assert_eq!(ser_serialize(&html_parse(&out)), out);
+}
+
+#[test]
+fn html_fixture_malformed() {
+    let html = html_read_fixture("tests/fixtures/malformed.html");
+    let doc = html_parse(&html);
+    assert_eq!(dom_title(&doc), "Malformed & proud");
+    assert_eq!(dom_by_tag(&doc, "li").len(), 3);
+    assert_eq!(dom_by_tag(&doc, "td").len(), 4);
+    let main = dom_by_id(&doc, "main");
+    assert!(main >= 0);
+    assert!(dom_has_attr(&doc, main, "hidden"));
+    assert_eq!(dom_get_attr(&doc, dom_by_tag(&doc, "img")[0], "alt"), "A \"quoted\" alt");
+    assert_eq!(dom_get_attr(&doc, dom_by_tag(&doc, "a")[0], "href"), "/unquoted/path");
+    assert!(dom_text_content(&doc, dom_by_tag(&doc, "script")[0]).contains("document.write"));
+    // Content after </body> is reprocessed into the body.
+    assert!(dom_text_content(&doc, doc.body).contains("after body"));
+    let out = ser_serialize(&doc);
+    assert_eq!(ser_serialize(&html_parse(&out)), out);
+}
+
+#[test]
+fn html_fixture_entities() {
+    let html = html_read_fixture("tests/fixtures/entities.html");
+    let doc = html_parse(&html);
+    assert_eq!(dom_title(&doc), "Entities — café");
+    let body_text = dom_text_content(&doc, doc.body);
+    assert!(body_text.contains("© 2026 & <tags>"));
+    assert!(body_text.contains("😀"));
+    assert!(body_text.contains("AT&T; &unknown;"));
+    assert_eq!(dom_get_attr(&doc, dom_by_tag(&doc, "a")[0], "href"), "?a=1&b=2");
+}

@@ -1,0 +1,459 @@
+// png — PNG encoder in pure Ferra (Stage 3 paint output).
+//
+// RGB8, Sub filter per row, zlib stream with a fixed-Huffman
+// DEFLATE compressor (LZ77 hash chains, RFC 1951) written here
+// because the ecosystem gzip package is a separate repo and the
+// browser core should not depend on it for screenshots. Falls
+// back to stored blocks if compression would expand the data.
+// CRC-32 and Adler-32 included. Decoding is not needed yet
+// (image loading arrives with networking, Stage 4; the ui
+// package already has a PNG decoder to learn from then).
+
+pub fn png_crc32(data: &Vec<u8>, start: i32, len: i32) -> i64 {
+    // Table-driven CRC-32 with u32 bitwise ops (the ecosystem
+    // gzip package's approach; i64 bit decomposition was ~30x
+    // slower over screenshot-sized IDAT chunks).
+    let mut table: Vec<u32> = Vec::new();
+    let mut n = 0;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut k = 0;
+        while k < 8 {
+            if (c & 1u32) == 1u32 {
+                c = 3988292384u32 ^ (c >> 1);
+            } else {
+                c = c >> 1;
+            }
+            k += 1;
+        }
+        table.push(c);
+        n += 1;
+    }
+    let mut crc: u32 = 4294967295u32;
+    let mut i = 0;
+    while i < len {
+        let idx = ((crc ^ (data[start + i] as u32)) & 255u32) as i32;
+        crc = table[idx] ^ (crc >> 8);
+        i += 1;
+    }
+    return (crc ^ 4294967295u32) as i64;
+}
+
+pub fn png_adler32(data: &Vec<u8>) -> i64 {
+    let mut a: i64 = 1;
+    let mut b: i64 = 0;
+    let mut i = 0;
+    while i < data.len() {
+        a = (a + (data[i] as i64)) % 65521;
+        b = (b + a) % 65521;
+        i += 1;
+    }
+    return b * 65536 + a;
+}
+
+fn png_push_be32(out: &mut Vec<u8>, v: i64) {
+    out.push(((v / 16777216) % 256) as u8);
+    out.push(((v / 65536) % 256) as u8);
+    out.push(((v / 256) % 256) as u8);
+    out.push((v % 256) as u8);
+}
+
+fn png_chunk(out: &mut Vec<u8>, name: &str, data: &Vec<u8>) {
+    png_push_be32(&mut *out, data.len() as i64);
+    let crc_start = out.len();
+    let mut i = 0;
+    while i < 4 {
+        out.push(name[i] as u8);
+        i += 1;
+    }
+    let mut j = 0;
+    while j < data.len() {
+        out.push(data[j]);
+        j += 1;
+    }
+    let crc = png_crc32(&*out, crc_start, 4 + data.len());
+    png_push_be32(&mut *out, crc);
+}
+
+// ---- DEFLATE (fixed Huffman) ----
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    acc: i64,
+    nbits: i32,
+}
+
+fn png_bits(out: &mut BitWriter, value: i64, count: i32) {
+    // LSB-first packing (DEFLATE bit order).
+    let mut v = value;
+    let mut c = count;
+    while c > 0 {
+        let take = if c < 24 { c } else { 24 };
+        let mask = png_pow2(take) - 1;
+        out.acc += (v % (mask + 1)) * png_pow2(out.nbits);
+        out.nbits += take;
+        v = v / (mask + 1);
+        c -= take;
+        while out.nbits >= 8 {
+            out.bytes.push((out.acc % 256) as u8);
+            out.acc = out.acc / 256;
+            out.nbits -= 8;
+        }
+    }
+}
+
+fn png_pow2(n: i32) -> i64 {
+    let mut r: i64 = 1;
+    let mut i = 0;
+    while i < n {
+        r *= 2;
+        i += 1;
+    }
+    return r;
+}
+
+// Huffman codes are written most-significant-bit first.
+fn png_huff(out: &mut BitWriter, code: i64, count: i32) {
+    // Bit i of rev = bit (count-1-i) of code, so png_bits'
+    // LSB-first emission sends the code MSB-first.
+    let mut rev: i64 = 0;
+    let mut i = 0;
+    while i < count {
+        rev += ((code / png_pow2(count - 1 - i)) % 2) * png_pow2(i);
+        i += 1;
+    }
+    png_bits(&mut *out, rev, count);
+}
+
+fn png_fixed_lit(out: &mut BitWriter, sym: i32) {
+    if sym < 144 {
+        png_huff(&mut *out, (48 as i64) + (sym as i64), 8);
+    } else if sym < 256 {
+        png_huff(&mut *out, (400 as i64) + ((sym - 144) as i64), 9);
+    } else if sym < 280 {
+        png_huff(&mut *out, (sym - 256) as i64, 7);
+    } else {
+        png_huff(&mut *out, (192 as i64) + ((sym - 280) as i64), 8);
+    }
+}
+
+fn png_length_code(len: i32) -> i32 {
+    // Returns symbol * 64 + extra_bits; bases via png_length_base.
+    if len == 258 {
+        return 285 * 64;
+    }
+    let mut sym = 285;
+    while sym > 257 {
+        if len >= png_length_base(sym - 1) {
+            return (sym - 1) * 64 + png_length_extra(sym - 1);
+        }
+        sym -= 1;
+    }
+    return 257 * 64 + 0;
+}
+
+fn png_length_base(sym: i32) -> i32 {
+    if sym < 265 {
+        return 3 + (sym - 257);
+    }
+    if sym == 285 {
+        return 258;
+    }
+    let group = (sym - 265) / 4;
+    let starts = png_table("11 19 35 67 131");
+    return starts[group] + (sym - (265 + group * 4)) * png_pow2i(group + 1);
+}
+
+fn png_pow2i(n: i32) -> i32 {
+    let mut r = 1;
+    let mut i = 0;
+    while i < n {
+        r *= 2;
+        i += 1;
+    }
+    return r;
+}
+
+fn png_length_extra(sym: i32) -> i32 {
+    if sym < 265 || sym == 285 {
+        return 0;
+    }
+    return (sym - 265) / 4 + 1;
+}
+
+fn png_dist_base(sym: i32) -> i32 {
+    if sym < 4 {
+        return sym + 1;
+    }
+    let group = (sym - 4) / 2;
+    let start = 4 * png_pow2i(group) + 1;
+    return start + (sym - (4 + group * 2)) * png_pow2i(group + 1);
+}
+
+fn png_dist_extra(sym: i32) -> i32 {
+    if sym < 4 {
+        return 0;
+    }
+    return (sym - 4) / 2 + 1;
+}
+
+fn png_table(text: &str) -> Vec<i32> {
+    let parts = css_split_ws(text);
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        let n = css_parse_number(&parts[i].clone());
+        out.push(n.value as i32);
+        i += 1;
+    }
+    return out;
+}
+
+fn png_hash3(data: &Vec<u8>, i: i32) -> i32 {
+    // i32-safe polynomial hash (wide i64 multiplication of a
+    // 24-bit value by a 32-bit constant produced negative
+    // results on Ferra 4.9.0 — measured, see README pain points).
+    let v = ((data[i] as i32) * 251 + (data[i + 1] as i32)) * 251 + (data[i + 2] as i32);
+    return v % 32768;
+}
+
+// Compress `data` as a zlib stream.
+pub fn png_zlib_compress(data: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(120 as u8); // 0x78
+    out.push(156 as u8); // 0x9C
+    let mut bw = BitWriter { bytes: Vec::new(), acc: 0, nbits: 0 };
+    bw.acc = 0;
+    bw.nbits = 0;
+    png_bits(&mut bw, 1, 1); // BFINAL
+    png_bits(&mut bw, 1, 2); // BTYPE=01 fixed Huffman
+    let n = data.len();
+    let mut head: Vec<i32> = Vec::new();
+    let mut hi = 0;
+    while hi < 32768 {
+        head.push(-1);
+        hi += 1;
+    }
+    let mut prev: Vec<i32> = Vec::new();
+    let mut pi = 0;
+    while pi < n {
+        prev.push(-1);
+        pi += 1;
+    }
+    let mut i = 0;
+    while i < n {
+        let mut best_len = 0;
+        let mut best_dist = 0;
+        if i + 2 < n {
+            let h = png_hash3(data, i);
+            let mut cand = head[h];
+            let mut chain = 0;
+            while cand >= 0 && chain < 32 && i - cand <= 32768 {
+                let mut len = 0;
+                while len < 258 && i + len < n && data[cand + len] == data[i + len] {
+                    len += 1;
+                }
+                if len >= 3 && len > best_len {
+                    best_len = len;
+                    best_dist = i - cand;
+                    if len >= 258 {
+                        break;
+                    }
+                }
+                cand = prev[cand];
+                chain += 1;
+            }
+            prev[i] = head[h];
+            head[h] = i;
+        }
+        if best_len >= 3 {
+            let packed = png_length_code(best_len);
+            let sym = packed / 64;
+            let extra = packed % 64;
+            png_fixed_lit(&mut bw, sym);
+            if extra > 0 {
+                png_bits(&mut bw, (best_len - png_length_base(sym)) as i64, extra);
+            }
+            let mut dsym = 29;
+            while dsym > 0 && best_dist < png_dist_base(dsym) {
+                dsym -= 1;
+            }
+            png_huff(&mut bw, dsym as i64, 5);
+            let dextra = png_dist_extra(dsym);
+            if dextra > 0 {
+                png_bits(&mut bw, (best_dist - png_dist_base(dsym)) as i64, dextra);
+            }
+            // Insert skipped positions into the hash chains.
+            let mut j = i + 1;
+            while j < i + best_len && j + 2 < n {
+                let h = png_hash3(data, j);
+                prev[j] = head[h];
+                head[h] = j;
+                j += 1;
+            }
+            i += best_len;
+        } else {
+            png_fixed_lit(&mut bw, data[i] as i32);
+            i += 1;
+        }
+    }
+    png_fixed_lit(&mut bw, 256); // end of block
+    if bw.nbits > 0 {
+        bw.bytes.push((bw.acc % 256) as u8);
+    }
+    let mut k = 0;
+    while k < bw.bytes.len() {
+        out.push(bw.bytes[k]);
+        k += 1;
+    }
+    png_push_be32(&mut out, png_adler32(data));
+    return out;
+}
+
+fn png_zlib_stored(data: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(120 as u8);
+    out.push(1 as u8);
+    let n = data.len();
+    let mut i = 0;
+    while i < n || (n == 0 && i == 0) {
+        let chunk = if n - i > 65535 { 65535 } else { n - i };
+        let last = if i + chunk >= n { 1 } else { 0 };
+        out.push(last as u8);
+        out.push((chunk % 256) as u8);
+        out.push((chunk / 256) as u8);
+        let nchunk = 65535 - chunk;
+        out.push((nchunk % 256) as u8);
+        out.push((nchunk / 256) as u8);
+        let mut j = 0;
+        while j < chunk {
+            out.push(data[i + j]);
+            j += 1;
+        }
+        i += chunk;
+        if n == 0 {
+            break;
+        }
+    }
+    png_push_be32(&mut out, png_adler32(data));
+    return out;
+}
+
+// Encode an RGB8 image (row-major, 3 bytes per pixel).
+pub fn png_encode_rgb(width: i32, height: i32, pixels: &Vec<u8>) -> Vec<u8> {
+    // Filtered scanlines: Sub filter (1) per row.
+    let mut raw: Vec<u8> = Vec::new();
+    let stride = width * 3;
+    let mut y = 0;
+    while y < height {
+        raw.push(1 as u8);
+        let mut x = 0;
+        while x < stride {
+            let idx = y * stride + x;
+            let left = if x >= 3 { pixels[idx - 3] as i32 } else { 0 };
+            raw.push((((pixels[idx] as i32 - left) % 256 + 256) % 256) as u8);
+            x += 1;
+        }
+        y += 1;
+    }
+    let mut idat = png_zlib_compress(&raw);
+    let stored_len = raw.len() + 5 * ((raw.len() + 65534) / 65535) + 6;
+    if stored_len < idat.len() {
+        idat = png_zlib_stored(&raw);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let sig = png_table("137 80 78 71 13 10 26 10");
+    let mut i = 0;
+    while i < 8 {
+        out.push(sig[i] as u8);
+        i += 1;
+    }
+    let mut ihdr: Vec<u8> = Vec::new();
+    png_push_be32(&mut ihdr, width as i64);
+    png_push_be32(&mut ihdr, height as i64);
+    ihdr.push(8 as u8); // bit depth
+    ihdr.push(2 as u8); // colour type RGB
+    ihdr.push(0 as u8);
+    ihdr.push(0 as u8);
+    ihdr.push(0 as u8);
+    png_chunk(&mut out, "IHDR", &ihdr);
+    png_chunk(&mut out, "IDAT", &idat);
+    let empty: Vec<u8> = Vec::new();
+    png_chunk(&mut out, "IEND", &empty);
+    return out;
+}
+
+// Width/height from a PNG byte stream, packed w * 100000 + h,
+// or -1 when the signature/IHDR does not check out.
+pub fn png_dimensions(data: &Vec<u8>) -> i64 {
+    if data.len() < 33 {
+        return -1;
+    }
+    if data[0] as i32 != 137 || data[1] as i32 != 80 || data[2] as i32 != 78 ||
+       data[3] as i32 != 71 {
+        return -1;
+    }
+    // IHDR chunk: length at 8, name at 12, width at 16, height 20.
+    if data[12] as i32 != 73 || data[13] as i32 != 72 {
+        return -1;
+    }
+    let w = (data[16] as i64) * 16777216 + (data[17] as i64) * 65536
+        + (data[18] as i64) * 256 + (data[19] as i64);
+    let h = (data[20] as i64) * 16777216 + (data[21] as i64) * 65536
+        + (data[22] as i64) * 256 + (data[23] as i64);
+    return w * 100000 + h;
+}
+
+#[test]
+fn png_crc_and_adler_known_values() {
+    let mut data: Vec<u8> = Vec::new();
+    byt_push_str(&mut data, "123456789");
+    // CRC-32 check value for "123456789" is 0xCBF43926.
+    assert!(png_crc32(&data, 0, data.len()) == 3421780262i64);
+    let mut wiki: Vec<u8> = Vec::new();
+    byt_push_str(&mut wiki, "Wikipedia");
+    // Adler-32 of "Wikipedia" is 0x11E60398.
+    assert!(png_adler32(&wiki) == 300286872i64);
+}
+
+#[test]
+fn png_encode_small_image() {
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 4 * 3 * 3 {
+        pixels.push(200 as u8);
+        i += 1;
+    }
+    let png = png_encode_rgb(4, 3, &pixels);
+    assert!(png_dimensions(&png) == 400003i64);
+    assert!(png.len() < 200);
+}
+
+#[test]
+fn png_compression_actually_compresses() {
+    // 128x128 flat image: raw filtered data is ~49 KB, the PNG
+    // must be far smaller (LZ77 + fixed Huffman working).
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 128 * 128 * 3 {
+        pixels.push(238 as u8);
+        i += 1;
+    }
+    let png = png_encode_rgb(128, 128, &pixels);
+    assert!(png_dimensions(&png) == 12800128i64);
+    assert!(png.len() < 2000);
+}
+
+
+#[test]
+fn png_encode_pattern_image() {
+    let mut pixels: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 800 * 600 * 3 {
+        pixels.push(((i * 37 + i / 800) % 256) as u8);
+        i += 1;
+    }
+    let png = png_encode_rgb(800, 600, &pixels);
+    assert!(png.len() > 0);
+}
+

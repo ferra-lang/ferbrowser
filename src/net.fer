@@ -1,0 +1,2372 @@
+// net — Stage 4: HTTP/1.1 client with HTTPS (ecosystem tls),
+// redirects, cookies, gzip, in-memory cache, proxy support.
+//
+// Honest identity: User-Agent names FerBrowser and its real
+// platform; no browser impersonation (PLAN.md compatibility
+// section). Stage 7 adds the complete standard header set
+// (Accept per destination, Referer under
+// strict-origin-when-cross-origin, Origin, Sec-Fetch-*),
+// request context for mixed-content/CORS enforcement in the
+// loader and web host, and persistent cookies/cache under a
+// profile directory (FERBROWSER_PROFILE, Linux).
+// ALPN: the tls package offers exactly `http/1.1`; the
+// selected protocol is recorded on the response. No HTTP/2,
+// no Brotli (Accept-Encoding: gzip only).
+//
+// Proxy: HTTP_PROXY / HTTPS_PROXY / NO_PROXY are read from
+// the process environment. Ferra has no env API yet, so on
+// Linux this reads /proc/self/environ (documented gap; a
+// std::env::var builtin is the proper fix). HTTPS goes
+// through CONNECT; plain HTTP uses absolute-form. Proxy
+// credentials are used for Proxy-Authorization and never
+// logged or stored in the response.
+//
+// Saved-response parsing (`net_parse_response`) is separate
+// from transport so tests run offline.
+
+pub const NET_VERSION: &str = "0.6.0";
+// One honest identity everywhere: HTTP header, navigator.
+// userAgent and userAgentData all derive from this string.
+pub const NET_USER_AGENT: &str =
+    "Mozilla/5.0 (compatible; FerBrowser/0.6.0; Linux x86_64) FerBrowser/0.6.0";
+const NET_MAX_BODY: i32 = 33554432; // 32 MiB
+const NET_MAX_HEADER: i32 = 65536;
+
+pub struct HttpResponse {
+    status: i32, // 0 = transport/parse error (see error)
+    header_names: Vec<String>, // lowercased
+    header_values: Vec<String>,
+    body: Vec<u8>, // decoded (gzip removed)
+    final_url: String,
+    redirects: i32,
+    from_cache: i32, // 1 = served/revalidated from cache
+    alpn: String, // selected ALPN protocol, "" = none/plain
+    error: String,
+}
+
+fn net_blank_response() -> HttpResponse {
+    let hn: Vec<String> = Vec::new();
+    let hv: Vec<String> = Vec::new();
+    let body: Vec<u8> = Vec::new();
+    return HttpResponse {
+        status: 0, header_names: hn, header_values: hv, body: body,
+        final_url: String::from(""), redirects: 0, from_cache: 0,
+        alpn: String::from(""), error: String::from(""),
+    };
+}
+
+
+pub fn net_clone_response(resp: &HttpResponse) -> HttpResponse {
+    let mut hn: Vec<String> = Vec::new();
+    let mut hv: Vec<String> = Vec::new();
+    let mut body: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < resp.header_names.len() {
+        hn.push(resp.header_names[i].clone());
+        hv.push(resp.header_values[i].clone());
+        i += 1;
+    }
+    i = 0;
+    while i < resp.body.len() {
+        body.push(resp.body[i]);
+        i += 1;
+    }
+    return HttpResponse {
+        status: resp.status, header_names: hn, header_values: hv,
+        body: body, final_url: resp.final_url.clone(),
+        redirects: resp.redirects, from_cache: resp.from_cache,
+        alpn: resp.alpn.clone(), error: resp.error.clone(),
+    };
+}
+
+pub fn net_header(resp: &HttpResponse, name: &str) -> String {
+    let want = css_lower(name);
+    let mut i = 0;
+    while i < resp.header_names.len() {
+        if resp.header_names[i].clone() == want {
+            return resp.header_values[i].clone();
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+pub fn net_headers_all(resp: &HttpResponse, name: &str) -> Vec<String> {
+    let want = css_lower(name);
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < resp.header_names.len() {
+        if resp.header_names[i].clone() == want {
+            out.push(resp.header_values[i].clone());
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---- response parsing (offline-testable) ----
+
+fn net_find_header_end(b: &Vec<u8>) -> i32 {
+    // Returns offset just past the blank line, or -1.
+    let mut i = 0;
+    while i + 3 < b.len() {
+        if (b[i] as i32) == 13 && (b[i + 1] as i32) == 10 &&
+           (b[i + 2] as i32) == 13 && (b[i + 3] as i32) == 10 {
+            return i + 4;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i + 1 < b.len() {
+        if (b[i] as i32) == 10 && (b[i + 1] as i32) == 10 {
+            return i + 2;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn net_bytes_to_string(b: &Vec<u8>, start: i32, end: i32) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = start;
+    while i < end && i < b.len() {
+        buf.push(b[i]);
+        i += 1;
+    }
+    return byt_to_string(&buf);
+}
+
+// Parse a complete raw response (status line + headers +
+// body bytes as received). Handles Content-Length, chunked
+// transfer encoding, and connection-close bodies. Interim
+// 1xx responses are skipped by the transport reader; here a
+// leading 100-continue block is also skipped.
+pub fn net_parse_response(raw: &Vec<u8>) -> HttpResponse {
+    let mut resp = net_blank_response();
+    let mut offset = 0;
+    loop {
+        let hend = net_find_header_end_from(raw, offset);
+        if hend < 0 {
+            resp.error = String::from("incomplete response headers");
+            return net_clone_response(&resp);
+        }
+        let head = net_bytes_to_string(raw, offset, hend);
+        let lines = net_split_lines(&head);
+        if lines.len() == 0 {
+            resp.error = String::from("empty response");
+            return net_clone_response(&resp);
+        }
+        let status = net_parse_status_line(&lines[0].clone());
+        if status < 0 {
+            resp.error = String::from("bad status line");
+            return net_clone_response(&resp);
+        }
+        if status >= 100 && status < 200 && status != 101 {
+            offset = hend;
+            continue;
+        }
+        resp.status = status;
+        let mut li = 1;
+        while li < lines.len() {
+            let line = lines[li].clone();
+            if line.len() > 0 {
+                let colon = css_find(&line, ":", 0);
+                if colon > 0 {
+                    let name = css_lower(&css_trim(&byt_substr(&line, 0, colon)));
+                    let value = css_trim(&byt_substr(&line, colon + 1, line.len()));
+                    resp.header_names.push(name);
+                    resp.header_values.push(value);
+                }
+            }
+            li += 1;
+        }
+        // Body.
+        let te = css_lower(&net_header(&resp, "transfer-encoding"));
+        let mut body: Vec<u8> = Vec::new();
+        if css_find(&te, "chunked", 0) >= 0 {
+            body = net_decode_chunked(raw, hend);
+        } else {
+            let cl = net_header(&resp, "content-length");
+            let mut want = -1;
+            if cl.len() > 0 {
+                want = net_parse_int(&cl);
+            }
+            let mut i = hend;
+            while i < raw.len() && (want < 0 || body.len() < want) {
+                body.push(raw[i]);
+                i += 1;
+            }
+        }
+        resp.body = body;
+        return net_clone_response(&resp);
+    }
+}
+
+fn net_find_header_end_from(b: &Vec<u8>, from: i32) -> i32 {
+    let mut i = from;
+    while i + 3 < b.len() {
+        if (b[i] as i32) == 13 && (b[i + 1] as i32) == 10 &&
+           (b[i + 2] as i32) == 13 && (b[i + 3] as i32) == 10 {
+            return i + 4;
+        }
+        i += 1;
+    }
+    i = from;
+    while i + 1 < b.len() {
+        if (b[i] as i32) == 10 && (b[i + 1] as i32) == 10 {
+            return i + 2;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn net_split_lines(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < s.len() {
+        if (s[i] as i32) == 10 {
+            let mut end = i;
+            if end > start && (s[end - 1] as i32) == 13 {
+                end -= 1;
+            }
+            out.push(byt_substr(s, start, end));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < s.len() {
+        out.push(byt_substr(s, start, s.len()));
+    }
+    return out;
+}
+
+fn net_parse_status_line(line: &str) -> i32 {
+    // HTTP/1.1 200 OK
+    if !css_starts_with(line, "HTTP/") {
+        return -1;
+    }
+    let sp = css_find(line, " ", 0);
+    if sp < 0 {
+        return -1;
+    }
+    let rest = css_trim(&byt_substr(line, sp + 1, line.len()));
+    if rest.len() < 3 {
+        return -1;
+    }
+    let mut v = 0;
+    let mut i = 0;
+    while i < 3 {
+        let c = rest[i] as i32;
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        v = v * 10 + (c - 48);
+        i += 1;
+    }
+    return v;
+}
+
+pub fn net_parse_int(s: &str) -> i32 {
+    let t = css_trim(s);
+    if t.len() == 0 {
+        return -1;
+    }
+    let mut v = 0;
+    let mut i = 0;
+    let mut neg = false;
+    if (t[0] as i32) == 45 {
+        neg = true;
+        i = 1;
+    }
+    let mut any = false;
+    while i < t.len() {
+        let c = t[i] as i32;
+        if c < 48 || c > 57 {
+            break;
+        }
+        v = v * 10 + (c - 48);
+        any = true;
+        i += 1;
+    }
+    if !any {
+        return -1;
+    }
+    if neg {
+        return -v;
+    }
+    return v;
+}
+
+fn net_decode_chunked(raw: &Vec<u8>, start: i32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = start;
+    loop {
+        // Chunk size line.
+        let mut eol = -1;
+        let mut i = pos;
+        while i < raw.len() {
+            if (raw[i] as i32) == 10 {
+                eol = i;
+                break;
+            }
+            i += 1;
+        }
+        if eol < 0 {
+            break;
+        }
+        let mut line_end = eol;
+        if line_end > pos && (raw[line_end - 1] as i32) == 13 {
+            line_end -= 1;
+        }
+        let size_str = net_bytes_to_string(raw, pos, line_end);
+        // Strip chunk extensions.
+        let semi = css_find(&size_str, ";", 0);
+        let hex = if semi >= 0 {
+            css_trim(&byt_substr(&size_str, 0, semi))
+        } else {
+            css_trim(&size_str)
+        };
+        let size = net_parse_hex(&hex);
+        if size < 0 {
+            break;
+        }
+        pos = eol + 1;
+        if size == 0 {
+            break;
+        }
+        let mut copied = 0;
+        while copied < size && pos < raw.len() {
+            out.push(raw[pos]);
+            pos += 1;
+            copied += 1;
+        }
+        // Skip trailing CRLF.
+        if pos < raw.len() && (raw[pos] as i32) == 13 {
+            pos += 1;
+        }
+        if pos < raw.len() && (raw[pos] as i32) == 10 {
+            pos += 1;
+        }
+        if out.len() > NET_MAX_BODY {
+            break;
+        }
+    }
+    return out;
+}
+
+fn net_parse_hex(s: &str) -> i32 {
+    if s.len() == 0 {
+        return -1;
+    }
+    let mut v = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        let mut d = -1;
+        if c >= 48 && c <= 57 {
+            d = c - 48;
+        } else if c >= 97 && c <= 102 {
+            d = c - 87;
+        } else if c >= 65 && c <= 70 {
+            d = c - 55;
+        }
+        if d < 0 {
+            return -1;
+        }
+        v = v * 16 + d;
+        i += 1;
+    }
+    return v;
+}
+
+// Is the raw buffer a complete response (so the reader can
+// stop before EOF)? Content-Length and chunked only.
+fn net_response_complete(raw: &Vec<u8>) -> bool {
+    let hend = net_find_header_end(raw);
+    if hend < 0 {
+        return false;
+    }
+    let head = css_lower(&net_bytes_to_string(raw, 0, hend));
+    if css_find(&head, "transfer-encoding:", 0) >= 0 &&
+       css_find(&head, "chunked", 0) >= 0 {
+        // Terminal chunk: 0 CRLF (trailers ignored).
+        let body = net_decode_chunked(raw, hend);
+        // Complete if a 0-size chunk line exists after data:
+        // cheap check — decode consumed and raw ends with
+        // the terminal sequence somewhere near the end.
+        let _ = body.len();
+        return net_has_terminal_chunk(raw, hend);
+    }
+    let cl_pos = css_find(&head, "content-length:", 0);
+    if cl_pos >= 0 {
+        let rest = byt_substr(&head, cl_pos + 15, head.len());
+        let want = net_parse_int(&rest);
+        if want >= 0 {
+            return raw.len() - hend >= want;
+        }
+    }
+    return false;
+}
+
+fn net_has_terminal_chunk(raw: &Vec<u8>, start: i32) -> bool {
+    let mut pos = start;
+    loop {
+        let mut eol = -1;
+        let mut i = pos;
+        while i < raw.len() {
+            if (raw[i] as i32) == 10 {
+                eol = i;
+                break;
+            }
+            i += 1;
+        }
+        if eol < 0 {
+            return false;
+        }
+        let mut line_end = eol;
+        if line_end > pos && (raw[line_end - 1] as i32) == 13 {
+            line_end -= 1;
+        }
+        let size_str = css_trim(&net_bytes_to_string(raw, pos, line_end));
+        let semi = css_find(&size_str, ";", 0);
+        let hex = if semi >= 0 {
+            css_trim(&byt_substr(&size_str, 0, semi))
+        } else {
+            size_str.clone()
+        };
+        let size = net_parse_hex(&hex);
+        if size < 0 {
+            return false;
+        }
+        pos = eol + 1;
+        if size == 0 {
+            return true;
+        }
+        pos += size;
+        if pos > raw.len() {
+            return false;
+        }
+        if pos < raw.len() && (raw[pos] as i32) == 13 {
+            pos += 1;
+        }
+        if pos < raw.len() && (raw[pos] as i32) == 10 {
+            pos += 1;
+        }
+    }
+}
+
+// ---- cookies (RFC 6265 subset) ----
+
+pub struct CookieJar {
+    name: Vec<String>,
+    value: Vec<String>,
+    domain: Vec<String>,
+    path: Vec<String>,
+    host_only: Vec<i32>,
+    secure: Vec<i32>,
+    expires: Vec<i64>, // unix seconds, 0 = session cookie
+}
+
+pub fn net_jar_new() -> CookieJar {
+    let a: Vec<String> = Vec::new();
+    let b: Vec<String> = Vec::new();
+    let c: Vec<String> = Vec::new();
+    let d: Vec<String> = Vec::new();
+    let e: Vec<i32> = Vec::new();
+    let f: Vec<i32> = Vec::new();
+    let g: Vec<i64> = Vec::new();
+    return CookieJar {
+        name: a, value: b, domain: c, path: d,
+        host_only: e, secure: f, expires: g,
+    };
+}
+
+fn net_domain_matches(host: &str, domain: &str, host_only: i32) -> bool {
+    if host == domain {
+        return true;
+    }
+    if host_only == 1 {
+        return false;
+    }
+    // host ends with "." + domain
+    if host.len() > domain.len() + 1 {
+        let suffix = byt_substr(host, host.len() - domain.len(), host.len());
+        if suffix == domain && (host[host.len() - domain.len() - 1] as i32) == 46 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn net_path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if req_path == cookie_path {
+        return true;
+    }
+    if css_starts_with(req_path, cookie_path) {
+        if cookie_path.len() > 0 &&
+           (cookie_path[cookie_path.len() - 1] as i32) == 47 {
+            return true;
+        }
+        if req_path.len() > cookie_path.len() &&
+           (req_path[cookie_path.len()] as i32) == 47 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn net_default_cookie_path(url_path: &str) -> String {
+    if url_path.len() == 0 || (url_path[0] as i32) != 47 {
+        return String::from("/");
+    }
+    let mut cut = 0;
+    let mut i = 0;
+    while i < url_path.len() {
+        if (url_path[i] as i32) == 47 {
+            cut = i;
+        }
+        i += 1;
+    }
+    if cut == 0 {
+        return String::from("/");
+    }
+    return byt_substr(url_path, 0, cut);
+}
+
+// Store one Set-Cookie header value received from `url`.
+pub fn net_jar_store(jar: &mut CookieJar, url: &Url, header: &str) {
+    let parts = net_split_char(header, 59); // ';'
+    if parts.len() == 0 {
+        return;
+    }
+    let first = css_trim(&parts[0].clone());
+    let eq = css_find(&first, "=", 0);
+    if eq <= 0 {
+        return;
+    }
+    let name = css_trim(&byt_substr(&first, 0, eq));
+    let value = css_trim(&byt_substr(&first, eq + 1, first.len()));
+    let mut domain = url.host.clone();
+    let mut host_only = 1;
+    let mut path = net_default_cookie_path(&url.path.clone());
+    let mut secure = 0;
+    let mut expires: i64 = 0;
+    let mut max_age = -2; // -2 = absent
+    let mut i = 1;
+    while i < parts.len() {
+        let attr = css_trim(&parts[i].clone());
+        let aeq = css_find(&attr, "=", 0);
+        let mut aname = css_lower(&attr);
+        let mut avalue = String::from("");
+        if aeq >= 0 {
+            aname = css_lower(&css_trim(&byt_substr(&attr, 0, aeq)));
+            avalue = css_trim(&byt_substr(&attr, aeq + 1, attr.len()));
+        }
+        if aname == "domain" && avalue.len() > 0 {
+            let mut d = css_lower(&avalue);
+            if d.len() > 0 && (d[0] as i32) == 46 {
+                d = byt_substr(&d, 1, d.len());
+            }
+            // Reject cookies for unrelated domains.
+            if !net_domain_matches(&url.host.clone(), &d, 0) {
+                return;
+            }
+            domain = d;
+            host_only = 0;
+        } else if aname == "path" && avalue.len() > 0 &&
+                  (avalue[0] as i32) == 47 {
+            path = avalue.clone();
+        } else if aname == "secure" {
+            secure = 1;
+        } else if aname == "max-age" {
+            max_age = net_parse_int(&avalue);
+        } else if aname == "expires" {
+            expires = net_parse_http_date(&avalue);
+        }
+        i += 1;
+    }
+    let now = std::time::unix_now();
+    if max_age != -2 {
+        if max_age <= 0 {
+            expires = now - 1;
+        } else {
+            expires = now + (max_age as i64);
+        }
+    }
+    // Replace same name/domain/path.
+    let mut idx = -1;
+    let mut j = 0;
+    while j < jar.name.len() {
+        if jar.name[j].clone() == name && jar.domain[j].clone() == domain &&
+           jar.path[j].clone() == path {
+            idx = j;
+            break;
+        }
+        j += 1;
+    }
+    if expires != 0 && expires <= now {
+        if idx >= 0 {
+            jar.value[idx] = String::from("");
+            jar.expires[idx] = expires;
+        }
+        return;
+    }
+    if idx >= 0 {
+        jar.value[idx] = value.clone();
+        jar.host_only[idx] = host_only;
+        jar.secure[idx] = secure;
+        jar.expires[idx] = expires;
+        return;
+    }
+    jar.name.push(name.clone());
+    jar.value.push(value.clone());
+    jar.domain.push(domain.clone());
+    jar.path.push(path.clone());
+    jar.host_only.push(host_only);
+    jar.secure.push(secure);
+    jar.expires.push(expires);
+}
+
+// Cookie header value for a request to `url` ("" = none).
+// Store through &mut HttpClient (callers holding a nested
+// client field must not take &mut client.jar directly: the
+// nested place is written through a copy in Ferra).
+pub fn net_client_jar_store(client: &mut HttpClient, url: &Url,
+                            header: &str) {
+    net_jar_store(&mut client.jar, url, header);
+}
+
+pub fn net_jar_header(jar: &CookieJar, url: &Url) -> String {
+    let now = std::time::unix_now();
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < jar.name.len() {
+        let expired = jar.expires[i] != 0 && jar.expires[i] <= now;
+        if !expired && jar.value[i].len() >= 0 &&
+           net_domain_matches(&url.host.clone(), &jar.domain[i].clone(),
+                              jar.host_only[i]) &&
+           net_path_matches(&url.path.clone(), &jar.path[i].clone()) &&
+           (jar.secure[i] == 0 || url.scheme.clone() == "https") {
+            if out.len() > 0 {
+                out.push_str("; ");
+            }
+            out.push_str(&jar.name[i].clone());
+            out.push_str("=");
+            out.push_str(&jar.value[i].clone());
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn net_split_char(s: &str, sep: i32) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < s.len() {
+        if (s[i] as i32) == sep {
+            out.push(byt_substr(s, start, i));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(byt_substr(s, start, s.len()));
+    return out;
+}
+
+// IMF-fixdate ("Wed, 21 Oct 2015 07:28:00 GMT") -> unix
+// seconds, 0 on failure. Also tolerates RFC 850 / asctime
+// year positions loosely by scanning for numbers.
+pub fn net_parse_http_date(s: &str) -> i64 {
+    // Extract integer fields in order.
+    let mut nums: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c >= 48 && c <= 57 {
+            let mut v = 0;
+            while i < s.len() {
+                let d = s[i] as i32;
+                if d < 48 || d > 57 {
+                    break;
+                }
+                v = v * 10 + (d - 48);
+                i += 1;
+            }
+            nums.push(v);
+        } else {
+            i += 1;
+        }
+    }
+    let month = net_month_number(s);
+    if month == 0 || nums.len() < 5 {
+        return 0;
+    }
+    // IMF: day year hh mm ss. RFC850: day year(2-digit) hh mm ss.
+    let day = nums[0];
+    let mut year = nums[1];
+    if year < 100 {
+        if year < 70 {
+            year += 2000;
+        } else {
+            year += 1900;
+        }
+    }
+    let hh = nums[2];
+    let mm = nums[3];
+    let ss = nums[4];
+    if day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 60 {
+        return 0;
+    }
+    let days = net_days_from_civil(year, month, day);
+    return days * 86400 + (hh as i64) * 3600 + (mm as i64) * 60 + (ss as i64);
+}
+
+fn net_month_number(s: &str) -> i32 {
+    let lower = css_lower(s);
+    if css_find(&lower, "jan", 0) >= 0 { return 1; }
+    if css_find(&lower, "feb", 0) >= 0 { return 2; }
+    if css_find(&lower, "mar", 0) >= 0 { return 3; }
+    if css_find(&lower, "apr", 0) >= 0 { return 4; }
+    if css_find(&lower, "may", 0) >= 0 { return 5; }
+    if css_find(&lower, "jun", 0) >= 0 { return 6; }
+    if css_find(&lower, "jul", 0) >= 0 { return 7; }
+    if css_find(&lower, "aug", 0) >= 0 { return 8; }
+    if css_find(&lower, "sep", 0) >= 0 { return 9; }
+    if css_find(&lower, "oct", 0) >= 0 { return 10; }
+    if css_find(&lower, "nov", 0) >= 0 { return 11; }
+    if css_find(&lower, "dec", 0) >= 0 { return 12; }
+    return 0;
+}
+
+// Howard Hinnant's days_from_civil.
+fn net_days_from_civil(y0: i32, m: i32, d: i32) -> i64 {
+    let mut y = y0;
+    if m <= 2 {
+        y -= 1;
+    }
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (era as i64) * 146097 + (doe as i64) - 719468;
+}
+
+// ---- in-memory HTTP cache (RFC 9111 subset) ----
+
+pub struct HttpCache {
+    url: Vec<String>,
+    status: Vec<i32>,
+    etag: Vec<String>,
+    last_modified: Vec<String>,
+    content_type: Vec<String>,
+    expires_at: Vec<i64>, // fresh until this unix time
+    body_off: Vec<i32>,
+    body_len: Vec<i32>,
+    bodies: Vec<u8>,
+}
+
+pub fn net_cache_new() -> HttpCache {
+    let a: Vec<String> = Vec::new();
+    let b: Vec<i32> = Vec::new();
+    let c: Vec<String> = Vec::new();
+    let d: Vec<String> = Vec::new();
+    let e: Vec<String> = Vec::new();
+    let f: Vec<i64> = Vec::new();
+    let g: Vec<i32> = Vec::new();
+    let h: Vec<i32> = Vec::new();
+    let i: Vec<u8> = Vec::new();
+    return HttpCache {
+        url: a, status: b, etag: c, last_modified: d,
+        content_type: e, expires_at: f, body_off: g,
+        body_len: h, bodies: i,
+    };
+}
+
+fn net_cache_find(cache: &HttpCache, url: &str) -> i32 {
+    let mut i = 0;
+    while i < cache.url.len() {
+        if cache.url[i].clone() == url {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Freshness lifetime from Cache-Control / Expires.
+// Returns -1 = do not store, 0 = store but revalidate.
+fn net_freshness(resp: &HttpResponse) -> i64 {
+    let cc = css_lower(&net_header(resp, "cache-control"));
+    if css_find(&cc, "no-store", 0) >= 0 {
+        return -1;
+    }
+    let now = std::time::unix_now();
+    let ma = css_find(&cc, "max-age=", 0);
+    if ma >= 0 {
+        let rest = byt_substr(&cc, ma + 8, cc.len());
+        let v = net_parse_int(&rest);
+        if v >= 0 {
+            return now + (v as i64);
+        }
+    }
+    if css_find(&cc, "no-cache", 0) >= 0 {
+        return now;
+    }
+    let exp = net_header(resp, "expires");
+    if exp.len() > 0 {
+        let t = net_parse_http_date(&exp);
+        if t > 0 {
+            return t;
+        }
+    }
+    // Heuristic: 60 s for cacheable statuses with validators.
+    if net_header(resp, "etag").len() > 0 ||
+       net_header(resp, "last-modified").len() > 0 {
+        return now;
+    }
+    return now + 60;
+}
+
+fn net_cache_store(cache: &mut HttpCache, url: &str, resp: &HttpResponse) {
+    if resp.status != 200 {
+        return;
+    }
+    let fresh = net_freshness(resp);
+    if fresh < 0 {
+        return;
+    }
+    let mut idx = net_cache_find(&*cache, url);
+    if idx < 0 {
+        cache.url.push(String::from(url));
+        cache.status.push(resp.status);
+        cache.etag.push(net_header(resp, "etag"));
+        cache.last_modified.push(net_header(resp, "last-modified"));
+        cache.content_type.push(net_header(resp, "content-type"));
+        cache.expires_at.push(fresh);
+        cache.body_off.push(0);
+        cache.body_len.push(0);
+        idx = cache.url.len() - 1;
+    } else {
+        cache.status[idx] = resp.status;
+        cache.etag[idx] = net_header(resp, "etag");
+        cache.last_modified[idx] = net_header(resp, "last-modified");
+        cache.content_type[idx] = net_header(resp, "content-type");
+        cache.expires_at[idx] = fresh;
+    }
+    // Append body (old bytes are abandoned; cache is
+    // per-process and small — documented simplification).
+    cache.body_off[idx] = cache.bodies.len();
+    cache.body_len[idx] = resp.body.len();
+    let mut i = 0;
+    while i < resp.body.len() {
+        cache.bodies.push(resp.body[i]);
+        i += 1;
+    }
+}
+
+fn net_cache_response(cache: &HttpCache, idx: i32, url: &str) -> HttpResponse {
+    let mut resp = net_blank_response();
+    resp.status = cache.status[idx];
+    resp.final_url = String::from(url);
+    resp.from_cache = 1;
+    if cache.content_type[idx].len() > 0 {
+        resp.header_names.push(String::from("content-type"));
+        resp.header_values.push(cache.content_type[idx].clone());
+    }
+    if cache.etag[idx].len() > 0 {
+        resp.header_names.push(String::from("etag"));
+        resp.header_values.push(cache.etag[idx].clone());
+    }
+    let off = cache.body_off[idx];
+    let len = cache.body_len[idx];
+    let mut i = 0;
+    while i < len {
+        resp.body.push(cache.bodies[off + i]);
+        i += 1;
+    }
+    return net_clone_response(&resp);
+}
+
+// ---- client ----
+
+pub struct HttpClient {
+    jar: CookieJar,
+    cache: HttpCache,
+    ca_pem: String, // "" = load system bundle on first use
+    user_agent: String,
+    proxy_http: String, // raw proxy URL or ""
+    proxy_https: String,
+    no_proxy: String,
+    timeout_ms: i32,
+    max_redirects: i32,
+    use_cache: i32,
+    // Stage 5b fetch/XHR request shape, set by net_request for
+    // one call chain (single-threaded client; cleared after).
+    // req_method "" means plain GET (the Stage 4 behaviour).
+    req_method: String,
+    req_body: String,
+    req_hnames: Vec<String>,
+    req_hvalues: Vec<String>,
+    // Stage 7 request context, set per request chain by the
+    // loader / web host and cleared afterwards. req_dest is
+    // the Fetch destination ("document", "style", "image",
+    // "script", "empty"); req_mode "navigate"/"no-cors"/
+    // "cors". req_no_cookies suppresses Cookie sending and
+    // Set-Cookie storing (cross-origin without credentials).
+    // req_mixed_guard blocks https -> http redirect downgrades
+    // for subresource/fetch requests (never for navigation).
+    req_referer: String,
+    req_origin: String,
+    req_dest: String,
+    req_mode: String,
+    req_no_cookies: i32,
+    req_mixed_guard: i32,
+    // Persistent profile directory ("" = in-memory only).
+    profile_dir: String,
+}
+
+pub fn net_client_new() -> HttpClient {
+    let hn: Vec<String> = Vec::new();
+    let hv: Vec<String> = Vec::new();
+    let mut client = HttpClient {
+        jar: net_jar_new(),
+        cache: net_cache_new(),
+        ca_pem: String::from(""),
+        user_agent: String::from(NET_USER_AGENT),
+        proxy_http: net_env_first("http_proxy", "HTTP_PROXY"),
+        proxy_https: net_env_first("https_proxy", "HTTPS_PROXY"),
+        no_proxy: net_env_first("no_proxy", "NO_PROXY"),
+        timeout_ms: 30000,
+        max_redirects: 10,
+        use_cache: 1,
+        req_method: String::from(""),
+        req_body: String::from(""),
+        req_hnames: hn,
+        req_hvalues: hv,
+        req_referer: String::from(""),
+        req_origin: String::from(""),
+        req_dest: String::from(""),
+        req_mode: String::from(""),
+        req_no_cookies: 0,
+        req_mixed_guard: 0,
+        profile_dir: String::from(""),
+    };
+    // Persistent cookies/cache are opt-in via the profile
+    // directory so tests and one-off fetches stay hermetic.
+    let profile = net_env("FERBROWSER_PROFILE");
+    if profile.len() > 0 {
+        let _ = net_client_load_profile(&mut client, &profile);
+    }
+    return client;
+}
+
+// Set/clear the Stage 7 request context for one request
+// chain. Callers must clear it afterwards.
+pub fn net_client_set_context(client: &mut HttpClient,
+                              referer: &str, origin: &str,
+                              dest: &str, mode: &str,
+                              no_cookies: i32,
+                              mixed_guard: i32) {
+    client.req_referer = String::from(referer);
+    client.req_origin = String::from(origin);
+    client.req_dest = String::from(dest);
+    client.req_mode = String::from(mode);
+    client.req_no_cookies = no_cookies;
+    client.req_mixed_guard = mixed_guard;
+}
+
+pub fn net_client_clear_context(client: &mut HttpClient) {
+    net_client_set_context(&mut *client, "", "", "", "", 0, 0);
+}
+
+// Cheap client with no environment reads: the JS VM carries one
+// in its host slot from construction, and the browser host
+// replaces it with net_client_new() when a page actually loads.
+pub fn net_client_blank() -> HttpClient {
+    let hn: Vec<String> = Vec::new();
+    let hv: Vec<String> = Vec::new();
+    return HttpClient {
+        jar: net_jar_new(),
+        cache: net_cache_new(),
+        ca_pem: String::from(""),
+        user_agent: String::from(NET_USER_AGENT),
+        proxy_http: String::from(""),
+        proxy_https: String::from(""),
+        no_proxy: String::from(""),
+        timeout_ms: 30000,
+        max_redirects: 10,
+        use_cache: 1,
+        req_method: String::from(""),
+        req_body: String::from(""),
+        req_hnames: hn,
+        req_hvalues: hv,
+        req_referer: String::from(""),
+        req_origin: String::from(""),
+        req_dest: String::from(""),
+        req_mode: String::from(""),
+        req_no_cookies: 0,
+        req_mixed_guard: 0,
+        profile_dir: String::from(""),
+    };
+}
+
+// Environment lookup via /proc/self/environ (Linux; Ferra
+// has no std::env::var yet — documented gap).
+pub fn net_env(name: &str) -> String {
+    let data = match std::fs::read_bytes("/proc/self/environ") {
+        Ok(v) => v,
+        Err(_) => return String::from(""),
+    };
+    let mut i = 0;
+    while i < data.len() {
+        let start = i;
+        while i < data.len() && (data[i] as i32) != 0 {
+            i += 1;
+        }
+        let entry = net_bytes_to_string(&data, start, i);
+        let eq = css_find(&entry, "=", 0);
+        if eq > 0 && byt_substr(&entry, 0, eq) == name {
+            return byt_substr(&entry, eq + 1, entry.len());
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+fn net_env_first(a: &str, b: &str) -> String {
+    let v = net_env(a);
+    if v.len() > 0 {
+        return v.clone();
+    }
+    return net_env(b);
+}
+
+fn net_no_proxy_match(no_proxy: &str, host: &str) -> bool {
+    if no_proxy.len() == 0 {
+        return false;
+    }
+    let parts = net_split_char(no_proxy, 44); // ','
+    let mut i = 0;
+    while i < parts.len() {
+        let mut p = css_lower(&css_trim(&parts[i].clone()));
+        if p.len() > 0 && (p[0] as i32) == 46 {
+            p = byt_substr(&p, 1, p.len());
+        }
+        if p == "*" || host == p {
+            return true;
+        }
+        if p.len() > 0 && net_domain_matches(host, &p, 0) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+struct ProxyInfo {
+    host: String,
+    port: i32,
+    auth: String, // base64 user:pass or ""
+    valid: i32,
+}
+
+fn net_parse_proxy(raw: &str) -> ProxyInfo {
+    let mut info = ProxyInfo {
+        host: String::from(""), port: 8080,
+        auth: String::from(""), valid: 0,
+    };
+    let s = css_trim(raw);
+    if s.len() == 0 {
+        return ProxyInfo { host: info.host.clone(), port: info.port, auth: info.auth.clone(), valid: info.valid };
+    }
+    // Reuse URL parser by ensuring a scheme.
+    let with_scheme = if css_find(&s, "://", 0) >= 0 {
+        s.clone()
+    } else {
+        format!("http://{}", s)
+    };
+    // Extract userinfo before URL parsing drops it.
+    let auth_start = css_find(&with_scheme, "://", 0) + 3;
+    let rest = byt_substr(&with_scheme, auth_start, with_scheme.len());
+    let slash = css_find(&rest, "/", 0);
+    let authority = if slash >= 0 {
+        byt_substr(&rest, 0, slash)
+    } else {
+        rest.clone()
+    };
+    let mut k = authority.len() - 1;
+    while k >= 0 {
+        if (authority[k] as i32) == 64 {
+            let userinfo = byt_substr(&authority, 0, k);
+            let decoded = byt_to_string(&url_percent_decode(&userinfo));
+            info.auth = net_base64(&decoded);
+            break;
+        }
+        k -= 1;
+    }
+    let u = url_parse(&with_scheme);
+    if u.valid == 0 || u.host.len() == 0 {
+        return ProxyInfo { host: info.host.clone(), port: info.port, auth: info.auth.clone(), valid: info.valid };
+    }
+    info.host = u.host.clone();
+    info.port = url_effective_port(&u);
+    if info.port == 0 {
+        info.port = 8080;
+    }
+    info.valid = 1;
+    return ProxyInfo { host: info.host.clone(), port: info.port, auth: info.auth.clone(), valid: info.valid };
+}
+
+pub fn net_base64(s: &str) -> String {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let b0 = s[i] as i32;
+        let b1 = if i + 1 < s.len() { s[i + 1] as i32 } else { 0 };
+        let b2 = if i + 2 < s.len() { s[i + 2] as i32 } else { 0 };
+        out.push(alphabet[b0 / 4]);
+        out.push(alphabet[(b0 % 4) * 16 + b1 / 16]);
+        if i + 1 < s.len() {
+            out.push(alphabet[(b1 % 16) * 4 + b2 / 64]);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < s.len() {
+            out.push(alphabet[b2 % 64]);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    return out;
+}
+
+
+// Resolve host to "ip:port" strings. Connecting itself is
+// inlined in net_fetch_addrs: TcpStream cannot be a Result
+// payload in Ferra codegen (same shape as ecosystem pg/tls).
+fn net_resolve_addrs(host: &str, port: i32) -> Result<Vec<String>, String> {
+    let ips = match dns::lookup_host(host) {
+        Ok(v) => v,
+        Err(e) => return Err(format!("dns: {}", e)),
+    };
+    if ips.len() == 0 {
+        return Err(String::from("dns: no addresses"));
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < ips.len() {
+        out.push(dns::join_host_port(&ips[i].clone(), port));
+        i += 1;
+    }
+    return Ok(out);
+}
+
+fn net_read_all_plain(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        match (*stream).read_up_to(16384) {
+            Ok(chunk) => {
+                if chunk.len() == 0 {
+                    break;
+                }
+                let mut i = 0;
+                while i < chunk.len() {
+                    raw.push(chunk[i]);
+                    i += 1;
+                }
+                if raw.len() > NET_MAX_BODY + NET_MAX_HEADER {
+                    return Err(String::from("response too large"));
+                }
+                if net_response_complete(&raw) {
+                    break;
+                }
+            }
+            Err(e) => {
+                if raw.len() > 0 && net_find_header_end(&raw) >= 0 {
+                    break;
+                }
+                return Err(e);
+            },
+        }
+    }
+    return Ok(raw);
+}
+
+fn net_read_all_tls(ts: &mut tls::TlsStream) -> Result<Vec<u8>, String> {
+    let mut raw: Vec<u8> = Vec::new();
+    loop {
+        match ts.read(16384) {
+            Ok(chunk) => {
+                if chunk.len() == 0 {
+                    break;
+                }
+                let mut i = 0;
+                while i < chunk.len() {
+                    raw.push(chunk[i]);
+                    i += 1;
+                }
+                if raw.len() > NET_MAX_BODY + NET_MAX_HEADER {
+                    return Err(String::from("response too large"));
+                }
+                if net_response_complete(&raw) {
+                    break;
+                }
+            }
+            Err(e) => {
+                if raw.len() > 0 && net_find_header_end(&raw) >= 0 {
+                    break;
+                }
+                return Err(e);
+            },
+        }
+    }
+    return Ok(raw);
+}
+
+// Referer value under the default
+// strict-origin-when-cross-origin policy: full URL
+// same-origin, origin only cross-origin, nothing on an
+// https -> http downgrade.
+fn net_referer_value(client: &HttpClient, url: &Url) -> String {
+    if client.req_referer.len() == 0 {
+        return String::from("");
+    }
+    let referer = url_parse(&client.req_referer.clone());
+    if referer.valid == 0 || referer.host.len() == 0 {
+        return String::from("");
+    }
+    if referer.scheme.clone() == "https" &&
+       url.scheme.clone() == "http" {
+        return String::from("");
+    }
+    if cmp_same_origin(&client.req_referer.clone(),
+                       &url_to_string(url)) {
+        // Strip any fragment from the full referer.
+        let mut full = url_clone(&referer);
+        full.fragment = String::from("");
+        return url_to_string(&full);
+    }
+    let mut origin = referer.scheme.clone();
+    origin.push_str("://");
+    origin.push_str(&url_host_header(&referer));
+    origin.push_str("/");
+    return origin;
+}
+
+fn net_accept_value(dest: &str) -> String {
+    if dest == "document" {
+        return String::from(
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+    }
+    if dest == "style" {
+        return String::from("text/css,*/*;q=0.1");
+    }
+    if dest == "image" {
+        // Truthful: PNG/GIF/BMP decode today; image/* keeps
+        // JPEG/WebP/SVG fetchable for the placeholder path.
+        return String::from(
+            "image/png,image/gif,image/bmp,image/*;q=0.8,*/*;q=0.5");
+    }
+    return String::from("*/*");
+}
+
+fn net_build_request(client: &HttpClient, url: &Url, absolute_form: bool,
+                     proxy_auth: &str, etag: &str,
+                     last_modified: &str) -> String {
+    let mut req = String::from("");
+    let method = if client.req_method.len() > 0 {
+        client.req_method.clone()
+    } else {
+        String::from("GET")
+    };
+    req.push_str(&method);
+    req.push_str(" ");
+    if absolute_form {
+        req.push_str(&url_to_string(url));
+    } else {
+        req.push_str(&url_request_target(url));
+    }
+    req.push_str(" HTTP/1.1\r\n");
+    req.push_str(&format!("Host: {}\r\n", url_host_header(url)));
+    req.push_str(&format!("User-Agent: {}\r\n", client.user_agent.clone()));
+    let dest = if client.req_dest.len() > 0 {
+        client.req_dest.clone()
+    } else {
+        String::from("document")
+    };
+    // A page-supplied Accept (fetch/XHR) wins over the default.
+    let mut has_accept = false;
+    let mut ai = 0;
+    while ai < client.req_hnames.len() {
+        if css_lower(&client.req_hnames[ai].clone()) == "accept" {
+            has_accept = true;
+        }
+        ai += 1;
+    }
+    if !has_accept {
+        req.push_str(&format!("Accept: {}\r\n",
+                              net_accept_value(&dest)));
+    }
+    req.push_str("Accept-Language: en\r\n");
+    // Truthful: gzip only, no Brotli decoder yet.
+    req.push_str("Accept-Encoding: gzip\r\n");
+    let referer = net_referer_value(client, url);
+    if referer.len() > 0 {
+        req.push_str(&format!("Referer: {}\r\n", referer));
+    }
+    // Origin: CORS requests and non-GET/HEAD requests.
+    if client.req_origin.len() > 0 &&
+       client.req_origin.clone() != "null" &&
+       (client.req_mode.clone() == "cors" ||
+        (method != "GET" && method != "HEAD")) {
+        req.push_str(&format!("Origin: {}\r\n",
+                              client.req_origin.clone()));
+    }
+    if dest == "document" {
+        req.push_str("Upgrade-Insecure-Requests: 1\r\n");
+    }
+    // Fetch Metadata (truthful values; same-site is not
+    // distinguished from cross-site without a public-suffix
+    // list, so non-same-origin reports cross-site).
+    let mode = if client.req_mode.len() > 0 {
+        client.req_mode.clone()
+    } else if dest == "document" {
+        String::from("navigate")
+    } else {
+        String::from("no-cors")
+    };
+    let site_base = if client.req_referer.len() > 0 {
+        client.req_referer.clone()
+    } else {
+        client.req_origin.clone()
+    };
+    let site = if site_base.len() == 0 {
+        String::from("none")
+    } else if cmp_same_origin(&site_base, &url_to_string(url)) {
+        String::from("same-origin")
+    } else {
+        String::from("cross-site")
+    };
+    req.push_str(&format!("Sec-Fetch-Dest: {}\r\n", dest));
+    req.push_str(&format!("Sec-Fetch-Mode: {}\r\n", mode));
+    req.push_str(&format!("Sec-Fetch-Site: {}\r\n", site));
+    if mode == "navigate" && dest == "document" {
+        req.push_str("Sec-Fetch-User: ?1\r\n");
+    }
+    if client.req_no_cookies == 0 {
+        let cookie = net_jar_header(&client.jar, url);
+        if cookie.len() > 0 {
+            req.push_str(&format!("Cookie: {}\r\n", cookie));
+        }
+    }
+    if etag.len() > 0 {
+        req.push_str(&format!("If-None-Match: {}\r\n", etag));
+    }
+    if last_modified.len() > 0 {
+        req.push_str(&format!("If-Modified-Since: {}\r\n", last_modified));
+    }
+    if proxy_auth.len() > 0 {
+        req.push_str(&format!("Proxy-Authorization: Basic {}\r\n", proxy_auth));
+    }
+    // Stage 5b fetch/XHR extra headers + body. Header names and
+    // values were validated by the caller (no CR/LF, and the
+    // forbidden-header filter keeps identity headers ours).
+    let mut hi = 0;
+    while hi < client.req_hnames.len() {
+        req.push_str(&client.req_hnames[hi].clone());
+        req.push_str(": ");
+        req.push_str(&client.req_hvalues[hi].clone());
+        req.push_str("\r\n");
+        hi += 1;
+    }
+    if client.req_body.len() > 0 ||
+       (client.req_method.len() > 0 &&
+        (client.req_method.clone() == "POST" ||
+         client.req_method.clone() == "PUT" ||
+         client.req_method.clone() == "PATCH")) {
+        req.push_str(&format!("Content-Length: {}\r\n",
+                              client.req_body.len()));
+    }
+    // Truthful: no connection pooling yet (Stage 7 design
+    // note in docs/HTTP2.md), one connection per request.
+    req.push_str("Connection: close\r\n");
+    req.push_str("\r\n");
+    if client.req_body.len() > 0 {
+        req.push_str(&client.req_body.clone());
+    }
+    return req;
+}
+
+// One request/response exchange (no redirect following).
+fn net_fetch_once(client: &mut HttpClient, url: &Url, etag: &str,
+                  last_modified: &str) -> HttpResponse {
+    let mut resp = net_blank_response();
+    resp.final_url = url_to_string(url);
+    let is_https = url.scheme.clone() == "https";
+    let proxy_raw = if is_https {
+        client.proxy_https.clone()
+    } else {
+        client.proxy_http.clone()
+    };
+    let use_proxy = proxy_raw.len() > 0 &&
+        !net_no_proxy_match(&client.no_proxy.clone(), &url.host.clone());
+    let proxy = net_parse_proxy(&proxy_raw);
+    if use_proxy && proxy.valid == 0 {
+        resp.error = String::from("bad proxy configuration");
+        return net_clone_response(&resp);
+    }
+    // Connect (to proxy or origin).
+    let (conn_host, conn_port) = if use_proxy {
+        (proxy.host.clone(), proxy.port)
+    } else {
+        (url.host.clone(), url_effective_port(url))
+    };
+    let addrs = match net_resolve_addrs(&conn_host, conn_port) {
+        Ok(v) => v,
+        Err(e) => {
+            resp.error = e;
+            return net_clone_response(&resp);
+        },
+    };
+    return net_fetch_addrs(&mut *client, url, &addrs, 0, &proxy,
+                           is_https, use_proxy, etag, last_modified);
+}
+
+// Try each resolved address in turn (recursion depth = number
+// of addresses, small). The connected stream never escapes
+// this call chain as a Result payload.
+fn net_fetch_addrs(client: &mut HttpClient, url: &Url,
+                   addrs: &Vec<String>, idx: i32, proxy: &ProxyInfo,
+                   is_https: bool, use_proxy: bool, etag: &str,
+                   last_modified: &str) -> HttpResponse {
+    let mut resp = net_blank_response();
+    resp.final_url = url_to_string(url);
+    if idx >= addrs.len() {
+        resp.error = String::from("connect failed");
+        return net_clone_response(&resp);
+    }
+    let addr = addrs[idx].clone();
+    match std::net::TcpStream::connect(&addr) {
+        Ok(stream) => {
+            let mut stream = stream;
+            let _ = stream.set_read_timeout(client.timeout_ms);
+            let _ = stream.set_write_timeout(client.timeout_ms);
+            return net_fetch_on_stream(&mut *client, url, stream, proxy,
+                                       is_https, use_proxy, etag,
+                                       last_modified);
+        }
+        Err(e) => {
+            if idx + 1 < addrs.len() {
+                return net_fetch_addrs(&mut *client, url, addrs, idx + 1,
+                                       proxy, is_https, use_proxy, etag,
+                                       last_modified);
+            }
+            resp.error = e;
+            return net_clone_response(&resp);
+        },
+    }
+}
+
+fn net_fetch_on_stream(client: &mut HttpClient, url: &Url,
+                       stream_in: TcpStream, proxy: &ProxyInfo,
+                       is_https: bool, use_proxy: bool, etag: &str,
+                       last_modified: &str) -> HttpResponse {
+    let mut resp = net_blank_response();
+    resp.final_url = url_to_string(url);
+    let mut stream = stream_in;
+    if is_https {
+        if use_proxy {
+            // CONNECT tunnel.
+            let mut connect_req = String::from("");
+            connect_req.push_str(&format!("CONNECT {} HTTP/1.1\r\n",
+                format!("{}:{}", url.host.clone(), url_effective_port(url))));
+            connect_req.push_str(&format!("Host: {}\r\n", url_host_header(url)));
+            connect_req.push_str(&format!("User-Agent: {}\r\n",
+                                          client.user_agent.clone()));
+            if proxy.auth.len() > 0 {
+                connect_req.push_str(&format!(
+                    "Proxy-Authorization: Basic {}\r\n", proxy.auth.clone()));
+            }
+            connect_req.push_str("Proxy-Connection: keep-alive\r\n\r\n");
+            match stream.write_all_str(&connect_req) {
+                Ok(()) => {},
+                Err(e) => {
+                    resp.error = e;
+                    return net_clone_response(&resp);
+                },
+            }
+            // Read proxy response headers (byte at a time is
+            // too slow; read chunks and check header end —
+            // any bytes past it would be TLS, which cannot
+            // arrive before we send ClientHello).
+            let mut raw: Vec<u8> = Vec::new();
+            let mut ok = false;
+            let mut tries = 0;
+            while tries < 64 {
+                match stream.read_up_to(4096) {
+                    Ok(chunk) => {
+                        if chunk.len() == 0 {
+                            break;
+                        }
+                        let mut i = 0;
+                        while i < chunk.len() {
+                            raw.push(chunk[i]);
+                            i += 1;
+                        }
+                        if net_find_header_end(&raw) >= 0 {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        resp.error = format!("proxy connect: {}", e);
+                        return net_clone_response(&resp);
+                    },
+                }
+                tries += 1;
+            }
+            if !ok {
+                resp.error = String::from("proxy connect: no response");
+                return net_clone_response(&resp);
+            }
+            let head = net_bytes_to_string(&raw, 0, net_find_header_end(&raw));
+            let lines = net_split_lines(&head);
+            let status = if lines.len() > 0 {
+                net_parse_status_line(&lines[0].clone())
+            } else {
+                -1
+            };
+            if status != 200 {
+                resp.error = format!("proxy connect: HTTP {}", status);
+                return net_clone_response(&resp);
+            }
+        }
+        if client.ca_pem.len() == 0 {
+            client.ca_pem = net_load_ca_bundle();
+        }
+        let ca = client.ca_pem.clone();
+        let mut ts = tls::new_stream(stream);
+        let conn = tls::connect(&mut ts, &url.host.clone(), &ca);
+        match conn {
+            Ok(()) => {},
+            Err(e) => {
+                resp.error = format!("tls: {}", e);
+                return net_clone_response(&resp);
+            },
+        }
+        resp.alpn = ts.alpn();
+        let req = net_build_request(&*client, url, false, "", etag,
+                                    last_modified);
+        match ts.write_str(&req) {
+            Ok(()) => {},
+            Err(e) => {
+                resp.error = e;
+                return net_clone_response(&resp);
+            },
+        }
+        let raw = match net_read_all_tls(&mut ts) {
+            Ok(v) => v,
+            Err(e) => {
+                resp.error = e;
+                return net_clone_response(&resp);
+            },
+        };
+        let _ = ts.close();
+        let alpn = resp.alpn.clone();
+        resp = net_parse_response(&raw);
+        resp.alpn = alpn;
+        resp.final_url = url_to_string(url);
+        return net_clone_response(&resp);
+    } else {
+    // Plain HTTP (absolute-form through a proxy).
+    let proxy_auth = if use_proxy {
+        proxy.auth.clone()
+    } else {
+        String::from("")
+    };
+    let req = net_build_request(&*client, url, use_proxy, &proxy_auth,
+                                etag, last_modified);
+    match stream.write_all_str(&req) {
+        Ok(()) => {},
+        Err(e) => {
+            resp.error = e;
+            return net_clone_response(&resp);
+        },
+    }
+    let raw = match net_read_all_plain(&mut stream) {
+        Ok(v) => v,
+        Err(e) => {
+            resp.error = e;
+            return net_clone_response(&resp);
+        },
+    };
+    resp = net_parse_response(&raw);
+    resp.final_url = url_to_string(url);
+    return net_clone_response(&resp);
+    }
+}
+
+fn net_load_ca_bundle() -> String {
+    let mut paths: Vec<String> = Vec::new();
+    paths.push(String::from("/etc/ssl/certs/ca-certificates.crt"));
+    paths.push(String::from("/etc/pki/tls/certs/ca-bundle.crt"));
+    paths.push(String::from("/etc/ssl/cert.pem"));
+    let mut i = 0;
+    while i < paths.len() {
+        match std::fs::read_to_string(&paths[i].clone()) {
+            Ok(s) => {
+                if s.len() > 0 {
+                    return s.clone();
+                }
+            }
+            Err(_) => {},
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+// Fetch a URL following redirects, storing cookies, using
+// and updating the cache, decoding gzip bodies.
+pub fn net_fetch(client: &mut HttpClient, raw_url: &str) -> HttpResponse {
+    let parsed = url_parse(raw_url);
+    if parsed.valid == 0 {
+        let mut resp = net_blank_response();
+        resp.error = format!("bad URL: {}", parsed.error.clone());
+        resp.final_url = String::from(raw_url);
+        return net_clone_response(&resp);
+    }
+    let resp = net_fetch_url(&mut *client, &parsed);
+    if client.profile_dir.len() > 0 {
+        let _ = net_client_save_profile(&*client);
+    }
+    return resp;
+}
+
+pub fn net_fetch_url(client: &mut HttpClient, start: &Url) -> HttpResponse {
+    let mut url = url_clone(start);
+    let mut redirects = 0;
+    loop {
+        if url.scheme.clone() != "http" && url.scheme.clone() != "https" {
+            let mut resp = net_blank_response();
+            resp.error = format!("unsupported scheme: {}", url.scheme.clone());
+            resp.final_url = url_to_string(&url);
+            resp.redirects = redirects;
+            return net_clone_response(&resp);
+        }
+        let url_str = url_to_string(&url);
+        // Cache lookup (GET only; fetch/XHR non-GET bypasses).
+        let is_get = client.req_method.len() == 0 ||
+                     client.req_method.clone() == "GET";
+        let mut etag = String::from("");
+        let mut last_modified = String::from("");
+        let mut cache_idx = -1;
+        if client.use_cache == 1 && is_get {
+            cache_idx = net_cache_find(&client.cache, &url_str);
+            if cache_idx >= 0 {
+                let now = std::time::unix_now();
+                if client.cache.expires_at[cache_idx] > now {
+                    let mut resp = net_cache_response(&client.cache,
+                                                      cache_idx, &url_str);
+                    resp.redirects = redirects;
+                    return net_clone_response(&resp);
+                }
+                etag = client.cache.etag[cache_idx].clone();
+                last_modified = client.cache.last_modified[cache_idx].clone();
+            }
+        }
+        let mut resp = net_fetch_once(&mut *client, &url, &etag, &last_modified);
+        resp.redirects = redirects;
+        if resp.status == 0 {
+            return net_clone_response(&resp);
+        }
+        // Store cookies from every response in the chain
+        // (unless this is a cross-origin request without
+        // credentials, whose cookies must not be stored).
+        if client.req_no_cookies == 0 {
+            let set_cookies = net_headers_all(&resp, "set-cookie");
+            let mut ci = 0;
+            while ci < set_cookies.len() {
+                net_jar_store(&mut client.jar, &url,
+                              &set_cookies[ci].clone());
+                ci += 1;
+            }
+        }
+        if resp.status == 304 && cache_idx >= 0 {
+            let mut cached = net_cache_response(&client.cache, cache_idx,
+                                                &url_str);
+            cached.redirects = redirects;
+            cached.alpn = resp.alpn.clone();
+            // Refresh freshness.
+            client.cache.expires_at[cache_idx] =
+                std::time::unix_now() + 60;
+            return cached;
+        }
+        // Redirects. 303 always rewrites to GET (body dropped);
+        // 301/302 rewrite POST to GET (historical browser rule);
+        // 307/308 preserve method and body.
+        if resp.status == 301 || resp.status == 302 || resp.status == 303 ||
+           resp.status == 307 || resp.status == 308 {
+            let location = net_header(&resp, "location");
+            if location.len() > 0 {
+                if resp.status == 303 ||
+                   ((resp.status == 301 || resp.status == 302) &&
+                    client.req_method.clone() == "POST") {
+                    client.req_method = String::from("GET");
+                    client.req_body = String::from("");
+                }
+                if redirects >= client.max_redirects {
+                    resp.error = String::from("too many redirects");
+                    return net_clone_response(&resp);
+                }
+                let next = url_resolve(&url, &location);
+                if client.req_mixed_guard == 1 &&
+                   cmp_is_mixed_content(&url_to_string(&url),
+                                        &url_to_string(&next)) {
+                    resp.error = String::from(
+                        "mixed content blocked (https -> http redirect)");
+                    resp.status = 0;
+                    return net_clone_response(&resp);
+                }
+                if next.valid == 0 {
+                    resp.error = format!("bad redirect: {}",
+                                         next.error.clone());
+                    return net_clone_response(&resp);
+                }
+                url = next;
+                redirects += 1;
+                continue;
+            }
+        }
+        // gzip decoding.
+        let encoding = css_lower(&net_header(&resp, "content-encoding"));
+        if css_find(&encoding, "gzip", 0) >= 0 && resp.body.len() > 0 {
+            match gzip::decompress(&resp.body) {
+                Ok(decoded) => {
+                    resp.body = decoded;
+                }
+                Err(e) => {
+                    resp.error = format!("gzip: {}", e);
+                    resp.status = 0;
+                    return net_clone_response(&resp);
+                },
+            }
+        }
+        if client.use_cache == 1 && is_get {
+            net_cache_store(&mut client.cache, &url_str, &resp);
+        }
+        return net_clone_response(&resp);
+    }
+}
+
+// Stage 5b: one fetch/XHR request with method, extra headers
+// and a text body, through the same transport, cookie jar,
+// redirect and gzip machinery as net_fetch_url. The request
+// shape lives on the client for the duration of the call and
+// is cleared afterwards, whatever happens.
+pub fn net_request(client: &mut HttpClient, method: &str,
+                   url: &Url, hnames: &Vec<String>,
+                   hvalues: &Vec<String>, body: &str) -> HttpResponse {
+    client.req_method = String::from(method).to_uppercase();
+    client.req_body = String::from(body);
+    client.req_hnames.truncate(0);
+    client.req_hvalues.truncate(0);
+    let mut i = 0;
+    while i < hnames.len() && i < hvalues.len() {
+        client.req_hnames.push(hnames[i].clone());
+        client.req_hvalues.push(hvalues[i].clone());
+        i += 1;
+    }
+    let resp = net_fetch_url(&mut *client, url);
+    if client.profile_dir.len() > 0 {
+        let _ = net_client_save_profile(&*client);
+    }
+    client.req_method = String::from("");
+    client.req_body = String::from("");
+    client.req_hnames.truncate(0);
+    client.req_hvalues.truncate(0);
+    return resp;
+}
+
+// Decode a response body to text using its charset
+// (utf-8 default; iso-8859-1 / windows-1252 converted;
+// unknown charsets fall back to lossy UTF-8).
+pub fn net_body_text(resp: &HttpResponse) -> String {
+    let ct = css_lower(&net_header(resp, "content-type"));
+    let mut charset = String::from("");
+    let pos = css_find(&ct, "charset=", 0);
+    if pos >= 0 {
+        let rest = byt_substr(&ct, pos + 8, ct.len());
+        let mut end = rest.len();
+        let mut i = 0;
+        while i < rest.len() {
+            let c = rest[i] as i32;
+            if c == 59 || c == 32 || c == 34 {
+                end = i;
+                break;
+            }
+            i += 1;
+        }
+        charset = css_trim(&byt_substr(&rest, 0, end));
+    }
+    return net_decode_bytes(&resp.body, &charset);
+}
+
+// Decode bytes with an explicit charset label ("" = UTF-8).
+pub fn net_decode_bytes(body: &Vec<u8>, charset_in: &str) -> String {
+    let charset = css_lower(&css_trim(charset_in));
+    if charset == "iso-8859-1" || charset == "latin1" ||
+       charset == "windows-1252" || charset == "iso8859-1" ||
+       charset == "iso88591" {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < body.len() {
+            let b = body[i] as i32;
+            let mut cp = b;
+            if charset == "windows-1252" && b >= 128 && b <= 159 {
+                cp = net_cp1252(b);
+            }
+            byt_push_cp(&mut buf, cp);
+            i += 1;
+        }
+        return byt_to_string(&buf);
+    }
+    // Strip a UTF-8 BOM if present.
+    if body.len() >= 3 && (body[0] as i32) == 239 &&
+       (body[1] as i32) == 187 && (body[2] as i32) == 191 {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 3;
+        while i < body.len() {
+            buf.push(body[i]);
+            i += 1;
+        }
+        return byt_to_string(&buf);
+    }
+    return byt_to_string(body);
+}
+
+fn net_cp1252(b: i32) -> i32 {
+    // 0x80..0x9F mapping (undefined slots map to the C1 code).
+    let table = [8364, 129, 8218, 402, 8222, 8230, 8224, 8225,
+                 710, 8240, 352, 8249, 338, 141, 381, 143,
+                 144, 8216, 8217, 8220, 8221, 8226, 8211, 8212,
+                 732, 8482, 353, 8250, 339, 157, 382, 376];
+    return table[b - 128];
+}
+
+// ---- persistent cookies/cache (Stage 7, Linux profile) ------
+//
+// Opt-in profile directory: FERBROWSER_PROFILE, or an explicit
+// net_client_load_profile call. Format is a small versioned
+// text file per store (tab-separated, percent-escaped fields;
+// cache bodies base64). Session cookies (no expiry) are never
+// persisted, expired cookies are dropped on save and load,
+// no-store responses never enter the cache in the first
+// place, and both stores are capped so a hostile site cannot
+// grow the profile without bound. This is a basics format,
+// not an encrypted vault: cookie values are plaintext on
+// disk, like a first-generation browser profile.
+
+const NET_PROFILE_MAX_COOKIES: i32 = 512;
+const NET_PROFILE_MAX_CACHE: i32 = 128;
+const NET_PROFILE_MAX_CACHE_BODY: i32 = 1048576; // 1 MiB/entry
+const NET_PROFILE_MAX_CACHE_TOTAL: i32 = 8388608; // 8 MiB
+
+fn net_field_escape(s: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 37 {
+            out.push_str("%25");
+        } else if c == 9 {
+            out.push_str("%09");
+        } else if c == 10 {
+            out.push_str("%0A");
+        } else if c == 13 {
+            out.push_str("%0D");
+        } else {
+            out.push_str(&byt_substr(s, i, i + 1));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn net_field_unescape(s: &str) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 37 && i + 2 < s.len() {
+            let hi = url_hex_val(s[i + 1] as i32);
+            let lo = url_hex_val(s[i + 2] as i32);
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(c as u8);
+        i += 1;
+    }
+    return byt_to_string(&out);
+}
+
+fn net_parse_i64(s: &str) -> i64 {
+    let mut v: i64 = 0;
+    let mut neg = false;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 45 && i == 0 {
+            neg = true;
+        } else if c >= 48 && c <= 57 {
+            v = v * 10 + ((c - 48) as i64);
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    if neg {
+        return -v;
+    }
+    return v;
+}
+
+fn net_b64_encode_bytes(data: &Vec<u8>, start: i32,
+                        len: i32) -> String {
+    let alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < len {
+        let b0 = data[start + i] as i32;
+        let b1 = if i + 1 < len { data[start + i + 1] as i32 } else { 0 };
+        let b2 = if i + 2 < len { data[start + i + 2] as i32 } else { 0 };
+        out.push_str(&byt_substr(alphabet, b0 >> 2, (b0 >> 2) + 1));
+        let v1 = ((b0 & 3) << 4) | (b1 >> 4);
+        out.push_str(&byt_substr(alphabet, v1, v1 + 1));
+        if i + 1 < len {
+            let v2 = ((b1 & 15) << 2) | (b2 >> 6);
+            out.push_str(&byt_substr(alphabet, v2, v2 + 1));
+        } else {
+            out.push_str("=");
+        }
+        if i + 2 < len {
+            let v3 = b2 & 63;
+            out.push_str(&byt_substr(alphabet, v3, v3 + 1));
+        } else {
+            out.push_str("=");
+        }
+        i += 3;
+    }
+    return out;
+}
+
+fn net_b64_decode_bytes(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut acc = 0;
+    let mut nbits = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        let mut v = -1;
+        if c >= 65 && c <= 90 {
+            v = c - 65;
+        } else if c >= 97 && c <= 122 {
+            v = c - 71;
+        } else if c >= 48 && c <= 57 {
+            v = c + 4;
+        } else if c == 43 {
+            v = 62;
+        } else if c == 47 {
+            v = 63;
+        }
+        if v >= 0 {
+            acc = (acc << 6) | v;
+            nbits += 6;
+            if nbits >= 8 {
+                nbits -= 8;
+                out.push(((acc >> nbits) & 255) as u8);
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Serialize the persistent subset of the jar (tests + save).
+pub fn net_jar_serialize(jar: &CookieJar) -> String {
+    let now = std::time::unix_now();
+    let mut out = String::from("ferbrowser-cookies 1\n");
+    let mut written = 0;
+    let mut i = 0;
+    while i < jar.name.len() && written < NET_PROFILE_MAX_COOKIES {
+        // Session cookies (expires 0) and expired cookies are
+        // never persisted.
+        if jar.expires[i] > now && jar.name[i].len() > 0 {
+            out.push_str(&net_field_escape(&jar.name[i].clone()));
+            out.push_str("\t");
+            out.push_str(&net_field_escape(&jar.value[i].clone()));
+            out.push_str("\t");
+            out.push_str(&net_field_escape(&jar.domain[i].clone()));
+            out.push_str("\t");
+            out.push_str(&net_field_escape(&jar.path[i].clone()));
+            out.push_str(&format!("\t{}\t{}\t{}\n",
+                                  jar.host_only[i], jar.secure[i],
+                                  jar.expires[i]));
+            written += 1;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Load serialized cookies into a jar; returns count loaded.
+// Malformed lines are skipped, never fatal.
+pub fn net_jar_deserialize(jar: &mut CookieJar,
+                           text: &str) -> i32 {
+    let now = std::time::unix_now();
+    let lines = net_split_lines(text);
+    let mut loaded = 0;
+    let mut i = 0;
+    while i < lines.len() && loaded < NET_PROFILE_MAX_COOKIES {
+        let line = lines[i].clone();
+        if line.len() > 0 && !css_starts_with(&line, "ferbrowser-") {
+            let f = net_split_char(&line, 9); // tab
+            if f.len() >= 7 {
+                let expires = net_parse_i64(&f[6].clone());
+                if expires > now {
+                    jar.name.push(net_field_unescape(&f[0].clone()));
+                    jar.value.push(net_field_unescape(&f[1].clone()));
+                    jar.domain.push(net_field_unescape(&f[2].clone()));
+                    jar.path.push(net_field_unescape(&f[3].clone()));
+                    jar.host_only.push(net_parse_int(&f[4].clone()));
+                    jar.secure.push(net_parse_int(&f[5].clone()));
+                    jar.expires.push(expires);
+                    loaded += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return loaded;
+}
+
+pub fn net_cache_serialize(cache: &HttpCache) -> String {
+    let mut out = String::from("ferbrowser-cache 1\n");
+    let mut written = 0;
+    let mut total = 0;
+    let mut i = 0;
+    while i < cache.url.len() && written < NET_PROFILE_MAX_CACHE {
+        let len = cache.body_len[i];
+        if len >= 0 && len <= NET_PROFILE_MAX_CACHE_BODY &&
+           total + len <= NET_PROFILE_MAX_CACHE_TOTAL {
+            out.push_str(&net_field_escape(&cache.url[i].clone()));
+            out.push_str(&format!("\t{}\t", cache.status[i]));
+            out.push_str(&net_field_escape(&cache.etag[i].clone()));
+            out.push_str("\t");
+            out.push_str(&net_field_escape(
+                &cache.last_modified[i].clone()));
+            out.push_str("\t");
+            out.push_str(&net_field_escape(
+                &cache.content_type[i].clone()));
+            out.push_str(&format!("\t{}\t", cache.expires_at[i]));
+            out.push_str(&net_b64_encode_bytes(
+                &cache.bodies, cache.body_off[i], len));
+            out.push_str("\n");
+            written += 1;
+            total += len;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn net_cache_deserialize(cache: &mut HttpCache,
+                             text: &str) -> i32 {
+    let lines = net_split_lines(text);
+    let mut loaded = 0;
+    let mut total = 0;
+    let mut i = 0;
+    while i < lines.len() && loaded < NET_PROFILE_MAX_CACHE {
+        let line = lines[i].clone();
+        if line.len() > 0 && !css_starts_with(&line, "ferbrowser-") {
+            let f = net_split_char(&line, 9);
+            if f.len() >= 7 {
+                let body = net_b64_decode_bytes(&f[6].clone());
+                if body.len() <= NET_PROFILE_MAX_CACHE_BODY &&
+                   total + body.len() <= NET_PROFILE_MAX_CACHE_TOTAL {
+                    cache.url.push(net_field_unescape(&f[0].clone()));
+                    cache.status.push(net_parse_int(&f[1].clone()));
+                    cache.etag.push(net_field_unescape(&f[2].clone()));
+                    cache.last_modified.push(
+                        net_field_unescape(&f[3].clone()));
+                    cache.content_type.push(
+                        net_field_unescape(&f[4].clone()));
+                    cache.expires_at.push(net_parse_i64(&f[5].clone()));
+                    cache.body_off.push(cache.bodies.len());
+                    cache.body_len.push(body.len());
+                    let mut k = 0;
+                    while k < body.len() {
+                        cache.bodies.push(body[k]);
+                        k += 1;
+                    }
+                    total += body.len();
+                    loaded += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return loaded;
+}
+
+// Load cookies.txt + cache.txt from a profile directory
+// (missing files are fine) and remember it for saving.
+// Returns cookies+cache entries loaded.
+pub fn net_client_load_profile(client: &mut HttpClient,
+                               dir: &str) -> i32 {
+    client.profile_dir = String::from(dir);
+    let mut loaded = 0;
+    match std::fs::read_to_string(
+        &format!("{}/cookies.txt", dir)) {
+        Ok(text) => {
+            loaded += net_jar_deserialize(&mut client.jar, &text);
+        }
+        Err(_) => {},
+    }
+    match std::fs::read_to_string(&format!("{}/cache.txt", dir)) {
+        Ok(text) => {
+            loaded += net_cache_deserialize(&mut client.cache,
+                                            &text);
+        }
+        Err(_) => {},
+    }
+    return loaded;
+}
+
+// Save cookies.txt + cache.txt to the client's profile
+// directory. Returns 1 on success, 0 when no profile is set
+// or a write failed.
+pub fn net_client_save_profile(client: &HttpClient) -> i32 {
+    if client.profile_dir.len() == 0 {
+        return 0;
+    }
+    match std::fs::create_dir_all(&client.profile_dir.clone()) {
+        Ok(()) => {},
+        Err(_) => return 0,
+    }
+    let cookies = net_jar_serialize(&client.jar);
+    match std::fs::write(
+        &format!("{}/cookies.txt", client.profile_dir.clone()),
+        &cookies) {
+        Ok(()) => {},
+        Err(_) => return 0,
+    }
+    let cache = net_cache_serialize(&client.cache);
+    match std::fs::write(
+        &format!("{}/cache.txt", client.profile_dir.clone()),
+        &cache) {
+        Ok(()) => {},
+        Err(_) => return 0,
+    }
+    return 1;
+}
+
+#[test]
+fn net_parse_content_length() {
+    let raw_str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
+    let mut raw: Vec<u8> = Vec::new();
+    byt_push_str(&mut raw, raw_str);
+    let resp = net_parse_response(&raw);
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body.len(), 5);
+    assert_eq!(net_body_text(&resp), "hello");
+    assert_eq!(net_header(&resp, "content-type"),
+               "text/html; charset=utf-8");
+}
+
+#[test]
+fn net_parse_chunked_and_redirect() {
+    let raw_str = "HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: sid=abc; Path=/; HttpOnly\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+    let mut raw: Vec<u8> = Vec::new();
+    byt_push_str(&mut raw, raw_str);
+    let resp = net_parse_response(&raw);
+    assert_eq!(resp.status, 302);
+    assert_eq!(net_header(&resp, "location"), "/next");
+    assert_eq!(net_body_text(&resp), "Wikipedia");
+    assert!(net_response_complete(&raw));
+}
+
+#[test]
+fn net_cookies_round_trip() {
+    let mut jar = net_jar_new();
+    let url = url_parse("https://example.com/account/login");
+    net_jar_store(&mut jar, &url, "sid=xyz; Path=/account; Secure; HttpOnly");
+    net_jar_store(&mut jar, &url, "theme=dark; Domain=example.com; Path=/");
+    net_jar_store(&mut jar, &url, "evil=1; Domain=other.com; Path=/");
+    let header = net_jar_header(&jar, &url);
+    assert!(css_find(&header, "sid=xyz", 0) >= 0);
+    assert!(css_find(&header, "theme=dark", 0) >= 0);
+    assert!(css_find(&header, "evil", 0) < 0);
+    // Secure cookie not sent over http; path scoping works.
+    let http_url = url_parse("http://example.com/account/");
+    let h2 = net_jar_header(&jar, &http_url);
+    assert!(css_find(&h2, "sid", 0) < 0);
+    let other_path = url_parse("https://example.com/public/");
+    let h3 = net_jar_header(&jar, &other_path);
+    assert!(css_find(&h3, "sid", 0) < 0);
+    assert!(css_find(&h3, "theme=dark", 0) >= 0);
+    // Deletion via Max-Age=0.
+    net_jar_store(&mut jar, &url, "theme=; Domain=example.com; Path=/; Max-Age=0");
+    let h4 = net_jar_header(&jar, &url);
+    assert!(css_find(&h4, "theme", 0) < 0);
+}
+
+#[test]
+fn net_gzip_fixture() {
+    let mut plain: Vec<u8> = Vec::new();
+    byt_push_str(&mut plain, "hello gzip hello gzip hello gzip");
+    let compressed = gzip::compress(&plain);
+    let mut raw: Vec<u8> = Vec::new();
+    byt_push_str(&mut raw, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n");
+    byt_push_str(&mut raw, &format!("Content-Length: {}\r\n\r\n",
+                                    compressed.len()));
+    let mut i = 0;
+    while i < compressed.len() {
+        raw.push(compressed[i]);
+        i += 1;
+    }
+    let resp = net_parse_response(&raw);
+    assert_eq!(resp.status, 200);
+    let decoded = match gzip::decompress(&resp.body) {
+        Ok(v) => v,
+        Err(e) => {
+            assert!(false);
+            Vec::new()
+        },
+    };
+    assert_eq!(byt_to_string(&decoded), "hello gzip hello gzip hello gzip");
+}
+
+#[test]
+fn net_cache_and_dates() {
+    assert_eq!(net_parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT"),
+               1445412480i64);
+    assert_eq!(net_base64("user:pass"), "dXNlcjpwYXNz");
+    let mut cache = net_cache_new();
+    let raw_str = "HTTP/1.1 200 OK\r\nCache-Control: max-age=3600\r\nETag: \"abc\"\r\nContent-Length: 2\r\n\r\nhi";
+    let mut raw: Vec<u8> = Vec::new();
+    byt_push_str(&mut raw, raw_str);
+    let resp = net_parse_response(&raw);
+    net_cache_store(&mut cache, "https://example.com/", &resp);
+    let idx = net_cache_find(&cache, "https://example.com/");
+    assert!(idx >= 0);
+    assert!(cache.expires_at[idx] > std::time::unix_now());
+    let cached = net_cache_response(&cache, idx, "https://example.com/");
+    assert_eq!(cached.from_cache, 1);
+    assert_eq!(net_body_text(&cached), "hi");
+    // no-store is not cached.
+    let raw2_str = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 2\r\n\r\nhi";
+    let mut raw2: Vec<u8> = Vec::new();
+    byt_push_str(&mut raw2, raw2_str);
+    let resp2 = net_parse_response(&raw2);
+    net_cache_store(&mut cache, "https://example.com/private", &resp2);
+    assert_eq!(net_cache_find(&cache, "https://example.com/private"), -1);
+}
+
+#[test]
+fn net_headers_standard_set() {
+    let mut client = net_client_blank();
+    let url = url_parse("https://example.com/page");
+    let req = net_build_request(&client, &url, false, "", "", "");
+    assert!(css_find(&req, "User-Agent: Mozilla/5.0 (compatible; FerBrowser/0.6.0; Linux x86_64) FerBrowser/0.6.0", 0) >= 0);
+    assert!(css_find(&req, "Accept: text/html", 0) >= 0);
+    assert!(css_find(&req, "Accept-Language: en", 0) >= 0);
+    assert!(css_find(&req, "Accept-Encoding: gzip", 0) >= 0);
+    assert!(css_find(&req, "Sec-Fetch-Dest: document", 0) >= 0);
+    assert!(css_find(&req, "Sec-Fetch-Mode: navigate", 0) >= 0);
+    assert!(css_find(&req, "Sec-Fetch-Site: none", 0) >= 0);
+    assert!(css_find(&req, "Sec-Fetch-User: ?1", 0) >= 0);
+    assert!(css_find(&req, "Upgrade-Insecure-Requests: 1", 0) >= 0);
+    // No impersonation anywhere in the head.
+    assert!(css_find(&css_lower(&req), "chrome", 0) < 0);
+    assert!(css_find(&css_lower(&req), "safari", 0) < 0);
+    // Subresource context: style accept, cross-site, origin-only
+    // referer, no Sec-Fetch-User.
+    net_client_set_context(&mut client,
+                           "https://news.example/article?x=1#top",
+                           "https://news.example", "style",
+                           "no-cors", 0, 1);
+    let css_url = url_parse("https://cdn.example/site.css");
+    let req2 = net_build_request(&client, &css_url, false,
+                                 "", "", "");
+    assert!(css_find(&req2, "Accept: text/css", 0) >= 0);
+    assert!(css_find(&req2, "Referer: https://news.example/", 0) >= 0);
+    assert!(css_find(&req2, "Sec-Fetch-Site: cross-site", 0) >= 0);
+    assert!(css_find(&req2, "Sec-Fetch-User", 0) < 0);
+    // Same-origin referer keeps path+query, drops fragment;
+    // https -> http downgrade sends no referer at all.
+    net_client_set_context(&mut client,
+                           "https://example.com/a?b=1#frag",
+                           "https://example.com", "empty",
+                           "cors", 1, 1);
+    let api = url_parse("https://example.com/api");
+    let req3 = net_build_request(&client, &api, false, "", "", "");
+    assert!(css_find(&req3, "Referer: https://example.com/a?b=1", 0) >= 0);
+    assert!(css_find(&req3, "Origin: https://example.com", 0) >= 0);
+    assert!(css_find(&req3, "Sec-Fetch-Site: same-origin", 0) >= 0);
+    let down = url_parse("http://example.com/api");
+    let req4 = net_build_request(&client, &down, false, "", "", "");
+    assert!(css_find(&req4, "Referer:", 0) < 0);
+    net_client_clear_context(&mut client);
+    assert_eq!(client.req_dest.len(), 0);
+}
+
+#[test]
+fn net_profile_persistence_round_trip() {
+    let mut jar = net_jar_new();
+    let url = url_parse("https://example.com/account/");
+    net_jar_store(&mut jar, &url,
+                  "sid=a\tb; Path=/; Secure; Max-Age=3600");
+    net_jar_store(&mut jar, &url, "session=1; Path=/");
+    let text = net_jar_serialize(&jar);
+    assert!(css_find(&text, "sid", 0) >= 0);
+    // Session cookies are not persisted.
+    assert!(css_find(&text, "session", 0) < 0);
+    let mut jar2 = net_jar_new();
+    assert_eq!(net_jar_deserialize(&mut jar2, &text), 1);
+    let header = net_jar_header(&jar2, &url);
+    assert!(css_find(&header, "sid=a\tb", 0) >= 0);
+    // Cache round trip with binary body.
+    let mut cache = net_cache_new();
+    let mut raw: Vec<u8> = Vec::new();
+    byt_push_str(&mut raw,
+        "HTTP/1.1 200 OK\r\nCache-Control: max-age=3600\r\nETag: \"x\"\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\n");
+    raw.push(0);
+    raw.push(255);
+    raw.push(10);
+    raw.push(65);
+    let resp = net_parse_response(&raw);
+    net_cache_store(&mut cache, "https://example.com/bin", &resp);
+    let ctext = net_cache_serialize(&cache);
+    let mut cache2 = net_cache_new();
+    assert_eq!(net_cache_deserialize(&mut cache2, &ctext), 1);
+    let idx = net_cache_find(&cache2, "https://example.com/bin");
+    assert!(idx >= 0);
+    let cached = net_cache_response(&cache2, idx,
+                                    "https://example.com/bin");
+    assert_eq!(cached.body.len(), 4);
+    assert_eq!(cached.body[1] as i32, 255);
+    // Malformed profile text is skipped, never fatal.
+    let mut jar3 = net_jar_new();
+    assert_eq!(net_jar_deserialize(&mut jar3, "garbage\n\t\t\n"), 0);
+}

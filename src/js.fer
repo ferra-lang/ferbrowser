@@ -1,0 +1,1875 @@
+// js — FerBrowser Stage 5a: host-agnostic JavaScript engine core.
+//
+// Tree-walking interpreter over flat arenas (the Ferra idiom:
+// parallel Vec columns, i32 ids, no Vec<struct>, no recursive
+// types). No DOM knowledge lives here or in jsparse/jsinterp/
+// jsbuiltins/jsregexp: hosts (browser Stage 5b, a Node-like
+// runtime later) register native functions by integer id and
+// implement them in the js_host_dispatch match in jshost.fer.
+// console output goes through a host hook (a buffer the host
+// drains, plus an optional print-to-stdout flag).
+//
+// Value: JsVal { k, n, o } passed by & and returned by value
+// (structs move in Ferra; js_clone copies). Kinds:
+//   0 undefined, 1 null, 2 bool (n=0/1), 3 number (n),
+//   4 string (o = string-arena id), 5 object (o = object id),
+//   6 symbol (o = symbol id).
+// Strings are UTF-8 byte strings in an append-only arena;
+// identifiers/property names are interned, other strings are
+// not deduplicated and not GC'd (documented Stage 5a limit).
+// JS string indexing is by Unicode code point, not UTF-16
+// code unit (astral characters count 1, not 2).
+//
+// Objects: arena rows with a prototype link and a linked list
+// of property rows (linear search; inline caches are a later
+// performance stage). Environments are arena rows whose binding
+// object holds variables as properties (const/TDZ are property
+// flags), chained by parent id — closures are {ast, env} pairs.
+// GC is mark-sweep over objects/envs/props/entries with free
+// lists, run only at safe points (end of js_eval, microtask
+// drain, explicit js_collect) because Ferra locals holding
+// JsVals are not scannable roots mid-expression.
+
+pub struct JsVal {
+    k: i32,
+    n: f64,
+    o: i32,
+}
+
+pub fn js_undef() -> JsVal { return JsVal { k: 0, n: 0.0, o: -1 }; }
+pub fn js_null() -> JsVal { return JsVal { k: 1, n: 0.0, o: -1 }; }
+pub fn js_bool(b: bool) -> JsVal {
+    if b { return JsVal { k: 2, n: 1.0, o: -1 }; }
+    return JsVal { k: 2, n: 0.0, o: -1 };
+}
+pub fn js_num(x: f64) -> JsVal { return JsVal { k: 3, n: x, o: -1 }; }
+pub fn js_strv(id: i32) -> JsVal { return JsVal { k: 4, n: 0.0, o: id }; }
+pub fn js_objv(id: i32) -> JsVal { return JsVal { k: 5, n: 0.0, o: id }; }
+pub fn js_symv(id: i32) -> JsVal { return JsVal { k: 6, n: 0.0, o: id }; }
+pub fn js_clone(v: &JsVal) -> JsVal { return JsVal { k: v.k, n: v.n, o: v.o }; }
+pub fn js_is_obj(v: &JsVal) -> bool { return v.k == 5; }
+
+// Object kinds.
+pub const JS_O_PLAIN: i32 = 0;
+pub const JS_O_ARRAY: i32 = 1;
+pub const JS_O_FUNC: i32 = 2;    // user function (o_fn = AST node)
+pub const JS_O_NATIVE: i32 = 3;  // native fn (o_native = dispatch id)
+pub const JS_O_BOUND: i32 = 4;   // bound fn (o_fn = target obj)
+pub const JS_O_PROMISE: i32 = 5;
+pub const JS_O_BOXED: i32 = 6;   // String/Number/Boolean/Symbol wrapper
+pub const JS_O_MAP: i32 = 7;
+pub const JS_O_SET: i32 = 8;
+pub const JS_O_DATE: i32 = 9;    // o_num = epoch millis
+pub const JS_O_REGEXP: i32 = 10; // o_str = pattern, o_str2 = flags
+pub const JS_O_WEAKMAP: i32 = 11;
+pub const JS_O_WEAKSET: i32 = 12;
+
+// Property flags.
+pub const JS_P_W: i32 = 1;   // writable
+pub const JS_P_E: i32 = 2;   // enumerable
+pub const JS_P_C: i32 = 4;   // configurable
+pub const JS_P_GET: i32 = 8;
+pub const JS_P_SET: i32 = 16;
+pub const JS_P_CONST: i32 = 32; // env binding: const
+pub const JS_P_TDZ: i32 = 64;   // env binding: uninitialized
+pub const JS_P_DEF: i32 = 7;    // default data property flags
+
+// Completion flow kinds (vm.flow).
+pub const JS_F_NORMAL: i32 = 0;
+pub const JS_F_RETURN: i32 = 1;
+pub const JS_F_BREAK: i32 = 2;
+pub const JS_F_CONTINUE: i32 = 3;
+pub const JS_F_THROW: i32 = 4;
+
+// AST node kinds.
+pub const JS_A_NUM: i32 = 1;
+pub const JS_A_STR: i32 = 2;
+pub const JS_A_BOOL: i32 = 3;
+pub const JS_A_NULL: i32 = 4;
+pub const JS_A_UNDEF: i32 = 5;
+pub const JS_A_IDENT: i32 = 6;
+pub const JS_A_THIS: i32 = 7;
+pub const JS_A_ARRAY: i32 = 8;    // a = first elem (next chain), holes a=-2
+pub const JS_A_OBJECT: i32 = 9;   // a = first prop node
+pub const JS_A_PROP: i32 = 10;    // a=key expr or -1 (a_str), b=value, flags: 1 computed,2 get,4 set,8 spread,16 method,32 shorthand
+pub const JS_A_FUNC: i32 = 11;    // a=params, b=body block, a_str=name, flags:1 arrow,2 async,4 generator,8 method,16 getter,32 setter,64 strict
+pub const JS_A_PARAM: i32 = 12;   // a=pattern, b=default or -1, flags:1 rest
+pub const JS_A_CALL: i32 = 13;    // a=callee, b=args, flags:1 optional
+pub const JS_A_NEW: i32 = 14;     // a=callee, b=args
+pub const JS_A_MEMBER: i32 = 15;  // a=obj, b=key expr or -1 (a_str), flags:1 computed,2 optional,4 super
+pub const JS_A_UNARY: i32 = 16;   // a=operand, a_c=op
+pub const JS_A_BINARY: i32 = 17;  // a,b operands, a_c=op
+pub const JS_A_ASSIGN: i32 = 18;  // a=target, b=value, a_c=op (0 plain)
+pub const JS_A_COND: i32 = 19;    // a=test b=then c=else
+pub const JS_A_SEQ: i32 = 20;     // a,b
+pub const JS_A_TEMPLATE: i32 = 21; // a=first part; parts alternate str/expr via next, flags on parts
+pub const JS_A_TPART: i32 = 22;   // a=expr or -1 (a_str literal)
+pub const JS_A_TAGGED: i32 = 23;  // a=tag, b=template
+pub const JS_A_REGEX: i32 = 24;   // a_str=pattern, a_b=flags str id
+pub const JS_A_SPREAD: i32 = 25;  // a=expr (in call/array)
+pub const JS_A_AWAIT: i32 = 26;   // a=expr
+pub const JS_A_YIELD: i32 = 27;   // a=expr or -1, flags 1 = yield*
+pub const JS_A_CLASS: i32 = 28;    // a=super expr or -1, b=first member, a_str=name
+pub const JS_A_CMEMBER: i32 = 29; // a=value(func/field init/-1), a_str=name, flags:1 static,2 get,4 set,8 computed(a_b=key expr),16 field,32 constructor
+pub const JS_A_BLOCK: i32 = 30;   // a=first stmt
+pub const JS_A_EXPRSTMT: i32 = 31; // a=expr
+pub const JS_A_VARDECL: i32 = 32; // a=first declarator, a_c: 0 var 1 let 2 const
+pub const JS_A_DECLARATOR: i32 = 33; // a=pattern, b=init or -1
+pub const JS_A_IF: i32 = 34;      // a=test b=then c=else or -1
+pub const JS_A_WHILE: i32 = 35;   // a=test b=body
+pub const JS_A_DOWHILE: i32 = 36; // a=test b=body
+pub const JS_A_FOR: i32 = 37;     // a=init(-1/expr/vardecl) b=test c=update d=body
+pub const JS_A_FORIN: i32 = 38;   // a=decl-or-target b=object c=body, flags 1 = of, 2 = await-of
+pub const JS_A_RETURN: i32 = 39;  // a=expr or -1
+pub const JS_A_BREAK: i32 = 40;   // a_str=label or -1
+pub const JS_A_CONTINUE: i32 = 41;
+pub const JS_A_THROW: i32 = 42;   // a=expr
+pub const JS_A_TRY: i32 = 43;     // a=block b=catch block/-1 c=finally/-1 d=catch pattern/-1
+pub const JS_A_SWITCH: i32 = 44;  // a=discriminant b=first case
+pub const JS_A_CASE: i32 = 45;    // a=test or -1 default, b=first stmt
+pub const JS_A_LABEL: i32 = 46;   // a_str=label a=stmt
+pub const JS_A_FUNCDECL: i32 = 47; // a=func node, a_str=name
+pub const JS_A_CLASSDECL: i32 = 48; // a=class node, a_str=name
+pub const JS_A_WITH: i32 = 49;    // a=obj b=body
+pub const JS_A_EMPTY: i32 = 50;
+pub const JS_A_PAT_IDENT: i32 = 51; // a_str=name
+pub const JS_A_PAT_ARRAY: i32 = 52; // a=first elem pattern (hole a=-2), b=rest pattern or -1
+pub const JS_A_PAT_OBJECT: i32 = 53; // a=first prop pattern, b=rest ident or -1
+pub const JS_A_PAT_PROP: i32 = 54; // a=key expr/-1(a_str), b=pattern, flags 1 computed
+pub const JS_A_PAT_DEFAULT: i32 = 55; // a=pattern b=default expr
+pub const JS_A_SUPER_CALL: i32 = 56; // a=args
+pub const JS_A_IMPORT_META: i32 = 57;
+
+// Operator codes (a_c on unary/binary/assign nodes).
+pub const JS_OP_ADD: i32 = 1;
+pub const JS_OP_SUB: i32 = 2;
+pub const JS_OP_MUL: i32 = 3;
+pub const JS_OP_DIV: i32 = 4;
+pub const JS_OP_MOD: i32 = 5;
+pub const JS_OP_POW: i32 = 6;
+pub const JS_OP_EQ: i32 = 7;
+pub const JS_OP_NE: i32 = 8;
+pub const JS_OP_SEQ: i32 = 9;   // ===
+pub const JS_OP_SNE: i32 = 10;  // !==
+pub const JS_OP_LT: i32 = 11;
+pub const JS_OP_LE: i32 = 12;
+pub const JS_OP_GT: i32 = 13;
+pub const JS_OP_GE: i32 = 14;
+pub const JS_OP_AND: i32 = 15;  // &&
+pub const JS_OP_OR: i32 = 16;   // ||
+pub const JS_OP_NULLISH: i32 = 17; // ??
+pub const JS_OP_BITAND: i32 = 18;
+pub const JS_OP_BITOR: i32 = 19;
+pub const JS_OP_BITXOR: i32 = 20;
+pub const JS_OP_SHL: i32 = 21;
+pub const JS_OP_SHR: i32 = 22;
+pub const JS_OP_USHR: i32 = 23;
+pub const JS_OP_IN: i32 = 24;
+pub const JS_OP_INSTANCEOF: i32 = 25;
+pub const JS_OP_NEG: i32 = 26;
+pub const JS_OP_POS: i32 = 27;
+pub const JS_OP_NOT: i32 = 28;
+pub const JS_OP_BITNOT: i32 = 29;
+pub const JS_OP_TYPEOF: i32 = 30;
+pub const JS_OP_VOID: i32 = 31;
+pub const JS_OP_DELETE: i32 = 32;
+pub const JS_OP_PREINC: i32 = 33;
+pub const JS_OP_PREDEC: i32 = 34;
+pub const JS_OP_POSTINC: i32 = 35;
+pub const JS_OP_POSTDEC: i32 = 36;
+// Logical assignment reuses AND/OR/NULLISH as assign op codes.
+
+pub struct JsVm {
+    // String arena + interning for names.
+    strings: Vec<String>,
+    intern: HashMap<String, i32>,
+    // Symbol arena: description string id, registry key or -1.
+    sym_desc: Vec<i32>,
+    sym_key: Vec<i32>,
+    // Object arena.
+    o_kind: Vec<i32>,
+    o_proto: Vec<i32>,
+    o_first_prop: Vec<i32>,
+    o_flags: Vec<i32>,     // 1 extensible, 2 frozen, 4 sealed, 8 strict fn, 16 class ctor, 32 arrow, 64 async, 128 derived ctor
+    o_len: Vec<i32>,       // array length
+    o_fn: Vec<i32>,        // AST node / bound target / class AST
+    o_env: Vec<i32>,       // closure env / bound args array obj / native state obj
+    o_native: Vec<i32>,    // dispatch id, -1 = user function
+    o_name: Vec<i32>,      // function name string id
+    o_home: Vec<i32>,      // home object for super, -1
+    o_super: Vec<i32>,     // super constructor obj, -1
+    o_pstate: Vec<i32>,    // promise: 0 pending 1 fulfilled 2 rejected
+    o_first_entry: Vec<i32>,
+    o_num: Vec<f64>,       // date millis / boxed number
+    o_box_k: Vec<i32>,     // boxed primitive / promise value / bound this
+    o_box_n: Vec<f64>,
+    o_box_o: Vec<i32>,
+    o_str: Vec<i32>,       // regexp pattern / boxed string id
+    o_str2: Vec<i32>,      // regexp flags string id
+    o_mark: Vec<i32>,
+    o_free: Vec<i32>,
+    // Property arena.
+    p_name: Vec<i32>,
+    p_k: Vec<i32>,
+    p_n: Vec<f64>,
+    p_o: Vec<i32>,
+    p_flags: Vec<i32>,
+    p_get: Vec<i32>,
+    p_set: Vec<i32>,
+    p_next: Vec<i32>,
+    p_free: Vec<i32>,
+    // Entry arena: map/set pairs and promise reactions/jobs.
+    // Triple 1 = key / onFulfilled, triple 2 = value / onRejected,
+    // triple 3 = settled value (reactions). e_aux = result promise
+    // or alive flag for map/set; e_aux2 = settled state / job kind.
+    e_k1: Vec<i32>, e_n1: Vec<f64>, e_o1: Vec<i32>,
+    e_k2: Vec<i32>, e_n2: Vec<f64>, e_o2: Vec<i32>,
+    e_k3: Vec<i32>, e_n3: Vec<f64>, e_o3: Vec<i32>,
+    e_next: Vec<i32>,
+    e_aux: Vec<i32>,
+    e_aux2: Vec<i32>,
+    e_free: Vec<i32>,
+    // Environment arena.
+    en_parent: Vec<i32>,
+    en_obj: Vec<i32>,
+    en_this_k: Vec<i32>, en_this_n: Vec<f64>, en_this_o: Vec<i32>,
+    en_flags: Vec<i32>,    // 1 has this, 2 function env, 4 strict, 8 with-env, 16 derived-ctor (this TDZ until super)
+    en_home: Vec<i32>,
+    en_super: Vec<i32>,
+    en_mark: Vec<i32>,
+    en_free: Vec<i32>,
+    // AST arena (append-only; functions keep node ids).
+    a_kind: Vec<i32>,
+    a_a: Vec<i32>, a_b: Vec<i32>, a_c: Vec<i32>, a_d: Vec<i32>,
+    a_num: Vec<f64>,
+    a_str: Vec<i32>,
+    a_next: Vec<i32>,
+    a_flags: Vec<i32>,
+    // Call argument stack (GC root).
+    arg_k: Vec<i32>, arg_n: Vec<f64>, arg_o: Vec<i32>,
+    // Roots / execution state.
+    global_obj: i32,
+    global_env: i32,
+    decl_env: i32,
+    root_envs: Vec<i32>,
+    label_stack: Vec<i32>,
+    loop_labels: Vec<i32>,
+    pending_loop_label: i32,
+    flow: i32,
+    flow_label: i32,
+    comp_k: i32, comp_n: f64, comp_o: i32, // return/throw value
+    strict_depth: i32,
+    call_depth: i32,
+    steps: i64,
+    rng_state: i64,
+    step_limit: i64,
+    alloc_since_gc: i32,
+    parse_error: String,
+    last_result_k: i32, last_result_n: f64, last_result_o: i32,
+    // Microtask queue of entry ids.
+    mq: Vec<i32>,
+    mq_head: i32,
+    // Console host hook.
+    console_buf: Vec<String>,
+    console_print: bool,
+    // Well-known prototypes / constructors (object ids).
+    proto_object: i32, proto_function: i32, proto_array: i32,
+    proto_string: i32, proto_number: i32, proto_boolean: i32,
+    proto_symbol: i32, proto_error: i32, proto_promise: i32,
+    proto_map: i32, proto_set: i32, proto_date: i32,
+    proto_regexp: i32, proto_weakmap: i32, proto_weakset: i32,
+    ctor_object: i32, ctor_function: i32, ctor_array: i32,
+    ctor_string: i32, ctor_number: i32, ctor_boolean: i32,
+    ctor_symbol: i32, ctor_error: i32, ctor_promise: i32,
+    ctor_map: i32, ctor_set: i32, ctor_date: i32,
+    ctor_regexp: i32, ctor_weakmap: i32, ctor_weakset: i32,
+    ctor_type_error: i32, ctor_range_error: i32,
+    ctor_ref_error: i32, ctor_syntax_error: i32,
+    ctor_uri_error: i32, ctor_eval_error: i32,
+    ctor_aggregate_error: i32,
+    sym_iterator: i32, sym_async_iterator: i32,
+    sym_to_primitive: i32, sym_to_string_tag: i32,
+    sym_has_instance: i32, sym_species: i32,
+    sym_unscopables: i32, sym_match: i32, sym_replace: i32,
+    sym_search: i32, sym_split: i32, sym_is_concat_spreadable: i32,
+    // Interned name ids used constantly.
+    nm_length: i32, nm_name: i32, nm_prototype: i32,
+    nm_constructor: i32, nm_message: i32, nm_stack: i32,
+    nm_then: i32, nm_value: i32, nm_done: i32, nm_next: i32,
+    nm_to_string: i32, nm_value_of: i32, nm_to_json: i32,
+    nm_undefined: i32, nm_global_this: i32,
+    // Opaque host state (Stage 5b). Ferra has no closures,
+    // function pointers or globals, so a host cannot capture
+    // its state in the native dispatch; the VM carries it
+    // instead. The engine core (lexer/parser/interpreter/
+    // builtins) never reads `host` — only the host layer
+    // (webhost/webdom) does — so the core stays host-agnostic
+    // and a Node-like host would carry its own state here.
+    // `host_roots` is the one generic piece the core honours:
+    // JS object ids the host holds outside the JS graph
+    // (listeners, timers, node wrappers) that GC must keep.
+    host: WebHost,
+    host_roots: Vec<i32>,
+}
+pub fn js_vm_new() -> JsVm {
+    let sym_desc: Vec<i32> = Vec::new();
+    let sym_key: Vec<i32> = Vec::new();
+    let o_kind: Vec<i32> = Vec::new();
+    let o_proto: Vec<i32> = Vec::new();
+    let o_first_prop: Vec<i32> = Vec::new();
+    let o_flags: Vec<i32> = Vec::new();
+    let o_len: Vec<i32> = Vec::new();
+    let o_fn: Vec<i32> = Vec::new();
+    let o_env: Vec<i32> = Vec::new();
+    let o_native: Vec<i32> = Vec::new();
+    let o_name: Vec<i32> = Vec::new();
+    let o_home: Vec<i32> = Vec::new();
+    let o_super: Vec<i32> = Vec::new();
+    let o_pstate: Vec<i32> = Vec::new();
+    let o_first_entry: Vec<i32> = Vec::new();
+    let o_box_k: Vec<i32> = Vec::new();
+    let o_box_o: Vec<i32> = Vec::new();
+    let o_str: Vec<i32> = Vec::new();
+    let o_str2: Vec<i32> = Vec::new();
+    let o_mark: Vec<i32> = Vec::new();
+    let o_free: Vec<i32> = Vec::new();
+    let p_name: Vec<i32> = Vec::new();
+    let p_k: Vec<i32> = Vec::new();
+    let p_o: Vec<i32> = Vec::new();
+    let p_flags: Vec<i32> = Vec::new();
+    let p_get: Vec<i32> = Vec::new();
+    let p_set: Vec<i32> = Vec::new();
+    let p_next: Vec<i32> = Vec::new();
+    let p_free: Vec<i32> = Vec::new();
+    let e_k1: Vec<i32> = Vec::new();
+    let e_o1: Vec<i32> = Vec::new();
+    let e_k2: Vec<i32> = Vec::new();
+    let e_o2: Vec<i32> = Vec::new();
+    let e_k3: Vec<i32> = Vec::new();
+    let e_o3: Vec<i32> = Vec::new();
+    let e_next: Vec<i32> = Vec::new();
+    let e_aux: Vec<i32> = Vec::new();
+    let e_aux2: Vec<i32> = Vec::new();
+    let e_free: Vec<i32> = Vec::new();
+    let en_parent: Vec<i32> = Vec::new();
+    let en_obj: Vec<i32> = Vec::new();
+    let en_this_k: Vec<i32> = Vec::new();
+    let en_this_o: Vec<i32> = Vec::new();
+    let en_flags: Vec<i32> = Vec::new();
+    let en_home: Vec<i32> = Vec::new();
+    let en_super: Vec<i32> = Vec::new();
+    let en_mark: Vec<i32> = Vec::new();
+    let en_free: Vec<i32> = Vec::new();
+    let a_kind: Vec<i32> = Vec::new();
+    let a_a: Vec<i32> = Vec::new();
+    let a_b: Vec<i32> = Vec::new();
+    let a_c: Vec<i32> = Vec::new();
+    let a_d: Vec<i32> = Vec::new();
+    let a_str: Vec<i32> = Vec::new();
+    let a_next: Vec<i32> = Vec::new();
+    let a_flags: Vec<i32> = Vec::new();
+    let arg_k: Vec<i32> = Vec::new();
+    let arg_o: Vec<i32> = Vec::new();
+    let root_envs: Vec<i32> = Vec::new();
+    let label_stack: Vec<i32> = Vec::new();
+    let loop_labels: Vec<i32> = Vec::new();
+    let mq: Vec<i32> = Vec::new();
+    let o_num: Vec<f64> = Vec::new();
+    let o_box_n: Vec<f64> = Vec::new();
+    let p_n: Vec<f64> = Vec::new();
+    let e_n1: Vec<f64> = Vec::new();
+    let e_n2: Vec<f64> = Vec::new();
+    let e_n3: Vec<f64> = Vec::new();
+    let en_this_n: Vec<f64> = Vec::new();
+    let a_num: Vec<f64> = Vec::new();
+    let arg_n: Vec<f64> = Vec::new();
+    let strings: Vec<String> = Vec::new();
+    let intern: HashMap<String, i32> = HashMap::new();
+    let console_buf: Vec<String> = Vec::new();
+    let host_roots: Vec<i32> = Vec::new();
+    return JsVm {
+        sym_desc: sym_desc,
+        sym_key: sym_key,
+        o_kind: o_kind,
+        o_proto: o_proto,
+        o_first_prop: o_first_prop,
+        o_flags: o_flags,
+        o_len: o_len,
+        o_fn: o_fn,
+        o_env: o_env,
+        o_native: o_native,
+        o_name: o_name,
+        o_home: o_home,
+        o_super: o_super,
+        o_pstate: o_pstate,
+        o_first_entry: o_first_entry,
+        o_box_k: o_box_k,
+        o_box_o: o_box_o,
+        o_str: o_str,
+        o_str2: o_str2,
+        o_mark: o_mark,
+        o_free: o_free,
+        p_name: p_name,
+        p_k: p_k,
+        p_o: p_o,
+        p_flags: p_flags,
+        p_get: p_get,
+        p_set: p_set,
+        p_next: p_next,
+        p_free: p_free,
+        e_k1: e_k1,
+        e_o1: e_o1,
+        e_k2: e_k2,
+        e_o2: e_o2,
+        e_k3: e_k3,
+        e_o3: e_o3,
+        e_next: e_next,
+        e_aux: e_aux,
+        e_aux2: e_aux2,
+        e_free: e_free,
+        en_parent: en_parent,
+        en_obj: en_obj,
+        en_this_k: en_this_k,
+        en_this_o: en_this_o,
+        en_flags: en_flags,
+        en_home: en_home,
+        en_super: en_super,
+        en_mark: en_mark,
+        en_free: en_free,
+        a_kind: a_kind,
+        a_a: a_a,
+        a_b: a_b,
+        a_c: a_c,
+        a_d: a_d,
+        a_str: a_str,
+        a_next: a_next,
+        a_flags: a_flags,
+        arg_k: arg_k,
+        arg_o: arg_o,
+        root_envs: root_envs, label_stack: label_stack,
+        loop_labels: loop_labels, pending_loop_label: -1,
+        mq: mq,
+        o_num: o_num,
+        o_box_n: o_box_n,
+        p_n: p_n,
+        e_n1: e_n1,
+        e_n2: e_n2,
+        e_n3: e_n3,
+        en_this_n: en_this_n,
+        a_num: a_num,
+        arg_n: arg_n,
+        strings: strings, intern: intern, console_buf: console_buf,
+        flow: 0, comp_k: 0, comp_n: 0.0, steps: 0, rng_state: 0, step_limit: 200000000,
+        parse_error: String::from(""), last_result_k: 0, last_result_n: 0.0,
+        console_print: false,
+        global_obj: -1,
+        global_env: -1,
+        decl_env: -1,
+        flow_label: -1,
+        comp_o: -1,
+        strict_depth: 0,
+        call_depth: 0,
+        alloc_since_gc: 0,
+        last_result_o: -1,
+        mq_head: 0,
+        proto_object: -1,
+        proto_function: -1,
+        proto_array: -1,
+        proto_string: -1,
+        proto_number: -1,
+        proto_boolean: -1,
+        proto_symbol: -1,
+        proto_error: -1,
+        proto_promise: -1,
+        proto_map: -1,
+        proto_set: -1,
+        proto_date: -1,
+        proto_regexp: -1,
+        proto_weakmap: -1,
+        proto_weakset: -1,
+        ctor_object: -1,
+        ctor_function: -1,
+        ctor_array: -1,
+        ctor_string: -1,
+        ctor_number: -1,
+        ctor_boolean: -1,
+        ctor_symbol: -1,
+        ctor_error: -1,
+        ctor_promise: -1,
+        ctor_map: -1,
+        ctor_set: -1,
+        ctor_date: -1,
+        ctor_regexp: -1,
+        ctor_weakmap: -1,
+        ctor_weakset: -1,
+        ctor_type_error: -1,
+        ctor_range_error: -1,
+        ctor_ref_error: -1,
+        ctor_syntax_error: -1,
+        ctor_uri_error: -1,
+        ctor_eval_error: -1,
+        ctor_aggregate_error: -1,
+        sym_iterator: -1,
+        sym_async_iterator: -1,
+        sym_to_primitive: -1,
+        sym_to_string_tag: -1,
+        sym_has_instance: -1,
+        sym_species: -1,
+        sym_unscopables: -1,
+        sym_match: -1,
+        sym_replace: -1,
+        sym_search: -1,
+        sym_split: -1,
+        sym_is_concat_spreadable: -1,
+        nm_length: -1,
+        nm_name: -1,
+        nm_prototype: -1,
+        nm_constructor: -1,
+        nm_message: -1,
+        nm_stack: -1,
+        nm_then: -1,
+        nm_value: -1,
+        nm_done: -1,
+        nm_next: -1,
+        nm_to_string: -1,
+        nm_value_of: -1,
+        nm_to_json: -1,
+        nm_undefined: -1,
+        nm_global_this: -1,
+        host: web_host_new(),
+        host_roots: host_roots,
+    };
+}
+
+// ---- strings -------------------------------------------------
+pub fn js_str_new(vm: &mut JsVm, s: String) -> i32 {
+    vm.strings.push(s);
+    return vm.strings.len() - 1;
+}
+pub fn js_intern(vm: &mut JsVm, s: &str) -> i32 {
+    match vm.intern.get(s) {
+        Some(id) => { return id; }
+        None => {}
+    }
+    let id = js_str_new(&mut *vm, s.clone());
+    vm.intern.insert(s.clone(), id);
+    return id;
+}
+pub fn js_str_of(vm: &JsVm, id: i32) -> String {
+    if id < 0 || id >= vm.strings.len() { return String::from(""); }
+    return vm.strings[id].clone();
+}
+pub fn js_str_val(vm: &mut JsVm, s: String) -> JsVal {
+    return js_strv(js_str_new(&mut *vm, s));
+}
+pub fn js_sym_new(vm: &mut JsVm, desc: i32, key: i32) -> i32 {
+    vm.sym_desc.push(desc);
+    vm.sym_key.push(key);
+    return vm.sym_desc.len() - 1;
+}
+
+// ---- object / property / entry / env allocation --------------
+pub fn js_obj_new(vm: &mut JsVm, kind: i32, proto: i32) -> i32 {
+    vm.alloc_since_gc += 1;
+    if vm.o_free.len() > 0 {
+        let id = vm.o_free[vm.o_free.len() - 1];
+        vm.o_free.truncate(vm.o_free.len() - 1);
+        vm.o_kind[id] = kind; vm.o_proto[id] = proto;
+        vm.o_first_prop[id] = -1; vm.o_flags[id] = 1;
+        vm.o_len[id] = 0; vm.o_fn[id] = -1; vm.o_env[id] = -1;
+        vm.o_native[id] = -1; vm.o_name[id] = -1;
+        vm.o_home[id] = -1; vm.o_super[id] = -1;
+        vm.o_pstate[id] = 0; vm.o_first_entry[id] = -1;
+        vm.o_num[id] = 0.0; vm.o_box_k[id] = 0;
+        vm.o_box_n[id] = 0.0; vm.o_box_o[id] = -1;
+        vm.o_str[id] = -1; vm.o_str2[id] = -1; vm.o_mark[id] = 0;
+        return id;
+    }
+    vm.o_kind.push(kind); vm.o_proto.push(proto);
+    vm.o_first_prop.push(-1); vm.o_flags.push(1);
+    vm.o_len.push(0); vm.o_fn.push(-1); vm.o_env.push(-1);
+    vm.o_native.push(-1); vm.o_name.push(-1);
+    vm.o_home.push(-1); vm.o_super.push(-1);
+    vm.o_pstate.push(0); vm.o_first_entry.push(-1);
+    vm.o_num.push(0.0); vm.o_box_k.push(0);
+    vm.o_box_n.push(0.0); vm.o_box_o.push(-1);
+    vm.o_str.push(-1); vm.o_str2.push(-1); vm.o_mark.push(0);
+    return vm.o_kind.len() - 1;
+}
+pub fn js_plain(vm: &mut JsVm) -> i32 {
+    return js_obj_new(&mut *vm, JS_O_PLAIN, vm.proto_object);
+}
+pub fn js_array_new(vm: &mut JsVm, len: i32) -> i32 {
+    let id = js_obj_new(&mut *vm, JS_O_ARRAY, vm.proto_array);
+    vm.o_len[id] = len;
+    return id;
+}
+
+pub fn js_prop_alloc(vm: &mut JsVm) -> i32 {
+    if vm.p_free.len() > 0 {
+        let id = vm.p_free[vm.p_free.len() - 1];
+        vm.p_free.truncate(vm.p_free.len() - 1);
+        return id;
+    }
+    vm.p_name.push(-1); vm.p_k.push(0); vm.p_n.push(0.0);
+    vm.p_o.push(-1); vm.p_flags.push(0); vm.p_get.push(-1);
+    vm.p_set.push(-1); vm.p_next.push(-1);
+    return vm.p_name.len() - 1;
+}
+// Find own property row of obj by interned name id, or -1.
+pub fn js_prop_find(vm: &JsVm, obj: i32, name: i32) -> i32 {
+    let mut p = vm.o_first_prop[obj];
+    while p >= 0 {
+        if vm.p_name[p] == name { return p; }
+        p = vm.p_next[p];
+    }
+    return -1;
+}
+// Create or replace own data property row (no setter/freeze
+// checks; callers that need JS [[Set]] use js_set).
+pub fn js_prop_define(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, flags: i32) {
+    let p = js_prop_find(&*vm, obj, name);
+    if p >= 0 {
+        vm.p_k[p] = v.k; vm.p_n[p] = v.n; vm.p_o[p] = v.o;
+        vm.p_flags[p] = flags; vm.p_get[p] = -1; vm.p_set[p] = -1;
+        return;
+    }
+    let np = js_prop_alloc(&mut *vm);
+    vm.p_name[np] = name; vm.p_k[np] = v.k; vm.p_n[np] = v.n;
+    vm.p_o[np] = v.o; vm.p_flags[np] = flags;
+    vm.p_get[np] = -1; vm.p_set[np] = -1;
+    // Append at end to preserve insertion order for enumeration.
+    vm.p_next[np] = -1;
+    if vm.o_first_prop[obj] < 0 {
+        vm.o_first_prop[obj] = np;
+    } else {
+        let mut q = vm.o_first_prop[obj];
+        while vm.p_next[q] >= 0 { q = vm.p_next[q]; }
+        vm.p_next[q] = np;
+    }
+}
+pub fn js_prop_define_accessor(vm: &mut JsVm, obj: i32, name: i32, get: i32, set: i32, flags: i32) {
+    let undef = js_undef();
+    let mut f = flags;
+    if get >= 0 { f += JS_P_GET; }
+    if set >= 0 { f += JS_P_SET; }
+    js_prop_define(&mut *vm, obj, name, &undef, f);
+    let p = js_prop_find(&*vm, obj, name);
+    vm.p_get[p] = get; vm.p_set[p] = set;
+}
+pub fn js_prop_delete(vm: &mut JsVm, obj: i32, name: i32) -> bool {
+    let mut prev = -1;
+    let mut p = vm.o_first_prop[obj];
+    while p >= 0 {
+        if vm.p_name[p] == name {
+            if (vm.p_flags[p] & JS_P_C) == 0 { return false; }
+            if prev < 0 { vm.o_first_prop[obj] = vm.p_next[p]; }
+            else { vm.p_next[prev] = vm.p_next[p]; }
+            vm.p_name[p] = -1;
+            vm.p_free.push(p);
+            return true;
+        }
+        prev = p;
+        p = vm.p_next[p];
+    }
+    return true;
+}
+pub fn js_entry_alloc(vm: &mut JsVm) -> i32 {
+    if vm.e_free.len() > 0 {
+        let id = vm.e_free[vm.e_free.len() - 1];
+        vm.e_free.truncate(vm.e_free.len() - 1);
+        vm.e_next[id] = -1; vm.e_aux[id] = -1; vm.e_aux2[id] = 0;
+        return id;
+    }
+    vm.e_k1.push(0); vm.e_n1.push(0.0); vm.e_o1.push(-1);
+    vm.e_k2.push(0); vm.e_n2.push(0.0); vm.e_o2.push(-1);
+    vm.e_k3.push(0); vm.e_n3.push(0.0); vm.e_o3.push(-1);
+    vm.e_next.push(-1); vm.e_aux.push(-1); vm.e_aux2.push(0);
+    return vm.e_k1.len() - 1;
+}
+pub fn js_env_new(vm: &mut JsVm, parent: i32, obj: i32, flags: i32) -> i32 {
+    if vm.en_free.len() > 0 {
+        let id = vm.en_free[vm.en_free.len() - 1];
+        vm.en_free.truncate(vm.en_free.len() - 1);
+        vm.en_parent[id] = parent; vm.en_obj[id] = obj;
+        vm.en_this_k[id] = 0; vm.en_this_n[id] = 0.0; vm.en_this_o[id] = -1;
+        vm.en_flags[id] = flags; vm.en_home[id] = -1;
+        vm.en_super[id] = -1; vm.en_mark[id] = 0;
+        return id;
+    }
+    vm.en_parent.push(parent); vm.en_obj.push(obj);
+    vm.en_this_k.push(0); vm.en_this_n.push(0.0); vm.en_this_o.push(-1);
+    vm.en_flags.push(flags); vm.en_home.push(-1);
+    vm.en_super.push(-1); vm.en_mark.push(0);
+    return vm.en_parent.len() - 1;
+}
+
+// ---- numbers -------------------------------------------------
+pub fn js_nan() -> f64 { return 0.0 / 0.0; }
+pub fn js_inf() -> f64 { return 1.0 / 0.0; }
+pub fn js_is_nan(x: f64) -> bool { return x != x; }
+pub fn js_is_inf(x: f64) -> bool { return x == js_inf() || x == 0.0 - js_inf(); }
+
+// Parse a JS numeric literal / Number(string) body. Caller has
+// validated shape loosely; returns NaN on garbage. Mantissa is
+// accumulated in f64, so very long literals may differ by 1 ulp
+// from correctly-rounded parsing (documented limit).
+pub fn js_parse_number(s: &str) -> f64 {
+    let n = s.len();
+    let mut i = 0;
+    while i < n && js_is_space(s[i] as i32) { i += 1; }
+    let mut sign = 1.0;
+    if i < n && (s[i] as i32) == 43 { i += 1; }
+    else if i < n && (s[i] as i32) == 45 { sign = -1.0; i += 1; }
+    if i + 8 <= n && byt_substr(s, i, i + 8) == "Infinity" {
+        let mut j = i + 8;
+        while j < n && js_is_space(s[j] as i32) { j += 1; }
+        if j != n { return js_nan(); }
+        return sign * js_inf();
+    }
+    // 0x / 0b / 0o (only when no sign was consumed for Number();
+    // literals never carry a sign, so accept either way here).
+    if i + 2 < n && (s[i] as i32) == 48 {
+        let c = s[i + 1] as i32;
+        let mut radix = 0;
+        if c == 120 || c == 88 { radix = 16; }
+        else if c == 98 || c == 66 { radix = 2; }
+        else if c == 111 || c == 79 { radix = 8; }
+        if radix > 0 {
+            let mut v = 0.0;
+            let mut any = false;
+            let mut j = i + 2;
+            while j < n {
+                let d = js_digit_val(s[j] as i32);
+                if d < 0 || d >= radix { break; }
+                v = v * (radix as f64) + (d as f64);
+                any = true;
+                j += 1;
+            }
+            while j < n && js_is_space(s[j] as i32) { j += 1; }
+            if !any || j != n { return js_nan(); }
+            return sign * v;
+        }
+    }
+    let mut v = 0.0;
+    let mut digits = 0;
+    let mut frac_digits = 0;
+    while i < n && js_is_digit(s[i] as i32) {
+        v = v * 10.0 + ((s[i] as i32 - 48) as f64);
+        i += 1; digits += 1;
+    }
+    if i < n && (s[i] as i32) == 46 {
+        i += 1;
+        while i < n && js_is_digit(s[i] as i32) {
+            v = v * 10.0 + ((s[i] as i32 - 48) as f64);
+            i += 1; digits += 1; frac_digits += 1;
+        }
+    }
+    if digits == 0 { return js_nan(); }
+    let mut exp = 0 - frac_digits;
+    if i < n && ((s[i] as i32) == 101 || (s[i] as i32) == 69) {
+        i += 1;
+        let mut esign = 1;
+        if i < n && (s[i] as i32) == 43 { i += 1; }
+        else if i < n && (s[i] as i32) == 45 { esign = -1; i += 1; }
+        let mut e = 0;
+        let mut any = false;
+        while i < n && js_is_digit(s[i] as i32) {
+            e = e * 10 + (s[i] as i32 - 48);
+            if e > 10000 { e = 10000; }
+            i += 1; any = true;
+        }
+        if !any { return js_nan(); }
+        exp += esign * e;
+    }
+    while i < n && js_is_space(s[i] as i32) { i += 1; }
+    if i != n { return js_nan(); }
+    if v == 0.0 { return sign * 0.0; }
+    if exp >= 0 {
+        return sign * v * (10.0).pow(exp as f64);
+    }
+    return sign * (v / (10.0).pow((0 - exp) as f64));
+}
+pub fn js_is_space(c: i32) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+pub fn js_is_digit(c: i32) -> bool { return c >= 48 && c <= 57; }
+pub fn js_digit_val(c: i32) -> i32 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return -1;
+}
+
+// JS Number::toString (radix 10). Ferra's f64 to_string is
+// not reliable for every value (120.0 prints as "129" in
+// 4.10.0), so digits are produced exactly: decompose the
+// double into mantissa * 2^e, expand to an exact decimal
+// digit string with big-integer multiply-by-2/5, then pick
+// the shortest precision (1..17) that parses back to the
+// same double, formatted under the ECMAScript rules.
+pub fn js_digits_mul_small(digits: &mut Vec<u8>, mul: i32) {
+    let mut carry = 0;
+    let mut i = digits.len() - 1;
+    while i >= 0 {
+        let v = (digits[i] as i32 - 48) * mul + carry;
+        digits[i] = (48 + v % 10) as u8;
+        carry = v / 10;
+        i -= 1;
+    }
+    while carry > 0 {
+        let mut nd: Vec<u8> = Vec::new();
+        nd.push((48 + carry % 10) as u8);
+        let mut j = 0;
+        while j < digits.len() { nd.push(digits[j]); j += 1; }
+        digits.truncate(0);
+        let mut j2 = 0;
+        while j2 < nd.len() { digits.push(nd[j2]); j2 += 1; }
+        carry = carry / 10;
+    }
+}
+pub fn js_num_to_string(x: f64) -> String {
+    if js_is_nan(x) { return String::from("NaN"); }
+    if x == js_inf() { return String::from("Infinity"); }
+    if x == 0.0 - js_inf() { return String::from("-Infinity"); }
+    if x == 0.0 { return String::from("0"); }
+    let neg = x < 0.0;
+    let ax0 = if neg { 0.0 - x } else { x };
+    let mut ax = ax0;
+    let mut e = 0;
+    while ax >= 2.0 { ax = ax / 2.0; e += 1; }
+    while ax < 1.0 { ax = ax * 2.0; e -= 1; }
+    // ax in [1,2); mantissa integer m = ax * 2^52 (< 2^53).
+    let mut m = (ax * 4503599627370496.0) as i64;
+    let mut rev: Vec<u8> = Vec::new();
+    while m > 0 {
+        rev.push((48 + (m % (10 as i64)) as i32) as u8);
+        m = m / (10 as i64);
+    }
+    let mut digits: Vec<u8> = Vec::new();
+    let mut i = rev.len() - 1;
+    while i >= 0 { digits.push(rev[i]); i -= 1; }
+    // value = digits * 10^exp10 exactly.
+    let shift = e - 52;
+    let mut exp10 = 0;
+    if shift >= 0 {
+        let mut t = 0;
+        while t < shift { js_digits_mul_small(&mut digits, 2); t += 1; }
+    } else {
+        let mut t = 0;
+        while t < 0 - shift { js_digits_mul_small(&mut digits, 5); t += 1; }
+        exp10 = shift;
+    }
+    // Shortest precision that round-trips.
+    let mut ds: Vec<u8> = Vec::new();
+    let mut ds_exp = exp10;
+    let mut prec = 1;
+    let mut found = false;
+    while prec <= 17 && !found {
+        // Round exact digits to prec significant digits.
+        let mut rd: Vec<u8> = Vec::new();
+        let take = if prec < digits.len() { prec } else { digits.len() };
+        let mut t = 0;
+        while t < take { rd.push(digits[t]); t += 1; }
+        let mut rd_exp = exp10 + (digits.len() - take);
+        if digits.len() > prec {
+            let next = digits[prec] as i32 - 48;
+            let mut rest_nonzero = false;
+            let mut u = prec + 1;
+            while u < digits.len() {
+                if digits[u] != 48 { rest_nonzero = true; }
+                u += 1;
+            }
+            let last_odd = (rd[rd.len() - 1] as i32 - 48) % 2 == 1;
+            if next > 5 || (next == 5 && (rest_nonzero || last_odd)) {
+                let mut carry = 1;
+                let mut u2 = rd.len() - 1;
+                while u2 >= 0 && carry > 0 {
+                    let v = (rd[u2] as i32 - 48) + carry;
+                    rd[u2] = (48 + v % 10) as u8;
+                    carry = v / 10;
+                    u2 -= 1;
+                }
+                if carry > 0 {
+                    let mut nd: Vec<u8> = Vec::new();
+                    nd.push(49);
+                    let mut j = 0;
+                    while j < rd.len() { nd.push(rd[j]); j += 1; }
+                    rd = nd;
+                }
+            }
+        }
+        // Parse candidate back and compare.
+        let mut cand: Vec<u8> = Vec::new();
+        let mut t2 = 0;
+        while t2 < rd.len() { cand.push(rd[t2]); t2 += 1; }
+        cand.push(101);
+        byt_push_str(&mut cand, &format!("{}", rd_exp));
+        if js_parse_number(&byt_to_string(&cand)) == ax0 || prec == 17 {
+            ds = rd;
+            ds_exp = rd_exp;
+            found = true;
+        }
+        prec += 1;
+    }
+    // Strip trailing zeros of ds.
+    while ds.len() > 1 && ds[ds.len() - 1] == 48 {
+        ds.truncate(ds.len() - 1);
+        ds_exp += 1;
+    }
+    let k = ds.len();
+    let nn = ds_exp + k;
+    let mut out: Vec<u8> = Vec::new();
+    if neg { out.push(45); }
+    if k <= nn && nn <= 21 {
+        let mut t = 0;
+        while t < k { out.push(ds[t]); t += 1; }
+        let mut z = 0;
+        while z < nn - k { out.push(48); z += 1; }
+    } else if 0 < nn && nn <= 21 {
+        let mut t = 0;
+        while t < nn { out.push(ds[t]); t += 1; }
+        out.push(46);
+        while t < k { out.push(ds[t]); t += 1; }
+    } else if -6 < nn && nn <= 0 {
+        out.push(48); out.push(46);
+        let mut z = 0;
+        while z < 0 - nn { out.push(48); z += 1; }
+        let mut t = 0;
+        while t < k { out.push(ds[t]); t += 1; }
+    } else {
+        out.push(ds[0]);
+        if k > 1 {
+            out.push(46);
+            let mut t = 1;
+            while t < k { out.push(ds[t]); t += 1; }
+        }
+        out.push(101);
+        let e2 = nn - 1;
+        if e2 >= 0 { out.push(43); }
+        byt_push_str(&mut out, &format!("{}", e2));
+    }
+    return byt_to_string(&out);
+}
+pub fn js_parse_int_str(s: String) -> i32 {
+    let mut i = 0;
+    let mut sign = 1;
+    if s.len() > 0 && (s[0] as i32) == 45 { sign = -1; i = 1; }
+    else if s.len() > 0 && (s[0] as i32) == 43 { i = 1; }
+    let mut v = 0;
+    while i < s.len() && js_is_digit(s[i] as i32) {
+        v = v * 10 + (s[i] as i32 - 48);
+        i += 1;
+    }
+    return sign * v;
+}
+// Integer-valued f64 to decimal string (exact up to 2^53).
+pub fn js_int_to_string(x: f64) -> String {
+    if x == 0.0 { return String::from("0"); }
+    let neg = x < 0.0;
+    let mut ax = if neg { 0.0 - x } else { x };
+    let mut rev: Vec<u8> = Vec::new();
+    while ax >= 1.0 {
+        let d = ax - (ax / 10.0).floor() * 10.0;
+        rev.push((48 + (d as i32)) as u8);
+        ax = (ax / 10.0).floor();
+    }
+    let mut out: Vec<u8> = Vec::new();
+    if neg { out.push(45); }
+    let mut i = rev.len() - 1;
+    while i >= 0 { out.push(rev[i]); i -= 1; }
+    return byt_to_string(&out);
+}
+
+// ---- UTF-8 code point helpers --------------------------------
+// Decode code point at byte offset; returns (cp, byte length)
+// packed as cp * 8 + len via two out-via-return helpers below.
+pub fn js_cp_at(s: &str, i: i32) -> i32 {
+    if i < 0 || i >= s.len() { return -1; }
+    let b = s[i] as i32;
+    if b < 128 { return b; }
+    if b >= 194 && b <= 223 && i + 1 < s.len() {
+        return (b - 192) * 64 + (s[i + 1] as i32 - 128);
+    }
+    if b >= 224 && b <= 239 && i + 2 < s.len() {
+        return (b - 224) * 4096 + (s[i + 1] as i32 - 128) * 64 + (s[i + 2] as i32 - 128);
+    }
+    if b >= 240 && b <= 244 && i + 3 < s.len() {
+        return (b - 240) * 262144 + (s[i + 1] as i32 - 128) * 4096
+            + (s[i + 2] as i32 - 128) * 64 + (s[i + 3] as i32 - 128);
+    }
+    return 65533;
+}
+pub fn js_cp_len(s: &str, i: i32) -> i32 {
+    if i < 0 || i >= s.len() { return 0; }
+    let b = s[i] as i32;
+    if b < 128 { return 1; }
+    if b >= 194 && b <= 223 { return 2; }
+    if b >= 224 && b <= 239 { return 3; }
+    if b >= 240 && b <= 244 { return 4; }
+    return 1;
+}
+// Number of code points (JS length approximation, see header).
+pub fn js_str_cp_len(s: &str) -> i32 {
+    let mut n = 0;
+    let mut i = 0;
+    while i < s.len() { i += js_cp_len(s, i); n += 1; }
+    return n;
+}
+// Byte offset of code-point index idx (clamped to len).
+pub fn js_str_byte_of(s: &str, idx: i32) -> i32 {
+    let mut n = 0;
+    let mut i = 0;
+    while i < s.len() && n < idx { i += js_cp_len(s, i); n += 1; }
+    return i;
+}
+pub fn js_cp_string(cp: i32) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        byt_push_cp(&mut buf, 65533);
+    } else {
+        byt_push_cp(&mut buf, cp);
+    }
+    return byt_to_string(&buf);
+}
+
+// ---- conversions ---------------------------------------------
+pub fn js_to_bool(vm: &JsVm, v: &JsVal) -> bool {
+    if v.k == 0 || v.k == 1 { return false; }
+    if v.k == 2 { return v.n != 0.0; }
+    if v.k == 3 { return v.n != 0.0 && !js_is_nan(v.n); }
+    if v.k == 4 { return vm.strings[v.o].len() > 0; }
+    return true;
+}
+pub fn js_typeof(vm: &JsVm, v: &JsVal) -> String {
+    if v.k == 0 { return String::from("undefined"); }
+    if v.k == 1 { return String::from("object"); }
+    if v.k == 2 { return String::from("boolean"); }
+    if v.k == 3 { return String::from("number"); }
+    if v.k == 4 { return String::from("string"); }
+    if v.k == 6 { return String::from("symbol"); }
+    let ok = vm.o_kind[v.o];
+    if ok == JS_O_FUNC || ok == JS_O_NATIVE || ok == JS_O_BOUND {
+        return String::from("function");
+    }
+    return String::from("object");
+}
+pub fn js_is_callable(vm: &JsVm, v: &JsVal) -> bool {
+    if v.k != 5 { return false; }
+    let ok = vm.o_kind[v.o];
+    return ok == JS_O_FUNC || ok == JS_O_NATIVE || ok == JS_O_BOUND;
+}
+// ToPrimitive with hint: 0 default, 1 number, 2 string.
+// May throw (vm.flow). OrdinaryToPrimitive via toString/valueOf,
+// Symbol.toPrimitive honoured.
+pub fn js_to_primitive(vm: &mut JsVm, v: &JsVal, hint: i32) -> JsVal {
+    if v.k != 5 { return js_clone(v); }
+    let obj = v.o;
+    let tp = js_get_sym(&mut *vm, obj, vm.sym_to_primitive);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    if js_is_callable(&*vm, &tp) {
+        let hint_name = if hint == 1 { "number" } else if hint == 2 { "string" } else { "default" };
+        let base = vm.arg_k.len();
+        js_arg_push_str(&mut *vm, hint_name);
+        let r = js_call(&mut *vm, &tp, v, base, 1, -1);
+        vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        if r.k == 5 {
+            js_throw_type(&mut *vm, "Cannot convert object to primitive value");
+            return js_undef();
+        }
+        return r;
+    }
+    let mut first = vm.nm_value_of;
+    let mut second = vm.nm_to_string;
+    if hint == 2 || (hint == 0 && vm.o_kind[obj] == JS_O_DATE) {
+        first = vm.nm_to_string;
+        second = vm.nm_value_of;
+    }
+    let mut tries = 0;
+    while tries < 2 {
+        let name = if tries == 0 { first } else { second };
+        let m = js_get(&mut *vm, obj, name);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        if js_is_callable(&*vm, &m) {
+            let base = vm.arg_k.len();
+            let r = js_call(&mut *vm, &m, v, base, 0, -1);
+            vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            if r.k != 5 { return r; }
+        }
+        tries += 1;
+    }
+    js_throw_type(&mut *vm, "Cannot convert object to primitive value");
+    return js_undef();
+}
+pub fn js_arg_push(vm: &mut JsVm, v: &JsVal) {
+    vm.arg_k.push(v.k); vm.arg_n.push(v.n); vm.arg_o.push(v.o);
+}
+pub fn js_arg_push_str(vm: &mut JsVm, s: &str) {
+    let id = js_intern(&mut *vm, s);
+    let v = js_strv(id);
+    js_arg_push(&mut *vm, &v);
+}
+pub fn js_arg_at(vm: &mut JsVm, base: i32, i: i32, argc: i32) -> JsVal {
+    if i < 0 || i >= argc { return js_undef(); }
+    return JsVal { k: vm.arg_k[base + i], n: vm.arg_n[base + i], o: vm.arg_o[base + i] };
+}
+pub fn js_to_number(vm: &mut JsVm, v: &JsVal) -> f64 {
+    if v.k == 3 { return v.n; }
+    if v.k == 0 { return js_nan(); }
+    if v.k == 1 { return 0.0; }
+    if v.k == 2 { if v.n != 0.0 { return 1.0; } return 0.0; }
+    if v.k == 4 {
+        let s = vm.strings[v.o].clone();
+        if byt_all_ws(&s) { return 0.0; }
+        return js_parse_number(&s);
+    }
+    if v.k == 6 {
+        js_throw_type(&mut *vm, "Cannot convert a Symbol value to a number");
+        return js_nan();
+    }
+    let p = js_to_primitive(&mut *vm, v, 1);
+    if vm.flow == JS_F_THROW { return js_nan(); }
+    return js_to_number(&mut *vm, &p);
+}
+pub fn js_to_string(vm: &mut JsVm, v: &JsVal) -> String {
+    if v.k == 4 { return vm.strings[v.o].clone(); }
+    if v.k == 0 { return String::from("undefined"); }
+    if v.k == 1 { return String::from("null"); }
+    if v.k == 2 { if v.n != 0.0 { return String::from("true"); } return String::from("false"); }
+    if v.k == 3 { return js_num_to_string(v.n); }
+    if v.k == 6 {
+        js_throw_type(&mut *vm, "Cannot convert a Symbol value to a string");
+        return String::from("");
+    }
+    let p = js_to_primitive(&mut *vm, v, 2);
+    if vm.flow == JS_F_THROW { return String::from(""); }
+    return js_to_string(&mut *vm, &p);
+}
+// String() semantics: symbols describe instead of throwing.
+pub fn js_to_string_lenient(vm: &mut JsVm, v: &JsVal) -> String {
+    if v.k == 6 { return js_symbol_describe(&*vm, v.o); }
+    return js_to_string(&mut *vm, v);
+}
+pub fn js_symbol_describe(vm: &JsVm, id: i32) -> String {
+    let d = vm.sym_desc[id];
+    if d < 0 { return String::from("Symbol()"); }
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, "Symbol(");
+    byt_push_str(&mut buf, &vm.strings[d]);
+    byt_push_str(&mut buf, ")");
+    return byt_to_string(&buf);
+}
+pub fn js_to_integer(vm: &mut JsVm, v: &JsVal) -> f64 {
+    let x = js_to_number(&mut *vm, v);
+    if js_is_nan(x) { return 0.0; }
+    if js_is_inf(x) || x == 0.0 { return x; }
+    if x > 0.0 { return x.floor(); }
+    return x.ceil();
+}
+pub fn js_to_int32(x: f64) -> i32 {
+    if js_is_nan(x) || js_is_inf(x) || x == 0.0 { return 0; }
+    let mut m = x - (x / 4294967296.0).floor() * 4294967296.0;
+    if m >= 2147483648.0 { m -= 4294967296.0; }
+    return m as i32;
+}
+pub fn js_to_uint32(x: f64) -> f64 {
+    if js_is_nan(x) || js_is_inf(x) || x == 0.0 { return 0.0; }
+    let t = if x > 0.0 { x.floor() } else { x.ceil() };
+    return t - (t / 4294967296.0).floor() * 4294967296.0;
+}
+pub fn js_to_length(vm: &mut JsVm, v: &JsVal) -> i32 {
+    let x = js_to_integer(&mut *vm, v);
+    if x <= 0.0 { return 0; }
+    if x > 2147483647.0 { return 2147483647; }
+    return x as i32;
+}
+
+// ---- equality --------------------------------------------------
+pub fn js_strict_eq(vm: &JsVm, a: &JsVal, b: &JsVal) -> bool {
+    if a.k != b.k { return false; }
+    if a.k == 0 || a.k == 1 { return true; }
+    if a.k == 2 || a.k == 3 { return a.n == b.n; }
+    if a.k == 4 { return vm.strings[a.o] == vm.strings[b.o]; }
+    return a.o == b.o;
+}
+pub fn js_same_value(vm: &JsVm, a: &JsVal, b: &JsVal) -> bool {
+    if a.k == 3 && b.k == 3 {
+        if js_is_nan(a.n) && js_is_nan(b.n) { return true; }
+        if a.n == 0.0 && b.n == 0.0 {
+            return (1.0 / a.n) == (1.0 / b.n);
+        }
+    }
+    return js_strict_eq(&*vm, a, b);
+}
+pub fn js_same_value_zero(vm: &JsVm, a: &JsVal, b: &JsVal) -> bool {
+    if a.k == 3 && b.k == 3 && js_is_nan(a.n) && js_is_nan(b.n) { return true; }
+    return js_strict_eq(&*vm, a, b);
+}
+pub fn js_abstract_eq(vm: &mut JsVm, a: &JsVal, b: &JsVal) -> bool {
+    if a.k == b.k { return js_strict_eq(&*vm, a, b); }
+    if (a.k == 0 && b.k == 1) || (a.k == 1 && b.k == 0) { return true; }
+    if a.k == 0 || a.k == 1 || b.k == 0 || b.k == 1 { return false; }
+    if a.k == 2 {
+        let an = js_num(if a.n != 0.0 { 1.0 } else { 0.0 });
+        return js_abstract_eq(&mut *vm, &an, b);
+    }
+    if b.k == 2 {
+        let bn = js_num(if b.n != 0.0 { 1.0 } else { 0.0 });
+        return js_abstract_eq(&mut *vm, a, &bn);
+    }
+    if a.k == 5 && (b.k == 3 || b.k == 4 || b.k == 6) {
+        let p = js_to_primitive(&mut *vm, a, 0);
+        if vm.flow == JS_F_THROW { return false; }
+        return js_abstract_eq(&mut *vm, &p, b);
+    }
+    if b.k == 5 && (a.k == 3 || a.k == 4 || a.k == 6) {
+        let p = js_to_primitive(&mut *vm, b, 0);
+        if vm.flow == JS_F_THROW { return false; }
+        return js_abstract_eq(&mut *vm, a, &p);
+    }
+    if (a.k == 3 && b.k == 4) || (a.k == 4 && b.k == 3) {
+        let an = js_to_number(&mut *vm, a);
+        let bn = js_to_number(&mut *vm, b);
+        return an == bn;
+    }
+    return false;
+}
+
+// ---- property access -------------------------------------------
+// Canonical array index from a name string, or -1.
+pub fn js_array_index(s: &str) -> i32 {
+    if s.len() == 0 || s.len() > 10 { return -1; }
+    if s.len() > 1 && (s[0] as i32) == 48 { return -1; }
+    let mut v: i64 = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if !js_is_digit(c) { return -1; }
+        v = v * 10 + ((c - 48) as i64);
+        i += 1;
+    }
+    if v >= 4294967295 { return -1; }
+    return v as i32;
+}
+pub fn js_index_name(vm: &mut JsVm, idx: i32) -> i32 {
+    let s = format!("{}", idx);
+    return js_intern(&mut *vm, &s);
+}
+// Symbol property names are encoded as interned strings with a
+// \x01 prefix + symbol id, so one property arena serves both.
+// They never collide with user strings (which cannot contain
+// the prefix followed by digits only... a user string could;
+// the prefix byte makes collision practically impossible and
+// enumeration filters them out).
+pub fn js_sym_prop_name(vm: &mut JsVm, sym: i32) -> i32 {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.push(1);
+    byt_push_str(&mut buf, &format!("{}", sym));
+    let s = byt_to_string(&buf);
+    return js_intern(&mut *vm, &s);
+}
+pub fn js_is_sym_name(vm: &JsVm, name: i32) -> bool {
+    let s = &vm.strings[name];
+    return s.len() > 1 && (s[0] as i32) == 1;
+}
+pub fn js_sym_of_name(vm: &JsVm, name: i32) -> i32 {
+    let s = vm.strings[name].clone();
+    return js_parse_int_str(byt_substr(&s, 1, s.len()));
+}
+// Property key value -> interned name id (ToPropertyKey).
+pub fn js_to_prop_key(vm: &mut JsVm, v: &JsVal) -> i32 {
+    if v.k == 6 { return js_sym_prop_name(&mut *vm, v.o); }
+    if v.k == 4 { return js_intern(&mut *vm, &vm.strings[v.o].clone()); }
+    let p = js_to_primitive(&mut *vm, v, 2);
+    if vm.flow == JS_F_THROW { return vm.nm_undefined; }
+    if p.k == 6 { return js_sym_prop_name(&mut *vm, p.o); }
+    let s = js_to_string(&mut *vm, &p);
+    return js_intern(&mut *vm, &s);
+}
+
+// [[Get]] on an object id. Receiver defaults to the object.
+pub fn js_get(vm: &mut JsVm, obj: i32, name: i32) -> JsVal {
+    let recv = js_objv(obj);
+    return js_get_recv(&mut *vm, obj, name, &recv);
+}
+pub fn js_get_recv(vm: &mut JsVm, obj: i32, name: i32, recv: &JsVal) -> JsVal {
+    let mut cur = obj;
+    let mut depth = 0;
+    while cur >= 0 && depth < 1000 {
+        // Virtual properties.
+        if cur == obj {
+            let ok = vm.o_kind[cur];
+            if ok == JS_O_ARRAY && name == vm.nm_length {
+                return js_num(vm.o_len[cur] as f64);
+            }
+            if ok == JS_O_BOXED && vm.o_box_k[cur] == 4 {
+                if name == vm.nm_length {
+                    let s = vm.strings[vm.o_str[cur]].clone();
+                    return js_num(js_str_cp_len(&s) as f64);
+                }
+                let idx = js_array_index(&vm.strings[name].clone());
+                if idx >= 0 {
+                    let s = vm.strings[vm.o_str[cur]].clone();
+                    if idx < js_str_cp_len(&s) {
+                        let b = js_str_byte_of(&s, idx);
+                        let cp = js_cp_at(&s, b);
+                        return js_str_val(&mut *vm, js_cp_string(cp));
+                    }
+                }
+            }
+            if ok == JS_O_REGEXP {
+                let nm = vm.strings[name].clone();
+                if nm == "source" { return js_strv(vm.o_str[cur]); }
+                if nm == "flags" { return js_strv(vm.o_str2[cur]); }
+                if nm == "global" { return js_bool(js_regexp_has_flag(&mut *vm, cur, 103)); }
+                if nm == "ignoreCase" { return js_bool(js_regexp_has_flag(&mut *vm, cur, 105)); }
+                if nm == "multiline" { return js_bool(js_regexp_has_flag(&mut *vm, cur, 109)); }
+                if nm == "dotAll" { return js_bool(js_regexp_has_flag(&mut *vm, cur, 115)); }
+                if nm == "sticky" { return js_bool(js_regexp_has_flag(&mut *vm, cur, 121)); }
+                if nm == "unicode" { return js_bool(js_regexp_has_flag(&mut *vm, cur, 117)); }
+                if nm == "hasIndices" { return js_bool(js_regexp_has_flag(&mut *vm, cur, 100)); }
+            }
+        }
+        let p = js_prop_find(&*vm, cur, name);
+        if p >= 0 {
+            if (vm.p_flags[p] & JS_P_GET) != 0 {
+                let g = vm.p_get[p];
+                if g < 0 { return js_undef(); }
+                let gv = js_objv(g);
+                let base = vm.arg_k.len();
+                let r = js_call(&mut *vm, &gv, recv, base, 0, -1);
+                vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
+                return r;
+            }
+            return JsVal { k: vm.p_k[p], n: vm.p_n[p], o: vm.p_o[p] };
+        }
+        cur = vm.o_proto[cur];
+        depth += 1;
+    }
+    return js_undef();
+}
+pub fn js_get_sym(vm: &mut JsVm, obj: i32, sym: i32) -> JsVal {
+    let name = js_sym_prop_name(&mut *vm, sym);
+    return js_get(&mut *vm, obj, name);
+}
+// [[Get]] on any value (boxes primitives; throws on null/undef).
+pub fn js_get_value(vm: &mut JsVm, v: &JsVal, name: i32) -> JsVal {
+    if v.k == 5 { return js_get(&mut *vm, v.o, name); }
+    if v.k == 0 || v.k == 1 {
+        let nm = js_str_of(&*vm, name);
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "Cannot read properties of ");
+        byt_push_str(&mut buf, if v.k == 0 { "undefined" } else { "null" });
+        byt_push_str(&mut buf, " (reading '");
+        byt_push_str(&mut buf, &nm);
+        byt_push_str(&mut buf, "')");
+        let msg = byt_to_string(&buf);
+        js_throw_type(&mut *vm, &msg);
+        return js_undef();
+    }
+    if v.k == 4 {
+        let s = vm.strings[v.o].clone();
+        if name == vm.nm_length { return js_num(js_str_cp_len(&s) as f64); }
+        let idx = js_array_index(&vm.strings[name].clone());
+        if idx >= 0 && idx < js_str_cp_len(&s) {
+            let b = js_str_byte_of(&s, idx);
+            return js_str_val(&mut *vm, js_cp_string(js_cp_at(&s, b)));
+        }
+        return js_get_recv(&mut *vm, vm.proto_string, name, v);
+    }
+    if v.k == 3 { return js_get_recv(&mut *vm, vm.proto_number, name, v); }
+    if v.k == 2 { return js_get_recv(&mut *vm, vm.proto_boolean, name, v); }
+    if v.k == 6 { return js_get_recv(&mut *vm, vm.proto_symbol, name, v); }
+    return js_undef();
+}
+pub fn js_has(vm: &mut JsVm, obj: i32, name: i32) -> bool {
+    let mut cur = obj;
+    let mut depth = 0;
+    while cur >= 0 && depth < 1000 {
+        if cur == obj {
+            if vm.o_kind[cur] == JS_O_ARRAY && name == vm.nm_length { return true; }
+            if vm.o_kind[cur] == JS_O_BOXED && vm.o_box_k[cur] == 4 {
+                if name == vm.nm_length { return true; }
+                let idx = js_array_index(&vm.strings[name].clone());
+                if idx >= 0 {
+                    let s = vm.strings[vm.o_str[cur]].clone();
+                    if idx < js_str_cp_len(&s) { return true; }
+                }
+            }
+        }
+        if js_prop_find(&*vm, cur, name) >= 0 { return true; }
+        cur = vm.o_proto[cur];
+        depth += 1;
+    }
+    return false;
+}
+pub fn js_has_own(vm: &mut JsVm, obj: i32, name: i32) -> bool {
+    if vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length { return true; }
+    if vm.o_kind[obj] == JS_O_BOXED && vm.o_box_k[obj] == 4 {
+        if name == vm.nm_length { return true; }
+        let idx = js_array_index(&vm.strings[name].clone());
+        if idx >= 0 {
+            let s = vm.strings[vm.o_str[obj]].clone();
+            if idx < js_str_cp_len(&s) { return true; }
+        }
+    }
+    return js_prop_find(&*vm, obj, name) >= 0;
+}
+
+// [[Set]] on an object. strict: throw on failure. Returns success.
+pub fn js_set(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, strict: bool) -> bool {
+    let recv = js_objv(obj);
+    return js_set_recv(&mut *vm, obj, name, v, &recv, strict);
+}
+pub fn js_set_recv(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, recv: &JsVal, strict: bool) -> bool {
+    // Array length.
+    if vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length {
+        let num = js_to_number(&mut *vm, v);
+        if vm.flow == JS_F_THROW { return false; }
+        let u = js_to_uint32(num);
+        if u != num {
+            js_throw_range(&mut *vm, "Invalid array length");
+            return false;
+        }
+        let new_len = u as i32;
+        if new_len < vm.o_len[obj] {
+            // Delete indices >= new_len (best effort).
+            let mut p = vm.o_first_prop[obj];
+            let mut doomed: Vec<i32> = Vec::new();
+            while p >= 0 {
+                let idx = js_array_index(&vm.strings[vm.p_name[p]].clone());
+                if idx >= new_len { doomed.push(vm.p_name[p]); }
+                p = vm.p_next[p];
+            }
+            let mut i = 0;
+            while i < doomed.len() {
+                js_prop_delete(&mut *vm, obj, doomed[i]);
+                i += 1;
+            }
+        }
+        vm.o_len[obj] = new_len;
+        return true;
+    }
+    // Own property?
+    let own = js_prop_find(&*vm, obj, name);
+    if own >= 0 {
+        if (vm.p_flags[own] & JS_P_SET) != 0 {
+            let s = vm.p_set[own];
+            if s < 0 {
+                if strict { js_throw_type(&mut *vm, "Cannot set property (only a getter)"); }
+                return false;
+            }
+            let sv = js_objv(s);
+            let base = vm.arg_k.len();
+            js_arg_push(&mut *vm, v);
+            js_call(&mut *vm, &sv, recv, base, 1, -1);
+            vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
+            return vm.flow != JS_F_THROW;
+        }
+        if (vm.p_flags[own] & JS_P_GET) != 0 {
+            if strict { js_throw_type(&mut *vm, "Cannot set property (only a getter)"); }
+            return false;
+        }
+        if (vm.p_flags[own] & JS_P_W) == 0 {
+            if strict { js_throw_type(&mut *vm, "Cannot assign to read only property"); }
+            return false;
+        }
+        vm.p_k[own] = v.k; vm.p_n[own] = v.n; vm.p_o[own] = v.o;
+        return true;
+    }
+    // Inherited accessor / read-only data?
+    let mut cur = vm.o_proto[obj];
+    let mut depth = 0;
+    while cur >= 0 && depth < 1000 {
+        let p = js_prop_find(&*vm, cur, name);
+        if p >= 0 {
+            if (vm.p_flags[p] & JS_P_SET) != 0 {
+                let s = vm.p_set[p];
+                if s < 0 {
+                    if strict { js_throw_type(&mut *vm, "Cannot set property (only a getter)"); }
+                    return false;
+                }
+                let sv = js_objv(s);
+                let base = vm.arg_k.len();
+                js_arg_push(&mut *vm, v);
+                js_call(&mut *vm, &sv, recv, base, 1, -1);
+                vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
+                return vm.flow != JS_F_THROW;
+            }
+            if (vm.p_flags[p] & JS_P_GET) != 0 {
+                if strict { js_throw_type(&mut *vm, "Cannot set property (only a getter)"); }
+                return false;
+            }
+            if (vm.p_flags[p] & JS_P_W) == 0 {
+                if strict { js_throw_type(&mut *vm, "Cannot assign to read only property"); }
+                return false;
+            }
+            break;
+        }
+        cur = vm.o_proto[cur];
+        depth += 1;
+    }
+    if (vm.o_flags[obj] & 1) == 0 {
+        if strict { js_throw_type(&mut *vm, "Cannot add property, object is not extensible"); }
+        return false;
+    }
+    js_prop_define(&mut *vm, obj, name, v, JS_P_DEF);
+    if vm.o_kind[obj] == JS_O_ARRAY {
+        let idx = js_array_index(&vm.strings[name].clone());
+        if idx >= vm.o_len[obj] && idx >= 0 { vm.o_len[obj] = idx + 1; }
+    }
+    return true;
+}
+pub fn js_set_value(vm: &mut JsVm, v: &JsVal, name: i32, val: &JsVal, strict: bool) -> bool {
+    if v.k == 5 { return js_set(&mut *vm, v.o, name, val, strict); }
+    if v.k == 0 || v.k == 1 {
+        let nm = js_str_of(&*vm, name);
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "Cannot set properties of ");
+        byt_push_str(&mut buf, if v.k == 0 { "undefined" } else { "null" });
+        byt_push_str(&mut buf, " (setting '");
+        byt_push_str(&mut buf, &nm);
+        byt_push_str(&mut buf, "')");
+        let msg = byt_to_string(&buf);
+        js_throw_type(&mut *vm, &msg);
+        return false;
+    }
+    if strict {
+        js_throw_type(&mut *vm, "Cannot create property on primitive");
+        return false;
+    }
+    return false;
+}
+pub fn js_delete(vm: &mut JsVm, obj: i32, name: i32, strict: bool) -> bool {
+    if vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length {
+        if strict { js_throw_type(&mut *vm, "Cannot delete property 'length'"); }
+        return false;
+    }
+    let ok = js_prop_delete(&mut *vm, obj, name);
+    if !ok && strict {
+        js_throw_type(&mut *vm, "Cannot delete property");
+    }
+    return ok;
+}
+// Own keys in spec order: integer indices ascending, then
+// string names in insertion order, then symbols. mode:
+// 0 = enumerable strings, 1 = all strings, 2 = all incl symbols,
+// 3 = enumerable incl symbols (for spread/assign).
+pub fn js_own_keys(vm: &mut JsVm, obj: i32, mode: i32) -> Vec<i32> {
+    let mut idx_names: Vec<i32> = Vec::new();
+    let mut idx_vals: Vec<i32> = Vec::new();
+    let mut str_names: Vec<i32> = Vec::new();
+    let mut sym_names: Vec<i32> = Vec::new();
+    if vm.o_kind[obj] == JS_O_ARRAY && mode != 0 && mode != 3 {
+        str_names.push(vm.nm_length);
+    }
+    if vm.o_kind[obj] == JS_O_BOXED && vm.o_box_k[obj] == 4 {
+        let s = vm.strings[vm.o_str[obj]].clone();
+        let clen = js_str_cp_len(&s);
+        let mut i = 0;
+        while i < clen {
+            idx_names.push(js_index_name(&mut *vm, i));
+            idx_vals.push(i);
+            i += 1;
+        }
+        if mode != 0 && mode != 3 { str_names.push(vm.nm_length); }
+    }
+    let mut p = vm.o_first_prop[obj];
+    while p >= 0 {
+        let name = vm.p_name[p];
+        let enumerable = (vm.p_flags[p] & JS_P_E) != 0;
+        let is_sym = js_is_sym_name(&*vm, name);
+        let want = if mode == 0 { enumerable && !is_sym }
+            else if mode == 1 { !is_sym }
+            else if mode == 2 { true }
+            else { enumerable };
+        if want {
+            if is_sym {
+                sym_names.push(name);
+            } else {
+                let idx = js_array_index(&vm.strings[name].clone());
+                if idx >= 0 {
+                    idx_names.push(name);
+                    idx_vals.push(idx);
+                } else if !(vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length) {
+                    str_names.push(name);
+                }
+            }
+        }
+        p = vm.p_next[p];
+    }
+    // Insertion sort indices ascending (usually already sorted).
+    let mut i = 1;
+    while i < idx_vals.len() {
+        let mut j = i;
+        while j > 0 && idx_vals[j - 1] > idx_vals[j] {
+            let tv = idx_vals[j]; idx_vals[j] = idx_vals[j - 1]; idx_vals[j - 1] = tv;
+            let tn = idx_names[j]; idx_names[j] = idx_names[j - 1]; idx_names[j - 1] = tn;
+            j -= 1;
+        }
+        i += 1;
+    }
+    let mut out: Vec<i32> = Vec::new();
+    let mut t = 0;
+    while t < idx_names.len() { out.push(idx_names[t]); t += 1; }
+    // length (mode 1/2) sorts after indices but before other
+    // strings only if it was inserted first; spec order puts it
+    // in creation order among strings — arrays create it first.
+    t = 0;
+    while t < str_names.len() { out.push(str_names[t]); t += 1; }
+    t = 0;
+    while t < sym_names.len() { out.push(sym_names[t]); t += 1; }
+    return out;
+}
+
+// ---- errors ----------------------------------------------------
+pub fn js_error_new(vm: &mut JsVm, proto: i32, name: &str, msg: &str) -> i32 {
+    let obj = js_obj_new(&mut *vm, JS_O_PLAIN, proto);
+    let nm = js_intern(&mut *vm, "name");
+    let nv = js_str_val(&mut *vm, String::from(name));
+    js_prop_define(&mut *vm, obj, nm, &nv, JS_P_W | JS_P_C);
+    let mv = js_str_val(&mut *vm, String::from(msg));
+    js_prop_define(&mut *vm, obj, vm.nm_message, &mv, JS_P_W | JS_P_C);
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, name);
+    byt_push_str(&mut buf, ": ");
+    byt_push_str(&mut buf, msg);
+    let sv = js_str_val(&mut *vm, byt_to_string(&buf));
+    js_prop_define(&mut *vm, obj, vm.nm_stack, &sv, JS_P_W | JS_P_C);
+    return obj;
+}
+pub fn js_throw_val(vm: &mut JsVm, v: &JsVal) {
+    vm.flow = JS_F_THROW;
+    vm.comp_k = v.k; vm.comp_n = v.n; vm.comp_o = v.o;
+}
+pub fn js_throw_type(vm: &mut JsVm, msg: &str) {
+    if vm.flow == JS_F_THROW { return; }
+    let proto = if vm.proto_error >= 0 {
+        let p = js_get(&mut *vm, vm.ctor_type_error, vm.nm_prototype);
+        if p.k == 5 { p.o } else { vm.proto_error }
+    } else { -1 };
+    let e = js_error_new(&mut *vm, proto, "TypeError", msg);
+    let v = js_objv(e);
+    js_throw_val(&mut *vm, &v);
+}
+pub fn js_throw_range(vm: &mut JsVm, msg: &str) {
+    if vm.flow == JS_F_THROW { return; }
+    let p = js_get(&mut *vm, vm.ctor_range_error, vm.nm_prototype);
+    let proto = if p.k == 5 { p.o } else { vm.proto_error };
+    let e = js_error_new(&mut *vm, proto, "RangeError", msg);
+    let v = js_objv(e);
+    js_throw_val(&mut *vm, &v);
+}
+pub fn js_throw_ref(vm: &mut JsVm, msg: &str) {
+    if vm.flow == JS_F_THROW { return; }
+    let p = js_get(&mut *vm, vm.ctor_ref_error, vm.nm_prototype);
+    let proto = if p.k == 5 { p.o } else { vm.proto_error };
+    let e = js_error_new(&mut *vm, proto, "ReferenceError", msg);
+    let v = js_objv(e);
+    js_throw_val(&mut *vm, &v);
+}
+pub fn js_throw_syntax(vm: &mut JsVm, msg: &str) {
+    if vm.flow == JS_F_THROW { return; }
+    let p = js_get(&mut *vm, vm.ctor_syntax_error, vm.nm_prototype);
+    let proto = if p.k == 5 { p.o } else { vm.proto_error };
+    let e = js_error_new(&mut *vm, proto, "SyntaxError", msg);
+    let v = js_objv(e);
+    js_throw_val(&mut *vm, &v);
+}
+// Human-readable form of a thrown value / any value for hosts.
+pub fn js_describe(vm: &mut JsVm, v: &JsVal) -> String {
+    if v.k == 5 {
+        let nm_id = js_intern(&mut *vm, "name");
+        let name = js_get(&mut *vm, v.o, nm_id);
+        let msg = js_get(&mut *vm, v.o, vm.nm_message);
+        if name.k == 4 && msg.k == 4 {
+            let mut buf: Vec<u8> = Vec::new();
+            byt_push_str(&mut buf, &vm.strings[name.o]);
+            byt_push_str(&mut buf, ": ");
+            byt_push_str(&mut buf, &vm.strings[msg.o]);
+            return byt_to_string(&buf);
+        }
+    }
+    let saved = vm.flow;
+    vm.flow = JS_F_NORMAL;
+    let s = js_to_string_lenient(&mut *vm, v);
+    vm.flow = saved;
+    return s;
+}
+
+// ---- mark-sweep GC ---------------------------------------------
+// Roots: global object/envs, prototype/ctor registry, argument
+// stack, root env stack, completion value, microtask queue,
+// last result. Marking is iterative (explicit work stack).
+pub fn js_collect(vm: &mut JsVm) {
+    let mut i = 0;
+    while i < vm.o_mark.len() { vm.o_mark[i] = 0; i += 1; }
+    i = 0;
+    while i < vm.en_mark.len() { vm.en_mark[i] = 0; i += 1; }
+    let mut stack: Vec<i32> = Vec::new();     // object ids
+    let mut env_stack: Vec<i32> = Vec::new();
+    js_gc_root_obj(&*vm, &mut stack, vm.global_obj);
+    let protos: Vec<i32> = js_gc_registry(&*vm);
+    i = 0;
+    while i < protos.len() { js_gc_root_obj(&*vm, &mut stack, protos[i]); i += 1; }
+    js_gc_root_val(&*vm, &mut stack, vm.comp_k, vm.comp_o);
+    js_gc_root_val(&*vm, &mut stack, vm.last_result_k, vm.last_result_o);
+    // Host-held objects (listeners, timers, wrappers, ...).
+    i = 0;
+    while i < vm.host_roots.len() {
+        js_gc_root_obj(&*vm, &mut stack, vm.host_roots[i]);
+        i += 1;
+    }
+    i = 0;
+    while i < vm.arg_k.len() {
+        js_gc_root_val(&*vm, &mut stack, vm.arg_k[i], vm.arg_o[i]);
+        i += 1;
+    }
+    i = vm.mq_head;
+    while i < vm.mq.len() {
+        let e = vm.mq[i];
+        js_gc_root_val(&*vm, &mut stack, vm.e_k1[e], vm.e_o1[e]);
+        js_gc_root_val(&*vm, &mut stack, vm.e_k2[e], vm.e_o2[e]);
+        js_gc_root_val(&*vm, &mut stack, vm.e_k3[e], vm.e_o3[e]);
+        if vm.e_aux[e] >= 0 { js_gc_root_obj(&*vm, &mut stack, vm.e_aux[e]); }
+        i += 1;
+    }
+    if vm.global_env >= 0 { env_stack.push(vm.global_env); }
+    if vm.decl_env >= 0 { env_stack.push(vm.decl_env); }
+    i = 0;
+    while i < vm.root_envs.len() { env_stack.push(vm.root_envs[i]); i += 1; }
+    // Mark loop: objects push props/entries/env; envs push obj/parent.
+    while stack.len() > 0 || env_stack.len() > 0 {
+        while env_stack.len() > 0 {
+            let e = env_stack[env_stack.len() - 1];
+            env_stack.truncate(env_stack.len() - 1);
+            if e < 0 || e >= vm.en_mark.len() || vm.en_mark[e] != 0 { continue; }
+            vm.en_mark[e] = 1;
+            if vm.en_parent[e] >= 0 { env_stack.push(vm.en_parent[e]); }
+            js_gc_root_obj(&*vm, &mut stack, vm.en_obj[e]);
+            js_gc_root_val(&*vm, &mut stack, vm.en_this_k[e], vm.en_this_o[e]);
+            if vm.en_home[e] >= 0 { js_gc_root_obj(&*vm, &mut stack, vm.en_home[e]); }
+            if vm.en_super[e] >= 0 { js_gc_root_obj(&*vm, &mut stack, vm.en_super[e]); }
+        }
+        if stack.len() == 0 { break; }
+        let obj = stack[stack.len() - 1];
+        stack.truncate(stack.len() - 1);
+        if obj < 0 || obj >= vm.o_mark.len() || vm.o_mark[obj] != 0 { continue; }
+        // Skip free-listed rows: they have kind -1 after sweep.
+        if vm.o_kind[obj] < 0 { continue; }
+        vm.o_mark[obj] = 1;
+        if vm.o_proto[obj] >= 0 { stack.push(vm.o_proto[obj]); }
+        if vm.o_home[obj] >= 0 { stack.push(vm.o_home[obj]); }
+        if vm.o_super[obj] >= 0 { stack.push(vm.o_super[obj]); }
+        let ok = vm.o_kind[obj];
+        if ok == JS_O_FUNC {
+            if vm.o_env[obj] >= 0 { env_stack.push(vm.o_env[obj]); }
+        } else if ok == JS_O_BOUND || ok == JS_O_NATIVE {
+            if vm.o_fn[obj] >= 0 && ok == JS_O_BOUND { stack.push(vm.o_fn[obj]); }
+            if vm.o_env[obj] >= 0 { stack.push(vm.o_env[obj]); }
+            js_gc_root_val(&*vm, &mut stack, vm.o_box_k[obj], vm.o_box_o[obj]);
+        } else if ok == JS_O_PROMISE || ok == JS_O_BOXED {
+            js_gc_root_val(&*vm, &mut stack, vm.o_box_k[obj], vm.o_box_o[obj]);
+        }
+        // Properties.
+        let mut p = vm.o_first_prop[obj];
+        while p >= 0 {
+            js_gc_root_val(&*vm, &mut stack, vm.p_k[p], vm.p_o[p]);
+            if vm.p_get[p] >= 0 { stack.push(vm.p_get[p]); }
+            if vm.p_set[p] >= 0 { stack.push(vm.p_set[p]); }
+            p = vm.p_next[p];
+        }
+        // Entries: map/set pairs, promise reactions. Weak
+        // collections do not mark keys (values are marked —
+        // a documented simplification).
+        let mut e = vm.o_first_entry[obj];
+        while e >= 0 {
+            if ok != JS_O_WEAKMAP && ok != JS_O_WEAKSET {
+                js_gc_root_val(&*vm, &mut stack, vm.e_k1[e], vm.e_o1[e]);
+            }
+            js_gc_root_val(&*vm, &mut stack, vm.e_k2[e], vm.e_o2[e]);
+            js_gc_root_val(&*vm, &mut stack, vm.e_k3[e], vm.e_o3[e]);
+            if ok == JS_O_PROMISE && vm.e_aux[e] >= 0 {
+                stack.push(vm.e_aux[e]);
+            }
+            e = vm.e_next[e];
+        }
+    }
+    // Sweep objects.
+    vm.o_free.truncate(0);
+    i = 0;
+    while i < vm.o_kind.len() {
+        if vm.o_mark[i] == 0 && vm.o_kind[i] >= 0 {
+            let mut p = vm.o_first_prop[i];
+            while p >= 0 {
+                let nx = vm.p_next[p];
+                vm.p_name[p] = -1;
+                vm.p_free.push(p);
+                p = nx;
+            }
+            let mut e = vm.o_first_entry[i];
+            while e >= 0 {
+                let nx = vm.e_next[e];
+                vm.e_free.push(e);
+                e = nx;
+            }
+            vm.o_kind[i] = -1;
+            vm.o_first_prop[i] = -1;
+            vm.o_first_entry[i] = -1;
+            vm.o_free.push(i);
+        }
+        i += 1;
+    }
+    vm.en_free.truncate(0);
+    i = 0;
+    while i < vm.en_parent.len() {
+        if vm.en_mark[i] == 0 && vm.en_obj[i] >= 0 {
+            vm.en_obj[i] = -1;
+            vm.en_free.push(i);
+        }
+        i += 1;
+    }
+    vm.alloc_since_gc = 0;
+}
+pub fn js_gc_root_obj(vm: &JsVm, stack: &mut Vec<i32>, obj: i32) {
+    if obj >= 0 && obj < vm.o_mark.len() && vm.o_mark[obj] == 0 {
+        stack.push(obj);
+    }
+}
+pub fn js_gc_root_val(vm: &JsVm, stack: &mut Vec<i32>, k: i32, o: i32) {
+    if k == 5 { js_gc_root_obj(&*vm, stack, o); }
+}
+pub fn js_gc_registry(vm: &JsVm) -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(vm.proto_object); v.push(vm.proto_function);
+    v.push(vm.proto_array); v.push(vm.proto_string);
+    v.push(vm.proto_number); v.push(vm.proto_boolean);
+    v.push(vm.proto_symbol); v.push(vm.proto_error);
+    v.push(vm.proto_promise); v.push(vm.proto_map);
+    v.push(vm.proto_set); v.push(vm.proto_date);
+    v.push(vm.proto_regexp); v.push(vm.proto_weakmap);
+    v.push(vm.proto_weakset);
+    v.push(vm.ctor_object); v.push(vm.ctor_function);
+    v.push(vm.ctor_array); v.push(vm.ctor_string);
+    v.push(vm.ctor_number); v.push(vm.ctor_boolean);
+    v.push(vm.ctor_symbol); v.push(vm.ctor_error);
+    v.push(vm.ctor_promise); v.push(vm.ctor_map);
+    v.push(vm.ctor_set); v.push(vm.ctor_date);
+    v.push(vm.ctor_regexp); v.push(vm.ctor_weakmap);
+    v.push(vm.ctor_weakset); v.push(vm.ctor_type_error);
+    v.push(vm.ctor_range_error); v.push(vm.ctor_ref_error);
+    v.push(vm.ctor_syntax_error); v.push(vm.ctor_uri_error);
+    v.push(vm.ctor_eval_error); v.push(vm.ctor_aggregate_error);
+    return v;
+}
+pub fn js_live_objects(vm: &JsVm) -> i32 {
+    let mut n = 0;
+    let mut i = 0;
+    while i < vm.o_kind.len() {
+        if vm.o_kind[i] >= 0 { n += 1; }
+        i += 1;
+    }
+    return n;
+}

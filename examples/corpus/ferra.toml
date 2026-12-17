@@ -1,0 +1,11 @@
+[package]
+name = "corpus"
+version = "0.6.0"
+edition = "1"
+
+[dependencies]
+ferbrowser = { path = "../.." }
+
+[[bin]]
+name = "corpus"
+path = "src/main.fer"

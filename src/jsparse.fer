@@ -1,0 +1,2112 @@
+// jsparse — JavaScript lexer + recursive-descent/Pratt parser
+// producing the AST arena in JsVm (see js.fer for node kinds).
+// One token of lookahead; regex-vs-divide by previous-token
+// rule; template literals via a brace stack in the lexer;
+// arrow functions by speculative parameter parse with state
+// restore. ASI: a statement may end at a newline, `}` or EOF
+// (restricted productions return/break/continue/postfix ++--
+// honour the newline). Modules (import/export declarations)
+// are a Stage 5a syntax error; dynamic import() parses and
+// rejects at runtime until a host loader exists.
+
+pub const JS_A_CHAIN: i32 = 58;  // a=base, b=first segment (member/call, a=-1)
+pub const JS_A_IMPORT_CALL: i32 = 59; // a=specifier expr
+
+// Token kinds.
+pub const TK_EOF: i32 = 0;
+pub const TK_NUM: i32 = 1;
+pub const TK_STR: i32 = 2;
+pub const TK_IDENT: i32 = 3;
+pub const TK_REGEX: i32 = 4;
+pub const TK_TPL_FULL: i32 = 5;
+pub const TK_TPL_HEAD: i32 = 6;
+pub const TK_TPL_MID: i32 = 7;
+pub const TK_TPL_TAIL: i32 = 8;
+pub const TK_PRIVATE: i32 = 9; // #name, tok_text without '#'
+// Punctuators / keywords start at 100.
+pub const TK_LPAREN: i32 = 100;
+pub const TK_RPAREN: i32 = 101;
+pub const TK_LBRACE: i32 = 102;
+pub const TK_RBRACE: i32 = 103;
+pub const TK_LBRACKET: i32 = 104;
+pub const TK_RBRACKET: i32 = 105;
+pub const TK_SEMI: i32 = 106;
+pub const TK_COMMA: i32 = 107;
+pub const TK_DOT: i32 = 108;
+pub const TK_ELLIPSIS: i32 = 109;
+pub const TK_QUESTION: i32 = 110;
+pub const TK_COLON: i32 = 111;
+pub const TK_ARROW: i32 = 112;
+pub const TK_OPTCHAIN: i32 = 113; // ?.
+pub const TK_ASSIGN: i32 = 114;
+pub const TK_PLUS: i32 = 115;
+pub const TK_MINUS: i32 = 116;
+pub const TK_STAR: i32 = 117;
+pub const TK_SLASH: i32 = 118;
+pub const TK_PERCENT: i32 = 119;
+pub const TK_POW: i32 = 120;
+pub const TK_EQ: i32 = 121;
+pub const TK_NE: i32 = 122;
+pub const TK_SEQ: i32 = 123;
+pub const TK_SNE: i32 = 124;
+pub const TK_LT: i32 = 125;
+pub const TK_LE: i32 = 126;
+pub const TK_GT: i32 = 127;
+pub const TK_GE: i32 = 128;
+pub const TK_AND: i32 = 129;
+pub const TK_OR: i32 = 130;
+pub const TK_NULLISH: i32 = 131;
+pub const TK_BITAND: i32 = 132;
+pub const TK_BITOR: i32 = 133;
+pub const TK_BITXOR: i32 = 134;
+pub const TK_BITNOT: i32 = 135;
+pub const TK_NOT: i32 = 136;
+pub const TK_SHL: i32 = 137;
+pub const TK_SHR: i32 = 138;
+pub const TK_USHR: i32 = 139;
+pub const TK_INC: i32 = 140;
+pub const TK_DEC: i32 = 141;
+pub const TK_ADD_ASSIGN: i32 = 142;
+pub const TK_SUB_ASSIGN: i32 = 143;
+pub const TK_MUL_ASSIGN: i32 = 144;
+pub const TK_DIV_ASSIGN: i32 = 145;
+pub const TK_MOD_ASSIGN: i32 = 146;
+pub const TK_POW_ASSIGN: i32 = 147;
+pub const TK_AND_ASSIGN: i32 = 148;   // &=
+pub const TK_OR_ASSIGN: i32 = 149;    // |=
+pub const TK_XOR_ASSIGN: i32 = 150;
+pub const TK_SHL_ASSIGN: i32 = 151;
+pub const TK_SHR_ASSIGN: i32 = 152;
+pub const TK_USHR_ASSIGN: i32 = 153;
+pub const TK_LOGAND_ASSIGN: i32 = 154; // &&=
+pub const TK_LOGOR_ASSIGN: i32 = 155;  // ||=
+pub const TK_NULLISH_ASSIGN: i32 = 156;
+pub const TK_VAR: i32 = 200;
+pub const TK_LET: i32 = 201;
+pub const TK_CONST: i32 = 202;
+pub const TK_FUNCTION: i32 = 203;
+pub const TK_RETURN: i32 = 204;
+pub const TK_IF: i32 = 205;
+pub const TK_ELSE: i32 = 206;
+pub const TK_WHILE: i32 = 207;
+pub const TK_DO: i32 = 208;
+pub const TK_FOR: i32 = 209;
+pub const TK_SWITCH: i32 = 210;
+pub const TK_CASE: i32 = 211;
+pub const TK_DEFAULT: i32 = 212;
+pub const TK_BREAK: i32 = 213;
+pub const TK_CONTINUE: i32 = 214;
+pub const TK_TRY: i32 = 215;
+pub const TK_CATCH: i32 = 216;
+pub const TK_FINALLY: i32 = 217;
+pub const TK_THROW: i32 = 218;
+pub const TK_NEW: i32 = 219;
+pub const TK_DELETE: i32 = 220;
+pub const TK_TYPEOF: i32 = 221;
+pub const TK_VOID: i32 = 222;
+pub const TK_IN: i32 = 223;
+pub const TK_INSTANCEOF: i32 = 224;
+pub const TK_CLASS: i32 = 225;
+pub const TK_EXTENDS: i32 = 226;
+pub const TK_SUPER: i32 = 227;
+pub const TK_THIS: i32 = 228;
+pub const TK_TRUE: i32 = 229;
+pub const TK_FALSE: i32 = 230;
+pub const TK_NULL: i32 = 231;
+pub const TK_WITH: i32 = 232;
+pub const TK_DEBUGGER: i32 = 233;
+pub const TK_IMPORT: i32 = 234;
+pub const TK_EXPORT: i32 = 235;
+
+pub struct JsParser {
+    src: String,
+    pos: i32,
+    line: i32,
+    tok: i32,
+    tok_text: String,
+    tok_text2: String, // regex flags
+    tok_num: f64,
+    tok_newline: bool,
+    prev_tok: i32,
+    brace_stack: Vec<i32>, // 0 = {, 1 = template ${
+    error: String,
+    strict: i32,
+    in_async: i32,
+    in_generator: i32,
+    in_function: i32,
+    allow_in: i32,
+    depth: i32,
+}
+
+pub fn js_parser_new(src: String) -> JsParser {
+    let brace_stack: Vec<i32> = Vec::new();
+    return JsParser {
+        src: src, pos: 0, line: 1, tok: TK_EOF,
+        tok_text: String::from(""), tok_text2: String::from(""),
+        tok_num: 0.0, tok_newline: false, prev_tok: TK_EOF,
+        brace_stack: brace_stack, error: String::from(""),
+        strict: 0, in_async: 0, in_generator: 0, in_function: 0,
+        allow_in: 1, depth: 0,
+    };
+}
+pub fn js_ast(vm: &mut JsVm, kind: i32, a: i32, b: i32, c: i32, d: i32, s: i32, num: f64, flags: i32) -> i32 {
+    vm.a_kind.push(kind);
+    vm.a_a.push(a); vm.a_b.push(b); vm.a_c.push(c); vm.a_d.push(d);
+    vm.a_num.push(num); vm.a_str.push(s);
+    vm.a_next.push(-1); vm.a_flags.push(flags);
+    return vm.a_kind.len() - 1;
+}
+pub fn jsp_err(p: &mut JsParser, msg: &str) {
+    if p.error.len() == 0 {
+        p.error = format!("SyntaxError: {} (line {})", msg, p.line);
+    }
+}
+pub fn jsp_is_id_start(c: i32) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 || c >= 128;
+}
+pub fn jsp_is_id_char(c: i32) -> bool {
+    return jsp_is_id_start(c) || js_is_digit(c);
+}
+
+// ---- lexer -----------------------------------------------------
+pub fn jsp_peek(p: &JsParser, off: i32) -> i32 {
+    if p.pos + off >= p.src.len() { return -1; }
+    return p.src[p.pos + off] as i32;
+}
+pub fn jsp_regex_allowed(prev: i32) -> bool {
+    if prev == TK_IDENT || prev == TK_NUM || prev == TK_STR
+        || prev == TK_REGEX || prev == TK_THIS || prev == TK_TRUE
+        || prev == TK_FALSE || prev == TK_NULL || prev == TK_RPAREN
+        || prev == TK_RBRACKET || prev == TK_INC || prev == TK_DEC
+        || prev == TK_TPL_FULL || prev == TK_TPL_TAIL
+        || prev == TK_PRIVATE {
+        return false;
+    }
+    return true;
+}
+// Scan a template continuation starting just after ` or }.
+// Sets tok to FULL/HEAD/MID/TAIL; is_first selects FULL/HEAD.
+pub fn jsp_scan_template(p: &mut JsParser, is_first: bool) {
+    let mut buf: Vec<u8> = Vec::new();
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos] as i32;
+        if c == 96 { // `
+            p.pos += 1;
+            p.tok = if is_first { TK_TPL_FULL } else { TK_TPL_TAIL };
+            p.tok_text = byt_to_string(&buf);
+            return;
+        }
+        if c == 36 && jsp_peek(&*p, 1) == 123 { // ${
+            p.pos += 2;
+            p.brace_stack.push(1);
+            p.tok = if is_first { TK_TPL_HEAD } else { TK_TPL_MID };
+            p.tok_text = byt_to_string(&buf);
+            return;
+        }
+        if c == 92 { // escape
+            p.pos += 1;
+            jsp_scan_escape(&mut *p, &mut buf, true);
+            continue;
+        }
+        if c == 13 { // CR / CRLF normalize to LF
+            if jsp_peek(&*p, 1) == 10 { p.pos += 1; }
+            buf.push(10);
+            p.pos += 1;
+            p.line += 1;
+            continue;
+        }
+        if c == 10 { p.line += 1; }
+        buf.push(c as u8);
+        p.pos += 1;
+    }
+    jsp_err(&mut *p, "Unterminated template literal");
+    p.tok = TK_EOF;
+}
+// After a backslash in a string/template; appends decoded bytes.
+pub fn jsp_scan_escape(p: &mut JsParser, buf: &mut Vec<u8>, in_template: bool) {
+    if p.pos >= p.src.len() { return; }
+    let c = p.src[p.pos] as i32;
+    p.pos += 1;
+    if c == 110 { buf.push(10); return; }
+    if c == 116 { buf.push(9); return; }
+    if c == 114 { buf.push(13); return; }
+    if c == 98 { buf.push(8); return; }
+    if c == 102 { buf.push(12); return; }
+    if c == 118 { buf.push(11); return; }
+    if c == 48 { buf.push(0); return; }
+    if c == 10 { p.line += 1; return; } // line continuation
+    if c == 13 {
+        if jsp_peek(&*p, 0) == 10 { p.pos += 1; }
+        p.line += 1;
+        return;
+    }
+    if c == 120 { // \xHH
+        let mut v = 0;
+        let mut i = 0;
+        while i < 2 && p.pos < p.src.len() {
+            let d = js_digit_val(p.src[p.pos] as i32);
+            if d < 0 || d > 15 { break; }
+            v = v * 16 + d;
+            p.pos += 1; i += 1;
+        }
+        byt_push_cp(&mut *buf, v);
+        return;
+    }
+    if c == 117 { // \uHHHH or \u{...}
+        let mut v = 0;
+        if jsp_peek(&*p, 0) == 123 {
+            p.pos += 1;
+            while p.pos < p.src.len() && (p.src[p.pos] as i32) != 125 {
+                let d = js_digit_val(p.src[p.pos] as i32);
+                if d < 0 || d > 15 { break; }
+                v = v * 16 + d;
+                p.pos += 1;
+            }
+            if jsp_peek(&*p, 0) == 125 { p.pos += 1; }
+        } else {
+            let mut i = 0;
+            while i < 4 && p.pos < p.src.len() {
+                let d = js_digit_val(p.src[p.pos] as i32);
+                if d < 0 || d > 15 { break; }
+                v = v * 16 + d;
+                p.pos += 1; i += 1;
+            }
+            // Surrogate pair.
+            if v >= 55296 && v <= 56319 && jsp_peek(&*p, 0) == 92 && jsp_peek(&*p, 1) == 117 {
+                let save = p.pos;
+                p.pos += 2;
+                let mut lo = 0;
+                let mut i = 0;
+                while i < 4 && p.pos < p.src.len() {
+                    let d = js_digit_val(p.src[p.pos] as i32);
+                    if d < 0 || d > 15 { break; }
+                    lo = lo * 16 + d;
+                    p.pos += 1; i += 1;
+                }
+                if lo >= 56320 && lo <= 57343 {
+                    v = 65536 + (v - 55296) * 1024 + (lo - 56320);
+                } else {
+                    p.pos = save;
+                }
+            }
+        }
+        if v > 1114111 { v = 65533; }
+        byt_push_cp(&mut *buf, v);
+        return;
+    }
+    // Any other escaped char is itself (incl. \', \", \\, \`, \$).
+    let _ = in_template;
+    buf.push(c as u8);
+}
+pub fn jsp_keyword(s: &str) -> i32 {
+    if s == "var" { return TK_VAR; }
+    if s == "let" { return TK_LET; }
+    if s == "const" { return TK_CONST; }
+    if s == "function" { return TK_FUNCTION; }
+    if s == "return" { return TK_RETURN; }
+    if s == "if" { return TK_IF; }
+    if s == "else" { return TK_ELSE; }
+    if s == "while" { return TK_WHILE; }
+    if s == "do" { return TK_DO; }
+    if s == "for" { return TK_FOR; }
+    if s == "switch" { return TK_SWITCH; }
+    if s == "case" { return TK_CASE; }
+    if s == "default" { return TK_DEFAULT; }
+    if s == "break" { return TK_BREAK; }
+    if s == "continue" { return TK_CONTINUE; }
+    if s == "try" { return TK_TRY; }
+    if s == "catch" { return TK_CATCH; }
+    if s == "finally" { return TK_FINALLY; }
+    if s == "throw" { return TK_THROW; }
+    if s == "new" { return TK_NEW; }
+    if s == "delete" { return TK_DELETE; }
+    if s == "typeof" { return TK_TYPEOF; }
+    if s == "void" { return TK_VOID; }
+    if s == "in" { return TK_IN; }
+    if s == "instanceof" { return TK_INSTANCEOF; }
+    if s == "class" { return TK_CLASS; }
+    if s == "extends" { return TK_EXTENDS; }
+    if s == "super" { return TK_SUPER; }
+    if s == "this" { return TK_THIS; }
+    if s == "true" { return TK_TRUE; }
+    if s == "false" { return TK_FALSE; }
+    if s == "null" { return TK_NULL; }
+    if s == "with" { return TK_WITH; }
+    if s == "debugger" { return TK_DEBUGGER; }
+    if s == "import" { return TK_IMPORT; }
+    if s == "export" { return TK_EXPORT; }
+    return TK_IDENT;
+}
+
+pub fn jsp_advance(p: &mut JsParser) {
+    p.prev_tok = p.tok;
+    p.tok_newline = false;
+    p.tok_text = String::from("");
+    p.tok_text2 = String::from("");
+    // Skip whitespace and comments.
+    let mut scanning = true;
+    while scanning {
+        scanning = false;
+        while p.pos < p.src.len() {
+            let c = p.src[p.pos] as i32;
+            if c == 10 || c == 13 {
+                p.tok_newline = true;
+                if c == 13 && jsp_peek(&*p, 1) == 10 { p.pos += 1; }
+                p.pos += 1;
+                p.line += 1;
+            } else if c == 32 || c == 9 || c == 11 || c == 12 || c == 160 {
+                p.pos += 1;
+            } else if c == 239 && jsp_peek(&*p, 1) == 187 && jsp_peek(&*p, 2) == 191 {
+                p.pos += 3; // BOM
+            } else if c == 226 && jsp_peek(&*p, 1) == 128
+                && (jsp_peek(&*p, 2) == 168 || jsp_peek(&*p, 2) == 169) {
+                p.tok_newline = true;
+                p.pos += 3;
+                p.line += 1;
+            } else {
+                break;
+            }
+        }
+        if jsp_peek(&*p, 0) == 47 && jsp_peek(&*p, 1) == 47 {
+            while p.pos < p.src.len() && (p.src[p.pos] as i32) != 10 {
+                p.pos += 1;
+            }
+            scanning = true;
+        } else if jsp_peek(&*p, 0) == 47 && jsp_peek(&*p, 1) == 42 {
+            p.pos += 2;
+            let mut closed = false;
+            while p.pos < p.src.len() {
+                if (p.src[p.pos] as i32) == 42 && jsp_peek(&*p, 1) == 47 {
+                    p.pos += 2;
+                    closed = true;
+                    break;
+                }
+                if (p.src[p.pos] as i32) == 10 {
+                    p.tok_newline = true;
+                    p.line += 1;
+                }
+                p.pos += 1;
+            }
+            if !closed { jsp_err(&mut *p, "Unterminated comment"); }
+            scanning = true;
+        } else if p.pos == 0 || p.prev_tok == TK_EOF {
+            // Hashbang at file start (pos already past ws: check raw).
+            if jsp_peek(&*p, 0) == 35 && jsp_peek(&*p, 1) == 33 && p.line == 1 {
+                while p.pos < p.src.len() && (p.src[p.pos] as i32) != 10 {
+                    p.pos += 1;
+                }
+                scanning = true;
+            }
+        }
+    }
+    if p.pos >= p.src.len() {
+        p.tok = TK_EOF;
+        return;
+    }
+    let c = p.src[p.pos] as i32;
+    // Identifier / keyword.
+    if jsp_is_id_start(c) {
+        let start = p.pos;
+        while p.pos < p.src.len() && jsp_is_id_char(p.src[p.pos] as i32) {
+            // \u escapes in identifiers: accept and decode coarsely.
+            p.pos += 1;
+        }
+        // Identifier with escapes: re-scan if backslash present
+        // (rare; handled by raw text compare failing keywords).
+        p.tok_text = byt_substr(&p.src.clone(), start, p.pos);
+        p.tok = jsp_keyword(&p.tok_text.clone());
+        return;
+    }
+    if c == 92 && jsp_peek(&*p, 1) == 117 {
+        // Escaped identifier start.
+        let mut buf: Vec<u8> = Vec::new();
+        while p.pos < p.src.len() {
+            if jsp_peek(&*p, 0) == 92 && jsp_peek(&*p, 1) == 117 {
+                p.pos += 1;
+                jsp_scan_escape(&mut *p, &mut buf, false);
+            } else if jsp_is_id_char(p.src[p.pos] as i32) {
+                buf.push(p.src[p.pos] as u8);
+                p.pos += 1;
+            } else {
+                break;
+            }
+        }
+        p.tok_text = byt_to_string(&buf);
+        p.tok = jsp_keyword(&p.tok_text.clone());
+        return;
+    }
+    // Private name.
+    if c == 35 && jsp_is_id_start(jsp_peek(&*p, 1)) {
+        p.pos += 1;
+        let start = p.pos;
+        while p.pos < p.src.len() && jsp_is_id_char(p.src[p.pos] as i32) {
+            p.pos += 1;
+        }
+        p.tok_text = byt_substr(&p.src.clone(), start, p.pos);
+        p.tok = TK_PRIVATE;
+        return;
+    }
+    // Number.
+    if js_is_digit(c) || (c == 46 && js_is_digit(jsp_peek(&*p, 1))) {
+        jsp_scan_number(&mut *p);
+        return;
+    }
+    // String.
+    if c == 34 || c == 39 {
+        let quote = c;
+        p.pos += 1;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut closed = false;
+        while p.pos < p.src.len() {
+            let ch = p.src[p.pos] as i32;
+            if ch == quote {
+                p.pos += 1;
+                closed = true;
+                break;
+            }
+            if ch == 10 || ch == 13 {
+                break;
+            }
+            if ch == 92 {
+                p.pos += 1;
+                jsp_scan_escape(&mut *p, &mut buf, false);
+                continue;
+            }
+            buf.push(ch as u8);
+            p.pos += 1;
+        }
+        if !closed { jsp_err(&mut *p, "Unterminated string literal"); }
+        p.tok = TK_STR;
+        p.tok_text = byt_to_string(&buf);
+        return;
+    }
+    // Template.
+    if c == 96 {
+        p.pos += 1;
+        jsp_scan_template(&mut *p, true);
+        return;
+    }
+    // Regex or divide.
+    if c == 47 && jsp_regex_allowed(p.prev_tok) && jsp_peek(&*p, 1) != 61 {
+        jsp_scan_regex(&mut *p);
+        return;
+    }
+    jsp_scan_punct(&mut *p);
+}
+pub fn jsp_scan_number(p: &mut JsParser) {
+    let start = p.pos;
+    let mut buf: Vec<u8> = Vec::new();
+    if jsp_peek(&*p, 0) == 48 {
+        let c1 = jsp_peek(&*p, 1);
+        if c1 == 120 || c1 == 88 || c1 == 98 || c1 == 66 || c1 == 111 || c1 == 79 {
+            buf.push(48); buf.push(c1 as u8);
+            p.pos += 2;
+            while p.pos < p.src.len() {
+                let ch = p.src[p.pos] as i32;
+                if ch == 95 { p.pos += 1; continue; }
+                if js_digit_val(ch) < 0 { break; }
+                buf.push(ch as u8);
+                p.pos += 1;
+            }
+            if jsp_peek(&*p, 0) == 110 {
+                jsp_err(&mut *p, "BigInt literals are not supported in Stage 5a");
+                p.pos += 1;
+            }
+            p.tok = TK_NUM;
+            p.tok_text = byt_to_string(&buf);
+            p.tok_num = js_parse_number(&p.tok_text.clone());
+            return;
+        }
+    }
+    let mut seen_dot = false;
+    while p.pos < p.src.len() {
+        let ch = p.src[p.pos] as i32;
+        if ch == 95 { p.pos += 1; continue; }
+        if js_is_digit(ch) {
+            buf.push(ch as u8);
+            p.pos += 1;
+            continue;
+        }
+        if ch == 46 && !seen_dot {
+            // Not `1..toString` ambiguity: `1.` is a number, the
+            // second dot is member access; consume one dot only
+            // if the next char is not a dot.
+            if jsp_peek(&*p, 1) == 46 { break; }
+            seen_dot = true;
+            buf.push(46);
+            p.pos += 1;
+            continue;
+        }
+        if ch == 101 || ch == 69 {
+            buf.push(ch as u8);
+            p.pos += 1;
+            let s = jsp_peek(&*p, 0);
+            if s == 43 || s == 45 {
+                buf.push(s as u8);
+                p.pos += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if jsp_peek(&*p, 0) == 110 {
+        jsp_err(&mut *p, "BigInt literals are not supported in Stage 5a");
+        p.pos += 1;
+    }
+    let _ = start;
+    p.tok = TK_NUM;
+    p.tok_text = byt_to_string(&buf);
+    p.tok_num = js_parse_number(&p.tok_text.clone());
+}
+pub fn jsp_scan_regex(p: &mut JsParser) {
+    p.pos += 1; // /
+    let mut buf: Vec<u8> = Vec::new();
+    let mut in_class = false;
+    let mut closed = false;
+    while p.pos < p.src.len() {
+        let ch = p.src[p.pos] as i32;
+        if ch == 10 || ch == 13 { break; }
+        if ch == 92 {
+            buf.push(ch as u8);
+            p.pos += 1;
+            if p.pos < p.src.len() {
+                buf.push(p.src[p.pos] as u8);
+                p.pos += 1;
+            }
+            continue;
+        }
+        if ch == 91 { in_class = true; }
+        if ch == 93 { in_class = false; }
+        if ch == 47 && !in_class {
+            p.pos += 1;
+            closed = true;
+            break;
+        }
+        buf.push(ch as u8);
+        p.pos += 1;
+    }
+    if !closed { jsp_err(&mut *p, "Unterminated regular expression"); }
+    let mut flags: Vec<u8> = Vec::new();
+    while p.pos < p.src.len() && jsp_is_id_char(p.src[p.pos] as i32) {
+        flags.push(p.src[p.pos] as u8);
+        p.pos += 1;
+    }
+    p.tok = TK_REGEX;
+    p.tok_text = byt_to_string(&buf);
+    p.tok_text2 = byt_to_string(&flags);
+}
+
+pub fn jsp_scan_punct(p: &mut JsParser) {
+    let c = jsp_peek(&*p, 0);
+    let c1 = jsp_peek(&*p, 1);
+    let c2 = jsp_peek(&*p, 2);
+    let c3 = jsp_peek(&*p, 3);
+    // Four-char.
+    if c == 62 && c1 == 62 && c2 == 62 && c3 == 61 {
+        p.pos += 4; p.tok = TK_USHR_ASSIGN; return;
+    }
+    // Three-char.
+    if c == 61 && c1 == 61 && c2 == 61 { p.pos += 3; p.tok = TK_SEQ; return; }
+    if c == 33 && c1 == 61 && c2 == 61 { p.pos += 3; p.tok = TK_SNE; return; }
+    if c == 46 && c1 == 46 && c2 == 46 { p.pos += 3; p.tok = TK_ELLIPSIS; return; }
+    if c == 42 && c1 == 42 && c2 == 61 { p.pos += 3; p.tok = TK_POW_ASSIGN; return; }
+    if c == 60 && c1 == 60 && c2 == 61 { p.pos += 3; p.tok = TK_SHL_ASSIGN; return; }
+    if c == 62 && c1 == 62 && c2 == 62 { p.pos += 3; p.tok = TK_USHR; return; }
+    if c == 62 && c1 == 62 && c2 == 61 { p.pos += 3; p.tok = TK_SHR_ASSIGN; return; }
+    if c == 38 && c1 == 38 && c2 == 61 { p.pos += 3; p.tok = TK_LOGAND_ASSIGN; return; }
+    if c == 124 && c1 == 124 && c2 == 61 { p.pos += 3; p.tok = TK_LOGOR_ASSIGN; return; }
+    if c == 63 && c1 == 63 && c2 == 61 { p.pos += 3; p.tok = TK_NULLISH_ASSIGN; return; }
+    // Two-char.
+    if c == 61 && c1 == 62 { p.pos += 2; p.tok = TK_ARROW; return; }
+    if c == 63 && c1 == 46 && !js_is_digit(c2) { p.pos += 2; p.tok = TK_OPTCHAIN; return; }
+    if c == 63 && c1 == 63 { p.pos += 2; p.tok = TK_NULLISH; return; }
+    if c == 61 && c1 == 61 { p.pos += 2; p.tok = TK_EQ; return; }
+    if c == 33 && c1 == 61 { p.pos += 2; p.tok = TK_NE; return; }
+    if c == 60 && c1 == 61 { p.pos += 2; p.tok = TK_LE; return; }
+    if c == 62 && c1 == 61 { p.pos += 2; p.tok = TK_GE; return; }
+    if c == 38 && c1 == 38 { p.pos += 2; p.tok = TK_AND; return; }
+    if c == 124 && c1 == 124 { p.pos += 2; p.tok = TK_OR; return; }
+    if c == 42 && c1 == 42 { p.pos += 2; p.tok = TK_POW; return; }
+    if c == 60 && c1 == 60 { p.pos += 2; p.tok = TK_SHL; return; }
+    if c == 62 && c1 == 62 { p.pos += 2; p.tok = TK_SHR; return; }
+    if c == 43 && c1 == 43 { p.pos += 2; p.tok = TK_INC; return; }
+    if c == 45 && c1 == 45 { p.pos += 2; p.tok = TK_DEC; return; }
+    if c == 43 && c1 == 61 { p.pos += 2; p.tok = TK_ADD_ASSIGN; return; }
+    if c == 45 && c1 == 61 { p.pos += 2; p.tok = TK_SUB_ASSIGN; return; }
+    if c == 42 && c1 == 61 { p.pos += 2; p.tok = TK_MUL_ASSIGN; return; }
+    if c == 47 && c1 == 61 { p.pos += 2; p.tok = TK_DIV_ASSIGN; return; }
+    if c == 37 && c1 == 61 { p.pos += 2; p.tok = TK_MOD_ASSIGN; return; }
+    if c == 38 && c1 == 61 { p.pos += 2; p.tok = TK_AND_ASSIGN; return; }
+    if c == 124 && c1 == 61 { p.pos += 2; p.tok = TK_OR_ASSIGN; return; }
+    if c == 94 && c1 == 61 { p.pos += 2; p.tok = TK_XOR_ASSIGN; return; }
+    // One-char.
+    p.pos += 1;
+    if c == 40 { p.tok = TK_LPAREN; }
+    else if c == 41 { p.tok = TK_RPAREN; }
+    else if c == 123 { p.brace_stack.push(0); p.tok = TK_LBRACE; }
+    else if c == 125 {
+        if p.brace_stack.len() > 0 && p.brace_stack[p.brace_stack.len() - 1] == 1 {
+            p.brace_stack.truncate(p.brace_stack.len() - 1);
+            jsp_scan_template(&mut *p, false);
+            return;
+        }
+        if p.brace_stack.len() > 0 {
+            p.brace_stack.truncate(p.brace_stack.len() - 1);
+        }
+        p.tok = TK_RBRACE;
+    }
+    else if c == 91 { p.tok = TK_LBRACKET; }
+    else if c == 93 { p.tok = TK_RBRACKET; }
+    else if c == 59 { p.tok = TK_SEMI; }
+    else if c == 44 { p.tok = TK_COMMA; }
+    else if c == 46 { p.tok = TK_DOT; }
+    else if c == 63 { p.tok = TK_QUESTION; }
+    else if c == 58 { p.tok = TK_COLON; }
+    else if c == 61 { p.tok = TK_ASSIGN; }
+    else if c == 43 { p.tok = TK_PLUS; }
+    else if c == 45 { p.tok = TK_MINUS; }
+    else if c == 42 { p.tok = TK_STAR; }
+    else if c == 47 { p.tok = TK_SLASH; }
+    else if c == 37 { p.tok = TK_PERCENT; }
+    else if c == 60 { p.tok = TK_LT; }
+    else if c == 62 { p.tok = TK_GT; }
+    else if c == 38 { p.tok = TK_BITAND; }
+    else if c == 124 { p.tok = TK_BITOR; }
+    else if c == 94 { p.tok = TK_BITXOR; }
+    else if c == 126 { p.tok = TK_BITNOT; }
+    else if c == 33 { p.tok = TK_NOT; }
+    else {
+        jsp_err(&mut *p, "Unexpected character");
+        p.tok = TK_EOF;
+    }
+}
+
+// ---- parser helpers ----------------------------------------------
+pub fn jsp_link(vm: &mut JsVm, nodes: &Vec<i32>) -> i32 {
+    if nodes.len() == 0 { return -1; }
+    let mut i = 0;
+    while i < nodes.len() {
+        vm.a_next[nodes[i]] = if i + 1 < nodes.len() { nodes[i + 1] } else { -1 };
+        i += 1;
+    }
+    return nodes[0];
+}
+pub fn jsp_expect(p: &mut JsParser, tok: i32, what: &str) -> bool {
+    if p.tok == tok {
+        jsp_advance(&mut *p);
+        return true;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, "Expected ");
+    byt_push_str(&mut buf, what);
+    let msg = byt_to_string(&buf);
+    jsp_err(&mut *p, &msg);
+    return false;
+}
+pub fn jsp_semi(p: &mut JsParser) {
+    if p.tok == TK_SEMI {
+        jsp_advance(&mut *p);
+        return;
+    }
+    if p.tok == TK_RBRACE || p.tok == TK_EOF || p.tok_newline {
+        return;
+    }
+    jsp_err(&mut *p, "Expected ';'");
+}
+pub fn jsp_is_ident_like(p: &JsParser, name: &str) -> bool {
+    return p.tok == TK_IDENT && p.tok_text == name;
+}
+// Parse a whole script; returns first statement node or -1.
+// p.error set on syntax error.
+pub fn jsp_parse_script(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    jsp_advance(&mut *p);
+    let mut stmts: Vec<i32> = Vec::new();
+    while p.tok != TK_EOF && p.error.len() == 0 {
+        let s = jsp_stmt(&mut *vm, &mut *p);
+        if s >= 0 { stmts.push(s); }
+        if p.error.len() > 0 { break; }
+    }
+    return jsp_link(&mut *vm, &stmts);
+}
+pub fn jsp_block(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    jsp_expect(&mut *p, TK_LBRACE, "'{'");
+    let mut stmts: Vec<i32> = Vec::new();
+    while p.tok != TK_RBRACE && p.tok != TK_EOF && p.error.len() == 0 {
+        let s = jsp_stmt(&mut *vm, &mut *p);
+        if s >= 0 { stmts.push(s); }
+    }
+    jsp_expect(&mut *p, TK_RBRACE, "'}'");
+    let first = jsp_link(&mut *vm, &stmts);
+    return js_ast(&mut *vm, JS_A_BLOCK, first, -1, -1, -1, -1, 0.0, 0);
+}
+pub fn jsp_stmt(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    p.depth += 1;
+    if p.depth > 500 {
+        jsp_err(&mut *p, "Nesting too deep");
+        p.depth -= 1;
+        return -1;
+    }
+    let r = jsp_stmt_inner(&mut *vm, &mut *p);
+    p.depth -= 1;
+    return r;
+}
+pub fn jsp_stmt_inner(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    let t = p.tok;
+    if t == TK_SEMI {
+        jsp_advance(&mut *p);
+        return js_ast(&mut *vm, JS_A_EMPTY, -1, -1, -1, -1, -1, 0.0, 0);
+    }
+    if t == TK_LBRACE {
+        return jsp_block(&mut *vm, &mut *p);
+    }
+    if t == TK_VAR || t == TK_CONST
+        || (t == TK_LET && jsp_let_is_decl(&*p)) {
+        let decl = jsp_var_decl(&mut *vm, &mut *p, true);
+        jsp_semi(&mut *p);
+        return decl;
+    }
+    if t == TK_FUNCTION {
+        let f = jsp_function(&mut *vm, &mut *p, true, false);
+        let name = vm.a_str[f];
+        return js_ast(&mut *vm, JS_A_FUNCDECL, f, -1, -1, -1, name, 0.0, 0);
+    }
+    if t == TK_CLASS {
+        let c = jsp_class(&mut *vm, &mut *p, true);
+        let name = vm.a_str[c];
+        return js_ast(&mut *vm, JS_A_CLASSDECL, c, -1, -1, -1, name, 0.0, 0);
+    }
+    if t == TK_IF {
+        jsp_advance(&mut *p);
+        jsp_expect(&mut *p, TK_LPAREN, "'('");
+        let test = jsp_expr(&mut *vm, &mut *p);
+        jsp_expect(&mut *p, TK_RPAREN, "')'");
+        let then = jsp_stmt(&mut *vm, &mut *p);
+        let mut els = -1;
+        if p.tok == TK_ELSE {
+            jsp_advance(&mut *p);
+            els = jsp_stmt(&mut *vm, &mut *p);
+        }
+        return js_ast(&mut *vm, JS_A_IF, test, then, els, -1, -1, 0.0, 0);
+    }
+    if t == TK_WHILE {
+        jsp_advance(&mut *p);
+        jsp_expect(&mut *p, TK_LPAREN, "'('");
+        let test = jsp_expr(&mut *vm, &mut *p);
+        jsp_expect(&mut *p, TK_RPAREN, "')'");
+        let body = jsp_stmt(&mut *vm, &mut *p);
+        return js_ast(&mut *vm, JS_A_WHILE, test, body, -1, -1, -1, 0.0, 0);
+    }
+    if t == TK_DO {
+        jsp_advance(&mut *p);
+        let body = jsp_stmt(&mut *vm, &mut *p);
+        jsp_expect(&mut *p, TK_WHILE, "'while'");
+        jsp_expect(&mut *p, TK_LPAREN, "'('");
+        let test = jsp_expr(&mut *vm, &mut *p);
+        jsp_expect(&mut *p, TK_RPAREN, "')'");
+        if p.tok == TK_SEMI { jsp_advance(&mut *p); }
+        return js_ast(&mut *vm, JS_A_DOWHILE, test, body, -1, -1, -1, 0.0, 0);
+    }
+    if t == TK_FOR {
+        return jsp_for(&mut *vm, &mut *p);
+    }
+    if t == TK_SWITCH {
+        return jsp_switch(&mut *vm, &mut *p);
+    }
+    if t == TK_TRY {
+        return jsp_try(&mut *vm, &mut *p);
+    }
+    if t == TK_RETURN {
+        jsp_advance(&mut *p);
+        let mut arg = -1;
+        if p.tok != TK_SEMI && p.tok != TK_RBRACE && p.tok != TK_EOF
+            && !p.tok_newline {
+            arg = jsp_expr(&mut *vm, &mut *p);
+        }
+        jsp_semi(&mut *p);
+        return js_ast(&mut *vm, JS_A_RETURN, arg, -1, -1, -1, -1, 0.0, 0);
+    }
+    if t == TK_BREAK || t == TK_CONTINUE {
+        let kind = if t == TK_BREAK { JS_A_BREAK } else { JS_A_CONTINUE };
+        jsp_advance(&mut *p);
+        let mut label = -1;
+        if p.tok == TK_IDENT && !p.tok_newline {
+            label = js_intern(&mut *vm, &p.tok_text.clone());
+            jsp_advance(&mut *p);
+        }
+        jsp_semi(&mut *p);
+        return js_ast(&mut *vm, kind, -1, -1, -1, -1, label, 0.0, 0);
+    }
+    if t == TK_THROW {
+        jsp_advance(&mut *p);
+        if p.tok_newline {
+            jsp_err(&mut *p, "Illegal newline after throw");
+        }
+        let arg = jsp_expr(&mut *vm, &mut *p);
+        jsp_semi(&mut *p);
+        return js_ast(&mut *vm, JS_A_THROW, arg, -1, -1, -1, -1, 0.0, 0);
+    }
+    if t == TK_WITH {
+        jsp_advance(&mut *p);
+        jsp_expect(&mut *p, TK_LPAREN, "'('");
+        let obj = jsp_expr(&mut *vm, &mut *p);
+        jsp_expect(&mut *p, TK_RPAREN, "')'");
+        let body = jsp_stmt(&mut *vm, &mut *p);
+        return js_ast(&mut *vm, JS_A_WITH, obj, body, -1, -1, -1, 0.0, 0);
+    }
+    if t == TK_DEBUGGER {
+        jsp_advance(&mut *p);
+        jsp_semi(&mut *p);
+        return js_ast(&mut *vm, JS_A_EMPTY, -1, -1, -1, -1, -1, 0.0, 0);
+    }
+    if t == TK_IMPORT {
+        // import(...) expression statement or import.meta handled
+        // in primary; declarations are unsupported in 5a.
+        let e = jsp_expr(&mut *vm, &mut *p);
+        jsp_semi(&mut *p);
+        return js_ast(&mut *vm, JS_A_EXPRSTMT, e, -1, -1, -1, -1, 0.0, 0);
+    }
+    if t == TK_EXPORT {
+        jsp_err(&mut *p, "Modules (import/export) are not supported in Stage 5a");
+        jsp_advance(&mut *p);
+        return js_ast(&mut *vm, JS_A_EMPTY, -1, -1, -1, -1, -1, 0.0, 0);
+    }
+    if jsp_is_ident_like(&*p, "async") {
+        // async function declaration? Need lookahead: save state.
+        let saved = jsp_save(&*p);
+        jsp_advance(&mut *p);
+        if p.tok == TK_FUNCTION && !p.tok_newline {
+            let f = jsp_function(&mut *vm, &mut *p, true, true);
+            let name = vm.a_str[f];
+            return js_ast(&mut *vm, JS_A_FUNCDECL, f, -1, -1, -1, name, 0.0, 0);
+        }
+        jsp_restore(&mut *p, &saved);
+    }
+    // Label or expression statement.
+    if t == TK_IDENT {
+        let saved = jsp_save(&*p);
+        let label_text = p.tok_text.clone();
+        jsp_advance(&mut *p);
+        if p.tok == TK_COLON {
+            jsp_advance(&mut *p);
+            let body = jsp_stmt(&mut *vm, &mut *p);
+            let label = js_intern(&mut *vm, &label_text);
+            return js_ast(&mut *vm, JS_A_LABEL, body, -1, -1, -1, label, 0.0, 0);
+        }
+        jsp_restore(&mut *p, &saved);
+    }
+    let e = jsp_expr(&mut *vm, &mut *p);
+    jsp_semi(&mut *p);
+    return js_ast(&mut *vm, JS_A_EXPRSTMT, e, -1, -1, -1, -1, 0.0, 0);
+}
+// `let` starts a declaration unless followed by an operator-ish
+// token making it an identifier expression (sloppy mode).
+pub fn jsp_let_is_decl(p: &JsParser) -> bool {
+    // Peek raw source after "let".
+    let mut i = p.pos;
+    while i < p.src.len() && js_is_space(p.src[i] as i32) { i += 1; }
+    if i >= p.src.len() { return false; }
+    let c = p.src[i] as i32;
+    return jsp_is_id_start(c) || c == 91 || c == 123;
+}
+
+pub struct JsParseSave {
+    pos: i32, line: i32, tok: i32,
+    tok_text: String, tok_text2: String, tok_num: f64,
+    tok_newline: bool, prev_tok: i32,
+    brace_stack: Vec<i32>, error: String,
+    strict: i32, in_async: i32, in_generator: i32,
+    in_function: i32, allow_in: i32,
+}
+pub fn jsp_copy_i32(v: &Vec<i32>) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < v.len() { out.push(v[i]); i += 1; }
+    return out;
+}
+pub fn jsp_save(p: &JsParser) -> JsParseSave {
+    return JsParseSave {
+        pos: p.pos, line: p.line, tok: p.tok,
+        tok_text: p.tok_text.clone(), tok_text2: p.tok_text2.clone(),
+        tok_num: p.tok_num, tok_newline: p.tok_newline,
+        prev_tok: p.prev_tok, brace_stack: jsp_copy_i32(&p.brace_stack),
+        error: p.error.clone(), strict: p.strict,
+        in_async: p.in_async, in_generator: p.in_generator,
+        in_function: p.in_function, allow_in: p.allow_in,
+    };
+}
+pub fn jsp_restore(p: &mut JsParser, s: &JsParseSave) {
+    p.pos = s.pos; p.line = s.line; p.tok = s.tok;
+    p.tok_text = s.tok_text.clone();
+    p.tok_text2 = s.tok_text2.clone();
+    p.tok_num = s.tok_num; p.tok_newline = s.tok_newline;
+    p.prev_tok = s.prev_tok;
+    p.brace_stack = jsp_copy_i32(&s.brace_stack);
+    p.error = s.error.clone();
+    p.strict = s.strict; p.in_async = s.in_async;
+    p.in_generator = s.in_generator;
+    p.in_function = s.in_function; p.allow_in = s.allow_in;
+}
+pub fn jsp_for(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    jsp_advance(&mut *p); // for
+    let mut await_of = false;
+    if jsp_is_ident_like(&*p, "await") {
+        await_of = true;
+        jsp_advance(&mut *p);
+    }
+    jsp_expect(&mut *p, TK_LPAREN, "'('");
+    let mut init = -1;
+    let mut is_decl = false;
+    let mut decl_kind = 0;
+    if p.tok != TK_SEMI {
+        if p.tok == TK_VAR || p.tok == TK_CONST
+            || (p.tok == TK_LET && jsp_let_is_decl(&*p)) {
+            is_decl = true;
+            decl_kind = if p.tok == TK_VAR { 0 } else if p.tok == TK_LET { 1 } else { 2 };
+            // Parse one declarator first to spot for-in/of.
+            jsp_advance(&mut *p);
+            let pat = jsp_pattern_ex(&mut *vm, &mut *p, false);
+            if p.tok == TK_IN || jsp_is_ident_like(&*p, "of") {
+                let is_of = jsp_is_ident_like(&*p, "of");
+                jsp_advance(&mut *p);
+                let obj = if is_of { jsp_assign_expr(&mut *vm, &mut *p) } else { jsp_expr(&mut *vm, &mut *p) };
+                jsp_expect(&mut *p, TK_RPAREN, "')'");
+                let body = jsp_stmt(&mut *vm, &mut *p);
+                let decl = js_ast(&mut *vm, JS_A_DECLARATOR, pat, -1, -1, -1, -1, 0.0, 0);
+                let vd = js_ast(&mut *vm, JS_A_VARDECL, decl, -1, decl_kind, -1, -1, 0.0, 0);
+                let flags = (if is_of { 1 } else { 0 }) + (if await_of { 2 } else { 0 });
+                return js_ast(&mut *vm, JS_A_FORIN, vd, obj, body, -1, -1, 0.0, flags);
+            }
+            let mut decls: Vec<i32> = Vec::new();
+            let mut first_pat = pat;
+            let mut more = true;
+            while more {
+                let mut init_e = -1;
+                if p.tok == TK_ASSIGN {
+                    jsp_advance(&mut *p);
+                    let saved_in = p.allow_in;
+                    p.allow_in = 0;
+                    init_e = jsp_assign_expr(&mut *vm, &mut *p);
+                    p.allow_in = saved_in;
+                }
+                decls.push(js_ast(&mut *vm, JS_A_DECLARATOR, first_pat, init_e, -1, -1, -1, 0.0, 0));
+                if p.tok == TK_COMMA {
+                    jsp_advance(&mut *p);
+                    first_pat = jsp_pattern_ex(&mut *vm, &mut *p, false);
+                } else {
+                    more = false;
+                }
+            }
+            let first = jsp_link(&mut *vm, &decls);
+            init = js_ast(&mut *vm, JS_A_VARDECL, first, -1, decl_kind, -1, -1, 0.0, 0);
+        } else {
+            let saved_in = p.allow_in;
+            p.allow_in = 0;
+            init = jsp_expr(&mut *vm, &mut *p);
+            p.allow_in = saved_in;
+            if p.tok == TK_IN || jsp_is_ident_like(&*p, "of") {
+                let is_of = jsp_is_ident_like(&*p, "of");
+                jsp_advance(&mut *p);
+                let obj = if is_of { jsp_assign_expr(&mut *vm, &mut *p) } else { jsp_expr(&mut *vm, &mut *p) };
+                jsp_expect(&mut *p, TK_RPAREN, "')'");
+                let body = jsp_stmt(&mut *vm, &mut *p);
+                let flags = (if is_of { 1 } else { 0 }) + (if await_of { 2 } else { 0 });
+                return js_ast(&mut *vm, JS_A_FORIN, init, obj, body, -1, -1, 0.0, flags);
+            }
+        }
+    }
+    let _ = is_decl;
+    jsp_expect(&mut *p, TK_SEMI, "';'");
+    let mut test = -1;
+    if p.tok != TK_SEMI { test = jsp_expr(&mut *vm, &mut *p); }
+    jsp_expect(&mut *p, TK_SEMI, "';'");
+    let mut update = -1;
+    if p.tok != TK_RPAREN { update = jsp_expr(&mut *vm, &mut *p); }
+    jsp_expect(&mut *p, TK_RPAREN, "')'");
+    let body = jsp_stmt(&mut *vm, &mut *p);
+    return js_ast(&mut *vm, JS_A_FOR, init, test, update, body, -1, 0.0, 0);
+}
+pub fn jsp_switch(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    jsp_advance(&mut *p);
+    jsp_expect(&mut *p, TK_LPAREN, "'('");
+    let disc = jsp_expr(&mut *vm, &mut *p);
+    jsp_expect(&mut *p, TK_RPAREN, "')'");
+    jsp_expect(&mut *p, TK_LBRACE, "'{'");
+    let mut cases: Vec<i32> = Vec::new();
+    while p.tok != TK_RBRACE && p.tok != TK_EOF && p.error.len() == 0 {
+        let mut test = -1;
+        if p.tok == TK_CASE {
+            jsp_advance(&mut *p);
+            test = jsp_expr(&mut *vm, &mut *p);
+        } else if p.tok == TK_DEFAULT {
+            jsp_advance(&mut *p);
+        } else {
+            jsp_err(&mut *p, "Expected 'case' or 'default'");
+            break;
+        }
+        jsp_expect(&mut *p, TK_COLON, "':'");
+        let mut stmts: Vec<i32> = Vec::new();
+        while p.tok != TK_CASE && p.tok != TK_DEFAULT
+            && p.tok != TK_RBRACE && p.tok != TK_EOF && p.error.len() == 0 {
+            let s = jsp_stmt(&mut *vm, &mut *p);
+            if s >= 0 { stmts.push(s); }
+        }
+        let first = jsp_link(&mut *vm, &stmts);
+        cases.push(js_ast(&mut *vm, JS_A_CASE, test, first, -1, -1, -1, 0.0, 0));
+    }
+    jsp_expect(&mut *p, TK_RBRACE, "'}'");
+    let first = jsp_link(&mut *vm, &cases);
+    return js_ast(&mut *vm, JS_A_SWITCH, disc, first, -1, -1, -1, 0.0, 0);
+}
+pub fn jsp_try(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    jsp_advance(&mut *p);
+    let block = jsp_block(&mut *vm, &mut *p);
+    let mut catch_block = -1;
+    let mut catch_pat = -1;
+    let mut finally_block = -1;
+    if p.tok == TK_CATCH {
+        jsp_advance(&mut *p);
+        if p.tok == TK_LPAREN {
+            jsp_advance(&mut *p);
+            catch_pat = jsp_pattern_ex(&mut *vm, &mut *p, false);
+            jsp_expect(&mut *p, TK_RPAREN, "')'");
+        }
+        catch_block = jsp_block(&mut *vm, &mut *p);
+    }
+    if p.tok == TK_FINALLY {
+        jsp_advance(&mut *p);
+        finally_block = jsp_block(&mut *vm, &mut *p);
+    }
+    if catch_block < 0 && finally_block < 0 {
+        jsp_err(&mut *p, "Missing catch or finally after try");
+    }
+    return js_ast(&mut *vm, JS_A_TRY, block, catch_block, finally_block, catch_pat, -1, 0.0, 0);
+}
+pub fn jsp_var_decl(vm: &mut JsVm, p: &mut JsParser, _stmt: bool) -> i32 {
+    let kind = if p.tok == TK_VAR { 0 } else if p.tok == TK_LET { 1 } else { 2 };
+    jsp_advance(&mut *p);
+    let mut decls: Vec<i32> = Vec::new();
+    let mut more = true;
+    while more {
+        let pat = jsp_pattern_ex(&mut *vm, &mut *p, false);
+        let mut init = -1;
+        if p.tok == TK_ASSIGN {
+            jsp_advance(&mut *p);
+            init = jsp_assign_expr(&mut *vm, &mut *p);
+        } else if kind == 2 {
+            jsp_err(&mut *p, "Missing initializer in const declaration");
+        }
+        decls.push(js_ast(&mut *vm, JS_A_DECLARATOR, pat, init, -1, -1, -1, 0.0, 0));
+        if p.tok == TK_COMMA {
+            jsp_advance(&mut *p);
+        } else {
+            more = false;
+        }
+    }
+    let first = jsp_link(&mut *vm, &decls);
+    return js_ast(&mut *vm, JS_A_VARDECL, first, -1, kind, -1, -1, 0.0, 0);
+}
+
+// Binding pattern (also reused for assignment targets after
+// expression->pattern conversion in the interpreter).
+pub fn jsp_pattern(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    return jsp_pattern_ex(&mut *vm, &mut *p, true);
+}
+pub fn jsp_pattern_ex(vm: &mut JsVm, p: &mut JsParser, allow_default: bool) -> i32 {
+    let mut pat = -1;
+    if p.tok == TK_IDENT || p.tok == TK_LET || p.tok == TK_YIELD_IDENT_SENTINEL {
+        let nid = js_intern(&mut *vm, &p.tok_text.clone());
+        pat = js_ast(&mut *vm, JS_A_PAT_IDENT, -1, -1, -1, -1, nid, 0.0, 0);
+        jsp_advance(&mut *p);
+    } else if p.tok == TK_LBRACKET {
+        jsp_advance(&mut *p);
+        let mut elems: Vec<i32> = Vec::new();
+        let mut rest = -1;
+        while p.tok != TK_RBRACKET && p.tok != TK_EOF {
+            if p.tok == TK_COMMA {
+                elems.push(js_ast(&mut *vm, JS_A_PAT_IDENT, -2, -1, -1, -1, -1, 0.0, 1));
+                jsp_advance(&mut *p);
+                continue;
+            }
+            if p.tok == TK_ELLIPSIS {
+                jsp_advance(&mut *p);
+                rest = jsp_pattern(&mut *vm, &mut *p);
+                break;
+            }
+            elems.push(jsp_pattern(&mut *vm, &mut *p));
+            if p.tok == TK_COMMA { jsp_advance(&mut *p); } else { break; }
+        }
+        jsp_expect(&mut *p, TK_RBRACKET, "']'");
+        let first = jsp_link(&mut *vm, &elems);
+        pat = js_ast(&mut *vm, JS_A_PAT_ARRAY, first, rest, -1, -1, -1, 0.0, 0);
+    } else if p.tok == TK_LBRACE {
+        jsp_advance(&mut *p);
+        let mut props: Vec<i32> = Vec::new();
+        let mut rest = -1;
+        while p.tok != TK_RBRACE && p.tok != TK_EOF {
+            if p.tok == TK_ELLIPSIS {
+                jsp_advance(&mut *p);
+                rest = jsp_pattern(&mut *vm, &mut *p);
+                break;
+            }
+            let mut key_expr = -1;
+            let mut key_name = -1;
+            let mut computed = 0;
+            if p.tok == TK_LBRACKET {
+                jsp_advance(&mut *p);
+                key_expr = jsp_assign_expr(&mut *vm, &mut *p);
+                jsp_expect(&mut *p, TK_RBRACKET, "']'");
+                computed = 1;
+            } else if p.tok == TK_STR || p.tok == TK_NUM {
+                key_name = js_intern(&mut *vm, &p.tok_text.clone());
+                jsp_advance(&mut *p);
+            } else {
+                key_name = js_intern(&mut *vm, &jsp_prop_name_text(&*p));
+                jsp_advance(&mut *p);
+            }
+            let mut sub = -1;
+            if p.tok == TK_COLON {
+                jsp_advance(&mut *p);
+                sub = jsp_pattern(&mut *vm, &mut *p);
+            } else {
+                sub = js_ast(&mut *vm, JS_A_PAT_IDENT, -1, -1, -1, -1, key_name, 0.0, 0);
+            }
+            props.push(js_ast(&mut *vm, JS_A_PAT_PROP, key_expr, sub, -1, -1, key_name, 0.0, computed));
+            if p.tok == TK_COMMA { jsp_advance(&mut *p); } else { break; }
+        }
+        jsp_expect(&mut *p, TK_RBRACE, "'}'");
+        let first = jsp_link(&mut *vm, &props);
+        pat = js_ast(&mut *vm, JS_A_PAT_OBJECT, first, rest, -1, -1, -1, 0.0, 0);
+    } else {
+        jsp_err(&mut *p, "Expected binding pattern");
+        jsp_advance(&mut *p);
+        let nid = js_intern(&mut *vm, "_");
+        pat = js_ast(&mut *vm, JS_A_PAT_IDENT, -1, -1, -1, -1, nid, 0.0, 0);
+    }
+    if allow_default && p.tok == TK_ASSIGN {
+        jsp_advance(&mut *p);
+        let def = jsp_assign_expr(&mut *vm, &mut *p);
+        pat = js_ast(&mut *vm, JS_A_PAT_DEFAULT, pat, def, -1, -1, -1, 0.0, 0);
+    }
+    return pat;
+}
+pub const TK_YIELD_IDENT_SENTINEL: i32 = -999;
+// Property name text for ident/keyword/number/string tokens.
+pub fn jsp_prop_name_text(p: &JsParser) -> String {
+    if p.tok == TK_IDENT || p.tok == TK_STR || p.tok == TK_NUM
+        || p.tok == TK_PRIVATE {
+        return p.tok_text.clone();
+    }
+    // Keywords as property names.
+    let t = p.tok;
+    if t == TK_VAR { return String::from("var"); }
+    if t == TK_LET { return String::from("let"); }
+    if t == TK_CONST { return String::from("const"); }
+    if t == TK_FUNCTION { return String::from("function"); }
+    if t == TK_RETURN { return String::from("return"); }
+    if t == TK_IF { return String::from("if"); }
+    if t == TK_ELSE { return String::from("else"); }
+    if t == TK_WHILE { return String::from("while"); }
+    if t == TK_DO { return String::from("do"); }
+    if t == TK_FOR { return String::from("for"); }
+    if t == TK_SWITCH { return String::from("switch"); }
+    if t == TK_CASE { return String::from("case"); }
+    if t == TK_DEFAULT { return String::from("default"); }
+    if t == TK_BREAK { return String::from("break"); }
+    if t == TK_CONTINUE { return String::from("continue"); }
+    if t == TK_TRY { return String::from("try"); }
+    if t == TK_CATCH { return String::from("catch"); }
+    if t == TK_FINALLY { return String::from("finally"); }
+    if t == TK_THROW { return String::from("throw"); }
+    if t == TK_NEW { return String::from("new"); }
+    if t == TK_DELETE { return String::from("delete"); }
+    if t == TK_TYPEOF { return String::from("typeof"); }
+    if t == TK_VOID { return String::from("void"); }
+    if t == TK_IN { return String::from("in"); }
+    if t == TK_INSTANCEOF { return String::from("instanceof"); }
+    if t == TK_CLASS { return String::from("class"); }
+    if t == TK_EXTENDS { return String::from("extends"); }
+    if t == TK_SUPER { return String::from("super"); }
+    if t == TK_THIS { return String::from("this"); }
+    if t == TK_TRUE { return String::from("true"); }
+    if t == TK_FALSE { return String::from("false"); }
+    if t == TK_NULL { return String::from("null"); }
+    if t == TK_WITH { return String::from("with"); }
+    if t == TK_DEBUGGER { return String::from("debugger"); }
+    if t == TK_IMPORT { return String::from("import"); }
+    if t == TK_EXPORT { return String::from("export"); }
+    return String::from("");
+}
+pub fn jsp_params(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    jsp_expect(&mut *p, TK_LPAREN, "'('");
+    let mut params: Vec<i32> = Vec::new();
+    while p.tok != TK_RPAREN && p.tok != TK_EOF {
+        let mut flags = 0;
+        if p.tok == TK_ELLIPSIS {
+            flags = 1;
+            jsp_advance(&mut *p);
+        }
+        let pat = jsp_pattern(&mut *vm, &mut *p);
+        // jsp_pattern already consumed a default into PAT_DEFAULT;
+        // unwrap so PARAM.b holds the default.
+        let mut real_pat = pat;
+        let mut def = -1;
+        if vm.a_kind[pat] == JS_A_PAT_DEFAULT {
+            real_pat = vm.a_a[pat];
+            def = vm.a_b[pat];
+        }
+        params.push(js_ast(&mut *vm, JS_A_PARAM, real_pat, def, -1, -1, -1, 0.0, flags));
+        if p.tok == TK_COMMA { jsp_advance(&mut *p); } else { break; }
+    }
+    jsp_expect(&mut *p, TK_RPAREN, "')'");
+    return jsp_link(&mut *vm, &params);
+}
+// Function node. Current token: 'function' (async already eaten
+// when is_async). is_decl: name required-ish.
+pub fn jsp_function(vm: &mut JsVm, p: &mut JsParser, is_decl: bool, is_async: bool) -> i32 {
+    jsp_advance(&mut *p); // function
+    let mut flags = 0;
+    if is_async { flags += 2; }
+    if p.tok == TK_STAR {
+        flags += 4;
+        jsp_advance(&mut *p);
+    }
+    let mut name = -1;
+    if p.tok == TK_IDENT {
+        name = js_intern(&mut *vm, &p.tok_text.clone());
+        jsp_advance(&mut *p);
+    } else if is_decl {
+        jsp_err(&mut *p, "Function declaration requires a name");
+    }
+    let saved_async = p.in_async;
+    let saved_gen = p.in_generator;
+    p.in_async = if is_async { 1 } else { 0 };
+    p.in_generator = if (flags & 4) != 0 { 1 } else { 0 };
+    let params = jsp_params(&mut *vm, &mut *p);
+    p.in_function += 1;
+    let body = jsp_block(&mut *vm, &mut *p);
+    p.in_function -= 1;
+    p.in_async = saved_async;
+    p.in_generator = saved_gen;
+    if jsp_body_is_strict(&mut *vm, body) || p.strict > 0 {
+        flags += 64;
+    }
+    return js_ast(&mut *vm, JS_A_FUNC, params, body, -1, -1, name, 0.0, flags);
+}
+pub fn jsp_body_is_strict(vm: &mut JsVm, body: i32) -> bool {
+    if body < 0 { return false; }
+    let first = vm.a_a[body];
+    if first < 0 { return false; }
+    if vm.a_kind[first] != JS_A_EXPRSTMT { return false; }
+    let e = vm.a_a[first];
+    if vm.a_kind[e] != JS_A_STR { return false; }
+    return vm.strings[vm.a_str[e]] == "use strict";
+}
+
+pub fn jsp_class(vm: &mut JsVm, p: &mut JsParser, is_decl: bool) -> i32 {
+    jsp_advance(&mut *p); // class
+    let mut name = -1;
+    if p.tok == TK_IDENT {
+        name = js_intern(&mut *vm, &p.tok_text.clone());
+        jsp_advance(&mut *p);
+    } else if is_decl && p.tok != TK_EXTENDS {
+        jsp_err(&mut *p, "Class declaration requires a name");
+    }
+    let mut super_expr = -1;
+    if p.tok == TK_EXTENDS {
+        jsp_advance(&mut *p);
+        super_expr = jsp_left_hand(&mut *vm, &mut *p);
+    }
+    jsp_expect(&mut *p, TK_LBRACE, "'{'");
+    let saved_strict = p.strict;
+    p.strict += 1; // class bodies are strict
+    let mut members: Vec<i32> = Vec::new();
+    while p.tok != TK_RBRACE && p.tok != TK_EOF && p.error.len() == 0 {
+        if p.tok == TK_SEMI {
+            jsp_advance(&mut *p);
+            continue;
+        }
+        let m = jsp_class_member(&mut *vm, &mut *p, name);
+        if m >= 0 { members.push(m); }
+    }
+    p.strict = saved_strict;
+    jsp_expect(&mut *p, TK_RBRACE, "'}'");
+    let first = jsp_link(&mut *vm, &members);
+    return js_ast(&mut *vm, JS_A_CLASS, super_expr, first, -1, -1, name, 0.0, 0);
+}
+pub fn jsp_class_member(vm: &mut JsVm, p: &mut JsParser, class_name: i32) -> i32 {
+    let mut flags = 0; // 1 static 2 get 4 set 8 computed 16 field 32 ctor
+    let mut is_async = false;
+    let mut is_gen = false;
+    // static / async / get / set prefixes (contextual).
+    let mut scanning = true;
+    while scanning {
+        scanning = false;
+        if jsp_is_ident_like(&*p, "static") {
+            let saved = jsp_save(&*p);
+            jsp_advance(&mut *p);
+            if p.tok == TK_LBRACE {
+                // static block: model as static field init calling
+                // an arrow immediately (approx: runs at class def).
+                let body = jsp_block(&mut *vm, &mut *p);
+                let f = js_ast(&mut *vm, JS_A_FUNC, -1, body, -1, -1, -1, 0.0, 64);
+                let nid = js_intern(&mut *vm, "");
+                return js_ast(&mut *vm, JS_A_CMEMBER, f, -1, -1, -1, nid, 0.0, 1 + 64);
+            }
+            if p.tok != TK_LPAREN && p.tok != TK_ASSIGN && p.tok != TK_SEMI {
+                flags += 1;
+                scanning = true;
+                continue;
+            }
+            jsp_restore(&mut *p, &saved);
+        }
+        if jsp_is_ident_like(&*p, "async") {
+            let saved = jsp_save(&*p);
+            jsp_advance(&mut *p);
+            if p.tok != TK_LPAREN && p.tok != TK_ASSIGN && p.tok != TK_SEMI && !p.tok_newline {
+                is_async = true;
+                scanning = true;
+                continue;
+            }
+            jsp_restore(&mut *p, &saved);
+        }
+        if jsp_is_ident_like(&*p, "get") || jsp_is_ident_like(&*p, "set") {
+            let is_get = jsp_is_ident_like(&*p, "get");
+            let saved = jsp_save(&*p);
+            jsp_advance(&mut *p);
+            if p.tok != TK_LPAREN && p.tok != TK_ASSIGN && p.tok != TK_SEMI {
+                flags += if is_get { 2 } else { 4 };
+                scanning = true;
+                continue;
+            }
+            jsp_restore(&mut *p, &saved);
+        }
+        if p.tok == TK_STAR {
+            is_gen = true;
+            jsp_advance(&mut *p);
+            scanning = true;
+        }
+    }
+    // Member name.
+    let mut name = -1;
+    let mut key_expr = -1;
+    if p.tok == TK_LBRACKET {
+        jsp_advance(&mut *p);
+        key_expr = jsp_assign_expr(&mut *vm, &mut *p);
+        jsp_expect(&mut *p, TK_RBRACKET, "']'");
+        flags += 8;
+    } else if p.tok == TK_PRIVATE {
+        // Mangle private names with the class name (approximation:
+        // not truly private, see README).
+        let cn = if class_name >= 0 { vm.strings[class_name].clone() } else { String::from("anon") };
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "#");
+        byt_push_str(&mut buf, &cn);
+        byt_push_str(&mut buf, ".");
+        byt_push_str(&mut buf, &p.tok_text.clone());
+        name = js_intern(&mut *vm, &byt_to_string(&buf));
+        jsp_advance(&mut *p);
+    } else {
+        name = js_intern(&mut *vm, &jsp_prop_name_text(&*p));
+        jsp_advance(&mut *p);
+    }
+    if name >= 0 && vm.strings[name] == "constructor" && (flags & 1) == 0 {
+        flags += 32;
+    }
+    if p.tok == TK_LPAREN {
+        // Method.
+        let saved_async = p.in_async;
+        let saved_gen = p.in_generator;
+        p.in_async = if is_async { 1 } else { 0 };
+        p.in_generator = if is_gen { 1 } else { 0 };
+        let params = jsp_params(&mut *vm, &mut *p);
+        p.in_function += 1;
+        let body = jsp_block(&mut *vm, &mut *p);
+        p.in_function -= 1;
+        p.in_async = saved_async;
+        p.in_generator = saved_gen;
+        let mut fflags = 8 + 64; // method + strict
+        if is_async { fflags += 2; }
+        if is_gen { fflags += 4; }
+        if (flags & 2) != 0 { fflags += 16; }
+        if (flags & 4) != 0 { fflags += 32; }
+        let f = js_ast(&mut *vm, JS_A_FUNC, params, body, -1, -1, name, 0.0, fflags);
+        return js_ast(&mut *vm, JS_A_CMEMBER, f, key_expr, -1, -1, name, 0.0, flags);
+    }
+    // Field.
+    flags += 16;
+    let mut init = -1;
+    if p.tok == TK_ASSIGN {
+        jsp_advance(&mut *p);
+        init = jsp_assign_expr(&mut *vm, &mut *p);
+    }
+    jsp_semi(&mut *p);
+    return js_ast(&mut *vm, JS_A_CMEMBER, init, key_expr, -1, -1, name, 0.0, flags);
+}
+
+// ---- expressions -------------------------------------------------
+pub fn jsp_expr(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    let mut left = jsp_assign_expr(&mut *vm, &mut *p);
+    while p.tok == TK_COMMA {
+        jsp_advance(&mut *p);
+        let right = jsp_assign_expr(&mut *vm, &mut *p);
+        left = js_ast(&mut *vm, JS_A_SEQ, left, right, -1, -1, -1, 0.0, 0);
+    }
+    return left;
+}
+pub fn jsp_assign_op(tok: i32) -> i32 {
+    if tok == TK_ADD_ASSIGN { return JS_OP_ADD; }
+    if tok == TK_SUB_ASSIGN { return JS_OP_SUB; }
+    if tok == TK_MUL_ASSIGN { return JS_OP_MUL; }
+    if tok == TK_DIV_ASSIGN { return JS_OP_DIV; }
+    if tok == TK_MOD_ASSIGN { return JS_OP_MOD; }
+    if tok == TK_POW_ASSIGN { return JS_OP_POW; }
+    if tok == TK_AND_ASSIGN { return JS_OP_BITAND; }
+    if tok == TK_OR_ASSIGN { return JS_OP_BITOR; }
+    if tok == TK_XOR_ASSIGN { return JS_OP_BITXOR; }
+    if tok == TK_SHL_ASSIGN { return JS_OP_SHL; }
+    if tok == TK_SHR_ASSIGN { return JS_OP_SHR; }
+    if tok == TK_USHR_ASSIGN { return JS_OP_USHR; }
+    if tok == TK_LOGAND_ASSIGN { return JS_OP_AND; }
+    if tok == TK_LOGOR_ASSIGN { return JS_OP_OR; }
+    if tok == TK_NULLISH_ASSIGN { return JS_OP_NULLISH; }
+    return -1;
+}
+pub fn jsp_assign_expr(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    p.depth += 1;
+    if p.depth > 500 {
+        jsp_err(&mut *p, "Nesting too deep");
+        p.depth -= 1;
+        return js_ast(&mut *vm, JS_A_UNDEF, -1, -1, -1, -1, -1, 0.0, 0);
+    }
+    let r = jsp_assign_inner(&mut *vm, &mut *p);
+    p.depth -= 1;
+    return r;
+}
+pub fn jsp_assign_inner(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    // Arrow functions: ident =>, async ident =>, (params) =>,
+    // async (params) =>.
+    if p.tok == TK_IDENT {
+        let saved = jsp_save(&*p);
+        let name_text = p.tok_text.clone();
+        let is_async_kw = name_text == "async";
+        jsp_advance(&mut *p);
+        if p.tok == TK_ARROW && !p.tok_newline {
+            jsp_advance(&mut *p);
+            let nid = js_intern(&mut *vm, &name_text);
+            let pat = js_ast(&mut *vm, JS_A_PAT_IDENT, -1, -1, -1, -1, nid, 0.0, 0);
+            let param = js_ast(&mut *vm, JS_A_PARAM, pat, -1, -1, -1, -1, 0.0, 0);
+            return jsp_arrow_body(&mut *vm, &mut *p, param, false);
+        }
+        if is_async_kw && p.tok == TK_IDENT && !p.tok_newline {
+            let param_name = p.tok_text.clone();
+            jsp_advance(&mut *p);
+            if p.tok == TK_ARROW && !p.tok_newline {
+                jsp_advance(&mut *p);
+                let nid = js_intern(&mut *vm, &param_name);
+                let pat = js_ast(&mut *vm, JS_A_PAT_IDENT, -1, -1, -1, -1, nid, 0.0, 0);
+                let param = js_ast(&mut *vm, JS_A_PARAM, pat, -1, -1, -1, -1, 0.0, 0);
+                return jsp_arrow_body(&mut *vm, &mut *p, param, true);
+            }
+        }
+        if is_async_kw && p.tok == TK_LPAREN && !p.tok_newline {
+            let arrow = jsp_try_paren_arrow(&mut *vm, &mut *p, true);
+            if arrow >= 0 { return arrow; }
+        }
+        jsp_restore(&mut *p, &saved);
+    }
+    if p.tok == TK_LPAREN {
+        let arrow = jsp_try_paren_arrow(&mut *vm, &mut *p, false);
+        if arrow >= 0 { return arrow; }
+    }
+    if jsp_is_ident_like(&*p, "yield") && p.in_generator > 0 {
+        jsp_advance(&mut *p);
+        let mut flags = 0;
+        if p.tok == TK_STAR {
+            flags = 1;
+            jsp_advance(&mut *p);
+        }
+        let mut arg = -1;
+        if p.tok != TK_SEMI && p.tok != TK_RPAREN && p.tok != TK_RBRACKET
+            && p.tok != TK_RBRACE && p.tok != TK_COMMA && p.tok != TK_COLON
+            && !p.tok_newline {
+            arg = jsp_assign_expr(&mut *vm, &mut *p);
+        }
+        return js_ast(&mut *vm, JS_A_YIELD, arg, -1, -1, -1, -1, 0.0, flags);
+    }
+    let left = jsp_cond_expr(&mut *vm, &mut *p);
+    if p.tok == TK_ASSIGN {
+        jsp_advance(&mut *p);
+        let right = jsp_assign_expr(&mut *vm, &mut *p);
+        return js_ast(&mut *vm, JS_A_ASSIGN, left, right, 0, -1, -1, 0.0, 0);
+    }
+    let op = jsp_assign_op(p.tok);
+    if op >= 0 {
+        jsp_advance(&mut *p);
+        let right = jsp_assign_expr(&mut *vm, &mut *p);
+        return js_ast(&mut *vm, JS_A_ASSIGN, left, right, op, -1, -1, 0.0, 0);
+    }
+    return left;
+}
+pub fn jsp_try_paren_arrow(vm: &mut JsVm, p: &mut JsParser, is_async: bool) -> i32 {
+    let saved = jsp_save(&*p);
+    let ast_mark = vm.a_kind.len();
+    let params = jsp_params(&mut *vm, &mut *p);
+    if p.error.len() == 0 && p.tok == TK_ARROW && !p.tok_newline {
+        jsp_advance(&mut *p);
+        return jsp_arrow_body(&mut *vm, &mut *p, params, is_async);
+    }
+    // Roll back AST arena and parser state.
+    vm.a_kind.truncate(ast_mark); vm.a_a.truncate(ast_mark);
+    vm.a_b.truncate(ast_mark); vm.a_c.truncate(ast_mark);
+    vm.a_d.truncate(ast_mark); vm.a_num.truncate(ast_mark);
+    vm.a_str.truncate(ast_mark); vm.a_next.truncate(ast_mark);
+    vm.a_flags.truncate(ast_mark);
+    jsp_restore(&mut *p, &saved);
+    return -1;
+}
+pub fn jsp_arrow_body(vm: &mut JsVm, p: &mut JsParser, params: i32, is_async: bool) -> i32 {
+    let saved_async = p.in_async;
+    let saved_gen = p.in_generator;
+    p.in_async = if is_async { 1 } else { 0 };
+    p.in_generator = 0;
+    let mut flags = 1; // arrow
+    if is_async { flags += 2; }
+    if p.strict > 0 { flags += 64; }
+    let body = if p.tok == TK_LBRACE {
+        p.in_function += 1;
+        let b = jsp_block(&mut *vm, &mut *p);
+        p.in_function -= 1;
+        if jsp_body_is_strict(&mut *vm, b) { flags += 64; }
+        b
+    } else {
+        let e = jsp_assign_expr(&mut *vm, &mut *p);
+        let ret = js_ast(&mut *vm, JS_A_RETURN, e, -1, -1, -1, -1, 0.0, 0);
+        js_ast(&mut *vm, JS_A_BLOCK, ret, -1, -1, -1, -1, 0.0, 0)
+    };
+    p.in_async = saved_async;
+    p.in_generator = saved_gen;
+    return js_ast(&mut *vm, JS_A_FUNC, params, body, -1, -1, -1, 0.0, flags);
+}
+pub fn jsp_cond_expr(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    let test = jsp_binary(&mut *vm, &mut *p, 1);
+    if p.tok == TK_QUESTION {
+        jsp_advance(&mut *p);
+        let saved_in = p.allow_in;
+        p.allow_in = 1;
+        let then = jsp_assign_expr(&mut *vm, &mut *p);
+        p.allow_in = saved_in;
+        jsp_expect(&mut *p, TK_COLON, "':'");
+        let els = jsp_assign_expr(&mut *vm, &mut *p);
+        return js_ast(&mut *vm, JS_A_COND, test, then, els, -1, -1, 0.0, 0);
+    }
+    return test;
+}
+pub fn jsp_bin_prec(p: &mut JsParser) -> i32 {
+    let t = p.tok;
+    if t == TK_NULLISH { return 1; }
+    if t == TK_OR { return 2; }
+    if t == TK_AND { return 3; }
+    if t == TK_BITOR { return 4; }
+    if t == TK_BITXOR { return 5; }
+    if t == TK_BITAND { return 6; }
+    if t == TK_EQ || t == TK_NE || t == TK_SEQ || t == TK_SNE { return 7; }
+    if t == TK_LT || t == TK_LE || t == TK_GT || t == TK_GE
+        || t == TK_INSTANCEOF { return 8; }
+    if t == TK_IN && p.allow_in > 0 { return 8; }
+    if t == TK_SHL || t == TK_SHR || t == TK_USHR { return 9; }
+    if t == TK_PLUS || t == TK_MINUS { return 10; }
+    if t == TK_STAR || t == TK_SLASH || t == TK_PERCENT { return 11; }
+    if t == TK_POW { return 12; }
+    return 0;
+}
+pub fn jsp_bin_op(tok: i32) -> i32 {
+    if tok == TK_PLUS { return JS_OP_ADD; }
+    if tok == TK_MINUS { return JS_OP_SUB; }
+    if tok == TK_STAR { return JS_OP_MUL; }
+    if tok == TK_SLASH { return JS_OP_DIV; }
+    if tok == TK_PERCENT { return JS_OP_MOD; }
+    if tok == TK_POW { return JS_OP_POW; }
+    if tok == TK_EQ { return JS_OP_EQ; }
+    if tok == TK_NE { return JS_OP_NE; }
+    if tok == TK_SEQ { return JS_OP_SEQ; }
+    if tok == TK_SNE { return JS_OP_SNE; }
+    if tok == TK_LT { return JS_OP_LT; }
+    if tok == TK_LE { return JS_OP_LE; }
+    if tok == TK_GT { return JS_OP_GT; }
+    if tok == TK_GE { return JS_OP_GE; }
+    if tok == TK_AND { return JS_OP_AND; }
+    if tok == TK_OR { return JS_OP_OR; }
+    if tok == TK_NULLISH { return JS_OP_NULLISH; }
+    if tok == TK_BITAND { return JS_OP_BITAND; }
+    if tok == TK_BITOR { return JS_OP_BITOR; }
+    if tok == TK_BITXOR { return JS_OP_BITXOR; }
+    if tok == TK_SHL { return JS_OP_SHL; }
+    if tok == TK_SHR { return JS_OP_SHR; }
+    if tok == TK_USHR { return JS_OP_USHR; }
+    if tok == TK_IN { return JS_OP_IN; }
+    if tok == TK_INSTANCEOF { return JS_OP_INSTANCEOF; }
+    return 0;
+}
+pub fn jsp_binary(vm: &mut JsVm, p: &mut JsParser, min_prec: i32) -> i32 {
+    let mut left = jsp_unary(&mut *vm, &mut *p);
+    let mut looping = true;
+    while looping {
+        let prec = jsp_bin_prec(&mut *p);
+        if prec < min_prec || prec == 0 {
+            looping = false;
+            break;
+        }
+        let op = jsp_bin_op(p.tok);
+        jsp_advance(&mut *p);
+        // ** is right-associative.
+        let next_min = if op == JS_OP_POW { prec } else { prec + 1 };
+        let right = jsp_binary(&mut *vm, &mut *p, next_min);
+        left = js_ast(&mut *vm, JS_A_BINARY, left, right, op, -1, -1, 0.0, 0);
+    }
+    return left;
+}
+
+pub fn jsp_unary(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    let t = p.tok;
+    if t == TK_NOT || t == TK_BITNOT || t == TK_PLUS || t == TK_MINUS
+        || t == TK_TYPEOF || t == TK_VOID || t == TK_DELETE {
+        jsp_advance(&mut *p);
+        let operand = jsp_unary(&mut *vm, &mut *p);
+        let op = if t == TK_NOT { JS_OP_NOT }
+            else if t == TK_BITNOT { JS_OP_BITNOT }
+            else if t == TK_PLUS { JS_OP_POS }
+            else if t == TK_MINUS { JS_OP_NEG }
+            else if t == TK_TYPEOF { JS_OP_TYPEOF }
+            else if t == TK_VOID { JS_OP_VOID }
+            else { JS_OP_DELETE };
+        return js_ast(&mut *vm, JS_A_UNARY, operand, -1, op, -1, -1, 0.0, 0);
+    }
+    if t == TK_INC || t == TK_DEC {
+        jsp_advance(&mut *p);
+        let operand = jsp_unary(&mut *vm, &mut *p);
+        let op = if t == TK_INC { JS_OP_PREINC } else { JS_OP_PREDEC };
+        return js_ast(&mut *vm, JS_A_UNARY, operand, -1, op, -1, -1, 0.0, 0);
+    }
+    if jsp_is_ident_like(&*p, "await") && p.in_async > 0 {
+        jsp_advance(&mut *p);
+        let operand = jsp_unary(&mut *vm, &mut *p);
+        return js_ast(&mut *vm, JS_A_AWAIT, operand, -1, -1, -1, -1, 0.0, 0);
+    }
+    let mut e = jsp_left_hand(&mut *vm, &mut *p);
+    if (p.tok == TK_INC || p.tok == TK_DEC) && !p.tok_newline {
+        let op = if p.tok == TK_INC { JS_OP_POSTINC } else { JS_OP_POSTDEC };
+        jsp_advance(&mut *p);
+        e = js_ast(&mut *vm, JS_A_UNARY, e, -1, op, -1, -1, 0.0, 0);
+    }
+    return e;
+}
+// Member/call/new chains, including optional chaining groups.
+pub fn jsp_left_hand(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    if p.tok == TK_NEW {
+        jsp_advance(&mut *p);
+        if p.tok == TK_DOT {
+            // new.target
+            jsp_advance(&mut *p);
+            jsp_advance(&mut *p); // target
+            return js_ast(&mut *vm, JS_A_UNDEF, -1, -1, -1, -1, -1, 0.0, 0);
+        }
+        // Callee is a member expression (no call suffixes):
+        // `new Foo.Bar(args).baz()` constructs Foo.Bar.
+        let callee = if p.tok == TK_NEW {
+            jsp_left_hand(&mut *vm, &mut *p)
+        } else {
+            let base = jsp_primary(&mut *vm, &mut *p);
+            jsp_suffixes_ex(&mut *vm, &mut *p, base, false)
+        };
+        let mut args = -1;
+        if p.tok == TK_LPAREN {
+            args = jsp_args(&mut *vm, &mut *p);
+        }
+        let node = js_ast(&mut *vm, JS_A_NEW, callee, args, -1, -1, -1, 0.0, 0);
+        return jsp_suffixes(&mut *vm, &mut *p, node);
+    }
+    if p.tok == TK_SUPER {
+        jsp_advance(&mut *p);
+        if p.tok == TK_LPAREN {
+            let args = jsp_args(&mut *vm, &mut *p);
+            let node = js_ast(&mut *vm, JS_A_SUPER_CALL, args, -1, -1, -1, -1, 0.0, 0);
+            return jsp_suffixes(&mut *vm, &mut *p, node);
+        }
+        // super.prop / super[expr]: member with super flag; the
+        // base is resolved from the environment at runtime.
+        let mut seg = -1;
+        if p.tok == TK_DOT {
+            jsp_advance(&mut *p);
+            let name = js_intern(&mut *vm, &jsp_prop_name_text(&*p));
+            jsp_advance(&mut *p);
+            seg = js_ast(&mut *vm, JS_A_MEMBER, -1, -1, -1, -1, name, 0.0, 4);
+        } else if p.tok == TK_LBRACKET {
+            jsp_advance(&mut *p);
+            let key = jsp_expr(&mut *vm, &mut *p);
+            jsp_expect(&mut *p, TK_RBRACKET, "']'");
+            seg = js_ast(&mut *vm, JS_A_MEMBER, -1, key, -1, -1, -1, 0.0, 1 + 4);
+        } else {
+            jsp_err(&mut *p, "Expected '.' or '[' after super");
+            seg = js_ast(&mut *vm, JS_A_UNDEF, -1, -1, -1, -1, -1, 0.0, 0);
+        }
+        let this_node = js_ast(&mut *vm, JS_A_THIS, -1, -1, -1, -1, -1, 0.0, 0);
+        let chain = js_ast(&mut *vm, JS_A_CHAIN, this_node, seg, -1, -1, -1, 0.0, 0);
+        return jsp_suffixes(&mut *vm, &mut *p, chain);
+    }
+    let base = jsp_primary(&mut *vm, &mut *p);
+    return jsp_suffixes(&mut *vm, &mut *p, base);
+}
+pub fn jsp_args(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    jsp_expect(&mut *p, TK_LPAREN, "'('");
+    let mut args: Vec<i32> = Vec::new();
+    while p.tok != TK_RPAREN && p.tok != TK_EOF {
+        if p.tok == TK_ELLIPSIS {
+            jsp_advance(&mut *p);
+            let e = jsp_assign_expr(&mut *vm, &mut *p);
+            args.push(js_ast(&mut *vm, JS_A_SPREAD, e, -1, -1, -1, -1, 0.0, 0));
+        } else {
+            args.push(jsp_assign_expr(&mut *vm, &mut *p));
+        }
+        if p.tok == TK_COMMA { jsp_advance(&mut *p); } else { break; }
+    }
+    jsp_expect(&mut *p, TK_RPAREN, "')'");
+    return jsp_link(&mut *vm, &args);
+}
+// Suffix loop: .name, [expr], (args), ?. variants, tagged
+// templates. If any segment is optional (or the base is already
+// a chain), segments collect into a JS_A_CHAIN node.
+pub fn jsp_suffixes(vm: &mut JsVm, p: &mut JsParser, base: i32) -> i32 {
+    return jsp_suffixes_ex(&mut *vm, &mut *p, base, true);
+}
+pub fn jsp_suffixes_ex(vm: &mut JsVm, p: &mut JsParser, base: i32, allow_call: bool) -> i32 {
+    let mut node = base;
+    let mut segments: Vec<i32> = Vec::new();
+    let mut chain_base = -1;
+    if vm.a_kind[base] == JS_A_CHAIN {
+        chain_base = vm.a_a[base];
+        let mut seg = vm.a_b[base];
+        while seg >= 0 {
+            segments.push(seg);
+            seg = vm.a_next[seg];
+        }
+    }
+    let mut looping = true;
+    while looping {
+        let mut seg = -1;
+        if p.tok == TK_DOT {
+            jsp_advance(&mut *p);
+            if p.tok == TK_PRIVATE {
+                // this.#x — mangling needs the class; resolved by
+                // name search at runtime (see README limit).
+                let mut buf: Vec<u8> = Vec::new();
+                byt_push_str(&mut buf, "#");
+                byt_push_str(&mut buf, &p.tok_text.clone());
+                let name = js_intern(&mut *vm, &byt_to_string(&buf));
+                jsp_advance(&mut *p);
+                seg = js_ast(&mut *vm, JS_A_MEMBER, -1, -1, -1, -1, name, 0.0, 8);
+            } else {
+                let name = js_intern(&mut *vm, &jsp_prop_name_text(&*p));
+                jsp_advance(&mut *p);
+                seg = js_ast(&mut *vm, JS_A_MEMBER, -1, -1, -1, -1, name, 0.0, 0);
+            }
+        } else if p.tok == TK_LBRACKET {
+            jsp_advance(&mut *p);
+            let key = jsp_expr(&mut *vm, &mut *p);
+            jsp_expect(&mut *p, TK_RBRACKET, "']'");
+            seg = js_ast(&mut *vm, JS_A_MEMBER, -1, key, -1, -1, -1, 0.0, 1);
+        } else if p.tok == TK_LPAREN && allow_call {
+            let args = jsp_args(&mut *vm, &mut *p);
+            seg = js_ast(&mut *vm, JS_A_CALL, -1, args, -1, -1, -1, 0.0, 0);
+        } else if p.tok == TK_OPTCHAIN {
+            jsp_advance(&mut *p);
+            if p.tok == TK_LPAREN {
+                let args = jsp_args(&mut *vm, &mut *p);
+                seg = js_ast(&mut *vm, JS_A_CALL, -1, args, -1, -1, -1, 0.0, 1);
+            } else if p.tok == TK_LBRACKET {
+                jsp_advance(&mut *p);
+                let key = jsp_expr(&mut *vm, &mut *p);
+                jsp_expect(&mut *p, TK_RBRACKET, "']'");
+                seg = js_ast(&mut *vm, JS_A_MEMBER, -1, key, -1, -1, -1, 0.0, 1 + 2);
+            } else {
+                let name = js_intern(&mut *vm, &jsp_prop_name_text(&*p));
+                jsp_advance(&mut *p);
+                seg = js_ast(&mut *vm, JS_A_MEMBER, -1, -1, -1, -1, name, 0.0, 2);
+            }
+        } else if p.tok == TK_TPL_FULL || p.tok == TK_TPL_HEAD {
+            let tpl = jsp_template(&mut *vm, &mut *p);
+            seg = js_ast(&mut *vm, JS_A_TAGGED, -1, tpl, -1, -1, -1, 0.0, 0);
+        } else {
+            looping = false;
+            break;
+        }
+        if chain_base < 0 {
+            let optional = (vm.a_flags[seg] & 1) != 0 && vm.a_kind[seg] == JS_A_CALL
+                || (vm.a_flags[seg] & 2) != 0 && vm.a_kind[seg] == JS_A_MEMBER;
+            if optional {
+                chain_base = node;
+                segments.push(seg);
+            } else if vm.a_kind[seg] == JS_A_MEMBER {
+                vm.a_a[seg] = node;
+                node = seg;
+            } else if vm.a_kind[seg] == JS_A_CALL {
+                vm.a_a[seg] = node;
+                node = seg;
+            } else if vm.a_kind[seg] == JS_A_TAGGED {
+                vm.a_a[seg] = node;
+                node = seg;
+            }
+        } else {
+            segments.push(seg);
+        }
+    }
+    if chain_base >= 0 {
+        let first = jsp_link(&mut *vm, &segments);
+        return js_ast(&mut *vm, JS_A_CHAIN, chain_base, first, -1, -1, -1, 0.0, 0);
+    }
+    return node;
+}
+pub fn jsp_template(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    let mut parts: Vec<i32> = Vec::new();
+    // Current token is TPL_FULL or TPL_HEAD.
+    let first_text = p.tok_text.clone();
+    let is_full = p.tok == TK_TPL_FULL;
+    let nid = js_str_new(&mut *vm, first_text);
+    parts.push(js_ast(&mut *vm, JS_A_TPART, -1, -1, -1, -1, nid, 0.0, 0));
+    jsp_advance(&mut *p);
+    if !is_full {
+        let mut done = false;
+        while !done {
+            let e = jsp_expr(&mut *vm, &mut *p);
+            parts.push(js_ast(&mut *vm, JS_A_TPART, e, -1, -1, -1, -1, 0.0, 1));
+            if p.tok == TK_TPL_MID {
+                let text = p.tok_text.clone();
+                let nid = js_str_new(&mut *vm, text);
+                parts.push(js_ast(&mut *vm, JS_A_TPART, -1, -1, -1, -1, nid, 0.0, 0));
+                jsp_advance(&mut *p);
+            } else if p.tok == TK_TPL_TAIL {
+                let text = p.tok_text.clone();
+                let nid = js_str_new(&mut *vm, text);
+                parts.push(js_ast(&mut *vm, JS_A_TPART, -1, -1, -1, -1, nid, 0.0, 0));
+                jsp_advance(&mut *p);
+                done = true;
+            } else {
+                jsp_err(&mut *p, "Unterminated template literal");
+                done = true;
+            }
+        }
+    }
+    let first = jsp_link(&mut *vm, &parts);
+    return js_ast(&mut *vm, JS_A_TEMPLATE, first, -1, -1, -1, -1, 0.0, 0);
+}
+
+pub fn jsp_primary(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    let t = p.tok;
+    if t == TK_NUM {
+        let v = p.tok_num;
+        jsp_advance(&mut *p);
+        return js_ast(&mut *vm, JS_A_NUM, -1, -1, -1, -1, -1, v, 0);
+    }
+    if t == TK_STR {
+        let id = js_str_new(&mut *vm, p.tok_text.clone());
+        jsp_advance(&mut *p);
+        return js_ast(&mut *vm, JS_A_STR, -1, -1, -1, -1, id, 0.0, 0);
+    }
+    if t == TK_REGEX {
+        let pat = js_str_new(&mut *vm, p.tok_text.clone());
+        let flags = js_str_new(&mut *vm, p.tok_text2.clone());
+        jsp_advance(&mut *p);
+        return js_ast(&mut *vm, JS_A_REGEX, -1, flags, -1, -1, pat, 0.0, 0);
+    }
+    if t == TK_TRUE || t == TK_FALSE {
+        jsp_advance(&mut *p);
+        return js_ast(&mut *vm, JS_A_BOOL, if t == TK_TRUE { 1 } else { 0 }, -1, -1, -1, -1, 0.0, 0);
+    }
+    if t == TK_NULL {
+        jsp_advance(&mut *p);
+        return js_ast(&mut *vm, JS_A_NULL, -1, -1, -1, -1, -1, 0.0, 0);
+    }
+    if t == TK_THIS {
+        jsp_advance(&mut *p);
+        return js_ast(&mut *vm, JS_A_THIS, -1, -1, -1, -1, -1, 0.0, 0);
+    }
+    if t == TK_IDENT {
+        if p.tok_text == "async" {
+            let saved = jsp_save(&*p);
+            jsp_advance(&mut *p);
+            if p.tok == TK_FUNCTION && !p.tok_newline {
+                return jsp_function(&mut *vm, &mut *p, false, true);
+            }
+            jsp_restore(&mut *p, &saved);
+        }
+        let name = js_intern(&mut *vm, &p.tok_text.clone());
+        jsp_advance(&mut *p);
+        return js_ast(&mut *vm, JS_A_IDENT, -1, -1, -1, -1, name, 0.0, 0);
+    }
+    if t == TK_FUNCTION {
+        return jsp_function(&mut *vm, &mut *p, false, false);
+    }
+    if t == TK_CLASS {
+        return jsp_class(&mut *vm, &mut *p, false);
+    }
+    if t == TK_IMPORT {
+        jsp_advance(&mut *p);
+        if p.tok == TK_DOT {
+            jsp_advance(&mut *p);
+            jsp_advance(&mut *p); // meta
+            return js_ast(&mut *vm, JS_A_IMPORT_META, -1, -1, -1, -1, -1, 0.0, 0);
+        }
+        if p.tok == TK_LPAREN {
+            jsp_advance(&mut *p);
+            let spec = jsp_assign_expr(&mut *vm, &mut *p);
+            jsp_expect(&mut *p, TK_RPAREN, "')'");
+            return js_ast(&mut *vm, JS_A_IMPORT_CALL, spec, -1, -1, -1, -1, 0.0, 0);
+        }
+        jsp_err(&mut *p, "Modules (import/export) are not supported in Stage 5a");
+        return js_ast(&mut *vm, JS_A_UNDEF, -1, -1, -1, -1, -1, 0.0, 0);
+    }
+    if t == TK_LPAREN {
+        jsp_advance(&mut *p);
+        let e = jsp_expr(&mut *vm, &mut *p);
+        jsp_expect(&mut *p, TK_RPAREN, "')'");
+        return e;
+    }
+    if t == TK_LBRACKET {
+        return jsp_array_lit(&mut *vm, &mut *p);
+    }
+    if t == TK_LBRACE {
+        return jsp_object_lit(&mut *vm, &mut *p);
+    }
+    if t == TK_TPL_FULL || t == TK_TPL_HEAD {
+        return jsp_template(&mut *vm, &mut *p);
+    }
+    jsp_err(&mut *p, "Unexpected token");
+    jsp_advance(&mut *p);
+    return js_ast(&mut *vm, JS_A_UNDEF, -1, -1, -1, -1, -1, 0.0, 0);
+}
+pub fn jsp_array_lit(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    jsp_advance(&mut *p); // [
+    let mut elems: Vec<i32> = Vec::new();
+    while p.tok != TK_RBRACKET && p.tok != TK_EOF {
+        if p.tok == TK_COMMA {
+            elems.push(js_ast(&mut *vm, JS_A_UNDEF, -2, -1, -1, -1, -1, 0.0, 1));
+            jsp_advance(&mut *p);
+            continue;
+        }
+        if p.tok == TK_ELLIPSIS {
+            jsp_advance(&mut *p);
+            let e = jsp_assign_expr(&mut *vm, &mut *p);
+            elems.push(js_ast(&mut *vm, JS_A_SPREAD, e, -1, -1, -1, -1, 0.0, 0));
+        } else {
+            elems.push(jsp_assign_expr(&mut *vm, &mut *p));
+        }
+        if p.tok == TK_COMMA { jsp_advance(&mut *p); } else { break; }
+    }
+    jsp_expect(&mut *p, TK_RBRACKET, "']'");
+    let first = jsp_link(&mut *vm, &elems);
+    return js_ast(&mut *vm, JS_A_ARRAY, first, -1, -1, -1, -1, 0.0, 0);
+}
+pub fn jsp_object_lit(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    jsp_advance(&mut *p); // {
+    let mut props: Vec<i32> = Vec::new();
+    while p.tok != TK_RBRACE && p.tok != TK_EOF && p.error.len() == 0 {
+        if p.tok == TK_ELLIPSIS {
+            jsp_advance(&mut *p);
+            let e = jsp_assign_expr(&mut *vm, &mut *p);
+            props.push(js_ast(&mut *vm, JS_A_PROP, -1, e, -1, -1, -1, 0.0, 8));
+        } else {
+            props.push(jsp_object_prop(&mut *vm, &mut *p));
+        }
+        if p.tok == TK_COMMA { jsp_advance(&mut *p); } else { break; }
+    }
+    jsp_expect(&mut *p, TK_RBRACE, "'}'");
+    let first = jsp_link(&mut *vm, &props);
+    return js_ast(&mut *vm, JS_A_OBJECT, first, -1, -1, -1, -1, 0.0, 0);
+}
+pub fn jsp_object_prop(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    let mut flags = 0; // 1 computed 2 get 4 set 8 spread 16 method 32 shorthand
+    let mut is_async = false;
+    let mut is_gen = false;
+    let mut scanning = true;
+    while scanning {
+        scanning = false;
+        if jsp_is_ident_like(&*p, "async") {
+            let saved = jsp_save(&*p);
+            jsp_advance(&mut *p);
+            if p.tok != TK_COLON && p.tok != TK_COMMA && p.tok != TK_RBRACE
+                && p.tok != TK_LPAREN && p.tok != TK_ASSIGN && !p.tok_newline {
+                is_async = true;
+                scanning = true;
+                continue;
+            }
+            jsp_restore(&mut *p, &saved);
+        }
+        if jsp_is_ident_like(&*p, "get") || jsp_is_ident_like(&*p, "set") {
+            let is_get = jsp_is_ident_like(&*p, "get");
+            let saved = jsp_save(&*p);
+            jsp_advance(&mut *p);
+            if p.tok != TK_COLON && p.tok != TK_COMMA && p.tok != TK_RBRACE
+                && p.tok != TK_LPAREN && p.tok != TK_ASSIGN {
+                flags += if is_get { 2 } else { 4 };
+                scanning = true;
+                continue;
+            }
+            jsp_restore(&mut *p, &saved);
+        }
+        if p.tok == TK_STAR {
+            is_gen = true;
+            jsp_advance(&mut *p);
+            scanning = true;
+        }
+    }
+    let mut key_expr = -1;
+    let mut key_name = -1;
+    if p.tok == TK_LBRACKET {
+        jsp_advance(&mut *p);
+        key_expr = jsp_assign_expr(&mut *vm, &mut *p);
+        jsp_expect(&mut *p, TK_RBRACKET, "']'");
+        flags += 1;
+    } else if p.tok == TK_STR {
+        key_name = js_intern(&mut *vm, &p.tok_text.clone());
+        jsp_advance(&mut *p);
+    } else if p.tok == TK_NUM {
+        key_name = js_intern(&mut *vm, &js_num_to_string(p.tok_num));
+        jsp_advance(&mut *p);
+    } else {
+        key_name = js_intern(&mut *vm, &jsp_prop_name_text(&*p));
+        jsp_advance(&mut *p);
+    }
+    if p.tok == TK_LPAREN {
+        let saved_async = p.in_async;
+        let saved_gen = p.in_generator;
+        p.in_async = if is_async { 1 } else { 0 };
+        p.in_generator = if is_gen { 1 } else { 0 };
+        let params = jsp_params(&mut *vm, &mut *p);
+        p.in_function += 1;
+        let body = jsp_block(&mut *vm, &mut *p);
+        p.in_function -= 1;
+        p.in_async = saved_async;
+        p.in_generator = saved_gen;
+        let mut fflags = 8;
+        if is_async { fflags += 2; }
+        if is_gen { fflags += 4; }
+        if (flags & 2) != 0 { fflags += 16; }
+        if (flags & 4) != 0 { fflags += 32; }
+        if p.strict > 0 { fflags += 64; }
+        let f = js_ast(&mut *vm, JS_A_FUNC, params, body, -1, -1, key_name, 0.0, fflags);
+        return js_ast(&mut *vm, JS_A_PROP, key_expr, f, -1, -1, key_name, 0.0, flags + 16);
+    }
+    if p.tok == TK_COLON {
+        jsp_advance(&mut *p);
+        let v = jsp_assign_expr(&mut *vm, &mut *p);
+        return js_ast(&mut *vm, JS_A_PROP, key_expr, v, -1, -1, key_name, 0.0, flags);
+    }
+    // Shorthand {x} or {x = default} (destructuring cover).
+    let ident = js_ast(&mut *vm, JS_A_IDENT, -1, -1, -1, -1, key_name, 0.0, 0);
+    if p.tok == TK_ASSIGN {
+        jsp_advance(&mut *p);
+        let def = jsp_assign_expr(&mut *vm, &mut *p);
+        let assign = js_ast(&mut *vm, JS_A_ASSIGN, ident, def, 0, -1, -1, 0.0, 0);
+        return js_ast(&mut *vm, JS_A_PROP, key_expr, assign, -1, -1, key_name, 0.0, flags + 32);
+    }
+    return js_ast(&mut *vm, JS_A_PROP, key_expr, ident, -1, -1, key_name, 0.0, flags + 32);
+}

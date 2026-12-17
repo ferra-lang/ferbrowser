@@ -1,0 +1,2697 @@
+// style — cascade + computed styles (Stage 2).
+//
+// Input: a DOM arena (Stage 1) plus author CSS from <style>
+// elements in document order (and optionally extra CSS), the
+// built-in UA stylesheet below, and inline style attributes.
+// Output: ComputedStyles, one row per DOM node id, as parallel
+// Vec columns — the interface Stage 3 layout consumes:
+//
+//   * Every column has length = dom node count, keyed by node id.
+//     Elements get their computed style; text/comment nodes copy
+//     their parent's (display forced inline) so layout can read
+//     font/color off a text node directly. Doctype/document rows
+//     hold initial values.
+//   * Lengths are px (f64), resolved against font-size (em),
+//     root font-size (rem), viewport (vw/vh) and absolute units.
+//     Percentages stay symbolic in a companion *_pct column
+//     (percent number: 50 = 50%) because their base is the
+//     containing block, which only layout knows: used value =
+//     px + pct/100 * containing-block width (height for
+//     height/max-height/min-height). Exactly one of px/pct is
+//     non-zero for a specified percentage.
+//   * width/height/max-width/max-height use -1 for auto/none.
+//     Margins keep an *_auto flag (margin:auto centering is
+//     layout's job) with px = -1 when auto.
+//   * Colors are packed i64 0xRRGGBBAA (css_color_r/g/b/a).
+//     background_color 0 = transparent. Border widths are the
+//     used widths: 0 when the border style is none/hidden.
+//   * line_height is px; line_height_factor is the unitless
+//     multiplier when specified as a number/normal (inherits as
+//     a multiplier, per spec), else -1.
+//   * Enum columns use the code tables at sty_display_name and
+//     friends below.
+//   * Custom properties (--*) are stored per element in the
+//     cust_* arena (inherited + own, cascade-resolved) and
+//     var() is substituted at computed-value time, with fallback
+//     support. An unresolvable var() makes the property unset
+//     (inherit if inherited, else initial), per spec.
+//
+// Cascade order (CSS Cascade subset): UA normal < author normal
+// < inline normal < author !important < inline !important <
+// UA !important; within a tier, specificity (a,b,c), then source
+// order. The whole key packs into one i64. Invalid values for
+// known properties are dropped before the cascade, so the next
+// candidate wins (parse-time error handling). Unknown properties
+// are ignored and counted in stats. Keywords inherit / initial /
+// unset are honored; revert is treated as unset (no cascade
+// layers / shadow DOM yet).
+//
+// Matching is indexed by the rightmost compound's key
+// (id/class/type/universal) so a 4k-element page against ~300
+// rules does not do 1.2M full selector matches.
+
+pub struct ComputedStyles {
+    display: Vec<i32>,
+    visibility: Vec<i32>,
+    color: Vec<i64>,
+    background_color: Vec<i64>,
+    font_size: Vec<f64>,
+    font_weight: Vec<i32>,
+    font_family: Vec<String>,
+    font_style: Vec<i32>,
+    line_height: Vec<f64>,
+    line_height_factor: Vec<f64>,
+    text_align: Vec<i32>,
+    white_space: Vec<i32>,
+    list_style_type: Vec<i32>,
+    direction: Vec<i32>,
+    margin_top: Vec<f64>,
+    margin_top_pct: Vec<f64>,
+    margin_top_auto: Vec<i32>,
+    margin_right: Vec<f64>,
+    margin_right_pct: Vec<f64>,
+    margin_right_auto: Vec<i32>,
+    margin_bottom: Vec<f64>,
+    margin_bottom_pct: Vec<f64>,
+    margin_bottom_auto: Vec<i32>,
+    margin_left: Vec<f64>,
+    margin_left_pct: Vec<f64>,
+    margin_left_auto: Vec<i32>,
+    padding_top: Vec<f64>,
+    padding_top_pct: Vec<f64>,
+    padding_right: Vec<f64>,
+    padding_right_pct: Vec<f64>,
+    padding_bottom: Vec<f64>,
+    padding_bottom_pct: Vec<f64>,
+    padding_left: Vec<f64>,
+    padding_left_pct: Vec<f64>,
+    border_top_width: Vec<f64>,
+    border_top_style: Vec<i32>,
+    border_top_color: Vec<i64>,
+    border_right_width: Vec<f64>,
+    border_right_style: Vec<i32>,
+    border_right_color: Vec<i64>,
+    border_bottom_width: Vec<f64>,
+    border_bottom_style: Vec<i32>,
+    border_bottom_color: Vec<i64>,
+    border_left_width: Vec<f64>,
+    border_left_style: Vec<i32>,
+    border_left_color: Vec<i64>,
+    width: Vec<f64>,
+    width_pct: Vec<f64>,
+    height: Vec<f64>,
+    height_pct: Vec<f64>,
+    max_width: Vec<f64>,
+    max_width_pct: Vec<f64>,
+    max_height: Vec<f64>,
+    max_height_pct: Vec<f64>,
+    min_width: Vec<f64>,
+    min_width_pct: Vec<f64>,
+    min_height: Vec<f64>,
+    min_height_pct: Vec<f64>,
+    box_sizing: Vec<i32>,
+    position: Vec<i32>,
+    float_kind: Vec<i32>,
+    clear_kind: Vec<i32>,
+    overflow_x: Vec<i32>,
+    overflow_y: Vec<i32>,
+    opacity: Vec<f64>,
+    text_decoration: Vec<i32>,
+    vertical_align: Vec<i32>,
+    offset_top: Vec<f64>,
+    offset_top_pct: Vec<f64>,
+    offset_top_auto: Vec<i32>,
+    offset_right: Vec<f64>,
+    offset_right_pct: Vec<f64>,
+    offset_right_auto: Vec<i32>,
+    offset_bottom: Vec<f64>,
+    offset_bottom_pct: Vec<f64>,
+    offset_bottom_auto: Vec<i32>,
+    offset_left: Vec<f64>,
+    offset_left_pct: Vec<f64>,
+    offset_left_auto: Vec<i32>,
+    flex_direction: Vec<i32>,
+    flex_wrap: Vec<i32>,
+    justify_content: Vec<i32>,
+    align_items: Vec<i32>,
+    align_self: Vec<i32>,
+    align_content: Vec<i32>,
+    flex_grow: Vec<f64>,
+    flex_shrink: Vec<f64>,
+    flex_basis: Vec<f64>,
+    flex_basis_pct: Vec<f64>,
+    row_gap: Vec<f64>,
+    row_gap_pct: Vec<f64>,
+    column_gap: Vec<f64>,
+    column_gap_pct: Vec<f64>,
+    order: Vec<i32>,
+    z_index: Vec<i32>,
+    border_radius: Vec<f64>,
+    text_indent: Vec<f64>,
+    text_indent_pct: Vec<f64>,
+    cust_first: Vec<i32>,
+    cust_count: Vec<i32>,
+    cust_names: Vec<String>,
+    cust_values: Vec<String>,
+    imports: Vec<String>,
+    viewport_w: f64,
+    viewport_h: f64,
+    rule_count: i32,
+    decl_count: i32,
+    dropped_rules: i32,
+    skipped_decls: i32,
+    parse_errors: i32,
+    unknown_decls: i32,
+    invalid_decls: i32,
+    external_sheet_count: i32,
+    element_count: i32,
+    matched_rule_hits: i32,
+}
+
+// Property ids (cascade-internal). Order is arbitrary but fixed.
+fn sty_prop_id(prop: &str) -> i32 {
+    if prop == "display" { return 0; }
+    if prop == "visibility" { return 1; }
+    if prop == "color" { return 2; }
+    if prop == "background-color" { return 3; }
+    if prop == "font-size" { return 4; }
+    if prop == "font-weight" { return 5; }
+    if prop == "font-family" { return 6; }
+    if prop == "font-style" { return 7; }
+    if prop == "line-height" { return 8; }
+    if prop == "text-align" { return 9; }
+    if prop == "white-space" { return 10; }
+    if prop == "list-style-type" { return 11; }
+    if prop == "margin-top" { return 12; }
+    if prop == "margin-right" { return 13; }
+    if prop == "margin-bottom" { return 14; }
+    if prop == "margin-left" { return 15; }
+    if prop == "padding-top" { return 16; }
+    if prop == "padding-right" { return 17; }
+    if prop == "padding-bottom" { return 18; }
+    if prop == "padding-left" { return 19; }
+    if prop == "border-top-width" { return 20; }
+    if prop == "border-right-width" { return 21; }
+    if prop == "border-bottom-width" { return 22; }
+    if prop == "border-left-width" { return 23; }
+    if prop == "border-top-style" { return 24; }
+    if prop == "border-right-style" { return 25; }
+    if prop == "border-bottom-style" { return 26; }
+    if prop == "border-left-style" { return 27; }
+    if prop == "border-top-color" { return 28; }
+    if prop == "border-right-color" { return 29; }
+    if prop == "border-bottom-color" { return 30; }
+    if prop == "border-left-color" { return 31; }
+    if prop == "width" { return 32; }
+    if prop == "height" { return 33; }
+    if prop == "max-width" { return 34; }
+    if prop == "max-height" { return 35; }
+    if prop == "min-width" { return 36; }
+    if prop == "min-height" { return 37; }
+    if prop == "box-sizing" { return 38; }
+    if prop == "position" { return 39; }
+    if prop == "float" { return 40; }
+    if prop == "clear" { return 41; }
+    if prop == "overflow-x" { return 42; }
+    if prop == "overflow-y" { return 43; }
+    if prop == "opacity" { return 44; }
+    if prop == "text-decoration" || prop == "text-decoration-line" { return 45; }
+    if prop == "vertical-align" { return 46; }
+    if prop == "direction" { return 47; }
+    if prop == "top" { return 48; }
+    if prop == "right" { return 49; }
+    if prop == "bottom" { return 50; }
+    if prop == "left" { return 51; }
+    if prop == "flex-direction" { return 52; }
+    if prop == "flex-wrap" { return 53; }
+    if prop == "justify-content" { return 54; }
+    if prop == "align-items" { return 55; }
+    if prop == "align-self" { return 56; }
+    if prop == "flex-grow" { return 57; }
+    if prop == "flex-shrink" { return 58; }
+    if prop == "flex-basis" { return 59; }
+    if prop == "row-gap" { return 60; }
+    if prop == "column-gap" { return 61; }
+    if prop == "order" { return 62; }
+    if prop == "z-index" { return 63; }
+    if prop == "align-content" { return 64; }
+    if prop == "border-radius" { return 65; }
+    if prop == "text-indent" { return 66; }
+    return -1;
+}
+
+fn sty_prop_count() -> i32 {
+    return 67;
+}
+
+fn sty_is_inherited(pid: i32) -> bool {
+    // color, font-*, line-height, text-align, visibility,
+    // white-space, list-style-type, direction
+    return pid == 66 || pid == 1 || pid == 2 || pid == 4 || pid == 5 || pid == 6 || pid == 7 || pid == 8 || pid == 9 || pid == 10 || pid == 11 || pid == 47;
+}
+
+// Enum code tables. -1 = not a value of this property.
+fn sty_enum_code(pid: i32, value: &str) -> i32 {
+    let v = css_lower(&css_trim(value));
+    if pid == 0 {
+        // display: 0 inline, 1 block, 2 none, 3 inline-block,
+        // 4 list-item, 5 table, 6 table-row, 7 table-cell,
+        // 8 flex, 9 grid, 10 inline-flex, 11 inline-grid,
+        // 12 contents, 13 table-row-group, 14 table-header-group,
+        // 15 table-footer-group, 16 table-column, 17 table-caption
+        if v == "inline" { return 0; }
+        if v == "block" || v == "flow-root" { return 1; }
+        if v == "none" { return 2; }
+        if v == "inline-block" { return 3; }
+        if v == "list-item" { return 4; }
+        if v == "table" || v == "inline-table" { return 5; }
+        if v == "table-row" { return 6; }
+        if v == "table-cell" { return 7; }
+        if v == "flex" { return 8; }
+        if v == "grid" { return 9; }
+        if v == "inline-flex" { return 10; }
+        if v == "inline-grid" { return 11; }
+        if v == "contents" { return 12; }
+        if v == "table-row-group" { return 13; }
+        if v == "table-header-group" { return 14; }
+        if v == "table-footer-group" { return 15; }
+        if v == "table-column" || v == "table-column-group" { return 16; }
+        if v == "table-caption" { return 17; }
+        if v == "run-in" { return 1; }
+        return -1;
+    }
+    if pid == 1 {
+        if v == "visible" { return 0; }
+        if v == "hidden" { return 1; }
+        if v == "collapse" { return 2; }
+        return -1;
+    }
+    if pid == 7 {
+        if v == "normal" { return 0; }
+        if v == "italic" { return 1; }
+        if css_starts_with(&v, "oblique") { return 2; }
+        return -1;
+    }
+    if pid == 9 {
+        if v == "left" { return 0; }
+        if v == "right" { return 1; }
+        if v == "center" { return 2; }
+        if v == "justify" { return 3; }
+        if v == "start" { return 4; }
+        if v == "end" { return 5; }
+        return -1;
+    }
+    if pid == 10 {
+        if v == "normal" { return 0; }
+        if v == "pre" { return 1; }
+        if v == "nowrap" { return 2; }
+        if v == "pre-wrap" { return 3; }
+        if v == "pre-line" { return 4; }
+        if v == "break-spaces" { return 5; }
+        return -1;
+    }
+    if pid == 11 {
+        if v == "none" { return 0; }
+        if v == "disc" { return 1; }
+        if v == "circle" { return 2; }
+        if v == "square" { return 3; }
+        if v == "decimal" { return 4; }
+        if v == "decimal-leading-zero" { return 5; }
+        if v == "lower-alpha" || v == "lower-latin" { return 6; }
+        if v == "upper-alpha" || v == "upper-latin" { return 7; }
+        if v == "lower-roman" { return 8; }
+        if v == "upper-roman" { return 9; }
+        if v == "lower-greek" { return 10; }
+        return -1;
+    }
+    if pid >= 24 && pid <= 27 {
+        // border style: 0 none, 1 hidden, 2 solid, 3 dashed,
+        // 4 dotted, 5 double, 6 groove, 7 ridge, 8 inset, 9 outset
+        if v == "none" { return 0; }
+        if v == "hidden" { return 1; }
+        if v == "solid" { return 2; }
+        if v == "dashed" { return 3; }
+        if v == "dotted" { return 4; }
+        if v == "double" { return 5; }
+        if v == "groove" { return 6; }
+        if v == "ridge" { return 7; }
+        if v == "inset" { return 8; }
+        if v == "outset" { return 9; }
+        return -1;
+    }
+    if pid == 38 {
+        if v == "content-box" { return 0; }
+        if v == "border-box" { return 1; }
+        return -1;
+    }
+    if pid == 39 {
+        if v == "static" { return 0; }
+        if v == "relative" { return 1; }
+        if v == "absolute" { return 2; }
+        if v == "fixed" { return 3; }
+        if v == "sticky" { return 4; }
+        return -1;
+    }
+    if pid == 40 {
+        if v == "none" { return 0; }
+        if v == "left" { return 1; }
+        if v == "right" { return 2; }
+        return -1;
+    }
+    if pid == 41 {
+        if v == "none" { return 0; }
+        if v == "left" { return 1; }
+        if v == "right" { return 2; }
+        if v == "both" { return 3; }
+        return -1;
+    }
+    if pid == 42 || pid == 43 {
+        if v == "visible" { return 0; }
+        if v == "hidden" { return 1; }
+        if v == "scroll" { return 2; }
+        if v == "auto" { return 3; }
+        if v == "clip" { return 4; }
+        return -1;
+    }
+    if pid == 46 {
+        if v == "baseline" { return 0; }
+        if v == "top" { return 1; }
+        if v == "middle" { return 2; }
+        if v == "bottom" { return 3; }
+        if v == "sub" { return 4; }
+        if v == "super" { return 5; }
+        if v == "text-top" { return 6; }
+        if v == "text-bottom" { return 7; }
+        return -1;
+    }
+    if pid == 47 {
+        if v == "ltr" { return 0; }
+        if v == "rtl" { return 1; }
+        return -1;
+    }
+    if pid == 52 {
+        // flex-direction: 0 row, 1 row-reverse, 2 column, 3 column-reverse
+        if v == "row" { return 0; }
+        if v == "row-reverse" { return 1; }
+        if v == "column" { return 2; }
+        if v == "column-reverse" { return 3; }
+        return -1;
+    }
+    if pid == 53 {
+        if v == "nowrap" { return 0; }
+        if v == "wrap" { return 1; }
+        if v == "wrap-reverse" { return 2; }
+        return -1;
+    }
+    if pid == 54 || pid == 64 {
+        // justify/align-content: 0 start, 1 end, 2 center,
+        // 3 space-between, 4 space-around, 5 space-evenly, 6 normal/stretch
+        if v == "flex-start" || v == "start" || v == "left" { return 0; }
+        if v == "flex-end" || v == "end" || v == "right" { return 1; }
+        if v == "center" { return 2; }
+        if v == "space-between" { return 3; }
+        if v == "space-around" { return 4; }
+        if v == "space-evenly" { return 5; }
+        if v == "normal" || v == "stretch" { return 6; }
+        return -1;
+    }
+    if pid == 55 || pid == 56 {
+        // align-items: 0 stretch, 1 start, 2 end, 3 center, 4 baseline
+        // align-self: 0 auto, then 1..5 = stretch/start/end/center/baseline
+        let base = if pid == 56 { 1 } else { 0 };
+        if pid == 56 && v == "auto" { return 0; }
+        if v == "stretch" || v == "normal" { return base; }
+        if v == "flex-start" || v == "start" || v == "self-start" { return base + 1; }
+        if v == "flex-end" || v == "end" || v == "self-end" { return base + 2; }
+        if v == "center" { return base + 3; }
+        if v == "baseline" { return base + 4; }
+        return -1;
+    }
+    return -1;
+}
+
+pub fn sty_display_name(code: i32) -> String {
+    if code == 0 { return String::from("inline"); }
+    if code == 1 { return String::from("block"); }
+    if code == 2 { return String::from("none"); }
+    if code == 3 { return String::from("inline-block"); }
+    if code == 4 { return String::from("list-item"); }
+    if code == 5 { return String::from("table"); }
+    if code == 6 { return String::from("table-row"); }
+    if code == 7 { return String::from("table-cell"); }
+    if code == 8 { return String::from("flex"); }
+    if code == 9 { return String::from("grid"); }
+    if code == 10 { return String::from("inline-flex"); }
+    if code == 11 { return String::from("inline-grid"); }
+    if code == 12 { return String::from("contents"); }
+    return String::from("block");
+}
+
+pub fn sty_text_align_name(code: i32) -> String {
+    if code == 0 { return String::from("left"); }
+    if code == 1 { return String::from("right"); }
+    if code == 2 { return String::from("center"); }
+    if code == 3 { return String::from("justify"); }
+    if code == 5 { return String::from("end"); }
+    return String::from("start");
+}
+
+pub fn sty_position_name(code: i32) -> String {
+    if code == 1 { return String::from("relative"); }
+    if code == 2 { return String::from("absolute"); }
+    if code == 3 { return String::from("fixed"); }
+    if code == 4 { return String::from("sticky"); }
+    return String::from("static");
+}
+
+pub fn sty_overflow_name(code: i32) -> String {
+    if code == 1 { return String::from("hidden"); }
+    if code == 2 { return String::from("scroll"); }
+    if code == 3 { return String::from("auto"); }
+    if code == 4 { return String::from("clip"); }
+    return String::from("visible");
+}
+
+fn sty_is_keyword(v: &str) -> bool {
+    let t = css_lower(&css_trim(v));
+    return t == "inherit" || t == "initial" || t == "unset" || t == "revert";
+}
+
+// Value validation before the cascade (invalid declarations are
+// dropped so the next candidate wins). var() always passes here;
+// it is resolved per element later.
+fn sty_value_ok(pid: i32, value: &str) -> bool {
+    let v = css_trim(value);
+    if v.len() == 0 {
+        return false;
+    }
+    if sty_is_keyword(&v) {
+        return true;
+    }
+    let low = css_lower(&v);
+    if css_find(&low, "var(", 0) >= 0 {
+        return true;
+    }
+    if pid == 2 || pid == 3 || (pid >= 28 && pid <= 31) {
+        return css_parse_color(&v) >= 0 || low == "currentcolor";
+    }
+    if pid == 4 {
+        if low == "xx-small" || low == "x-small" || low == "small" || low == "medium" || low == "large" || low == "x-large" || low == "xx-large" || low == "smaller" || low == "larger" {
+            return true;
+        }
+        let l = css_parse_length(&v, 16.0, 16.0, 0.0, 0.0);
+        return l.kind == 1 || l.kind == 2;
+    }
+    if pid == 5 {
+        if low == "normal" || low == "bold" || low == "bolder" || low == "lighter" {
+            return true;
+        }
+        let n = css_parse_number(&v);
+        return n.ok == 1 && n.len == v.len();
+    }
+    if pid == 6 {
+        return true; // any family list
+    }
+    if pid == 8 {
+        if low == "normal" {
+            return true;
+        }
+        let n = css_parse_number(&v);
+        if n.ok == 1 && n.len == v.len() {
+            return true;
+        }
+        let l = css_parse_length(&v, 16.0, 16.0, 0.0, 0.0);
+        return l.kind == 1 || l.kind == 2;
+    }
+    if pid >= 12 && pid <= 19 {
+        let l = css_parse_length(&v, 16.0, 16.0, 0.0, 0.0);
+        return l.kind != 0;
+    }
+    if pid >= 20 && pid <= 23 {
+        if low == "thin" || low == "medium" || low == "thick" {
+            return true;
+        }
+        let l = css_parse_length(&v, 16.0, 16.0, 0.0, 0.0);
+        return l.kind == 1;
+    }
+    if pid >= 32 && pid <= 37 {
+        if low == "fit-content" || low == "max-content" || low == "min-content" || css_starts_with(&low, "fit-content(") {
+            return true;
+        }
+        let l = css_parse_length(&v, 16.0, 16.0, 0.0, 0.0);
+        return l.kind != 0;
+    }
+    if pid == 44 {
+        let n = css_parse_number(&v);
+        return n.ok == 1 && (n.len == v.len() || css_ends_with(&v, "%"));
+    }
+    if pid == 45 {
+        let parts = css_split_ws(&v);
+        let mut i = 0;
+        let mut any = false;
+        while i < parts.len() {
+            let tok = css_lower(&parts[i].clone());
+            if tok == "none" || tok == "underline" || tok == "overline" || tok == "line-through" || tok == "blink" {
+                any = true;
+            }
+            i += 1;
+        }
+        return any;
+    }
+    if pid == 46 {
+        if sty_enum_code(pid, &v) >= 0 {
+            return true;
+        }
+        let l = css_parse_length(&v, 16.0, 16.0, 0.0, 0.0);
+        return l.kind == 1 || l.kind == 2;
+    }
+
+    if pid >= 48 && pid <= 51 {
+        let l = css_parse_length(&v, 16.0, 16.0, 0.0, 0.0);
+        return l.kind != 0;
+    }
+    if pid == 57 || pid == 58 {
+        let n = css_parse_number(&v);
+        return n.ok == 1 && n.len == v.len() && n.value >= 0.0;
+    }
+    if pid == 59 {
+        if low == "auto" || low == "content" || low == "fit-content" || low == "max-content" || low == "min-content" {
+            return true;
+        }
+        let l = css_parse_length(&v, 16.0, 16.0, 0.0, 0.0);
+        return l.kind == 1 || l.kind == 2;
+    }
+    if pid == 60 || pid == 61 || pid == 65 || pid == 66 {
+        if low == "normal" && pid <= 61 {
+            return true;
+        }
+        let l = css_parse_length(&v, 16.0, 16.0, 0.0, 0.0);
+        return l.kind == 1 || l.kind == 2;
+    }
+    if pid == 62 || pid == 63 {
+        if pid == 63 && low == "auto" {
+            return true;
+        }
+        let n = css_parse_number(&v);
+        return n.ok == 1 && n.len == v.len();
+    }
+    // Remaining properties are enums.
+    return sty_enum_code(pid, &v) >= 0;
+}
+
+// Substitute var(--name) / var(--name, fallback) using the
+// element's custom properties. Returns "" when unresolvable
+// (caller treats the property as unset). Depth-capped.
+// var() substitution: own winners (overlay) shadow the
+// inherited custom-property range names[first..first+count].
+// The inherited range is shared, never copied per element —
+// copying ~100 Codex custom properties for every element of
+// a real page is gigabytes of allocator churn (arena blocks
+// are never reused), measured in Stage 4 live testing.
+fn sty_resolve_vars(value: &str, names: &Vec<String>, values: &Vec<String>,
+                    first: i32, count: i32,
+                    overlay_names: &Vec<String>,
+                    overlay_values: &Vec<String>) -> String {
+    let mut current = String::from(value);
+    let mut round = 0;
+    while round < 8 {
+        let low = css_lower(&current);
+        let idx = css_find(&low, "var(", 0);
+        if idx < 0 {
+            return current.clone();
+        }
+        // Find the matching close paren.
+        let mut depth = 1;
+        let mut j = idx + 4;
+        while j < current.len() && depth > 0 {
+            let c = current[j] as i32;
+            if c == 40 {
+                depth += 1;
+            } else if c == 41 {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if depth != 0 {
+            return String::from("");
+        }
+        let inner = byt_substr(&current, idx + 4, j);
+        let parts = css_split_top(&inner, 44);
+        if parts.len() == 0 {
+            return String::from("");
+        }
+        let name = css_trim(&parts[0].clone());
+        let mut replacement = String::from("");
+        let mut found = false;
+        let mut i = 0;
+        while i < overlay_names.len() {
+            if overlay_names[i] == name {
+                replacement = overlay_values[i].clone();
+                found = true;
+            }
+            i += 1;
+        }
+        if !found && first >= 0 {
+            let mut k = 0;
+            while k < count {
+                if names[first + k] == name {
+                    replacement = values[first + k].clone();
+                    found = true;
+                }
+                k += 1;
+            }
+        }
+        if !found {
+            if parts.len() >= 2 {
+                // Fallback may itself contain commas: rejoin.
+                let mut buf: Vec<u8> = Vec::new();
+                let mut k = 1;
+                while k < parts.len() {
+                    if k > 1 {
+                        byt_push_str(&mut buf, ",");
+                    }
+                    byt_push_str(&mut buf, &parts[k].clone());
+                    k += 1;
+                }
+                replacement = css_trim(&byt_to_string(&buf));
+            } else {
+                return String::from("");
+            }
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, &byt_substr(&current, 0, idx));
+        byt_push_str(&mut buf, &replacement);
+        byt_push_str(&mut buf, &byt_substr(&current, j + 1, current.len()));
+        current = byt_to_string(&buf);
+        round += 1;
+    }
+    return String::from("");
+}
+
+// Keyword disposition for a winning value:
+// 0 = use the value, 1 = inherit, 2 = initial.
+fn sty_keyword_mode(vals: &Vec<String>, has: &Vec<i32>, pid: i32) -> i32 {
+    if has[pid] == 0 {
+        if sty_is_inherited(pid) {
+            return 1;
+        }
+        return 2;
+    }
+    let v = css_lower(&css_trim(&vals[pid].clone()));
+    if v == "inherit" {
+        return 1;
+    }
+    if v == "initial" {
+        return 2;
+    }
+    if v == "unset" || v == "revert" {
+        if sty_is_inherited(pid) {
+            return 1;
+        }
+        return 2;
+    }
+    return 0;
+}
+
+fn sty_enum_or(vals: &Vec<String>, has: &Vec<i32>, pid: i32, inherited: i32, parent_code: i32, initial_code: i32) -> i32 {
+    let mode = sty_keyword_mode(vals, has, pid);
+    if mode == 1 {
+        return parent_code;
+    }
+    if mode == 2 {
+        return initial_code;
+    }
+    let code = sty_enum_code(pid, &vals[pid].clone());
+    if code < 0 {
+        if inherited == 1 {
+            return parent_code;
+        }
+        return initial_code;
+    }
+    return code;
+}
+
+fn sty_color_or(vals: &Vec<String>, has: &Vec<i32>, pid: i32, inherited: i32, parent_color: i64, initial_color: i64, current: i64) -> i64 {
+    let mode = sty_keyword_mode(vals, has, pid);
+    if mode == 1 {
+        return parent_color;
+    }
+    if mode == 2 {
+        return initial_color;
+    }
+    let v = css_trim(&vals[pid].clone());
+    if css_lower(&v) == "currentcolor" {
+        if pid == 2 {
+            return parent_color;
+        }
+        return current;
+    }
+    let c = css_parse_color(&v);
+    if c < 0 {
+        if inherited == 1 {
+            return parent_color;
+        }
+        return initial_color;
+    }
+    return c;
+}
+
+// Length resolution with inherit/initial fallback. Result kind:
+// 1 px, 2 percent, 3 auto. allow_auto=0 turns auto into initial.
+fn sty_len_or(
+    vals: &Vec<String>,
+    has: &Vec<i32>,
+    pid: i32,
+    inherited: i32,
+    parent_px: f64,
+    parent_pct: f64,
+    parent_auto: i32,
+    initial_px: f64,
+    initial_auto: i32,
+    em: f64,
+    rem: f64,
+    vw: f64,
+    vh: f64,
+    allow_auto: i32,
+) -> CssLen {
+    let mode = sty_keyword_mode(vals, has, pid);
+    if mode == 1 {
+        if parent_auto == 1 {
+            return CssLen { kind: 3, px: -1.0, pct: 0.0 };
+        }
+        if parent_pct != 0.0 {
+            return CssLen { kind: 2, px: 0.0, pct: parent_pct };
+        }
+        return CssLen { kind: 1, px: parent_px, pct: 0.0 };
+    }
+    if mode == 2 {
+        if initial_auto == 1 {
+            return CssLen { kind: 3, px: -1.0, pct: 0.0 };
+        }
+        return CssLen { kind: 1, px: initial_px, pct: 0.0 };
+    }
+    let v = css_trim(&vals[pid].clone());
+    let low = css_lower(&v);
+    if low == "fit-content" || low == "max-content" || low == "min-content" || css_starts_with(&low, "fit-content(") {
+        // Intrinsic sizing is layout's problem; computed = auto.
+        if allow_auto == 1 {
+            return CssLen { kind: 3, px: -1.0, pct: 0.0 };
+        }
+        return CssLen { kind: 1, px: initial_px, pct: 0.0 };
+    }
+    let l = css_parse_length(&v, em, rem, vw, vh);
+    if l.kind == 0 || (l.kind == 3 && allow_auto == 0) {
+        if inherited == 1 {
+            if parent_auto == 1 {
+                return CssLen { kind: 3, px: -1.0, pct: 0.0 };
+            }
+            if parent_pct != 0.0 {
+                return CssLen { kind: 2, px: 0.0, pct: parent_pct };
+            }
+            return CssLen { kind: 1, px: parent_px, pct: 0.0 };
+        }
+        if initial_auto == 1 {
+            return CssLen { kind: 3, px: -1.0, pct: 0.0 };
+        }
+        return CssLen { kind: 1, px: initial_px, pct: 0.0 };
+    }
+    return l;
+}
+
+fn sty_border_width_or(vals: &Vec<String>, has: &Vec<i32>, pid: i32, parent_px: f64, em: f64, rem: f64, vw: f64, vh: f64) -> CssLen {
+    let mode = sty_keyword_mode(vals, has, pid);
+    if mode == 1 {
+        return CssLen { kind: 1, px: parent_px, pct: 0.0 };
+    }
+    if mode == 2 {
+        return CssLen { kind: 1, px: 3.0, pct: 0.0 };
+    }
+    let v = css_lower(&css_trim(&vals[pid].clone()));
+    if v == "thin" {
+        return CssLen { kind: 1, px: 1.0, pct: 0.0 };
+    }
+    if v == "medium" {
+        return CssLen { kind: 1, px: 3.0, pct: 0.0 };
+    }
+    if v == "thick" {
+        return CssLen { kind: 1, px: 5.0, pct: 0.0 };
+    }
+    let l = css_parse_length(&v, em, rem, vw, vh);
+    if l.kind != 1 {
+        return CssLen { kind: 1, px: 3.0, pct: 0.0 };
+    }
+    return l;
+}
+
+fn sty_font_size_or(vals: &Vec<String>, has: &Vec<i32>, parent_fs: f64, rem: f64, vw: f64, vh: f64) -> f64 {
+    let mode = sty_keyword_mode(vals, has, 4);
+    if mode == 1 {
+        return parent_fs;
+    }
+    if mode == 2 {
+        return 16.0;
+    }
+    let v = css_lower(&css_trim(&vals[4].clone()));
+    if v == "xx-small" { return 9.0; }
+    if v == "x-small" { return 10.0; }
+    if v == "small" { return 13.0; }
+    if v == "medium" { return 16.0; }
+    if v == "large" { return 18.0; }
+    if v == "x-large" { return 24.0; }
+    if v == "xx-large" { return 32.0; }
+    if v == "smaller" { return parent_fs / 1.2; }
+    if v == "larger" { return parent_fs * 1.2; }
+    // em and % are against the parent font size here.
+    let l = css_parse_length(&v, parent_fs, rem, vw, vh);
+    if l.kind == 2 {
+        return parent_fs * l.pct / 100.0;
+    }
+    if l.kind == 1 && l.px >= 0.0 {
+        return l.px;
+    }
+    return parent_fs;
+}
+
+fn sty_font_weight_or(vals: &Vec<String>, has: &Vec<i32>, parent_w: i32) -> i32 {
+    let mode = sty_keyword_mode(vals, has, 5);
+    if mode == 1 {
+        return parent_w;
+    }
+    if mode == 2 {
+        return 400;
+    }
+    let v = css_lower(&css_trim(&vals[5].clone()));
+    if v == "normal" { return 400; }
+    if v == "bold" { return 700; }
+    if v == "bolder" {
+        if parent_w < 400 { return 400; }
+        if parent_w < 600 { return 700; }
+        return 900;
+    }
+    if v == "lighter" {
+        if parent_w > 700 { return 700; }
+        if parent_w > 500 { return 400; }
+        return 100;
+    }
+    let n = css_parse_number(&v);
+    if n.ok == 1 {
+        let mut w = n.value as i32;
+        if w < 1 { w = 1; }
+        if w > 1000 { w = 1000; }
+        return w;
+    }
+    return parent_w;
+}
+
+fn sty_font_family_or(vals: &Vec<String>, has: &Vec<i32>, parent_family: &str) -> String {
+    let mode = sty_keyword_mode(vals, has, 6);
+    if mode == 1 {
+        return String::from(parent_family);
+    }
+    if mode == 2 {
+        return String::from("serif");
+    }
+    // Normalize: strip quotes, trim each family, join ", ".
+    let parts = css_split_top(&vals[6].clone(), 44);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let mut wrote = false;
+    while i < parts.len() {
+        let mut fam = css_trim(&parts[i].clone());
+        if fam.len() >= 2 && (fam[0] as i32 == 34 || fam[0] as i32 == 39) {
+            fam = byt_substr(&fam, 1, fam.len() - 1);
+        }
+        if fam.len() > 0 {
+            if wrote {
+                byt_push_str(&mut buf, ", ");
+            }
+            byt_push_str(&mut buf, &fam);
+            wrote = true;
+        }
+        i += 1;
+    }
+    if !wrote {
+        return String::from(parent_family);
+    }
+    return byt_to_string(&buf);
+}
+
+// The UA stylesheet: HTML rendering defaults, subset. Parsed by
+// our own CSS parser at origin 0, so it exercises the same path
+// as author CSS. Values follow the WHATWG rendering section.
+pub fn sty_ua_css() -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, "html,body,div,p,h1,h2,h3,h4,h5,h6,ul,ol,menu,dl,dt,dd,blockquote,figure,figcaption,pre,form,fieldset,address,article,section,nav,aside,header,footer,main,hgroup,search,details,summary,dialog,hr,legend { display: block }\n");
+    byt_push_str(&mut buf, "head,title,meta,link,style,script,noscript,template,base,param,source,track { display: none }\n");
+    byt_push_str(&mut buf, "[hidden] { display: none }\n");
+    byt_push_str(&mut buf, "li { display: list-item }\n");
+    byt_push_str(&mut buf, "table { display: table }\n");
+    byt_push_str(&mut buf, "thead { display: table-header-group } tbody { display: table-row-group } tfoot { display: table-footer-group }\n");
+    byt_push_str(&mut buf, "tr { display: table-row } td,th { display: table-cell } caption { display: table-caption } col { display: table-column }\n");
+    byt_push_str(&mut buf, "img,video,canvas,iframe,svg,input,button,select,textarea { display: inline-block }\n");
+    byt_push_str(&mut buf, "body { margin: 8px }\n");
+    byt_push_str(&mut buf, "h1 { font-size: 2em; font-weight: bold; margin: 0.67em 0 }\n");
+    byt_push_str(&mut buf, "h2 { font-size: 1.5em; font-weight: bold; margin: 0.83em 0 }\n");
+    byt_push_str(&mut buf, "h3 { font-size: 1.17em; font-weight: bold; margin: 1em 0 }\n");
+    byt_push_str(&mut buf, "h4 { font-size: 1em; font-weight: bold; margin: 1.33em 0 }\n");
+    byt_push_str(&mut buf, "h5 { font-size: 0.83em; font-weight: bold; margin: 1.67em 0 }\n");
+    byt_push_str(&mut buf, "h6 { font-size: 0.67em; font-weight: bold; margin: 2.33em 0 }\n");
+    byt_push_str(&mut buf, "p,ul,ol,menu,dl,pre,blockquote,figure,form,fieldset { margin: 1em 0 }\n");
+    byt_push_str(&mut buf, "ul,ol,menu { padding-left: 40px }\n");
+    byt_push_str(&mut buf, "ul,menu { list-style-type: disc } ol { list-style-type: decimal }\n");
+    byt_push_str(&mut buf, "ul ul,ol ul { list-style-type: circle } ul ul ul,ol ul ul { list-style-type: square }\n");
+    byt_push_str(&mut buf, "dd { margin-left: 40px }\n");
+    byt_push_str(&mut buf, "blockquote,figure { margin: 1em 40px }\n");
+    byt_push_str(&mut buf, "fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #c0c0c0 }\n");
+    byt_push_str(&mut buf, "legend { padding: 0 2px }\n");
+    byt_push_str(&mut buf, "hr { margin: 0.5em auto; border: 1px inset #808080; height: 0 }\n");
+    byt_push_str(&mut buf, "a { color: #0000ee; text-decoration: underline }\n");
+    byt_push_str(&mut buf, "b,strong { font-weight: bold }\n");
+    byt_push_str(&mut buf, "i,em,cite,dfn,var,address { font-style: italic }\n");
+    byt_push_str(&mut buf, "code,kbd,samp,pre { font-family: monospace }\n");
+    byt_push_str(&mut buf, "pre { white-space: pre }\n");
+    byt_push_str(&mut buf, "textarea { white-space: pre-wrap; font-family: monospace }\n");
+    byt_push_str(&mut buf, "small { font-size: smaller }\n");
+    byt_push_str(&mut buf, "sub { vertical-align: sub; font-size: smaller } sup { vertical-align: super; font-size: smaller }\n");
+    byt_push_str(&mut buf, "u,ins { text-decoration: underline } s,strike,del { text-decoration: line-through }\n");
+    byt_push_str(&mut buf, "th { font-weight: bold; text-align: center } td,th { padding: 1px }\n");
+    byt_push_str(&mut buf, "caption { text-align: center }\n");
+    byt_push_str(&mut buf, "center { display: block; text-align: center }\n");
+    byt_push_str(&mut buf, "input[type=hidden] { display: none }\n");
+    byt_push_str(&mut buf, "button,input,select,textarea { font-size: 13.33px; color: #000; background-color: #efefef; border: 1px solid #767676; padding: 1px 6px }\n");
+    byt_push_str(&mut buf, "input,textarea,select { background-color: #fff }\n");
+    byt_push_str(&mut buf, "input[type=checkbox],input[type=radio] { padding: 0 }\n");
+    return byt_to_string(&buf);
+}
+
+fn sty_new(n: i32, vw: f64, vh: f64) -> ComputedStyles {
+    let mut c_display: Vec<i32> = Vec::new();
+    let mut i_display = 0;
+    while i_display < n { c_display.push(0); i_display += 1; }
+    let mut c_visibility: Vec<i32> = Vec::new();
+    let mut i_visibility = 0;
+    while i_visibility < n { c_visibility.push(0); i_visibility += 1; }
+    let mut c_color: Vec<i64> = Vec::new();
+    let mut i_color = 0;
+    while i_color < n { c_color.push(255); i_color += 1; }
+    let mut c_background_color: Vec<i64> = Vec::new();
+    let mut i_background_color = 0;
+    while i_background_color < n { c_background_color.push(0); i_background_color += 1; }
+    let mut c_font_size: Vec<f64> = Vec::new();
+    let mut i_font_size = 0;
+    while i_font_size < n { c_font_size.push(16.0); i_font_size += 1; }
+    let mut c_font_weight: Vec<i32> = Vec::new();
+    let mut i_font_weight = 0;
+    while i_font_weight < n { c_font_weight.push(400); i_font_weight += 1; }
+    let mut c_font_family: Vec<String> = Vec::new();
+    let mut i_font_family = 0;
+    while i_font_family < n { c_font_family.push(String::from("serif")); i_font_family += 1; }
+    let mut c_font_style: Vec<i32> = Vec::new();
+    let mut i_font_style = 0;
+    while i_font_style < n { c_font_style.push(0); i_font_style += 1; }
+    let mut c_line_height: Vec<f64> = Vec::new();
+    let mut i_line_height = 0;
+    while i_line_height < n { c_line_height.push(19.2); i_line_height += 1; }
+    let mut c_line_height_factor: Vec<f64> = Vec::new();
+    let mut i_line_height_factor = 0;
+    while i_line_height_factor < n { c_line_height_factor.push(1.2); i_line_height_factor += 1; }
+    let mut c_text_align: Vec<i32> = Vec::new();
+    let mut i_text_align = 0;
+    while i_text_align < n { c_text_align.push(0); i_text_align += 1; }
+    let mut c_white_space: Vec<i32> = Vec::new();
+    let mut i_white_space = 0;
+    while i_white_space < n { c_white_space.push(0); i_white_space += 1; }
+    let mut c_list_style_type: Vec<i32> = Vec::new();
+    let mut i_list_style_type = 0;
+    while i_list_style_type < n { c_list_style_type.push(1); i_list_style_type += 1; }
+    let mut c_direction: Vec<i32> = Vec::new();
+    let mut i_direction = 0;
+    while i_direction < n { c_direction.push(0); i_direction += 1; }
+    let mut c_margin_top: Vec<f64> = Vec::new();
+    let mut i_margin_top = 0;
+    while i_margin_top < n { c_margin_top.push(0.0); i_margin_top += 1; }
+    let mut c_margin_top_pct: Vec<f64> = Vec::new();
+    let mut i_margin_top_pct = 0;
+    while i_margin_top_pct < n { c_margin_top_pct.push(0.0); i_margin_top_pct += 1; }
+    let mut c_margin_top_auto: Vec<i32> = Vec::new();
+    let mut i_margin_top_auto = 0;
+    while i_margin_top_auto < n { c_margin_top_auto.push(0); i_margin_top_auto += 1; }
+    let mut c_margin_right: Vec<f64> = Vec::new();
+    let mut i_margin_right = 0;
+    while i_margin_right < n { c_margin_right.push(0.0); i_margin_right += 1; }
+    let mut c_margin_right_pct: Vec<f64> = Vec::new();
+    let mut i_margin_right_pct = 0;
+    while i_margin_right_pct < n { c_margin_right_pct.push(0.0); i_margin_right_pct += 1; }
+    let mut c_margin_right_auto: Vec<i32> = Vec::new();
+    let mut i_margin_right_auto = 0;
+    while i_margin_right_auto < n { c_margin_right_auto.push(0); i_margin_right_auto += 1; }
+    let mut c_margin_bottom: Vec<f64> = Vec::new();
+    let mut i_margin_bottom = 0;
+    while i_margin_bottom < n { c_margin_bottom.push(0.0); i_margin_bottom += 1; }
+    let mut c_margin_bottom_pct: Vec<f64> = Vec::new();
+    let mut i_margin_bottom_pct = 0;
+    while i_margin_bottom_pct < n { c_margin_bottom_pct.push(0.0); i_margin_bottom_pct += 1; }
+    let mut c_margin_bottom_auto: Vec<i32> = Vec::new();
+    let mut i_margin_bottom_auto = 0;
+    while i_margin_bottom_auto < n { c_margin_bottom_auto.push(0); i_margin_bottom_auto += 1; }
+    let mut c_margin_left: Vec<f64> = Vec::new();
+    let mut i_margin_left = 0;
+    while i_margin_left < n { c_margin_left.push(0.0); i_margin_left += 1; }
+    let mut c_margin_left_pct: Vec<f64> = Vec::new();
+    let mut i_margin_left_pct = 0;
+    while i_margin_left_pct < n { c_margin_left_pct.push(0.0); i_margin_left_pct += 1; }
+    let mut c_margin_left_auto: Vec<i32> = Vec::new();
+    let mut i_margin_left_auto = 0;
+    while i_margin_left_auto < n { c_margin_left_auto.push(0); i_margin_left_auto += 1; }
+    let mut c_padding_top: Vec<f64> = Vec::new();
+    let mut i_padding_top = 0;
+    while i_padding_top < n { c_padding_top.push(0.0); i_padding_top += 1; }
+    let mut c_padding_top_pct: Vec<f64> = Vec::new();
+    let mut i_padding_top_pct = 0;
+    while i_padding_top_pct < n { c_padding_top_pct.push(0.0); i_padding_top_pct += 1; }
+    let mut c_padding_right: Vec<f64> = Vec::new();
+    let mut i_padding_right = 0;
+    while i_padding_right < n { c_padding_right.push(0.0); i_padding_right += 1; }
+    let mut c_padding_right_pct: Vec<f64> = Vec::new();
+    let mut i_padding_right_pct = 0;
+    while i_padding_right_pct < n { c_padding_right_pct.push(0.0); i_padding_right_pct += 1; }
+    let mut c_padding_bottom: Vec<f64> = Vec::new();
+    let mut i_padding_bottom = 0;
+    while i_padding_bottom < n { c_padding_bottom.push(0.0); i_padding_bottom += 1; }
+    let mut c_padding_bottom_pct: Vec<f64> = Vec::new();
+    let mut i_padding_bottom_pct = 0;
+    while i_padding_bottom_pct < n { c_padding_bottom_pct.push(0.0); i_padding_bottom_pct += 1; }
+    let mut c_padding_left: Vec<f64> = Vec::new();
+    let mut i_padding_left = 0;
+    while i_padding_left < n { c_padding_left.push(0.0); i_padding_left += 1; }
+    let mut c_padding_left_pct: Vec<f64> = Vec::new();
+    let mut i_padding_left_pct = 0;
+    while i_padding_left_pct < n { c_padding_left_pct.push(0.0); i_padding_left_pct += 1; }
+    let mut c_border_top_width: Vec<f64> = Vec::new();
+    let mut i_border_top_width = 0;
+    while i_border_top_width < n { c_border_top_width.push(0.0); i_border_top_width += 1; }
+    let mut c_border_top_style: Vec<i32> = Vec::new();
+    let mut i_border_top_style = 0;
+    while i_border_top_style < n { c_border_top_style.push(0); i_border_top_style += 1; }
+    let mut c_border_top_color: Vec<i64> = Vec::new();
+    let mut i_border_top_color = 0;
+    while i_border_top_color < n { c_border_top_color.push(255); i_border_top_color += 1; }
+    let mut c_border_right_width: Vec<f64> = Vec::new();
+    let mut i_border_right_width = 0;
+    while i_border_right_width < n { c_border_right_width.push(0.0); i_border_right_width += 1; }
+    let mut c_border_right_style: Vec<i32> = Vec::new();
+    let mut i_border_right_style = 0;
+    while i_border_right_style < n { c_border_right_style.push(0); i_border_right_style += 1; }
+    let mut c_border_right_color: Vec<i64> = Vec::new();
+    let mut i_border_right_color = 0;
+    while i_border_right_color < n { c_border_right_color.push(255); i_border_right_color += 1; }
+    let mut c_border_bottom_width: Vec<f64> = Vec::new();
+    let mut i_border_bottom_width = 0;
+    while i_border_bottom_width < n { c_border_bottom_width.push(0.0); i_border_bottom_width += 1; }
+    let mut c_border_bottom_style: Vec<i32> = Vec::new();
+    let mut i_border_bottom_style = 0;
+    while i_border_bottom_style < n { c_border_bottom_style.push(0); i_border_bottom_style += 1; }
+    let mut c_border_bottom_color: Vec<i64> = Vec::new();
+    let mut i_border_bottom_color = 0;
+    while i_border_bottom_color < n { c_border_bottom_color.push(255); i_border_bottom_color += 1; }
+    let mut c_border_left_width: Vec<f64> = Vec::new();
+    let mut i_border_left_width = 0;
+    while i_border_left_width < n { c_border_left_width.push(0.0); i_border_left_width += 1; }
+    let mut c_border_left_style: Vec<i32> = Vec::new();
+    let mut i_border_left_style = 0;
+    while i_border_left_style < n { c_border_left_style.push(0); i_border_left_style += 1; }
+    let mut c_border_left_color: Vec<i64> = Vec::new();
+    let mut i_border_left_color = 0;
+    while i_border_left_color < n { c_border_left_color.push(255); i_border_left_color += 1; }
+    let mut c_width: Vec<f64> = Vec::new();
+    let mut i_width = 0;
+    while i_width < n { c_width.push(-1.0); i_width += 1; }
+    let mut c_width_pct: Vec<f64> = Vec::new();
+    let mut i_width_pct = 0;
+    while i_width_pct < n { c_width_pct.push(0.0); i_width_pct += 1; }
+    let mut c_height: Vec<f64> = Vec::new();
+    let mut i_height = 0;
+    while i_height < n { c_height.push(-1.0); i_height += 1; }
+    let mut c_height_pct: Vec<f64> = Vec::new();
+    let mut i_height_pct = 0;
+    while i_height_pct < n { c_height_pct.push(0.0); i_height_pct += 1; }
+    let mut c_max_width: Vec<f64> = Vec::new();
+    let mut i_max_width = 0;
+    while i_max_width < n { c_max_width.push(-1.0); i_max_width += 1; }
+    let mut c_max_width_pct: Vec<f64> = Vec::new();
+    let mut i_max_width_pct = 0;
+    while i_max_width_pct < n { c_max_width_pct.push(0.0); i_max_width_pct += 1; }
+    let mut c_max_height: Vec<f64> = Vec::new();
+    let mut i_max_height = 0;
+    while i_max_height < n { c_max_height.push(-1.0); i_max_height += 1; }
+    let mut c_max_height_pct: Vec<f64> = Vec::new();
+    let mut i_max_height_pct = 0;
+    while i_max_height_pct < n { c_max_height_pct.push(0.0); i_max_height_pct += 1; }
+    let mut c_min_width: Vec<f64> = Vec::new();
+    let mut i_min_width = 0;
+    while i_min_width < n { c_min_width.push(0.0); i_min_width += 1; }
+    let mut c_min_width_pct: Vec<f64> = Vec::new();
+    let mut i_min_width_pct = 0;
+    while i_min_width_pct < n { c_min_width_pct.push(0.0); i_min_width_pct += 1; }
+    let mut c_min_height: Vec<f64> = Vec::new();
+    let mut i_min_height = 0;
+    while i_min_height < n { c_min_height.push(0.0); i_min_height += 1; }
+    let mut c_min_height_pct: Vec<f64> = Vec::new();
+    let mut i_min_height_pct = 0;
+    while i_min_height_pct < n { c_min_height_pct.push(0.0); i_min_height_pct += 1; }
+    let mut c_box_sizing: Vec<i32> = Vec::new();
+    let mut i_box_sizing = 0;
+    while i_box_sizing < n { c_box_sizing.push(0); i_box_sizing += 1; }
+    let mut c_position: Vec<i32> = Vec::new();
+    let mut i_position = 0;
+    while i_position < n { c_position.push(0); i_position += 1; }
+    let mut c_float_kind: Vec<i32> = Vec::new();
+    let mut i_float_kind = 0;
+    while i_float_kind < n { c_float_kind.push(0); i_float_kind += 1; }
+    let mut c_clear_kind: Vec<i32> = Vec::new();
+    let mut i_clear_kind = 0;
+    while i_clear_kind < n { c_clear_kind.push(0); i_clear_kind += 1; }
+    let mut c_overflow_x: Vec<i32> = Vec::new();
+    let mut i_overflow_x = 0;
+    while i_overflow_x < n { c_overflow_x.push(0); i_overflow_x += 1; }
+    let mut c_overflow_y: Vec<i32> = Vec::new();
+    let mut i_overflow_y = 0;
+    while i_overflow_y < n { c_overflow_y.push(0); i_overflow_y += 1; }
+    let mut c_opacity: Vec<f64> = Vec::new();
+    let mut i_opacity = 0;
+    while i_opacity < n { c_opacity.push(1.0); i_opacity += 1; }
+    let mut c_text_decoration: Vec<i32> = Vec::new();
+    let mut i_text_decoration = 0;
+    while i_text_decoration < n { c_text_decoration.push(0); i_text_decoration += 1; }
+    let mut c_vertical_align: Vec<i32> = Vec::new();
+    let mut i_vertical_align = 0;
+    while i_vertical_align < n { c_vertical_align.push(0); i_vertical_align += 1; }
+    let mut c_offset_top: Vec<f64> = Vec::new();
+    let mut i_offset_top = 0;
+    while i_offset_top < n { c_offset_top.push(-1.0); i_offset_top += 1; }
+    let mut c_offset_top_pct: Vec<f64> = Vec::new();
+    let mut i_offset_top_pct = 0;
+    while i_offset_top_pct < n { c_offset_top_pct.push(0.0); i_offset_top_pct += 1; }
+    let mut c_offset_top_auto: Vec<i32> = Vec::new();
+    let mut i_offset_top_auto = 0;
+    while i_offset_top_auto < n { c_offset_top_auto.push(1); i_offset_top_auto += 1; }
+    let mut c_offset_right: Vec<f64> = Vec::new();
+    let mut i_offset_right = 0;
+    while i_offset_right < n { c_offset_right.push(-1.0); i_offset_right += 1; }
+    let mut c_offset_right_pct: Vec<f64> = Vec::new();
+    let mut i_offset_right_pct = 0;
+    while i_offset_right_pct < n { c_offset_right_pct.push(0.0); i_offset_right_pct += 1; }
+    let mut c_offset_right_auto: Vec<i32> = Vec::new();
+    let mut i_offset_right_auto = 0;
+    while i_offset_right_auto < n { c_offset_right_auto.push(1); i_offset_right_auto += 1; }
+    let mut c_offset_bottom: Vec<f64> = Vec::new();
+    let mut i_offset_bottom = 0;
+    while i_offset_bottom < n { c_offset_bottom.push(-1.0); i_offset_bottom += 1; }
+    let mut c_offset_bottom_pct: Vec<f64> = Vec::new();
+    let mut i_offset_bottom_pct = 0;
+    while i_offset_bottom_pct < n { c_offset_bottom_pct.push(0.0); i_offset_bottom_pct += 1; }
+    let mut c_offset_bottom_auto: Vec<i32> = Vec::new();
+    let mut i_offset_bottom_auto = 0;
+    while i_offset_bottom_auto < n { c_offset_bottom_auto.push(1); i_offset_bottom_auto += 1; }
+    let mut c_offset_left: Vec<f64> = Vec::new();
+    let mut i_offset_left = 0;
+    while i_offset_left < n { c_offset_left.push(-1.0); i_offset_left += 1; }
+    let mut c_offset_left_pct: Vec<f64> = Vec::new();
+    let mut i_offset_left_pct = 0;
+    while i_offset_left_pct < n { c_offset_left_pct.push(0.0); i_offset_left_pct += 1; }
+    let mut c_offset_left_auto: Vec<i32> = Vec::new();
+    let mut i_offset_left_auto = 0;
+    while i_offset_left_auto < n { c_offset_left_auto.push(1); i_offset_left_auto += 1; }
+    let mut c_flex_direction: Vec<i32> = Vec::new();
+    let mut i_flex_direction = 0;
+    while i_flex_direction < n { c_flex_direction.push(0); i_flex_direction += 1; }
+    let mut c_flex_wrap: Vec<i32> = Vec::new();
+    let mut i_flex_wrap = 0;
+    while i_flex_wrap < n { c_flex_wrap.push(0); i_flex_wrap += 1; }
+    let mut c_justify_content: Vec<i32> = Vec::new();
+    let mut i_justify_content = 0;
+    while i_justify_content < n { c_justify_content.push(0); i_justify_content += 1; }
+    let mut c_align_items: Vec<i32> = Vec::new();
+    let mut i_align_items = 0;
+    while i_align_items < n { c_align_items.push(0); i_align_items += 1; }
+    let mut c_align_self: Vec<i32> = Vec::new();
+    let mut i_align_self = 0;
+    while i_align_self < n { c_align_self.push(0); i_align_self += 1; }
+    let mut c_align_content: Vec<i32> = Vec::new();
+    let mut i_align_content = 0;
+    while i_align_content < n { c_align_content.push(6); i_align_content += 1; }
+    let mut c_flex_grow: Vec<f64> = Vec::new();
+    let mut i_flex_grow = 0;
+    while i_flex_grow < n { c_flex_grow.push(0.0); i_flex_grow += 1; }
+    let mut c_flex_shrink: Vec<f64> = Vec::new();
+    let mut i_flex_shrink = 0;
+    while i_flex_shrink < n { c_flex_shrink.push(1.0); i_flex_shrink += 1; }
+    let mut c_flex_basis: Vec<f64> = Vec::new();
+    let mut i_flex_basis = 0;
+    while i_flex_basis < n { c_flex_basis.push(-1.0); i_flex_basis += 1; }
+    let mut c_flex_basis_pct: Vec<f64> = Vec::new();
+    let mut i_flex_basis_pct = 0;
+    while i_flex_basis_pct < n { c_flex_basis_pct.push(0.0); i_flex_basis_pct += 1; }
+    let mut c_row_gap: Vec<f64> = Vec::new();
+    let mut i_row_gap = 0;
+    while i_row_gap < n { c_row_gap.push(0.0); i_row_gap += 1; }
+    let mut c_row_gap_pct: Vec<f64> = Vec::new();
+    let mut i_row_gap_pct = 0;
+    while i_row_gap_pct < n { c_row_gap_pct.push(0.0); i_row_gap_pct += 1; }
+    let mut c_column_gap: Vec<f64> = Vec::new();
+    let mut i_column_gap = 0;
+    while i_column_gap < n { c_column_gap.push(0.0); i_column_gap += 1; }
+    let mut c_column_gap_pct: Vec<f64> = Vec::new();
+    let mut i_column_gap_pct = 0;
+    while i_column_gap_pct < n { c_column_gap_pct.push(0.0); i_column_gap_pct += 1; }
+    let mut c_order: Vec<i32> = Vec::new();
+    let mut i_order = 0;
+    while i_order < n { c_order.push(0); i_order += 1; }
+    let mut c_z_index: Vec<i32> = Vec::new();
+    let mut i_z_index = 0;
+    while i_z_index < n { c_z_index.push(0); i_z_index += 1; }
+    let mut c_border_radius: Vec<f64> = Vec::new();
+    let mut i_border_radius = 0;
+    while i_border_radius < n { c_border_radius.push(0.0); i_border_radius += 1; }
+    let mut c_text_indent: Vec<f64> = Vec::new();
+    let mut i_text_indent = 0;
+    while i_text_indent < n { c_text_indent.push(0.0); i_text_indent += 1; }
+    let mut c_text_indent_pct: Vec<f64> = Vec::new();
+    let mut i_text_indent_pct = 0;
+    while i_text_indent_pct < n { c_text_indent_pct.push(0.0); i_text_indent_pct += 1; }
+    let mut c_cust_first: Vec<i32> = Vec::new();
+    let mut i_cust_first = 0;
+    while i_cust_first < n { c_cust_first.push(-1); i_cust_first += 1; }
+    let mut c_cust_count: Vec<i32> = Vec::new();
+    let mut i_cust_count = 0;
+    while i_cust_count < n { c_cust_count.push(0); i_cust_count += 1; }
+    let cust_names: Vec<String> = Vec::new();
+    let cust_values: Vec<String> = Vec::new();
+    let imports: Vec<String> = Vec::new();
+    return ComputedStyles {
+        display: c_display,
+        visibility: c_visibility,
+        color: c_color,
+        background_color: c_background_color,
+        font_size: c_font_size,
+        font_weight: c_font_weight,
+        font_family: c_font_family,
+        font_style: c_font_style,
+        line_height: c_line_height,
+        line_height_factor: c_line_height_factor,
+        text_align: c_text_align,
+        white_space: c_white_space,
+        list_style_type: c_list_style_type,
+        direction: c_direction,
+        margin_top: c_margin_top,
+        margin_top_pct: c_margin_top_pct,
+        margin_top_auto: c_margin_top_auto,
+        margin_right: c_margin_right,
+        margin_right_pct: c_margin_right_pct,
+        margin_right_auto: c_margin_right_auto,
+        margin_bottom: c_margin_bottom,
+        margin_bottom_pct: c_margin_bottom_pct,
+        margin_bottom_auto: c_margin_bottom_auto,
+        margin_left: c_margin_left,
+        margin_left_pct: c_margin_left_pct,
+        margin_left_auto: c_margin_left_auto,
+        padding_top: c_padding_top,
+        padding_top_pct: c_padding_top_pct,
+        padding_right: c_padding_right,
+        padding_right_pct: c_padding_right_pct,
+        padding_bottom: c_padding_bottom,
+        padding_bottom_pct: c_padding_bottom_pct,
+        padding_left: c_padding_left,
+        padding_left_pct: c_padding_left_pct,
+        border_top_width: c_border_top_width,
+        border_top_style: c_border_top_style,
+        border_top_color: c_border_top_color,
+        border_right_width: c_border_right_width,
+        border_right_style: c_border_right_style,
+        border_right_color: c_border_right_color,
+        border_bottom_width: c_border_bottom_width,
+        border_bottom_style: c_border_bottom_style,
+        border_bottom_color: c_border_bottom_color,
+        border_left_width: c_border_left_width,
+        border_left_style: c_border_left_style,
+        border_left_color: c_border_left_color,
+        width: c_width,
+        width_pct: c_width_pct,
+        height: c_height,
+        height_pct: c_height_pct,
+        max_width: c_max_width,
+        max_width_pct: c_max_width_pct,
+        max_height: c_max_height,
+        max_height_pct: c_max_height_pct,
+        min_width: c_min_width,
+        min_width_pct: c_min_width_pct,
+        min_height: c_min_height,
+        min_height_pct: c_min_height_pct,
+        box_sizing: c_box_sizing,
+        position: c_position,
+        float_kind: c_float_kind,
+        clear_kind: c_clear_kind,
+        overflow_x: c_overflow_x,
+        overflow_y: c_overflow_y,
+        opacity: c_opacity,
+        text_decoration: c_text_decoration,
+        vertical_align: c_vertical_align,
+        offset_top: c_offset_top,
+        offset_top_pct: c_offset_top_pct,
+        offset_top_auto: c_offset_top_auto,
+        offset_right: c_offset_right,
+        offset_right_pct: c_offset_right_pct,
+        offset_right_auto: c_offset_right_auto,
+        offset_bottom: c_offset_bottom,
+        offset_bottom_pct: c_offset_bottom_pct,
+        offset_bottom_auto: c_offset_bottom_auto,
+        offset_left: c_offset_left,
+        offset_left_pct: c_offset_left_pct,
+        offset_left_auto: c_offset_left_auto,
+        flex_direction: c_flex_direction,
+        flex_wrap: c_flex_wrap,
+        justify_content: c_justify_content,
+        align_items: c_align_items,
+        align_self: c_align_self,
+        align_content: c_align_content,
+        flex_grow: c_flex_grow,
+        flex_shrink: c_flex_shrink,
+        flex_basis: c_flex_basis,
+        flex_basis_pct: c_flex_basis_pct,
+        row_gap: c_row_gap,
+        row_gap_pct: c_row_gap_pct,
+        column_gap: c_column_gap,
+        column_gap_pct: c_column_gap_pct,
+        order: c_order,
+        z_index: c_z_index,
+        border_radius: c_border_radius,
+        text_indent: c_text_indent,
+        text_indent_pct: c_text_indent_pct,
+        cust_first: c_cust_first,
+        cust_count: c_cust_count,
+        cust_names: cust_names,
+        cust_values: cust_values,
+        imports: imports,
+        viewport_w: vw,
+        viewport_h: vh,
+        rule_count: 0,
+        decl_count: 0,
+        dropped_rules: 0,
+        skipped_decls: 0,
+        parse_errors: 0,
+        unknown_decls: 0,
+        invalid_decls: 0,
+        external_sheet_count: 0,
+        element_count: 0,
+        matched_rule_hits: 0,
+    };
+}
+
+// Cascade key: tier, then specificity (capped at 255 each), then
+// source order — packed so plain i64 comparison orders candidates.
+fn sty_cascade_key(tier: i64, spec_a: i32, spec_b: i32, spec_c: i32, order: i32) -> i64 {
+    let mut a = spec_a;
+    let mut b = spec_b;
+    let mut c = spec_c;
+    if a > 255 { a = 255; }
+    if b > 255 { b = 255; }
+    if c > 255 { c = 255; }
+    return tier * 72057594037927936 + (a as i64) * 281474976710656 + (b as i64) * 1099511627776 + (c as i64) * 4294967296 + (order as i64);
+}
+
+fn sty_tier(origin: i32, important: i32, inline: i32) -> i64 {
+    if inline == 1 {
+        if important == 1 {
+            return 4;
+        }
+        return 2;
+    }
+    if origin == 0 {
+        if important == 1 {
+            return 5;
+        }
+        return 0;
+    }
+    if important == 1 {
+        return 3;
+    }
+    return 1;
+}
+
+// Resolve one element: gather candidates, pick winners, compute.
+// Returns the element's font size (caller tracks the root's).
+fn sty_resolve_element(
+    cs: &mut ComputedStyles,
+    doc: &Document,
+    node: i32,
+    parent: i32,
+    sheet: &Stylesheet,
+    rule_active: &Vec<i32>,
+    decl_pid: &Vec<i32>,
+    decl_ok: &Vec<i32>,
+    vw: f64,
+    vh: f64,
+    root_fs: f64,
+) -> f64 {
+    let p_display = if parent >= 0 { cs.display[parent] } else { 0 };
+    let p_visibility = if parent >= 0 { cs.visibility[parent] } else { 0 };
+    let p_color = if parent >= 0 { cs.color[parent] } else { 255 };
+    let p_background_color = if parent >= 0 { cs.background_color[parent] } else { 0 };
+    let p_font_size = if parent >= 0 { cs.font_size[parent] } else { 16.0 };
+    let p_font_weight = if parent >= 0 { cs.font_weight[parent] } else { 400 };
+    let p_font_family = if parent >= 0 { cs.font_family[parent].clone() } else { String::from("serif") };
+    let p_font_style = if parent >= 0 { cs.font_style[parent] } else { 0 };
+    let p_line_height = if parent >= 0 { cs.line_height[parent] } else { 19.2 };
+    let p_line_height_factor = if parent >= 0 { cs.line_height_factor[parent] } else { 1.2 };
+    let p_text_align = if parent >= 0 { cs.text_align[parent] } else { 0 };
+    let p_white_space = if parent >= 0 { cs.white_space[parent] } else { 0 };
+    let p_list_style_type = if parent >= 0 { cs.list_style_type[parent] } else { 1 };
+    let p_direction = if parent >= 0 { cs.direction[parent] } else { 0 };
+    let p_margin_top = if parent >= 0 { cs.margin_top[parent] } else { 0.0 };
+    let p_margin_top_pct = if parent >= 0 { cs.margin_top_pct[parent] } else { 0.0 };
+    let p_margin_top_auto = if parent >= 0 { cs.margin_top_auto[parent] } else { 0 };
+    let p_margin_right = if parent >= 0 { cs.margin_right[parent] } else { 0.0 };
+    let p_margin_right_pct = if parent >= 0 { cs.margin_right_pct[parent] } else { 0.0 };
+    let p_margin_right_auto = if parent >= 0 { cs.margin_right_auto[parent] } else { 0 };
+    let p_margin_bottom = if parent >= 0 { cs.margin_bottom[parent] } else { 0.0 };
+    let p_margin_bottom_pct = if parent >= 0 { cs.margin_bottom_pct[parent] } else { 0.0 };
+    let p_margin_bottom_auto = if parent >= 0 { cs.margin_bottom_auto[parent] } else { 0 };
+    let p_margin_left = if parent >= 0 { cs.margin_left[parent] } else { 0.0 };
+    let p_margin_left_pct = if parent >= 0 { cs.margin_left_pct[parent] } else { 0.0 };
+    let p_margin_left_auto = if parent >= 0 { cs.margin_left_auto[parent] } else { 0 };
+    let p_padding_top = if parent >= 0 { cs.padding_top[parent] } else { 0.0 };
+    let p_padding_top_pct = if parent >= 0 { cs.padding_top_pct[parent] } else { 0.0 };
+    let p_padding_right = if parent >= 0 { cs.padding_right[parent] } else { 0.0 };
+    let p_padding_right_pct = if parent >= 0 { cs.padding_right_pct[parent] } else { 0.0 };
+    let p_padding_bottom = if parent >= 0 { cs.padding_bottom[parent] } else { 0.0 };
+    let p_padding_bottom_pct = if parent >= 0 { cs.padding_bottom_pct[parent] } else { 0.0 };
+    let p_padding_left = if parent >= 0 { cs.padding_left[parent] } else { 0.0 };
+    let p_padding_left_pct = if parent >= 0 { cs.padding_left_pct[parent] } else { 0.0 };
+    let p_border_top_width = if parent >= 0 { cs.border_top_width[parent] } else { 0.0 };
+    let p_border_top_style = if parent >= 0 { cs.border_top_style[parent] } else { 0 };
+    let p_border_top_color = if parent >= 0 { cs.border_top_color[parent] } else { 255 };
+    let p_border_right_width = if parent >= 0 { cs.border_right_width[parent] } else { 0.0 };
+    let p_border_right_style = if parent >= 0 { cs.border_right_style[parent] } else { 0 };
+    let p_border_right_color = if parent >= 0 { cs.border_right_color[parent] } else { 255 };
+    let p_border_bottom_width = if parent >= 0 { cs.border_bottom_width[parent] } else { 0.0 };
+    let p_border_bottom_style = if parent >= 0 { cs.border_bottom_style[parent] } else { 0 };
+    let p_border_bottom_color = if parent >= 0 { cs.border_bottom_color[parent] } else { 255 };
+    let p_border_left_width = if parent >= 0 { cs.border_left_width[parent] } else { 0.0 };
+    let p_border_left_style = if parent >= 0 { cs.border_left_style[parent] } else { 0 };
+    let p_border_left_color = if parent >= 0 { cs.border_left_color[parent] } else { 255 };
+    let p_width = if parent >= 0 { cs.width[parent] } else { -1.0 };
+    let p_width_pct = if parent >= 0 { cs.width_pct[parent] } else { 0.0 };
+    let p_height = if parent >= 0 { cs.height[parent] } else { -1.0 };
+    let p_height_pct = if parent >= 0 { cs.height_pct[parent] } else { 0.0 };
+    let p_max_width = if parent >= 0 { cs.max_width[parent] } else { -1.0 };
+    let p_max_width_pct = if parent >= 0 { cs.max_width_pct[parent] } else { 0.0 };
+    let p_max_height = if parent >= 0 { cs.max_height[parent] } else { -1.0 };
+    let p_max_height_pct = if parent >= 0 { cs.max_height_pct[parent] } else { 0.0 };
+    let p_min_width = if parent >= 0 { cs.min_width[parent] } else { 0.0 };
+    let p_min_width_pct = if parent >= 0 { cs.min_width_pct[parent] } else { 0.0 };
+    let p_min_height = if parent >= 0 { cs.min_height[parent] } else { 0.0 };
+    let p_min_height_pct = if parent >= 0 { cs.min_height_pct[parent] } else { 0.0 };
+    let p_box_sizing = if parent >= 0 { cs.box_sizing[parent] } else { 0 };
+    let p_position = if parent >= 0 { cs.position[parent] } else { 0 };
+    let p_float_kind = if parent >= 0 { cs.float_kind[parent] } else { 0 };
+    let p_clear_kind = if parent >= 0 { cs.clear_kind[parent] } else { 0 };
+    let p_overflow_x = if parent >= 0 { cs.overflow_x[parent] } else { 0 };
+    let p_overflow_y = if parent >= 0 { cs.overflow_y[parent] } else { 0 };
+    let p_opacity = if parent >= 0 { cs.opacity[parent] } else { 1.0 };
+    let p_text_decoration = if parent >= 0 { cs.text_decoration[parent] } else { 0 };
+    let p_vertical_align = if parent >= 0 { cs.vertical_align[parent] } else { 0 };
+    let p_offset_top = if parent >= 0 { cs.offset_top[parent] } else { -1.0 };
+    let p_offset_top_pct = if parent >= 0 { cs.offset_top_pct[parent] } else { 0.0 };
+    let p_offset_top_auto = if parent >= 0 { cs.offset_top_auto[parent] } else { 1 };
+    let p_offset_right = if parent >= 0 { cs.offset_right[parent] } else { -1.0 };
+    let p_offset_right_pct = if parent >= 0 { cs.offset_right_pct[parent] } else { 0.0 };
+    let p_offset_right_auto = if parent >= 0 { cs.offset_right_auto[parent] } else { 1 };
+    let p_offset_bottom = if parent >= 0 { cs.offset_bottom[parent] } else { -1.0 };
+    let p_offset_bottom_pct = if parent >= 0 { cs.offset_bottom_pct[parent] } else { 0.0 };
+    let p_offset_bottom_auto = if parent >= 0 { cs.offset_bottom_auto[parent] } else { 1 };
+    let p_offset_left = if parent >= 0 { cs.offset_left[parent] } else { -1.0 };
+    let p_offset_left_pct = if parent >= 0 { cs.offset_left_pct[parent] } else { 0.0 };
+    let p_offset_left_auto = if parent >= 0 { cs.offset_left_auto[parent] } else { 1 };
+    let p_flex_direction = if parent >= 0 { cs.flex_direction[parent] } else { 0 };
+    let p_flex_wrap = if parent >= 0 { cs.flex_wrap[parent] } else { 0 };
+    let p_justify_content = if parent >= 0 { cs.justify_content[parent] } else { 0 };
+    let p_align_items = if parent >= 0 { cs.align_items[parent] } else { 0 };
+    let p_align_self = if parent >= 0 { cs.align_self[parent] } else { 0 };
+    let p_align_content = if parent >= 0 { cs.align_content[parent] } else { 6 };
+    let p_flex_grow = if parent >= 0 { cs.flex_grow[parent] } else { 0.0 };
+    let p_flex_shrink = if parent >= 0 { cs.flex_shrink[parent] } else { 1.0 };
+    let p_flex_basis = if parent >= 0 { cs.flex_basis[parent] } else { -1.0 };
+    let p_flex_basis_pct = if parent >= 0 { cs.flex_basis_pct[parent] } else { 0.0 };
+    let p_row_gap = if parent >= 0 { cs.row_gap[parent] } else { 0.0 };
+    let p_row_gap_pct = if parent >= 0 { cs.row_gap_pct[parent] } else { 0.0 };
+    let p_column_gap = if parent >= 0 { cs.column_gap[parent] } else { 0.0 };
+    let p_column_gap_pct = if parent >= 0 { cs.column_gap_pct[parent] } else { 0.0 };
+    let p_order = if parent >= 0 { cs.order[parent] } else { 0 };
+    let p_z_index = if parent >= 0 { cs.z_index[parent] } else { 0 };
+    let p_border_radius = if parent >= 0 { cs.border_radius[parent] } else { 0.0 };
+    let p_text_indent = if parent >= 0 { cs.text_indent[parent] } else { 0.0 };
+    let p_text_indent_pct = if parent >= 0 { cs.text_indent_pct[parent] } else { 0.0 };
+    let p_cust_first = if parent >= 0 { cs.cust_first[parent] } else { -1 };
+    let p_cust_count = if parent >= 0 { cs.cust_count[parent] } else { 0 };
+    let nprops = sty_prop_count();
+    let mut best_key: Vec<i64> = Vec::new();
+    let mut best_val: Vec<String> = Vec::new();
+    let mut has: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < nprops {
+        best_key.push(-1);
+        best_val.push(String::from(""));
+        has.push(0);
+        i += 1;
+    }
+    // Custom property winners (name/value/key, merged later).
+    let mut cust_w_names: Vec<String> = Vec::new();
+    let mut cust_w_vals: Vec<String> = Vec::new();
+    let mut cust_w_keys: Vec<i64> = Vec::new();
+
+    let tag = doc.names[node].clone();
+    let class_attr = dom_get_attr(doc, node, "class");
+    let classes = css_split_tokens(&class_attr);
+    let id_attr = dom_get_attr(doc, node, "id");
+
+    let mut rule = 0;
+    while rule < sheet.rule_sel_first.len() {
+        if rule_active[rule] == 1 {
+            // Rightmost-compound key reject before full matching.
+            let key_kind = sheet.rule_key_kind[rule];
+            let mut key_ok = true;
+            if key_kind == 1 {
+                key_ok = sheet.rule_key_name[rule] == tag;
+            } else if key_kind == 2 {
+                key_ok = false;
+                let mut ci = 0;
+                while ci < classes.len() {
+                    if classes[ci] == sheet.rule_key_name[rule] {
+                        key_ok = true;
+                    }
+                    ci += 1;
+                }
+            } else if key_kind == 3 {
+                key_ok = sheet.rule_key_name[rule] == id_attr && id_attr.len() > 0;
+            }
+            if key_ok && css_matches(sheet, rule, doc, node) {
+                cs.matched_rule_hits += 1;
+                let origin = sheet.rule_origin[rule];
+                let spec_a = sheet.rule_spec_a[rule];
+                let spec_b = sheet.rule_spec_b[rule];
+                let spec_c = sheet.rule_spec_c[rule];
+                let order = sheet.rule_order[rule];
+                let mut d = 0;
+                while d < sheet.rule_decl_count[rule] {
+                    let di = sheet.rule_decl_first[rule] + d;
+                    let important = sheet.decl_important[di];
+                    let key = sty_cascade_key(sty_tier(origin, important, 0), spec_a, spec_b, spec_c, order);
+                    let pid = decl_pid[di];
+                    if pid >= 0 {
+                        if decl_ok[di] == 1 && key >= best_key[pid] {
+                            best_key[pid] = key;
+                            best_val[pid] = sheet.decl_value[di].clone();
+                            has[pid] = 1;
+                        }
+                    } else if css_starts_with(&sheet.decl_prop[di].clone(), "--") {
+                        sty_consider_custom(&mut cust_w_names, &mut cust_w_vals, &mut cust_w_keys, &sheet.decl_prop[di].clone(), &sheet.decl_value[di].clone(), key);
+                    }
+                    d += 1;
+                }
+            }
+        }
+        rule += 1;
+    }
+
+    // Inline style attribute.
+    if dom_has_attr(doc, node, "style") {
+        let inline_text = dom_get_attr(doc, node, "style");
+        let inline = css_parse_declarations(&inline_text);
+        let mut d = 0;
+        while d < inline.decl_prop.len() {
+            let prop = inline.decl_prop[d].clone();
+            let value = inline.decl_value[d].clone();
+            let important = inline.decl_important[d];
+            let key = sty_cascade_key(sty_tier(1, important, 1), 0, 0, 0, d);
+            if css_starts_with(&prop, "--") {
+                sty_consider_custom(&mut cust_w_names, &mut cust_w_vals, &mut cust_w_keys, &prop, &value, key);
+            } else {
+                let pid = sty_prop_id(&prop);
+                if pid >= 0 && sty_value_ok(pid, &value) && key >= best_key[pid] {
+                    best_key[pid] = key;
+                    best_val[pid] = value.clone();
+                    has[pid] = 1;
+                }
+            }
+            d += 1;
+        }
+    }
+
+    // Custom properties: share the parent's arena range when
+    // this element defines none of its own (the common case);
+    // only elements with own winners materialize a merged copy
+    // for their subtree.
+    let inh_first = if parent >= 0 { cs.cust_first[parent] } else { -1 };
+    let inh_count = if parent >= 0 { cs.cust_count[parent] } else { 0 };
+    if cust_w_names.len() == 0 {
+        cs.cust_first[node] = inh_first;
+        cs.cust_count[node] = inh_count;
+    } else {
+        let mut cust_names: Vec<String> = Vec::new();
+        let mut cust_values: Vec<String> = Vec::new();
+        if inh_first >= 0 {
+            let mut ci = 0;
+            while ci < inh_count {
+                cust_names.push(cs.cust_names[inh_first + ci].clone());
+                cust_values.push(cs.cust_values[inh_first + ci].clone());
+                ci += 1;
+            }
+        }
+        let mut wi = 0;
+        while wi < cust_w_names.len() {
+            let name = cust_w_names[wi].clone();
+            let mut replaced = false;
+            let mut ci = 0;
+            while ci < cust_names.len() {
+                if cust_names[ci] == name {
+                    cust_values[ci] = cust_w_vals[wi].clone();
+                    replaced = true;
+                }
+                ci += 1;
+            }
+            if !replaced {
+                cust_names.push(name.clone());
+                cust_values.push(cust_w_vals[wi].clone());
+            }
+            wi += 1;
+        }
+        cs.cust_first[node] = cs.cust_names.len();
+        cs.cust_count[node] = cust_names.len();
+        let mut ci = 0;
+        while ci < cust_names.len() {
+            cs.cust_names.push(cust_names[ci].clone());
+            cs.cust_values.push(cust_values[ci].clone());
+            ci += 1;
+        }
+    }
+
+    // Substitute var() in winning values; unresolvable = unset.
+    let mut vals: Vec<String> = Vec::new();
+    let mut vi = 0;
+    while vi < nprops {
+        if has[vi] == 1 {
+            let resolved = sty_resolve_vars(&best_val[vi].clone(),
+                    &cs.cust_names, &cs.cust_values, inh_first, inh_count,
+                    &cust_w_names, &cust_w_vals);
+            if css_trim(&resolved).len() == 0 {
+                has[vi] = 0;
+                vals.push(String::from(""));
+            } else {
+                vals.push(resolved.clone());
+            }
+        } else {
+            vals.push(String::from(""));
+        }
+        vi += 1;
+    }
+
+    // ---- compute, in dependency order ----
+    let direction = sty_enum_or(&vals, &has, 47, 1, p_direction, 0);
+    let color = sty_color_or(&vals, &has, 2, 1, p_color, 255, p_color);
+    let mut rem = root_fs;
+    let font_size = sty_font_size_or(&vals, &has, p_font_size, rem, vw, vh);
+    if node == doc.html {
+        rem = font_size;
+    }
+    let font_weight = sty_font_weight_or(&vals, &has, p_font_weight);
+    let font_family = sty_font_family_or(&vals, &has, &p_font_family);
+    let font_style = sty_enum_or(&vals, &has, 7, 1, p_font_style, 0);
+
+    let mut line_height = 1.2 * font_size;
+    let mut line_height_factor = 1.2;
+    let lh_mode = sty_keyword_mode(&vals, &has, 8);
+    if lh_mode == 1 {
+        if p_line_height_factor >= 0.0 {
+            line_height_factor = p_line_height_factor;
+            line_height = line_height_factor * font_size;
+        } else {
+            line_height_factor = -1.0;
+            line_height = p_line_height;
+        }
+    } else if lh_mode == 0 {
+        let v = css_lower(&css_trim(&vals[8].clone()));
+        if v == "normal" {
+            line_height_factor = 1.2;
+            line_height = 1.2 * font_size;
+        } else {
+            let n = css_parse_number(&v);
+            if n.ok == 1 && n.len == v.len() {
+                line_height_factor = n.value;
+                line_height = n.value * font_size;
+            } else {
+                let l = css_parse_length(&v, font_size, rem, vw, vh);
+                line_height_factor = -1.0;
+                if l.kind == 2 {
+                    line_height = font_size * l.pct / 100.0;
+                } else if l.kind == 1 {
+                    line_height = l.px;
+                } else {
+                    line_height_factor = 1.2;
+                    line_height = 1.2 * font_size;
+                }
+            }
+        }
+    }
+
+    let display = sty_enum_or(&vals, &has, 0, 0, p_display, 0);
+    let visibility = sty_enum_or(&vals, &has, 1, 1, p_visibility, 0);
+    let background_color = sty_color_or(&vals, &has, 3, 0, p_background_color, 0, color);
+    let mut text_align = sty_enum_or(&vals, &has, 9, 1, p_text_align, 4);
+    if text_align == 4 {
+        text_align = if direction == 1 { 1 } else { 0 };
+    } else if text_align == 5 {
+        text_align = if direction == 1 { 0 } else { 1 };
+    }
+    let white_space = sty_enum_or(&vals, &has, 10, 1, p_white_space, 0);
+    let list_style_type = sty_enum_or(&vals, &has, 11, 1, p_list_style_type, 1);
+    let box_sizing = sty_enum_or(&vals, &has, 38, 0, p_box_sizing, 0);
+    let position = sty_enum_or(&vals, &has, 39, 0, p_position, 0);
+    let float_kind = sty_enum_or(&vals, &has, 40, 0, p_float_kind, 0);
+    let clear_kind = sty_enum_or(&vals, &has, 41, 0, p_clear_kind, 0);
+    let overflow_x = sty_enum_or(&vals, &has, 42, 0, p_overflow_x, 0);
+    let overflow_y = sty_enum_or(&vals, &has, 43, 0, p_overflow_y, 0);
+    let vertical_align = sty_enum_or(&vals, &has, 46, 0, p_vertical_align, 0);
+
+    let mut opacity = 1.0;
+    let op_mode = sty_keyword_mode(&vals, &has, 44);
+    if op_mode == 1 {
+        opacity = p_opacity;
+    } else if op_mode == 0 {
+        let v = css_trim(&vals[44].clone());
+        let n = css_parse_number(&v);
+        if n.ok == 1 {
+            opacity = n.value;
+            if css_ends_with(&v, "%") {
+                opacity = opacity / 100.0;
+            }
+        }
+        if opacity < 0.0 { opacity = 0.0; }
+        if opacity > 1.0 { opacity = 1.0; }
+    }
+
+    // text-decoration bitmask: 1 underline, 2 line-through, 4 overline
+    let mut text_decoration = 0;
+    let td_mode = sty_keyword_mode(&vals, &has, 45);
+    if td_mode == 1 {
+        text_decoration = p_text_decoration;
+    } else if td_mode == 0 {
+        let parts = css_split_ws(&vals[45].clone());
+        let mut ti = 0;
+        while ti < parts.len() {
+            let tok = css_lower(&parts[ti].clone());
+            if tok == "underline" { text_decoration += 1; }
+            if tok == "line-through" { text_decoration += 2; }
+            if tok == "overline" { text_decoration += 4; }
+            ti += 1;
+        }
+    }
+
+    let l_margin_top = sty_len_or(&vals, &has, 12, 0, p_margin_top, p_margin_top_pct, p_margin_top_auto, 0.0, 0, font_size, rem, vw, vh, 1);
+    let mut margin_top = 0.0;
+    let mut margin_top_pct = 0.0;
+    let mut margin_top_auto = 0;
+    if l_margin_top.kind == 2 { margin_top_pct = l_margin_top.pct; } else if l_margin_top.kind == 3 { margin_top = -1.0; margin_top_auto = 1; } else { margin_top = l_margin_top.px; }
+    let l_margin_right = sty_len_or(&vals, &has, 13, 0, p_margin_right, p_margin_right_pct, p_margin_right_auto, 0.0, 0, font_size, rem, vw, vh, 1);
+    let mut margin_right = 0.0;
+    let mut margin_right_pct = 0.0;
+    let mut margin_right_auto = 0;
+    if l_margin_right.kind == 2 { margin_right_pct = l_margin_right.pct; } else if l_margin_right.kind == 3 { margin_right = -1.0; margin_right_auto = 1; } else { margin_right = l_margin_right.px; }
+    let l_margin_bottom = sty_len_or(&vals, &has, 14, 0, p_margin_bottom, p_margin_bottom_pct, p_margin_bottom_auto, 0.0, 0, font_size, rem, vw, vh, 1);
+    let mut margin_bottom = 0.0;
+    let mut margin_bottom_pct = 0.0;
+    let mut margin_bottom_auto = 0;
+    if l_margin_bottom.kind == 2 { margin_bottom_pct = l_margin_bottom.pct; } else if l_margin_bottom.kind == 3 { margin_bottom = -1.0; margin_bottom_auto = 1; } else { margin_bottom = l_margin_bottom.px; }
+    let l_margin_left = sty_len_or(&vals, &has, 15, 0, p_margin_left, p_margin_left_pct, p_margin_left_auto, 0.0, 0, font_size, rem, vw, vh, 1);
+    let mut margin_left = 0.0;
+    let mut margin_left_pct = 0.0;
+    let mut margin_left_auto = 0;
+    if l_margin_left.kind == 2 { margin_left_pct = l_margin_left.pct; } else if l_margin_left.kind == 3 { margin_left = -1.0; margin_left_auto = 1; } else { margin_left = l_margin_left.px; }
+    let l_padding_top = sty_len_or(&vals, &has, 16, 0, p_padding_top, p_padding_top_pct, 0, 0.0, 0, font_size, rem, vw, vh, 0);
+    let mut padding_top = 0.0;
+    let mut padding_top_pct = 0.0;
+    let mut padding_top_auto = 0;
+    if l_padding_top.kind == 2 { padding_top_pct = l_padding_top.pct; } else if l_padding_top.kind == 3 { padding_top = -1.0; padding_top_auto = 1; } else { padding_top = l_padding_top.px; }
+    if padding_top < 0.0 { padding_top = 0.0; }
+    let l_padding_right = sty_len_or(&vals, &has, 17, 0, p_padding_right, p_padding_right_pct, 0, 0.0, 0, font_size, rem, vw, vh, 0);
+    let mut padding_right = 0.0;
+    let mut padding_right_pct = 0.0;
+    let mut padding_right_auto = 0;
+    if l_padding_right.kind == 2 { padding_right_pct = l_padding_right.pct; } else if l_padding_right.kind == 3 { padding_right = -1.0; padding_right_auto = 1; } else { padding_right = l_padding_right.px; }
+    if padding_right < 0.0 { padding_right = 0.0; }
+    let l_padding_bottom = sty_len_or(&vals, &has, 18, 0, p_padding_bottom, p_padding_bottom_pct, 0, 0.0, 0, font_size, rem, vw, vh, 0);
+    let mut padding_bottom = 0.0;
+    let mut padding_bottom_pct = 0.0;
+    let mut padding_bottom_auto = 0;
+    if l_padding_bottom.kind == 2 { padding_bottom_pct = l_padding_bottom.pct; } else if l_padding_bottom.kind == 3 { padding_bottom = -1.0; padding_bottom_auto = 1; } else { padding_bottom = l_padding_bottom.px; }
+    if padding_bottom < 0.0 { padding_bottom = 0.0; }
+    let l_padding_left = sty_len_or(&vals, &has, 19, 0, p_padding_left, p_padding_left_pct, 0, 0.0, 0, font_size, rem, vw, vh, 0);
+    let mut padding_left = 0.0;
+    let mut padding_left_pct = 0.0;
+    let mut padding_left_auto = 0;
+    if l_padding_left.kind == 2 { padding_left_pct = l_padding_left.pct; } else if l_padding_left.kind == 3 { padding_left = -1.0; padding_left_auto = 1; } else { padding_left = l_padding_left.px; }
+    if padding_left < 0.0 { padding_left = 0.0; }
+    let border_top_style = sty_enum_or(&vals, &has, 24, 0, p_border_top_style, 0);
+    let l_border_top = sty_border_width_or(&vals, &has, 20, p_border_top_width, font_size, rem, vw, vh);
+    let mut border_top_width = l_border_top.px;
+    if border_top_style == 0 || border_top_style == 1 { border_top_width = 0.0; }
+    if border_top_width < 0.0 { border_top_width = 0.0; }
+    let border_top_color = sty_color_or(&vals, &has, 28, 0, p_border_top_color, color, color);
+    let border_right_style = sty_enum_or(&vals, &has, 25, 0, p_border_right_style, 0);
+    let l_border_right = sty_border_width_or(&vals, &has, 21, p_border_right_width, font_size, rem, vw, vh);
+    let mut border_right_width = l_border_right.px;
+    if border_right_style == 0 || border_right_style == 1 { border_right_width = 0.0; }
+    if border_right_width < 0.0 { border_right_width = 0.0; }
+    let border_right_color = sty_color_or(&vals, &has, 29, 0, p_border_right_color, color, color);
+    let border_bottom_style = sty_enum_or(&vals, &has, 26, 0, p_border_bottom_style, 0);
+    let l_border_bottom = sty_border_width_or(&vals, &has, 22, p_border_bottom_width, font_size, rem, vw, vh);
+    let mut border_bottom_width = l_border_bottom.px;
+    if border_bottom_style == 0 || border_bottom_style == 1 { border_bottom_width = 0.0; }
+    if border_bottom_width < 0.0 { border_bottom_width = 0.0; }
+    let border_bottom_color = sty_color_or(&vals, &has, 30, 0, p_border_bottom_color, color, color);
+    let border_left_style = sty_enum_or(&vals, &has, 27, 0, p_border_left_style, 0);
+    let l_border_left = sty_border_width_or(&vals, &has, 23, p_border_left_width, font_size, rem, vw, vh);
+    let mut border_left_width = l_border_left.px;
+    if border_left_style == 0 || border_left_style == 1 { border_left_width = 0.0; }
+    if border_left_width < 0.0 { border_left_width = 0.0; }
+    let border_left_color = sty_color_or(&vals, &has, 31, 0, p_border_left_color, color, color);
+    let l_width = sty_len_or(&vals, &has, 32, 0, p_width, p_width_pct, 0, -1.0, 1, font_size, rem, vw, vh, 1);
+    let mut width = 0.0;
+    let mut width_pct = 0.0;
+    let mut width_auto = 0;
+    if l_width.kind == 2 { width_pct = l_width.pct; } else if l_width.kind == 3 { width = -1.0; width_auto = 1; } else { width = l_width.px; }
+    if width < 0.0 && width_auto == 0 { width = -1.0; }
+    let l_height = sty_len_or(&vals, &has, 33, 0, p_height, p_height_pct, 0, -1.0, 1, font_size, rem, vw, vh, 1);
+    let mut height = 0.0;
+    let mut height_pct = 0.0;
+    let mut height_auto = 0;
+    if l_height.kind == 2 { height_pct = l_height.pct; } else if l_height.kind == 3 { height = -1.0; height_auto = 1; } else { height = l_height.px; }
+    if height < 0.0 && height_auto == 0 { height = -1.0; }
+    let l_max_width = sty_len_or(&vals, &has, 34, 0, p_max_width, p_max_width_pct, 0, -1.0, 1, font_size, rem, vw, vh, 1);
+    let mut max_width = 0.0;
+    let mut max_width_pct = 0.0;
+    let mut max_width_auto = 0;
+    if l_max_width.kind == 2 { max_width_pct = l_max_width.pct; } else if l_max_width.kind == 3 { max_width = -1.0; max_width_auto = 1; } else { max_width = l_max_width.px; }
+    if max_width < 0.0 && max_width_auto == 0 { max_width = -1.0; }
+    let l_max_height = sty_len_or(&vals, &has, 35, 0, p_max_height, p_max_height_pct, 0, -1.0, 1, font_size, rem, vw, vh, 1);
+    let mut max_height = 0.0;
+    let mut max_height_pct = 0.0;
+    let mut max_height_auto = 0;
+    if l_max_height.kind == 2 { max_height_pct = l_max_height.pct; } else if l_max_height.kind == 3 { max_height = -1.0; max_height_auto = 1; } else { max_height = l_max_height.px; }
+    if max_height < 0.0 && max_height_auto == 0 { max_height = -1.0; }
+    let l_min_width = sty_len_or(&vals, &has, 36, 0, p_min_width, p_min_width_pct, 0, 0.0, 0, font_size, rem, vw, vh, 0);
+    let mut min_width = 0.0;
+    let mut min_width_pct = 0.0;
+    let mut min_width_auto = 0;
+    if l_min_width.kind == 2 { min_width_pct = l_min_width.pct; } else if l_min_width.kind == 3 { min_width = -1.0; min_width_auto = 1; } else { min_width = l_min_width.px; }
+    if min_width < 0.0 && min_width_auto == 0 { min_width = 0.0; }
+    let l_min_height = sty_len_or(&vals, &has, 37, 0, p_min_height, p_min_height_pct, 0, 0.0, 0, font_size, rem, vw, vh, 0);
+    let mut min_height = 0.0;
+    let mut min_height_pct = 0.0;
+    let mut min_height_auto = 0;
+    if l_min_height.kind == 2 { min_height_pct = l_min_height.pct; } else if l_min_height.kind == 3 { min_height = -1.0; min_height_auto = 1; } else { min_height = l_min_height.px; }
+    if min_height < 0.0 && min_height_auto == 0 { min_height = 0.0; }
+
+    cs.display[node] = display;
+    cs.visibility[node] = visibility;
+    cs.color[node] = color;
+    cs.background_color[node] = background_color;
+    cs.font_size[node] = font_size;
+    cs.font_weight[node] = font_weight;
+    cs.font_family[node] = font_family.clone();
+    cs.font_style[node] = font_style;
+    cs.line_height[node] = line_height;
+    cs.line_height_factor[node] = line_height_factor;
+    cs.text_align[node] = text_align;
+    cs.white_space[node] = white_space;
+    cs.list_style_type[node] = list_style_type;
+    cs.direction[node] = direction;
+    cs.margin_top[node] = margin_top;
+    cs.margin_top_pct[node] = margin_top_pct;
+    cs.margin_top_auto[node] = margin_top_auto;
+    cs.margin_right[node] = margin_right;
+    cs.margin_right_pct[node] = margin_right_pct;
+    cs.margin_right_auto[node] = margin_right_auto;
+    cs.margin_bottom[node] = margin_bottom;
+    cs.margin_bottom_pct[node] = margin_bottom_pct;
+    cs.margin_bottom_auto[node] = margin_bottom_auto;
+    cs.margin_left[node] = margin_left;
+    cs.margin_left_pct[node] = margin_left_pct;
+    cs.margin_left_auto[node] = margin_left_auto;
+    cs.padding_top[node] = padding_top;
+    cs.padding_top_pct[node] = padding_top_pct;
+    cs.padding_right[node] = padding_right;
+    cs.padding_right_pct[node] = padding_right_pct;
+    cs.padding_bottom[node] = padding_bottom;
+    cs.padding_bottom_pct[node] = padding_bottom_pct;
+    cs.padding_left[node] = padding_left;
+    cs.padding_left_pct[node] = padding_left_pct;
+    cs.border_top_width[node] = border_top_width;
+    cs.border_top_style[node] = border_top_style;
+    cs.border_top_color[node] = border_top_color;
+    cs.border_right_width[node] = border_right_width;
+    cs.border_right_style[node] = border_right_style;
+    cs.border_right_color[node] = border_right_color;
+    cs.border_bottom_width[node] = border_bottom_width;
+    cs.border_bottom_style[node] = border_bottom_style;
+    cs.border_bottom_color[node] = border_bottom_color;
+    cs.border_left_width[node] = border_left_width;
+    cs.border_left_style[node] = border_left_style;
+    cs.border_left_color[node] = border_left_color;
+    cs.width[node] = width;
+    cs.width_pct[node] = width_pct;
+    cs.height[node] = height;
+    cs.height_pct[node] = height_pct;
+    cs.max_width[node] = max_width;
+    cs.max_width_pct[node] = max_width_pct;
+    cs.max_height[node] = max_height;
+    cs.max_height_pct[node] = max_height_pct;
+    cs.min_width[node] = min_width;
+    cs.min_width_pct[node] = min_width_pct;
+    cs.min_height[node] = min_height;
+    cs.min_height_pct[node] = min_height_pct;
+    cs.box_sizing[node] = box_sizing;
+    cs.position[node] = position;
+    cs.float_kind[node] = float_kind;
+    cs.clear_kind[node] = clear_kind;
+    cs.overflow_x[node] = overflow_x;
+    cs.overflow_y[node] = overflow_y;
+    cs.opacity[node] = opacity;
+    cs.text_decoration[node] = text_decoration;
+    cs.vertical_align[node] = vertical_align;
+
+    // Stage 3 additions: offsets, flex, gap, order, radius, indent.
+    let flex_direction = sty_enum_or(&vals, &has, 52, 0, p_flex_direction, 0);
+    let flex_wrap = sty_enum_or(&vals, &has, 53, 0, p_flex_wrap, 0);
+    let justify_content = sty_enum_or(&vals, &has, 54, 0, p_justify_content, 0);
+    let align_items = sty_enum_or(&vals, &has, 55, 0, p_align_items, 0);
+    let align_self = sty_enum_or(&vals, &has, 56, 0, p_align_self, 0);
+    let align_content = sty_enum_or(&vals, &has, 64, 0, p_align_content, 6);
+    let mut flex_grow = 0.0;
+    let fg_mode = sty_keyword_mode(&vals, &has, 57);
+    if fg_mode == 1 { flex_grow = p_flex_grow; } else if fg_mode == 0 {
+        let n = css_parse_number(&css_trim(&vals[57].clone()));
+        if n.ok == 1 && n.value > 0.0 { flex_grow = n.value; }
+    }
+    let mut flex_shrink = 1.0;
+    let fs_mode = sty_keyword_mode(&vals, &has, 58);
+    if fs_mode == 1 { flex_shrink = p_flex_shrink; } else if fs_mode == 0 {
+        let n = css_parse_number(&css_trim(&vals[58].clone()));
+        if n.ok == 1 && n.value >= 0.0 { flex_shrink = n.value; }
+    }
+    let mut order = 0;
+    let ord_mode = sty_keyword_mode(&vals, &has, 62);
+    if ord_mode == 1 { order = p_order; } else if ord_mode == 0 {
+        let n = css_parse_number(&css_trim(&vals[62].clone()));
+        if n.ok == 1 { order = n.value as i32; }
+    }
+    let mut z_index = 0;
+    let z_mode = sty_keyword_mode(&vals, &has, 63);
+    if z_mode == 1 { z_index = p_z_index; } else if z_mode == 0 {
+        let n = css_parse_number(&css_trim(&vals[63].clone()));
+        if n.ok == 1 { z_index = n.value as i32; }
+    }
+    let l_offset_top = sty_len_or(&vals, &has, 48, 0, p_offset_top, p_offset_top_pct, p_offset_top_auto, -1.0, 1, font_size, rem, vw, vh, 1);
+    let mut offset_top = 0.0;
+    let mut offset_top_pct = 0.0;
+    let mut offset_top_auto = 0;
+    if l_offset_top.kind == 2 { offset_top_pct = l_offset_top.pct; } else if l_offset_top.kind == 3 { offset_top = -1.0; offset_top_auto = 1; } else { offset_top = l_offset_top.px; }
+    let l_offset_right = sty_len_or(&vals, &has, 49, 0, p_offset_right, p_offset_right_pct, p_offset_right_auto, -1.0, 1, font_size, rem, vw, vh, 1);
+    let mut offset_right = 0.0;
+    let mut offset_right_pct = 0.0;
+    let mut offset_right_auto = 0;
+    if l_offset_right.kind == 2 { offset_right_pct = l_offset_right.pct; } else if l_offset_right.kind == 3 { offset_right = -1.0; offset_right_auto = 1; } else { offset_right = l_offset_right.px; }
+    let l_offset_bottom = sty_len_or(&vals, &has, 50, 0, p_offset_bottom, p_offset_bottom_pct, p_offset_bottom_auto, -1.0, 1, font_size, rem, vw, vh, 1);
+    let mut offset_bottom = 0.0;
+    let mut offset_bottom_pct = 0.0;
+    let mut offset_bottom_auto = 0;
+    if l_offset_bottom.kind == 2 { offset_bottom_pct = l_offset_bottom.pct; } else if l_offset_bottom.kind == 3 { offset_bottom = -1.0; offset_bottom_auto = 1; } else { offset_bottom = l_offset_bottom.px; }
+    let l_offset_left = sty_len_or(&vals, &has, 51, 0, p_offset_left, p_offset_left_pct, p_offset_left_auto, -1.0, 1, font_size, rem, vw, vh, 1);
+    let mut offset_left = 0.0;
+    let mut offset_left_pct = 0.0;
+    let mut offset_left_auto = 0;
+    if l_offset_left.kind == 2 { offset_left_pct = l_offset_left.pct; } else if l_offset_left.kind == 3 { offset_left = -1.0; offset_left_auto = 1; } else { offset_left = l_offset_left.px; }
+    let l_flex_basis = sty_len_or(&vals, &has, 59, 0, p_flex_basis, p_flex_basis_pct, 0, -1.0, 1, font_size, rem, vw, vh, 1);
+    let mut flex_basis = 0.0;
+    let mut flex_basis_pct = 0.0;
+    let mut flex_basis_auto = 0;
+    if l_flex_basis.kind == 2 { flex_basis_pct = l_flex_basis.pct; } else if l_flex_basis.kind == 3 { flex_basis = -1.0; flex_basis_auto = 1; } else { flex_basis = l_flex_basis.px; }
+    let l_row_gap = sty_len_or(&vals, &has, 60, 0, p_row_gap, p_row_gap_pct, 0, 0.0, 0, font_size, rem, vw, vh, 0);
+    let mut row_gap = 0.0;
+    let mut row_gap_pct = 0.0;
+    let mut row_gap_auto = 0;
+    if l_row_gap.kind == 2 { row_gap_pct = l_row_gap.pct; } else if l_row_gap.kind == 3 { row_gap = -1.0; row_gap_auto = 1; } else { row_gap = l_row_gap.px; }
+    let l_column_gap = sty_len_or(&vals, &has, 61, 0, p_column_gap, p_column_gap_pct, 0, 0.0, 0, font_size, rem, vw, vh, 0);
+    let mut column_gap = 0.0;
+    let mut column_gap_pct = 0.0;
+    let mut column_gap_auto = 0;
+    if l_column_gap.kind == 2 { column_gap_pct = l_column_gap.pct; } else if l_column_gap.kind == 3 { column_gap = -1.0; column_gap_auto = 1; } else { column_gap = l_column_gap.px; }
+    let l_border_radius = sty_len_or(&vals, &has, 65, 0, p_border_radius, 0.0, 0, 0.0, 0, font_size, rem, vw, vh, 0);
+    let mut border_radius = 0.0;
+    let mut border_radius_pct = 0.0;
+    let mut border_radius_auto = 0;
+    if l_border_radius.kind == 2 { border_radius_pct = l_border_radius.pct; } else if l_border_radius.kind == 3 { border_radius = -1.0; border_radius_auto = 1; } else { border_radius = l_border_radius.px; }
+    let l_text_indent = sty_len_or(&vals, &has, 66, 1, p_text_indent, p_text_indent_pct, 0, 0.0, 0, font_size, rem, vw, vh, 0);
+    let mut text_indent = 0.0;
+    let mut text_indent_pct = 0.0;
+    let mut text_indent_auto = 0;
+    if l_text_indent.kind == 2 { text_indent_pct = l_text_indent.pct; } else if l_text_indent.kind == 3 { text_indent = -1.0; text_indent_auto = 1; } else { text_indent = l_text_indent.px; }
+    if row_gap < 0.0 && row_gap_auto == 0 { row_gap = 0.0; }
+    if column_gap < 0.0 && column_gap_auto == 0 { column_gap = 0.0; }
+    if border_radius < 0.0 { border_radius = 0.0; }
+    cs.offset_top[node] = offset_top;
+    cs.offset_top_pct[node] = offset_top_pct;
+    cs.offset_top_auto[node] = offset_top_auto;
+    cs.offset_right[node] = offset_right;
+    cs.offset_right_pct[node] = offset_right_pct;
+    cs.offset_right_auto[node] = offset_right_auto;
+    cs.offset_bottom[node] = offset_bottom;
+    cs.offset_bottom_pct[node] = offset_bottom_pct;
+    cs.offset_bottom_auto[node] = offset_bottom_auto;
+    cs.offset_left[node] = offset_left;
+    cs.offset_left_pct[node] = offset_left_pct;
+    cs.offset_left_auto[node] = offset_left_auto;
+    cs.flex_direction[node] = flex_direction;
+    cs.flex_wrap[node] = flex_wrap;
+    cs.justify_content[node] = justify_content;
+    cs.align_items[node] = align_items;
+    cs.align_self[node] = align_self;
+    cs.align_content[node] = align_content;
+    cs.flex_grow[node] = flex_grow;
+    cs.flex_shrink[node] = flex_shrink;
+    cs.flex_basis[node] = flex_basis;
+    cs.flex_basis_pct[node] = flex_basis_pct;
+    cs.row_gap[node] = row_gap;
+    cs.row_gap_pct[node] = row_gap_pct;
+    cs.column_gap[node] = column_gap;
+    cs.column_gap_pct[node] = column_gap_pct;
+    cs.order[node] = order;
+    cs.z_index[node] = z_index;
+    cs.border_radius[node] = border_radius;
+    cs.text_indent[node] = text_indent;
+    cs.text_indent_pct[node] = text_indent_pct;
+    return font_size;
+}
+
+fn sty_consider_custom(names: &mut Vec<String>, vals: &mut Vec<String>, keys: &mut Vec<i64>, name: &str, value: &str, key: i64) {
+    let mut i = 0;
+    while i < names.len() {
+        if names[i].clone() == name {
+            if key >= keys[i] {
+                keys[i] = key;
+                vals[i] = String::from(value);
+            }
+            return;
+        }
+        i += 1;
+    }
+    names.push(String::from(name));
+    vals.push(String::from(value));
+    keys.push(key);
+}
+
+fn sty_copy_parent(cs: &mut ComputedStyles, node: i32, parent: i32) {
+    if parent < 0 {
+        return;
+    }
+    cs.visibility[node] = cs.visibility[parent];
+    cs.color[node] = cs.color[parent];
+    cs.background_color[node] = cs.background_color[parent];
+    cs.font_size[node] = cs.font_size[parent];
+    cs.font_weight[node] = cs.font_weight[parent];
+    cs.font_family[node] = cs.font_family[parent].clone();
+    cs.font_style[node] = cs.font_style[parent];
+    cs.line_height[node] = cs.line_height[parent];
+    cs.line_height_factor[node] = cs.line_height_factor[parent];
+    cs.text_align[node] = cs.text_align[parent];
+    cs.white_space[node] = cs.white_space[parent];
+    cs.list_style_type[node] = cs.list_style_type[parent];
+    cs.direction[node] = cs.direction[parent];
+    cs.margin_top[node] = cs.margin_top[parent];
+    cs.margin_top_pct[node] = cs.margin_top_pct[parent];
+    cs.margin_top_auto[node] = cs.margin_top_auto[parent];
+    cs.margin_right[node] = cs.margin_right[parent];
+    cs.margin_right_pct[node] = cs.margin_right_pct[parent];
+    cs.margin_right_auto[node] = cs.margin_right_auto[parent];
+    cs.margin_bottom[node] = cs.margin_bottom[parent];
+    cs.margin_bottom_pct[node] = cs.margin_bottom_pct[parent];
+    cs.margin_bottom_auto[node] = cs.margin_bottom_auto[parent];
+    cs.margin_left[node] = cs.margin_left[parent];
+    cs.margin_left_pct[node] = cs.margin_left_pct[parent];
+    cs.margin_left_auto[node] = cs.margin_left_auto[parent];
+    cs.padding_top[node] = cs.padding_top[parent];
+    cs.padding_top_pct[node] = cs.padding_top_pct[parent];
+    cs.padding_right[node] = cs.padding_right[parent];
+    cs.padding_right_pct[node] = cs.padding_right_pct[parent];
+    cs.padding_bottom[node] = cs.padding_bottom[parent];
+    cs.padding_bottom_pct[node] = cs.padding_bottom_pct[parent];
+    cs.padding_left[node] = cs.padding_left[parent];
+    cs.padding_left_pct[node] = cs.padding_left_pct[parent];
+    cs.border_top_width[node] = cs.border_top_width[parent];
+    cs.border_top_style[node] = cs.border_top_style[parent];
+    cs.border_top_color[node] = cs.border_top_color[parent];
+    cs.border_right_width[node] = cs.border_right_width[parent];
+    cs.border_right_style[node] = cs.border_right_style[parent];
+    cs.border_right_color[node] = cs.border_right_color[parent];
+    cs.border_bottom_width[node] = cs.border_bottom_width[parent];
+    cs.border_bottom_style[node] = cs.border_bottom_style[parent];
+    cs.border_bottom_color[node] = cs.border_bottom_color[parent];
+    cs.border_left_width[node] = cs.border_left_width[parent];
+    cs.border_left_style[node] = cs.border_left_style[parent];
+    cs.border_left_color[node] = cs.border_left_color[parent];
+    cs.width[node] = cs.width[parent];
+    cs.width_pct[node] = cs.width_pct[parent];
+    cs.height[node] = cs.height[parent];
+    cs.height_pct[node] = cs.height_pct[parent];
+    cs.max_width[node] = cs.max_width[parent];
+    cs.max_width_pct[node] = cs.max_width_pct[parent];
+    cs.max_height[node] = cs.max_height[parent];
+    cs.max_height_pct[node] = cs.max_height_pct[parent];
+    cs.min_width[node] = cs.min_width[parent];
+    cs.min_width_pct[node] = cs.min_width_pct[parent];
+    cs.min_height[node] = cs.min_height[parent];
+    cs.min_height_pct[node] = cs.min_height_pct[parent];
+    cs.box_sizing[node] = cs.box_sizing[parent];
+    cs.position[node] = cs.position[parent];
+    cs.float_kind[node] = cs.float_kind[parent];
+    cs.clear_kind[node] = cs.clear_kind[parent];
+    cs.overflow_x[node] = cs.overflow_x[parent];
+    cs.overflow_y[node] = cs.overflow_y[parent];
+    cs.opacity[node] = cs.opacity[parent];
+    cs.text_decoration[node] = cs.text_decoration[parent];
+    cs.vertical_align[node] = cs.vertical_align[parent];
+    cs.offset_top[node] = cs.offset_top[parent];
+    cs.offset_top_pct[node] = cs.offset_top_pct[parent];
+    cs.offset_top_auto[node] = cs.offset_top_auto[parent];
+    cs.offset_right[node] = cs.offset_right[parent];
+    cs.offset_right_pct[node] = cs.offset_right_pct[parent];
+    cs.offset_right_auto[node] = cs.offset_right_auto[parent];
+    cs.offset_bottom[node] = cs.offset_bottom[parent];
+    cs.offset_bottom_pct[node] = cs.offset_bottom_pct[parent];
+    cs.offset_bottom_auto[node] = cs.offset_bottom_auto[parent];
+    cs.offset_left[node] = cs.offset_left[parent];
+    cs.offset_left_pct[node] = cs.offset_left_pct[parent];
+    cs.offset_left_auto[node] = cs.offset_left_auto[parent];
+    cs.flex_direction[node] = cs.flex_direction[parent];
+    cs.flex_wrap[node] = cs.flex_wrap[parent];
+    cs.justify_content[node] = cs.justify_content[parent];
+    cs.align_items[node] = cs.align_items[parent];
+    cs.align_self[node] = cs.align_self[parent];
+    cs.align_content[node] = cs.align_content[parent];
+    cs.flex_grow[node] = cs.flex_grow[parent];
+    cs.flex_shrink[node] = cs.flex_shrink[parent];
+    cs.flex_basis[node] = cs.flex_basis[parent];
+    cs.flex_basis_pct[node] = cs.flex_basis_pct[parent];
+    cs.row_gap[node] = cs.row_gap[parent];
+    cs.row_gap_pct[node] = cs.row_gap_pct[parent];
+    cs.column_gap[node] = cs.column_gap[parent];
+    cs.column_gap_pct[node] = cs.column_gap_pct[parent];
+    cs.order[node] = cs.order[parent];
+    cs.z_index[node] = cs.z_index[parent];
+    cs.border_radius[node] = cs.border_radius[parent];
+    cs.text_indent[node] = cs.text_indent[parent];
+    cs.text_indent_pct[node] = cs.text_indent_pct[parent];
+    cs.display[node] = 0;
+    cs.cust_first[node] = cs.cust_first[parent];
+    cs.cust_count[node] = cs.cust_count[parent];
+}
+
+// Compute styles for a document: UA sheet + author sheets in
+// document order + extra author CSS (may be "") + inline
+// styles. Fetched external stylesheets are passed as parallel
+// (sheet_nodes, sheet_css) columns keyed by the <link> node id
+// and are parsed at that link's document position, so cascade
+// order interleaves correctly with <style> elements (Stage 4).
+// @import inside a fetched sheet is expanded by the loader
+// before it gets here; @import in <style> is still only
+// recorded in cs.imports (documented gap).
+pub fn sty_compute_sheets(doc: &Document, sheet_nodes: &Vec<i32>,
+                          sheet_css: &Vec<String>, extra_css: &str,
+                          vw: f64, vh: f64) -> ComputedStyles {
+    let mut sheet = css_new_sheet();
+    css_parse_into(&mut sheet, &sty_ua_css(), 0);
+    let mut external = 0;
+    // Document order over the connected tree (Stage 5b: JS may
+    // have inserted/moved/detached style and link elements, so
+    // arena order is no longer document order).
+    let ordered = dom_elements(doc);
+    let mut oi = 0;
+    while oi < ordered.len() {
+        let i = ordered[oi];
+        if doc.names[i].clone() == "style" {
+            let type_attr = css_lower(&dom_get_attr(doc, i, "type"));
+            let media_attr = css_lower(&dom_get_attr(doc, i, "media"));
+            let type_ok = type_attr.len() == 0 || type_attr == "text/css";
+            let media_ok = media_attr.len() == 0 || css_token_contains(&media_attr, "screen") || css_token_contains(&media_attr, "all") || css_find(&media_attr, "print", 0) < 0;
+            if type_ok && media_ok {
+                let text = dom_text_content(doc, i);
+                css_parse_into(&mut sheet, &text, 1);
+            }
+        }
+        if doc.names[i].clone() == "link" {
+            let rel = css_lower(&dom_get_attr(doc, i, "rel"));
+            if css_token_contains(&rel, "stylesheet") {
+                external += 1;
+                let mut si = 0;
+                while si < sheet_nodes.len() {
+                    if sheet_nodes[si] == i {
+                        css_parse_into(&mut sheet, &sheet_css[si].clone(), 1);
+                        break;
+                    }
+                    si += 1;
+                }
+            }
+        }
+        oi += 1;
+    }
+    if extra_css.len() > 0 {
+        css_parse_into(&mut sheet, extra_css, 1);
+    }
+
+    // Precompute per-declaration property id + validity, and
+    // per-rule media activity, once for the whole document.
+    let mut decl_pid: Vec<i32> = Vec::new();
+    let mut decl_ok: Vec<i32> = Vec::new();
+    let mut unknown = 0;
+    let mut invalid = 0;
+    let mut d = 0;
+    while d < sheet.decl_prop.len() {
+        let prop = sheet.decl_prop[d].clone();
+        if css_starts_with(&prop, "--") {
+            decl_pid.push(-2);
+            decl_ok.push(1);
+        } else {
+            let pid = sty_prop_id(&prop);
+            decl_pid.push(pid);
+            if pid < 0 {
+                unknown += 1;
+                decl_ok.push(0);
+            } else if sty_value_ok(pid, &sheet.decl_value[d].clone()) {
+                decl_ok.push(1);
+            } else {
+                invalid += 1;
+                decl_ok.push(0);
+            }
+        }
+        d += 1;
+    }
+    let mut rule_active: Vec<i32> = Vec::new();
+    let mut dropped = 0;
+    let mut r = 0;
+    while r < sheet.rule_sel_first.len() {
+        if sheet.rule_dropped[r] == 1 {
+            dropped += 1;
+            rule_active.push(0);
+        } else if css_media_matches(&sheet, r, vw, vh) {
+            rule_active.push(1);
+        } else {
+            rule_active.push(0);
+        }
+        r += 1;
+    }
+
+    let mut cs = sty_new(doc.kinds.len(), vw, vh);
+    cs.rule_count = sheet.rule_sel_first.len();
+    cs.decl_count = sheet.decl_prop.len();
+    cs.dropped_rules = dropped;
+    cs.skipped_decls = sheet.skipped_decls;
+    cs.parse_errors = sheet.parse_errors;
+    cs.unknown_decls = unknown;
+    cs.invalid_decls = invalid;
+    cs.external_sheet_count = external;
+    let mut imp = 0;
+    while imp < sheet.imports.len() {
+        cs.imports.push(sheet.imports[imp].clone());
+        imp += 1;
+    }
+
+    // Iterative preorder walk: parents compute before children,
+    // however the arena was built. Explicit stack, no recursion
+    // on DOM depth.
+    let mut stack: Vec<i32> = Vec::new();
+    let mut top = 0;
+    stack.push(doc.root);
+    top = 1;
+    let mut root_fs = 16.0;
+    let mut elements = 0;
+    while top > 0 {
+        top -= 1;
+        let node = stack[top];
+        let parent = doc.parents[node];
+        if doc.kinds[node] == 2 {
+            elements += 1;
+            let fs = sty_resolve_element(&mut cs, doc, node, parent, &sheet, &rule_active, &decl_pid, &decl_ok, vw, vh, root_fs);
+            if node == doc.html {
+                root_fs = fs;
+            }
+        } else if parent >= 0 {
+            sty_copy_parent(&mut cs, node, parent);
+        }
+        // Push children reversed so they pop in document order.
+        let mut kids: Vec<i32> = Vec::new();
+        let mut child = doc.first_child[node];
+        while child >= 0 {
+            kids.push(child);
+            child = doc.next_sibling[child];
+        }
+        let mut k = kids.len() - 1;
+        while k >= 0 {
+            if top < stack.len() {
+                stack[top] = kids[k];
+            } else {
+                stack.push(kids[k]);
+            }
+            top += 1;
+            k -= 1;
+        }
+    }
+    cs.element_count = elements;
+    return cs;
+}
+
+pub fn sty_compute_css(doc: &Document, extra_css: &str, vw: f64, vh: f64) -> ComputedStyles {
+    let nodes: Vec<i32> = Vec::new();
+    let sheets: Vec<String> = Vec::new();
+    return sty_compute_sheets(doc, &nodes, &sheets, extra_css, vw, vh);
+}
+
+pub fn sty_compute(doc: &Document, vw: f64, vh: f64) -> ComputedStyles {
+    return sty_compute_css(doc, "", vw, vh);
+}
+
+// One-line computed-style summary for examples and debugging.
+pub fn sty_dump_node(doc: &Document, cs: &ComputedStyles, node: i32) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, "<");
+    byt_push_str(&mut buf, &doc.names[node].clone());
+    byt_push_str(&mut buf, "> display=");
+    byt_push_str(&mut buf, &sty_display_name(cs.display[node]));
+    byt_push_str(&mut buf, " font=");
+    byt_push_str(&mut buf, &sty_f64_string(cs.font_size[node]));
+    byt_push_str(&mut buf, "px/");
+    byt_push_str(&mut buf, &css_int_string(cs.font_weight[node]));
+    byt_push_str(&mut buf, " ");
+    byt_push_str(&mut buf, &cs.font_family[node].clone());
+    byt_push_str(&mut buf, " color=");
+    byt_push_str(&mut buf, &css_color_string(cs.color[node]));
+    byt_push_str(&mut buf, " bg=");
+    byt_push_str(&mut buf, &css_color_string(cs.background_color[node]));
+    byt_push_str(&mut buf, " margin=");
+    byt_push_str(&mut buf, &sty_f64_string(cs.margin_top[node]));
+    byt_push_str(&mut buf, "/");
+    byt_push_str(&mut buf, &sty_f64_string(cs.margin_right[node]));
+    byt_push_str(&mut buf, "/");
+    byt_push_str(&mut buf, &sty_f64_string(cs.margin_bottom[node]));
+    byt_push_str(&mut buf, "/");
+    byt_push_str(&mut buf, &sty_f64_string(cs.margin_left[node]));
+    byt_push_str(&mut buf, " width=");
+    byt_push_str(&mut buf, &sty_f64_string(cs.width[node]));
+    return byt_to_string(&buf);
+}
+
+pub fn sty_f64_string(v: f64) -> String {
+    // Two-decimal fixed rendering without float formatting help.
+    let neg = v < 0.0;
+    let mut x = v;
+    if neg {
+        x = -x;
+    }
+    let whole = x as i32;
+    let frac = ((x - (whole as f64)) * 100.0 + 0.5) as i32;
+    let mut buf: Vec<u8> = Vec::new();
+    if neg {
+        byt_push_str(&mut buf, "-");
+    }
+    byt_push_str(&mut buf, &css_int_string(whole));
+    byt_push_str(&mut buf, ".");
+    if frac < 10 {
+        byt_push_str(&mut buf, "0");
+    }
+    byt_push_str(&mut buf, &css_int_string(frac));
+    return byt_to_string(&buf);
+}
+
+// ---- tests ----
+
+fn sty_near(a: f64, b: f64) -> bool {
+    return css_abs_f64(a - b) < 0.01;
+}
+
+#[test]
+fn sty_ua_defaults() {
+    let doc = html_parse("<html><body><h1>T</h1><p>x <a href='/y'>link</a></p><ul><li>one</li></ul><script>var x;</script></body></html>");
+    let cs = sty_compute(&doc, 1024.0, 768.0);
+    assert!(sty_near(cs.margin_top[doc.body], 8.0));
+    assert_eq!(cs.display[doc.body], 1);
+    let h1 = dom_by_tag(&doc, "h1")[0];
+    assert!(sty_near(cs.font_size[h1], 32.0));
+    assert_eq!(cs.font_weight[h1], 700);
+    assert!(sty_near(cs.margin_top[h1], 0.67 * 32.0));
+    let p = dom_by_tag(&doc, "p")[0];
+    assert!(sty_near(cs.margin_top[p], 16.0));
+    let a = dom_by_tag(&doc, "a")[0];
+    assert_eq!(cs.color[a], css_pack_color(0, 0, 238, 255));
+    assert_eq!(cs.text_decoration[a], 1);
+    let li = dom_by_tag(&doc, "li")[0];
+    assert_eq!(cs.display[li], 4);
+    let ul = dom_by_tag(&doc, "ul")[0];
+    assert!(sty_near(cs.padding_left[ul], 40.0));
+    assert_eq!(cs.list_style_type[li], 1);
+    let script = dom_by_tag(&doc, "script")[0];
+    assert_eq!(cs.display[script], 2);
+    assert_eq!(cs.display[doc.head], 2);
+}
+
+#[test]
+fn sty_cascade_order_specificity_important_inline() {
+    let doc = html_parse("<html><head><style>p { color: red } .x { color: green } #i { color: blue } p.x { color: yellow !important }</style></head><body><p id=i class=x style='color: pink'>t</p><p class=x>u</p></body></html>");
+    let cs = sty_compute(&doc, 1024.0, 768.0);
+    let ps = dom_by_tag(&doc, "p");
+    // author !important beats inline normal and id specificity
+    assert_eq!(cs.color[ps[0]], css_pack_color(255, 255, 0, 255));
+    assert_eq!(cs.color[ps[1]], css_pack_color(255, 255, 0, 255));
+    // specificity: id > class > type; later wins ties
+    let doc2 = html_parse("<html><body><p id=i class=x>t</p></body></html>");
+    let cs2 = sty_compute_css(&doc2, "p{color:red} .x{color:green} #i{color:blue} .x{color:orange}", 1024.0, 768.0);
+    assert_eq!(cs2.color[dom_by_tag(&doc2, "p")[0]], css_pack_color(0, 0, 255, 255));
+    let cs3 = sty_compute_css(&doc2, ".x{color:green} .x{color:orange}", 1024.0, 768.0);
+    assert_eq!(cs3.color[dom_by_tag(&doc2, "p")[0]], css_pack_color(255, 165, 0, 255));
+    // inline beats author normal; inline !important beats author !important
+    let doc4 = html_parse("<html><body><p style='color: pink !important'>t</p></body></html>");
+    let cs4 = sty_compute_css(&doc4, "p{color:red !important}", 1024.0, 768.0);
+    assert_eq!(cs4.color[dom_by_tag(&doc4, "p")[0]], css_pack_color(255, 192, 203, 255));
+    // author beats UA; invalid value drops to next candidate
+    let cs5 = sty_compute_css(&doc2, "p{color:green} p{color:notacolor}", 1024.0, 768.0);
+    assert_eq!(cs5.color[dom_by_tag(&doc2, "p")[0]], css_pack_color(0, 128, 0, 255));
+    assert!(cs5.invalid_decls >= 1);
+    // UA !important would beat author !important: no UA rule uses
+    // it yet, tier order is unit-checked via sty_tier instead.
+    assert!(sty_tier(0, 1, 0) > sty_tier(1, 1, 1));
+    assert!(sty_tier(1, 1, 1) > sty_tier(1, 1, 0));
+    assert!(sty_tier(1, 1, 0) > sty_tier(1, 0, 1));
+    assert!(sty_tier(1, 0, 1) > sty_tier(1, 0, 0));
+    assert!(sty_tier(1, 0, 0) > sty_tier(0, 0, 0));
+}
+
+#[test]
+fn sty_inheritance_and_keywords() {
+    let doc = html_parse("<html><body><div><p><span>t</span></p></div></body></html>");
+    let cs = sty_compute_css(&doc, "div { color: red; font-size: 20px; margin-top: 9px; visibility: hidden } span { margin-top: inherit } p { color: initial }", 1024.0, 768.0);
+    let div = dom_by_tag(&doc, "div")[0];
+    let p = dom_by_tag(&doc, "p")[0];
+    let span = dom_by_tag(&doc, "span")[0];
+    assert_eq!(cs.color[div], css_pack_color(255, 0, 0, 255));
+    assert_eq!(cs.color[p], 255); // initial black, not inherited red
+    assert_eq!(cs.color[span], 255); // inherits p's computed color
+    assert!(sty_near(cs.font_size[span], 20.0));
+    assert!(sty_near(cs.margin_top[p], 20.0)); // UA 1em at inherited 20px
+    assert_eq!(cs.visibility[span], 1);
+    // margin does not inherit by default, but keyword forces it:
+    // span's parent p margin-top is the UA 1em = 20px at fs 20.
+    assert!(sty_near(cs.margin_top[span], cs.margin_top[p]));
+    // unset = inherit for inherited, initial otherwise
+    let cs2 = sty_compute_css(&doc, "div{color:red} p{color:unset; margin-top:unset}", 1024.0, 768.0);
+    assert_eq!(cs2.color[p], css_pack_color(255, 0, 0, 255));
+    assert!(sty_near(cs2.margin_top[p], 0.0));
+}
+
+#[test]
+fn sty_units_and_percent() {
+    let doc = html_parse("<html><body><div><p>t</p></div></body></html>");
+    let cs = sty_compute_css(&doc, "html{font-size:20px} div{font-size:0.5em; width:50%; margin-left:2rem; padding-top:10vh} p{font-size:200%; width:10em; max-width:26em; line-height:1.5}", 800.0, 600.0);
+    let div = dom_by_tag(&doc, "div")[0];
+    let p = dom_by_tag(&doc, "p")[0];
+    assert!(sty_near(cs.font_size[doc.html], 20.0));
+    assert!(sty_near(cs.font_size[div], 10.0));
+    assert!(sty_near(cs.width_pct[div], 50.0));
+    assert!(sty_near(cs.margin_left[div], 40.0)); // 2rem at root 20
+    assert!(sty_near(cs.padding_top[div], 60.0)); // 10vh of 600
+    assert!(sty_near(cs.font_size[p], 20.0)); // 200% of 10
+    assert!(sty_near(cs.width[p], 200.0)); // 10em at own 20
+    assert!(sty_near(cs.max_width[p], 520.0));
+    assert!(sty_near(cs.line_height[p], 30.0));
+    assert!(sty_near(cs.line_height_factor[p], 1.5));
+    // pt: 12pt = 16px
+    let cs2 = sty_compute_css(&doc, "p{font-size:12pt}", 800.0, 600.0);
+    assert!(sty_near(cs2.font_size[p], 16.0));
+}
+
+#[test]
+fn sty_media_viewport_and_var() {
+    let doc = html_parse("<html><body><p>t</p></body></html>");
+    let css = ":root{--brand:#123456} p{color:var(--brand); background-color:var(--missing, #abcdef); border:1px solid var(--nope)} @media (max-width: 600px){ p{color:red} }";
+    let wide = sty_compute_css(&doc, css, 1024.0, 768.0);
+    let p = dom_by_tag(&doc, "p")[0];
+    assert_eq!(wide.color[p], css_pack_color(18, 52, 86, 255));
+    assert_eq!(wide.background_color[p], css_pack_color(171, 205, 239, 255));
+    // unresolvable var in border shorthand color: unset -> initial
+    // (currentColor), width/style still apply
+    assert!(sty_near(wide.border_top_width[p], 1.0));
+    assert_eq!(wide.border_top_color[p], wide.color[p]);
+    let narrow = sty_compute_css(&doc, css, 500.0, 768.0);
+    assert_eq!(narrow.color[p], css_pack_color(255, 0, 0, 255));
+}
+
+#[test]
+fn sty_display_and_box() {
+    let doc = html_parse("<html><body><div class=flex><span>t</span></div><p hidden>h</p></body></html>");
+    let cs = sty_compute_css(&doc, ".flex{display:flex; box-sizing:border-box; width:100px; padding:5px 10px; border-top:2px dashed red}", 1024.0, 768.0);
+    let div = dom_by_tag(&doc, "div")[0];
+    assert_eq!(cs.display[div], 8);
+    assert_eq!(cs.box_sizing[div], 1);
+    assert!(sty_near(cs.padding_top[div], 5.0));
+    assert!(sty_near(cs.padding_left[div], 10.0));
+    assert!(sty_near(cs.border_top_width[div], 2.0));
+    assert_eq!(cs.border_top_style[div], 3);
+    assert_eq!(cs.border_top_color[div], css_pack_color(255, 0, 0, 255));
+    // border width collapses to 0 when style is none
+    assert!(sty_near(cs.border_left_width[div], 0.0));
+    let p = dom_by_tag(&doc, "p")[0];
+    assert_eq!(cs.display[p], 2);
+    // text node copies parent style
+    let span = dom_by_tag(&doc, "span")[0];
+    let text = dom_first_child(&doc, span);
+    assert!(sty_near(cs.font_size[text], cs.font_size[span]));
+}
+
+fn sty_read_fixture(path: &str) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(s) => {
+            return s;
+        }
+        Err(e) => {
+            return String::from("");
+        },
+    }
+}
+
+#[test]
+fn sty_fixture_example_com() {
+    let html = sty_read_fixture("tests/fixtures/example.html");
+    assert!(html.len() > 400);
+    let doc = html_parse(&html);
+    let cs = sty_compute(&doc, 1024.0, 800.0);
+    // Author: body{font:16px/1.6 system-ui,sans-serif;
+    // max-width:26em; margin:auto; padding:25vh 2em 2em;
+    // text-align:center} html{background:light-dark(#eee,#222)}
+    assert!(sty_near(cs.font_size[doc.body], 16.0));
+    assert!(sty_near(cs.line_height[doc.body], 25.6));
+    assert!(cs.font_family[doc.body].clone().contains("system-ui"));
+    assert!(sty_near(cs.max_width[doc.body], 416.0));
+    assert_eq!(cs.margin_left_auto[doc.body], 1);
+    assert_eq!(cs.margin_top_auto[doc.body], 1);
+    assert!(sty_near(cs.padding_top[doc.body], 200.0)); // 25vh of 800
+    assert!(sty_near(cs.padding_left[doc.body], 32.0)); // 2em
+    assert_eq!(cs.text_align[doc.body], 2);
+    assert_eq!(cs.background_color[doc.html], css_pack_color(238, 238, 238, 255));
+    let p = dom_by_tag(&doc, "p")[0];
+    assert_eq!(cs.display[p], 1);
+    assert!(sty_near(cs.margin_top[p], 16.0)); // UA 1em
+    assert_eq!(cs.text_align[p], 2); // inherited center
+    assert_eq!(cs.external_sheet_count, 0);
+}
+
+#[test]
+fn sty_fixture_wikipedia() {
+    let html = sty_read_fixture("tests/fixtures/wikipedia-web-browser.html");
+    assert!(html.len() > 300000);
+    let doc = html_parse(&html);
+    let cs = sty_compute(&doc, 1280.0, 800.0);
+    // Main Vector CSS is external (2 <link> sheets, not fetched);
+    // only TemplateStyles <style> blocks + UA + inline apply.
+    assert_eq!(cs.external_sheet_count, 2);
+    assert!(cs.rule_count > 100);
+    assert!(cs.element_count > 3000);
+    assert!(sty_near(cs.margin_top[doc.body], 8.0)); // UA body margin
+    let h1 = dom_by_id(&doc, "firstHeading");
+    assert!(h1 >= 0);
+    assert!(sty_near(cs.font_size[h1], 32.0)); // UA h1 2em
+    assert_eq!(cs.font_weight[h1], 700);
+    // First link gets UA link color (no author sheet loaded).
+    let links = dom_by_tag(&doc, "a");
+    assert!(links.len() > 100);
+    assert_eq!(cs.color[links[0]], css_pack_color(0, 0, 238, 255));
+    // TemplateStyles: .mw-parser-output .hatnote{font-style:italic}
+    let mut hatnote = -1;
+    let divs = dom_by_tag(&doc, "div");
+    let mut i = 0;
+    while i < divs.len() {
+        if css_token_contains(&dom_get_attr(&doc, divs[i], "class"), "hatnote") {
+            hatnote = divs[i];
+            break;
+        }
+        i += 1;
+    }
+    assert!(hatnote >= 0);
+    assert_eq!(cs.font_style[hatnote], 1);
+    // Inline styles apply: some element has display:none inline.
+    let mut none_count = 0;
+    let mut block_count = 0;
+    let mut n = 0;
+    while n < doc.kinds.len() {
+        if doc.kinds[n] == 2 && cs.display[n] == 2 {
+            none_count += 1;
+        }
+        if doc.kinds[n] == 2 && cs.display[n] == 1 {
+            block_count += 1;
+        }
+        n += 1;
+    }
+    assert!(none_count > 10);
+    assert!(block_count > 100);
+    assert!(cs.matched_rule_hits > 1000);
+}
+
+#[test]
+fn sty_flex_and_offset_properties() {
+    let doc = html_parse("<html><body><div class=f><div class=i></div></div></body></html>");
+    let cs = sty_compute_css(&doc, ".f{display:flex;flex-direction:column;gap:8px 4px;justify-content:space-between;align-items:center} .i{flex:2 0 100px;order:3;position:absolute;top:10%;left:-5px;z-index:7;border-radius:6px}", 800.0, 600.0);
+    let divs = dom_by_tag(&doc, "div");
+    assert_eq!(cs.flex_direction[divs[0]], 2);
+    assert!(sty_near(cs.row_gap[divs[0]], 8.0));
+    assert!(sty_near(cs.column_gap[divs[0]], 4.0));
+    assert_eq!(cs.justify_content[divs[0]], 3);
+    assert_eq!(cs.align_items[divs[0]], 3);
+    assert!(sty_near(cs.flex_grow[divs[1]], 2.0));
+    assert!(sty_near(cs.flex_shrink[divs[1]], 0.0));
+    assert!(sty_near(cs.flex_basis[divs[1]], 100.0));
+    assert_eq!(cs.order[divs[1]], 3);
+    assert!(sty_near(cs.offset_top_pct[divs[1]], 10.0));
+    assert!(sty_near(cs.offset_left[divs[1]], -5.0));
+    assert_eq!(cs.offset_left_auto[divs[1]], 0);
+    assert_eq!(cs.offset_right_auto[divs[1]], 1);
+    assert_eq!(cs.z_index[divs[1]], 7);
+    assert!(sty_near(cs.border_radius[divs[1]], 6.0));
+}

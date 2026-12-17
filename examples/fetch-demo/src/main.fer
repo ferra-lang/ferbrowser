@@ -1,0 +1,122 @@
+// fetch-demo — Stage 4 gate example: fetch a live page with
+// external CSS/images, lay it out, paint it, write a PNG.
+//
+// Usage: fetch-demo [url] [out.png] [width] [height] [scroll-y]
+// Defaults: https://en.wikipedia.org/wiki/Web_browser,
+// screenshots/wikipedia-styled.png, 1280x800 at scroll 0
+// (run from repo root). Proxy env vars are honoured by the
+// net module; the User-Agent is honestly FerBrowser/0.6.0.
+
+fn parse_int(s: &str, fallback: i32) -> i32 {
+    let mut v = 0;
+    let mut i = 0;
+    let mut any = false;
+    let mut neg = false;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 45 && i == 0 {
+            neg = true;
+            i += 1;
+            continue;
+        }
+        if c < 48 || c > 57 {
+            return fallback;
+        }
+        v = v * 10 + (c - 48);
+        any = true;
+        i += 1;
+    }
+    if !any {
+        return fallback;
+    }
+    if neg {
+        return -v;
+    }
+    return v;
+}
+
+fn fmt(v: f64) -> String {
+    return ferbrowser::style::sty_f64_string(v);
+}
+
+fn main() {
+    let args = std::env::args();
+    let mut url = String::from("https://en.wikipedia.org/wiki/Web_browser");
+    let mut out = String::from("screenshots/wikipedia-styled.png");
+    let mut vw = 1280;
+    let mut vh = 800;
+    let mut scroll = 0;
+    if args.len() > 1 {
+        url = args[1].clone();
+    }
+    if args.len() > 2 {
+        out = args[2].clone();
+    }
+    if args.len() > 3 {
+        vw = parse_int(&args[3].clone(), 1280);
+    }
+    if args.len() > 4 {
+        vh = parse_int(&args[4].clone(), 800);
+    }
+    if args.len() > 5 {
+        scroll = parse_int(&args[5].clone(), 0);
+    }
+    let started = std::time::unix_now();
+    let mut client = ferbrowser::net::net_client_new();
+    let page = ferbrowser::loader::lod_load(&mut client, &url,
+                                            vw as f64, vh as f64);
+    if page.error.len() > 0 {
+        eprintln!("fetch failed: {}", page.error.clone());
+        println!("url:         {}", url);
+        println!("final url:   {}", page.final_url.clone());
+        println!("status:      {}", page.status);
+        let _ = std::process::exit(1);
+    }
+    let font = ferbrowser::font::fnt_load();
+    let lay = ferbrowser::layout::lay_document_images(
+        &page.doc, &page.cs, &font, vw as f64, vh as f64, &page.images);
+    let png = ferbrowser::paint::pai_render_png_images(
+        &page.doc, &page.cs, &font, &lay, vw, vh, scroll as f64,
+        &page.images);
+    match std::fs::write_bytes(&out, &png) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("cannot write {}: {}", out, e);
+            let _ = std::process::exit(1);
+        },
+    }
+    println!("url:         {}", url);
+    println!("final url:   {}", page.final_url.clone());
+    println!("status:      {} (redirects {}, cache {})",
+             page.status, page.redirects, page.from_cache);
+    println!("alpn:        {}", if page.alpn.len() > 0 {
+        page.alpn.clone()
+    } else {
+        String::from("(none)")
+    });
+    println!("title:       {}", page.title.clone());
+    if page.challenge.len() > 0 {
+        println!("challenge:   {} (shown for the user to solve)",
+                 page.challenge.clone());
+    }
+    if page.mixed_blocked > 0 {
+        println!("mixed:       {} subresource(s) blocked",
+                 page.mixed_blocked);
+    }
+    println!("html bytes:  {}", page.html_bytes);
+    println!("css:         {} fetched, {} failed, {} bytes",
+             page.css_fetched, page.css_failed, page.css_bytes);
+    println!("images:      {} fetched, {} decoded, {} failed, {} bytes",
+             page.img_fetched, page.img_decoded, page.img_failed,
+             page.img_bytes);
+    println!("elements:    {}", page.cs.element_count);
+    println!("rules:       {} ({} dropped)",
+             page.cs.rule_count, page.cs.dropped_rules);
+    println!("boxes:       {} live ({} arena)",
+             ferbrowser::layout::lay_live_box_count(&lay), lay.node.len());
+    println!("text runs:   {}", lay.run_node.len());
+    println!("page height: {}px", fmt(lay.page_height));
+    println!("elapsed:     {}s (1s resolution)",
+             std::time::unix_now() - started);
+    println!("png:         {} ({} bytes, {}x{})", out, png.len(), vw, vh);
+}

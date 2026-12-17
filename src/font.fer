@@ -1,0 +1,239 @@
+// font — text measurement over the Inter atlas (src/fontdata.fer).
+//
+// One family in practice: every CSS font-family maps to Inter
+// Regular (weight < 600) or Inter SemiBold (weight >= 600, which
+// is also the bold approximation; weight >= 700 gets an extra
+// emboldening pass at paint time). Italic/oblique is a shear at
+// paint time. Monospace families measure at a fixed 0.6em advance
+// but paint with Inter glyphs (documented approximation).
+//
+// The atlas faces are rendered at a 13px em; advances and bitmaps
+// scale linearly to any CSS font-size. There is no kerning, no
+// ligatures, no complex-script shaping, and no bidi reordering:
+// text is laid out in logical order, one codepoint at a time.
+// Charset: printable ASCII + 134 precomposed Vietnamese
+// codepoints; everything else measures/paints as .notdef.
+//
+// Font is decoded once per render (fnt_load) into byte columns
+// and passed around by reference; layout measures with it and
+// paint rasterizes with it, so the two always agree.
+
+pub struct Font {
+    codepoints: Vec<i32>, // sorted, glyph index = position
+    reg_metrics: Vec<u8>,
+    reg_alpha: Vec<u8>,
+    semi_metrics: Vec<u8>,
+    semi_alpha: Vec<u8>,
+}
+
+fn fnt_hex_val(c: i32) -> i32 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return 0;
+}
+
+fn fnt_decode_hex(hex: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i + 1 < hex.len() {
+        out.push((fnt_hex_val(hex[i] as i32) * 16 + fnt_hex_val(hex[i + 1] as i32)) as u8);
+        i += 2;
+    }
+    return out;
+}
+
+// Empty font (no atlas decoded): the JS VM host slot carries
+// one from construction and the browser host loads the real
+// atlas lazily on first layout, so plain JS VMs stay cheap.
+pub fn fnt_blank() -> Font {
+    let cp: Vec<i32> = Vec::new();
+    let a: Vec<u8> = Vec::new();
+    let b: Vec<u8> = Vec::new();
+    let c: Vec<u8> = Vec::new();
+    let d: Vec<u8> = Vec::new();
+    return Font {
+        codepoints: cp, reg_metrics: a, reg_alpha: b,
+        semi_metrics: c, semi_alpha: d,
+    };
+}
+
+pub fn fnt_load() -> Font {
+    let cp_bytes = fnt_decode_hex(fnt_codepoints_hex());
+    let mut codepoints: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i + 1 < cp_bytes.len() {
+        codepoints.push((cp_bytes[i] as i32) + (cp_bytes[i + 1] as i32) * 256);
+        i += 2;
+    }
+    let reg_metrics = fnt_decode_hex(fnt_reg_metrics_hex());
+    let reg_alpha = fnt_decode_hex(fnt_reg_alpha_hex());
+    let semi_metrics = fnt_decode_hex(fnt_semi_metrics_hex());
+    let semi_alpha = fnt_decode_hex(fnt_semi_alpha_hex());
+    return Font {
+        codepoints: codepoints,
+        reg_metrics: reg_metrics,
+        reg_alpha: reg_alpha,
+        semi_metrics: semi_metrics,
+        semi_alpha: semi_alpha,
+    };
+}
+
+// Glyph index for a codepoint, 0 (.notdef) when not in the atlas.
+pub fn fnt_glyph(font: &Font, cp: i32) -> i32 {
+    let mut lo = 1;
+    let mut hi = font.codepoints.len() - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let v = font.codepoints[mid];
+        if v == cp {
+            return mid;
+        }
+        if v < cp {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return 0;
+}
+
+// Decode one UTF-8 codepoint at byte offset `i` in `s`.
+// Returns cp * 8 + byte_length (length 1..4); invalid bytes
+// decode as U+FFFD with length 1.
+pub fn fnt_utf8_at(s: &str, i: i32) -> i32 {
+    let n = s.len();
+    if i >= n {
+        return 65533 * 8 + 1;
+    }
+    let b = s[i] as i32;
+    if b < 128 {
+        return b * 8 + 1;
+    }
+    let mut need = 0;
+    let mut cp = 0;
+    if b >= 194 && b <= 223 {
+        need = 1;
+        cp = b - 192;
+    } else if b >= 224 && b <= 239 {
+        need = 2;
+        cp = b - 224;
+    } else if b >= 240 && b <= 244 {
+        need = 3;
+        cp = b - 240;
+    } else {
+        return 65533 * 8 + 1;
+    }
+    if i + need >= n {
+        return 65533 * 8 + 1;
+    }
+    let mut j = 1;
+    while j <= need {
+        let cb = s[i + j] as i32;
+        if cb < 128 || cb > 191 {
+            return 65533 * 8 + 1;
+        }
+        cp = cp * 64 + (cb - 128);
+        j += 1;
+    }
+    if (need == 1 && cp < 128) || (need == 2 && cp < 2048) || (need == 3 && cp < 65536) || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        return 65533 * 8 + 1;
+    }
+    return cp * 8 + need + 1;
+}
+
+pub fn fnt_is_bold(weight: i32) -> bool {
+    return weight >= 600;
+}
+
+// Advance of one glyph at a CSS font-size, in px (f64).
+pub fn fnt_advance(font: &Font, cp: i32, font_size: f64, weight: i32, mono: i32) -> f64 {
+    if mono == 1 {
+        return font_size * 0.6;
+    }
+    let g = fnt_glyph(font, if cp == 160 { 32 } else { cp });
+    let adv = if fnt_is_bold(weight) {
+        font.semi_metrics[g * 7] as i32
+    } else {
+        font.reg_metrics[g * 7] as i32
+    };
+    return (adv as f64) * font_size / 13.0;
+}
+
+// Width of a UTF-8 string at a CSS font-size. No kerning.
+pub fn fnt_measure(font: &Font, text: &str, font_size: f64, weight: i32, mono: i32) -> f64 {
+    let mut w = 0.0;
+    let mut i = 0;
+    while i < text.len() {
+        let packed = fnt_utf8_at(text, i);
+        let cp = packed / 8;
+        let len = packed % 8;
+        w += fnt_advance(font, cp, font_size, weight, mono);
+        i += len;
+    }
+    return w;
+}
+
+// Is this family list monospace-ish? (first generic wins, roughly)
+pub fn fnt_is_mono(family: &str) -> i32 {
+    let low = css_lower(family);
+    if css_find(&low, "monospace", 0) >= 0 || css_find(&low, "courier", 0) >= 0 || css_find(&low, "consolas", 0) >= 0 || css_find(&low, "menlo", 0) >= 0 || css_find(&low, "mono", 0) >= 0 {
+        return 1;
+    }
+    return 0;
+}
+
+// Ascent/descent ratios of the atlas faces (13px em: ascent 13
+// is the em box top in the generator; the typographic ascent
+// used for line layout is 0.8em, descent 0.25em — Inter's
+// hhea metrics are ~0.99/0.25, but CSS line layout with
+// line-height normal=1.2 centres the em box, so 0.8/0.25 keeps
+// baselines where browsers put them for Inter-like faces).
+pub fn fnt_ascent(font_size: f64) -> f64 {
+    return font_size * 0.8;
+}
+
+pub fn fnt_descent(font_size: f64) -> f64 {
+    return font_size * 0.25;
+}
+
+#[test]
+fn fnt_measure_ascii_and_vietnamese() {
+    let font = fnt_load();
+    assert_eq!(font.codepoints.len(), 230);
+    let w = fnt_measure(&font, "Hello", 13.0, 400, 0);
+    assert!(w > 25.0 && w < 45.0);
+    // Scales linearly with font-size.
+    let w2 = fnt_measure(&font, "Hello", 26.0, 400, 0);
+    assert!(css_abs_f64(w2 - 2.0 * w) < 0.01);
+    // Space advance is positive and narrower than 'm'.
+    assert!(fnt_advance(&font, 32, 13.0, 400, 0) > 2.0);
+    assert!(fnt_advance(&font, 109, 13.0, 400, 0) > fnt_advance(&font, 105, 13.0, 400, 0));
+    // Vietnamese precomposed glyphs are in the atlas (not .notdef).
+    assert!(fnt_glyph(&font, 7871) > 0); // ế
+    assert!(fnt_glyph(&font, 273) > 0); // đ
+    assert!(fnt_glyph(&font, 417) > 0); // ơ
+    // CJK / emoji are not: .notdef.
+    assert_eq!(fnt_glyph(&font, 20013), 0);
+    assert_eq!(fnt_glyph(&font, 128512), 0);
+    let vw = fnt_measure(&font, "Tiếng Việt", 16.0, 400, 0);
+    assert!(vw > 50.0 && vw < 110.0);
+    // Monospace advance is fixed.
+    assert!(css_abs_f64(fnt_measure(&font, "abcd", 10.0, 400, 1) - 24.0) < 0.01);
+}
+
+#[test]
+fn fnt_utf8_decode() {
+    let packed = fnt_utf8_at("ếx", 0);
+    assert_eq!(packed / 8, 7871);
+    assert_eq!(packed % 8, 3);
+    let packed2 = fnt_utf8_at("ax", 0);
+    assert_eq!(packed2 / 8, 97);
+    assert_eq!(packed2 % 8, 1);
+}

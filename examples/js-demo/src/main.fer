@@ -1,0 +1,31 @@
+// js-demo — Stage 5a gate example: run JavaScript in the
+// host-agnostic engine core (no DOM bindings yet; Stage 5b).
+//
+// Usage: js-demo ['<script>']
+// With no argument it runs a small built-in demo covering
+// classes, closures, promises/microtasks and console output.
+
+fn main() {
+    let args = std::env::args();
+    let mut src = String::from("class Greeter { #name; constructor(n) { this.#name = n; } greet() { return 'hello, ' + this.#name; } }");
+    src = format!("{} const g = new Greeter('FerBrowser'); console.log(g.greet());", src);
+    src = format!("{} Promise.resolve([1, 2, 3]).then(xs => console.log('microtask sum', xs.reduce((a, b) => a + b, 0)));", src);
+    src = format!("{} console.log('sync first'); [3, 1, 2].sort().join(',');", src);
+    if args.len() > 1 {
+        src = args[1].clone();
+    }
+    let mut vm = ferbrowser::jshost::js_new();
+    let result = ferbrowser::jshost::js_run(&mut vm, &src);
+    let lines = ferbrowser::jshost::js_console_drain(&mut vm);
+    let mut i = 0;
+    while i < lines.len() {
+        println!("{}", lines[i]);
+        i += 1;
+    }
+    if result.ok {
+        println!("=> {}", ferbrowser::jsbuiltin3::js_inspect(&mut vm, &result.value, 0));
+    } else {
+        eprintln!("uncaught: {}", result.error);
+        let _ = std::process::exit(1);
+    }
+}

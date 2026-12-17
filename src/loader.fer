@@ -1,0 +1,492 @@
+// loader — Stage 4: fetch a page and its subresources.
+//
+// Pipeline: fetch document (net_fetch: redirects, cookies,
+// cache, gzip) -> decode text (Content-Type charset, else
+// <meta charset> sniff) -> parse HTML -> determine base URL
+// (final URL, overridden by first <base href>) -> fetch
+// external stylesheets in document order (expanding @import
+// recursively) -> compute styles with sheets at their <link>
+// positions -> fetch + decode <img> images (src / srcset /
+// data: URLs). Subresource failures never fail the page;
+// they are counted and the placeholder/no-sheet fallback
+// applies, like a real browser with a broken subresource.
+//
+// Caps keep hostile pages bounded: 32 stylesheets, 96
+// images, 8 MiB CSS, 16 MiB image bytes. JavaScript is not
+// fetched or executed here (Stage 5 web host runs it). CSS
+// background-image and web fonts are not fetched yet
+// (documented gaps).
+//
+// Stage 7: subresource requests carry truthful Fetch
+// metadata (dest/mode/site, Referer, Origin where required),
+// mixed content (https page, http subresource) is blocked
+// and counted, and an interstitial challenge document is
+// labelled in Page.challenge with a notice banner inserted
+// above the page as served — shown for the human user to
+// solve, never solved automatically.
+
+pub struct Page {
+    doc: Document,
+    cs: ComputedStyles,
+    images: Images,
+    final_url: String,
+    status: i32,
+    title: String,
+    html_bytes: i32,
+    redirects: i32,
+    from_cache: i32,
+    alpn: String,
+    css_fetched: i32,
+    css_failed: i32,
+    css_bytes: i32,
+    img_fetched: i32,
+    img_decoded: i32,
+    img_failed: i32,
+    img_bytes: i32,
+    error: String, // "" = document loaded
+    // External sheets as applied (Stage 5b: kept so the page
+    // can re-cascade after JS mutation).
+    sheet_nodes: Vec<i32>,
+    sheet_css: Vec<String>,
+    // Stage 7: interstitial challenge kind ("" = none; see
+    // compat::cmp_challenge_kind) and mixed-content blocks.
+    challenge: String,
+    mixed_blocked: i32,
+}
+
+const LOD_MAX_SHEETS: i32 = 32;
+const LOD_MAX_IMAGES: i32 = 96;
+const LOD_MAX_CSS_BYTES: i32 = 8388608;
+const LOD_MAX_IMG_BYTES: i32 = 16777216;
+
+fn lod_sniff_charset(body: &Vec<u8>) -> String {
+    // Scan the first 1024 bytes for charset=... (meta).
+    let n = if body.len() < 1024 { body.len() } else { 1024 };
+    let head = css_lower(&net_bytes_to_string(body, 0, n));
+    let pos = css_find(&head, "charset", 0);
+    if pos < 0 {
+        return String::from("");
+    }
+    let eq = css_find(&head, "=", pos);
+    if eq < 0 {
+        return String::from("");
+    }
+    let mut i = eq + 1;
+    while i < head.len() {
+        let c = head[i] as i32;
+        if c != 32 && c != 34 && c != 39 {
+            break;
+        }
+        i += 1;
+    }
+    let start = i;
+    while i < head.len() {
+        let c = head[i] as i32;
+        if !(byt_is_alnum(c) || c == 45 || c == 95 || c == 46) {
+            break;
+        }
+        i += 1;
+    }
+    return byt_substr(&head, start, i);
+}
+
+fn lod_document_text(resp: &HttpResponse) -> String {
+    let ct = css_lower(&net_header(resp, "content-type"));
+    if css_find(&ct, "charset=", 0) >= 0 {
+        return net_body_text(resp);
+    }
+    let sniffed = lod_sniff_charset(&resp.body);
+    if sniffed.len() > 0 {
+        return net_decode_bytes(&resp.body, &sniffed);
+    }
+    return net_body_text(resp);
+}
+
+// Fetch one stylesheet and expand its @imports (depth cap 3,
+// cycle guard via `seen`). Returns "" on failure.
+fn lod_fetch_css(client: &mut HttpClient, url: &Url, depth: i32,
+                 seen: &mut Vec<String>, stats: &mut Vec<i32>,
+                 page_url: &str) -> String {
+    // stats: [fetched, failed, bytes, mixed_blocked]
+    let url_str = url_to_string(url);
+    let mut i = 0;
+    while i < seen.len() {
+        if seen[i].clone() == url_str {
+            return String::from("");
+        }
+        i += 1;
+    }
+    seen.push(url_str.clone());
+    if cmp_is_mixed_content(page_url, &url_str) {
+        stats[1] += 1;
+        stats[3] += 1;
+        return String::from("");
+    }
+    net_client_set_context(&mut *client, page_url,
+                           &cmp_origin(page_url), "style",
+                           "no-cors", 0, 1);
+    let resp = net_fetch_url(&mut *client, url);
+    net_client_clear_context(&mut *client);
+    if resp.status != 200 {
+        stats[1] += 1;
+        return String::from("");
+    }
+    stats[0] += 1;
+    stats[2] += resp.body.len();
+    let css = net_body_text(&resp);
+    if depth >= 3 {
+        return css.clone();
+    }
+    let sheet = css_parse(&css, 1);
+    if sheet.imports.len() == 0 {
+        return css.clone();
+    }
+    let final_base = url_parse(&resp.final_url.clone());
+    let mut out = String::from("");
+    let mut k = 0;
+    while k < sheet.imports.len() && stats[0] < LOD_MAX_SHEETS {
+        let import_url = url_resolve(&final_base, &sheet.imports[k].clone());
+        if import_url.valid == 1 &&
+           (import_url.scheme.clone() == "http" ||
+            import_url.scheme.clone() == "https") {
+            let imported = lod_fetch_css(&mut *client, &import_url, depth + 1,
+                                         seen, stats, page_url);
+            out.push_str(&imported);
+            out.push_str("\n");
+        }
+        k += 1;
+    }
+    out.push_str(&css);
+    return out;
+}
+
+// Pick an image URL from srcset: largest width descriptor
+// not exceeding 1600, else the first candidate. "" if none.
+fn lod_srcset_pick(srcset: &str) -> String {
+    let candidates = net_split_char(srcset, 44); // ','
+    let mut best = String::from("");
+    let mut best_w = -1;
+    let mut first = String::from("");
+    let mut i = 0;
+    while i < candidates.len() {
+        let cand = css_trim(&candidates[i].clone());
+        if cand.len() > 0 {
+            let parts = css_split_ws(&cand);
+            if parts.len() > 0 {
+                let url = parts[0].clone();
+                if first.len() == 0 {
+                    first = url.clone();
+                }
+                let mut w = 0;
+                if parts.len() > 1 {
+                    let desc = parts[1].clone();
+                    if css_ends_with(&desc, "w") {
+                        w = net_parse_int(&byt_substr(&desc, 0,
+                                                      desc.len() - 1));
+                    }
+                }
+                if w > best_w && w <= 1600 {
+                    best_w = w;
+                    best = url.clone();
+                }
+            }
+        }
+        i += 1;
+    }
+    if best.len() > 0 {
+        return best.clone();
+    }
+    return first.clone();
+}
+
+fn lod_base64_decode(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut acc = 0;
+    let mut nbits = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        let mut v = -1;
+        if c >= 65 && c <= 90 {
+            v = c - 65;
+        } else if c >= 97 && c <= 122 {
+            v = c - 71;
+        } else if c >= 48 && c <= 57 {
+            v = c + 4;
+        } else if c == 43 {
+            v = 62;
+        } else if c == 47 {
+            v = 63;
+        }
+        if v >= 0 {
+            acc = (acc << 6) | v;
+            nbits += 6;
+            if nbits >= 8 {
+                nbits -= 8;
+                out.push(((acc >> nbits) & 255) as u8);
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Decode a data: URL to bytes; empty vec on failure.
+fn lod_data_url_bytes(url: &str) -> Vec<u8> {
+    let comma = css_find(url, ",", 0);
+    if comma < 0 {
+        return Vec::new();
+    }
+    let meta = css_lower(&byt_substr(url, 0, comma));
+    let data = byt_substr(url, comma + 1, url.len());
+    if css_find(&meta, ";base64", 0) >= 0 {
+        return lod_base64_decode(&data);
+    }
+    return url_percent_decode(&data);
+}
+
+
+// Load a page: document + external CSS + images.
+pub fn lod_load(client: &mut HttpClient, raw_url: &str,
+                vw: f64, vh: f64) -> Page {
+    let resp = net_fetch(&mut *client, raw_url);
+    let empty_nodes: Vec<i32> = Vec::new();
+    let empty_css: Vec<String> = Vec::new();
+    let mut page = Page {
+        doc: html_parse(""),
+        cs: sty_compute(&html_parse(""), vw, vh),
+        images: img_arena_new(),
+        final_url: resp.final_url.clone(),
+        status: resp.status,
+        title: String::from(""),
+        html_bytes: resp.body.len(),
+        redirects: resp.redirects,
+        from_cache: resp.from_cache,
+        alpn: resp.alpn.clone(),
+        css_fetched: 0, css_failed: 0, css_bytes: 0,
+        img_fetched: 0, img_decoded: 0, img_failed: 0, img_bytes: 0,
+        error: resp.error.clone(),
+        sheet_nodes: empty_nodes,
+        sheet_css: empty_css,
+        challenge: String::from(""),
+        mixed_blocked: 0,
+    };
+    if resp.status == 0 {
+        if page.error.len() == 0 {
+            page.error = String::from("fetch failed");
+        }
+    } else {
+        let html = lod_document_text(&resp);
+        let mut doc = html_parse(&html);
+        page.title = dom_title(&doc);
+        page.challenge = cmp_challenge_kind(
+            resp.status, &resp.header_names, &resp.header_values,
+            &html);
+        if page.challenge.len() > 0 && doc.body >= 0 {
+            // Notice above the page exactly as served; the
+            // challenge itself stays fully rendered and its
+            // scripts still run in the web host.
+            let banner = dom_add_node(&mut doc, 2, "div", "");
+            dom_add_attr(&mut doc, banner, "id",
+                         "ferbrowser-challenge-notice");
+            dom_add_attr(&mut doc, banner, "style",
+                         "background:#fff3cd;color:#664d03;padding:12px;font-family:sans-serif;border-bottom:2px solid #ffecb5");
+            let notice = cmp_challenge_notice(
+                &page.challenge.clone());
+            let text = dom_add_node(&mut doc, 3, "", &notice);
+            dom_append_child(&mut doc, banner, text);
+            let first = dom_first_child(&doc, doc.body);
+            if first >= 0 {
+                let body = doc.body;
+                dom_insert_before(&mut doc, body, banner, first);
+            } else {
+                let body = doc.body;
+                dom_append_child(&mut doc, body, banner);
+            }
+        }
+        // Base URL: final URL, overridden by first <base href>.
+        let mut base = url_parse(&resp.final_url.clone());
+        let bases = dom_by_tag(&doc, "base");
+        if bases.len() > 0 {
+            let href = dom_get_attr(&doc, bases[0], "href");
+            if href.len() > 0 {
+                let resolved = url_resolve(&base, &href);
+                if resolved.valid == 1 {
+                    base = resolved;
+                }
+            }
+        }
+        // External stylesheets in document order.
+        let mut sheet_nodes: Vec<i32> = Vec::new();
+        let mut sheet_css: Vec<String> = Vec::new();
+        let mut stats: Vec<i32> = Vec::new();
+        stats.push(0);
+        stats.push(0);
+        stats.push(0);
+        stats.push(0);
+        let links = dom_by_tag(&doc, "link");
+        let mut li = 0;
+        while li < links.len() && stats[0] + stats[1] < LOD_MAX_SHEETS &&
+              stats[2] < LOD_MAX_CSS_BYTES {
+            let node = links[li];
+            let rel = css_lower(&dom_get_attr(&doc, node, "rel"));
+            let href = dom_get_attr(&doc, node, "href");
+            let type_attr = css_lower(&dom_get_attr(&doc, node, "type"));
+            let media_attr = css_lower(&dom_get_attr(&doc, node, "media"));
+            let type_ok = type_attr.len() == 0 || type_attr == "text/css";
+            let media_ok = media_attr.len() == 0 ||
+                css_token_contains(&media_attr, "screen") ||
+                css_token_contains(&media_attr, "all") ||
+                css_find(&media_attr, "print", 0) < 0;
+            if css_token_contains(&rel, "stylesheet") &&
+               !css_token_contains(&rel, "alternate") &&
+               href.len() > 0 && type_ok && media_ok {
+                let sheet_url = url_resolve(&base, &href);
+                if sheet_url.valid == 1 &&
+                   (sheet_url.scheme.clone() == "http" ||
+                    sheet_url.scheme.clone() == "https") {
+                    let mut seen: Vec<String> = Vec::new();
+                    let css = lod_fetch_css(&mut *client, &sheet_url, 0,
+                                            &mut seen, &mut stats,
+                                            &resp.final_url.clone());
+                    if css.len() > 0 {
+                        sheet_nodes.push(node);
+                        sheet_css.push(css);
+                    }
+                } else {
+                    stats[1] += 1;
+                }
+            }
+            li += 1;
+        }
+        page.css_fetched = stats[0];
+        page.css_failed = stats[1];
+        page.css_bytes = stats[2];
+        page.mixed_blocked = stats[3];
+    let cs = sty_compute_sheets(&doc, &sheet_nodes, &sheet_css, "", vw, vh);
+        // Images.
+        let mut images = img_arena_new();
+        let imgs = dom_by_tag(&doc, "img");
+        let mut ii = 0;
+        while ii < imgs.len() && page.img_fetched + page.img_failed < LOD_MAX_IMAGES &&
+              page.img_bytes < LOD_MAX_IMG_BYTES {
+            let node = imgs[ii];
+            let mut src = dom_get_attr(&doc, node, "src");
+            let srcset = dom_get_attr(&doc, node, "srcset");
+            if srcset.len() > 0 {
+                let picked = lod_srcset_pick(&srcset);
+                if picked.len() > 0 {
+                    src = picked;
+                }
+            }
+            if src.len() > 0 {
+                let mut bytes: Vec<u8> = Vec::new();
+                let mut fetched = false;
+                if css_starts_with(&css_lower(&src), "data:") {
+                    bytes = lod_data_url_bytes(&src);
+                    fetched = bytes.len() > 0;
+                } else {
+                    let img_url = url_resolve(&base, &src);
+                    if img_url.valid == 1 &&
+                       cmp_is_mixed_content(
+                           &resp.final_url.clone(),
+                           &url_to_string(&img_url)) {
+                        page.mixed_blocked += 1;
+                    } else if img_url.valid == 1 &&
+                       (img_url.scheme.clone() == "http" ||
+                        img_url.scheme.clone() == "https") {
+                        net_client_set_context(
+                            &mut *client, &resp.final_url.clone(),
+                            &cmp_origin(&resp.final_url.clone()),
+                            "image", "no-cors", 0, 1);
+                        let iresp = net_fetch_url(&mut *client, &img_url);
+                        net_client_clear_context(&mut *client);
+                        if iresp.status == 200 {
+                            bytes = iresp.body;
+                            fetched = true;
+                        }
+                    }
+                }
+                if fetched {
+                    page.img_fetched += 1;
+                    page.img_bytes += bytes.len();
+                    let decoded = img_decode(&bytes);
+                    if decoded.error.len() == 0 {
+                        img_arena_add(&mut images, node, &decoded);
+                        page.img_decoded += 1;
+                    } else {
+                        page.img_failed += 1;
+                    }
+                } else {
+                    page.img_failed += 1;
+                }
+            }
+            ii += 1;
+        }
+        page.sheet_nodes = sheet_nodes;
+        page.sheet_css = sheet_css;
+        page.doc = doc;
+        page.cs = cs;
+        page.images = images;
+    }
+    return page;
+}
+
+#[test]
+fn lod_srcset_data_and_charset() {
+    assert_eq!(lod_srcset_pick("a.png 320w, b.png 1024w, c.png 2048w"),
+               "b.png");
+    assert_eq!(lod_srcset_pick("only.png"), "only.png");
+    let bytes = lod_data_url_bytes("data:image/gif;base64,R0lGODlhAQABAAAAADs=");
+    assert!(bytes.len() > 6);
+    assert_eq!(bytes[0] as i32, 71); // 'G'
+    let mut head: Vec<u8> = Vec::new();
+    byt_push_str(&mut head, "<meta charset=windows-1252><p>x");
+    assert_eq!(lod_sniff_charset(&head), "windows-1252");
+}
+
+#[test]
+fn lod_external_sheet_order_and_image_paint() {
+    // External sheet at its <link> position: the later <style>
+    // wins over the sheet, the sheet wins over the UA sheet.
+    let html = "<html><head><link rel=stylesheet href=/a.css><style>p { color: rgb(0, 0, 255) }</style></head><body><p>hi</p><img src=x.png></body></html>";
+    let doc = html_parse(html);
+    let links = dom_by_tag(&doc, "link");
+    let mut nodes: Vec<i32> = Vec::new();
+    nodes.push(links[0]);
+    let mut sheets: Vec<String> = Vec::new();
+    sheets.push(String::from("p { color: rgb(255, 0, 0); font-size: 20px }"));
+    let cs = sty_compute_sheets(&doc, &nodes, &sheets, "", 800.0, 600.0);
+    let ps = dom_by_tag(&doc, "p");
+    assert_eq!(cs.color[ps[0]], css_pack_color(0, 0, 255, 255));
+    assert_eq!(cs.font_size[ps[0]], 20.0);
+    // Decoded image intrinsic size drives layout and paint.
+    let imgs = dom_by_tag(&doc, "img");
+    let mut rgb: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 40 * 30 {
+        rgb.push(200);
+        rgb.push(30);
+        rgb.push(30);
+        i += 1;
+    }
+    let png = png_encode_rgb(40, 30, &rgb);
+    let decoded = img_decode(&png);
+    assert_eq!(decoded.error, "");
+    let mut arena = img_arena_new();
+    img_arena_add(&mut arena, imgs[0], &decoded);
+    let font = fnt_load();
+    let lay = lay_document_images(&doc, &cs, &font, 800.0, 600.0, &arena);
+    let img_box = lay_box_for_node(&lay, imgs[0]);
+    assert!(img_box >= 0);
+    assert_eq!(lay.w[img_box], 40.0);
+    assert_eq!(lay.h[img_box], 30.0);
+    let dl = pai_build(&doc, &cs, &lay);
+    let pixels = pai_raster_images(&doc, &cs, &font, &dl, 800, 600, 0.0,
+                                   pai_canvas_color(&doc, &cs), &arena);
+    let cx = (lay.x[img_box] + 20.0) as i32;
+    let cy = (lay.y[img_box] + 15.0) as i32;
+    let idx = (cy * 800 + cx) * 3;
+    assert_eq!(pixels[idx] as i32, 200);
+    assert_eq!(pixels[idx + 1] as i32, 30);
+}

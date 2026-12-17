@@ -1,0 +1,485 @@
+// url — Stage 4: URL parsing and relative resolution.
+//
+// Subset of WHATWG URL / RFC 3986 sufficient for http/https
+// fetching: scheme, host (hostname, IPv4, bracketed IPv6),
+// port, path, query, fragment; userinfo is parsed and dropped
+// (never sent); percent-escapes are preserved as-is in path
+// and query. Relative references resolve against a base URL
+// (protocol-relative, absolute-path, relative-path with
+// dot-segment removal, query-only, fragment-only, empty).
+// Other schemes parse but are rejected by the HTTP client.
+
+pub struct Url {
+    scheme: String, // lowercased, "" if none
+    host: String, // lowercased hostname / IPv4 / IPv6 without brackets
+    port: i32, // explicit port, 0 = default for scheme
+    path: String, // always starts with "/" for http/https, may be ""
+    query: String, // without "?", "" if none
+    fragment: String, // without "#", "" if none
+    valid: i32, // 1 = parsed ok
+    error: String,
+}
+
+fn url_blank() -> Url {
+    return Url {
+        scheme: String::from(""), host: String::from(""), port: 0,
+        path: String::from(""), query: String::from(""),
+        fragment: String::from(""), valid: 0, error: String::from(""),
+    };
+}
+
+pub fn url_default_port(scheme: &str) -> i32 {
+    if scheme == "https" {
+        return 443;
+    }
+    if scheme == "http" {
+        return 80;
+    }
+    return 0;
+}
+
+pub fn url_effective_port(u: &Url) -> i32 {
+    if u.port > 0 {
+        return u.port;
+    }
+    return url_default_port(&u.scheme.clone());
+}
+
+fn url_is_scheme_char(c: i32, first: bool) -> bool {
+    if byt_is_alpha(c) {
+        return true;
+    }
+    if first {
+        return false;
+    }
+    return byt_is_alnum(c) || c == 43 || c == 45 || c == 46; // + - .
+}
+
+// Trim ASCII whitespace/control at both ends (WHATWG strips
+// tabs/newlines anywhere; we strip them everywhere too).
+fn url_clean(s: &str) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c != 9 && c != 10 && c != 13 {
+            buf.push(s[i] as u8);
+        }
+        i += 1;
+    }
+    let t = byt_to_string(&buf);
+    return css_trim(&t);
+}
+
+// Remove dot segments from an absolute path (RFC 3986 5.2.4,
+// simplified stack form). Keeps a trailing slash.
+pub fn url_normalize_path(path: &str) -> String {
+    if path.len() == 0 {
+        return String::from("/");
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    let n = path.len();
+    let mut trailing_slash = false;
+    while i < n {
+        // Skip slashes.
+        while i < n && (path[i] as i32) == 47 {
+            i += 1;
+        }
+        if i >= n {
+            trailing_slash = true;
+            break;
+        }
+        let start = i;
+        while i < n && (path[i] as i32) != 47 {
+            i += 1;
+        }
+        let seg = byt_substr(path, start, i);
+        if seg == "." {
+            trailing_slash = true;
+        } else if seg == ".." {
+            if parts.len() > 0 {
+                let _ = parts.pop();
+            }
+            trailing_slash = true;
+        } else {
+            parts.push(seg);
+            trailing_slash = false;
+        }
+    }
+    let mut out = String::from("/");
+    let mut j = 0;
+    while j < parts.len() {
+        if j > 0 {
+            out.push_str("/");
+        }
+        out.push_str(&parts[j].clone());
+        j += 1;
+    }
+    if trailing_slash && parts.len() > 0 {
+        out.push_str("/");
+    }
+    return out;
+}
+
+// Parse an absolute URL (scheme required).
+pub fn url_parse(raw: &str) -> Url {
+    let s = url_clean(raw);
+    let mut u = url_blank();
+    // Scheme: ALPHA *(scheme chars) ":"
+    let mut i = 0;
+    let n = s.len();
+    if n == 0 || !byt_is_alpha(s[0] as i32) {
+        let mut e = url_blank();
+        e.error = String::from("missing scheme");
+        return e;
+    }
+    i = 1;
+    while i < n && url_is_scheme_char(s[i] as i32, false) {
+        i += 1;
+    }
+    if i >= n || (s[i] as i32) != 58 {
+        let mut e = url_blank();
+        e.error = String::from("missing scheme");
+        return e;
+    }
+    u.scheme = byt_lower_substr(&s, 0, i);
+    i += 1;
+    // Fragment.
+    let mut rest_end = n;
+    let mut j = i;
+    while j < n {
+        if (s[j] as i32) == 35 {
+            u.fragment = byt_substr(&s, j + 1, n);
+            rest_end = j;
+            break;
+        }
+        j += 1;
+    }
+    // Query.
+    let mut q_end = rest_end;
+    j = i;
+    while j < rest_end {
+        if (s[j] as i32) == 63 {
+            u.query = byt_substr(&s, j + 1, rest_end);
+            q_end = j;
+            break;
+        }
+        j += 1;
+    }
+    // Authority.
+    let mut pos = i;
+    if pos + 1 < q_end && (s[pos] as i32) == 47 && (s[pos + 1] as i32) == 47 {
+        pos += 2;
+        let auth_start = pos;
+        while pos < q_end && (s[pos] as i32) != 47 {
+            pos += 1;
+        }
+        let auth = byt_substr(&s, auth_start, pos);
+        // Drop userinfo.
+        let mut hostport = auth.clone();
+        let mut k = auth.len() - 1;
+        while k >= 0 {
+            if (auth[k] as i32) == 64 {
+                hostport = byt_substr(&auth, k + 1, auth.len());
+                break;
+            }
+            k -= 1;
+        }
+        if hostport.len() > 0 && (hostport[0] as i32) == 91 {
+            // Bracketed IPv6.
+            let mut close = -1;
+            let mut m = 1;
+            while m < hostport.len() {
+                if (hostport[m] as i32) == 93 {
+                    close = m;
+                    break;
+                }
+                m += 1;
+            }
+            if close < 0 {
+                u.error = String::from("bad IPv6 host");
+                return url_clone(&u);
+            }
+            u.host = byt_lower_substr(&hostport, 1, close);
+            if close + 1 < hostport.len() && (hostport[close + 1] as i32) == 58 {
+                let ps = byt_substr(&hostport, close + 2, hostport.len());
+                u.port = url_parse_port(&ps);
+                if u.port < 0 {
+                    u.error = String::from("bad port");
+                    return url_clone(&u);
+                }
+            }
+        } else {
+            // host[:port] — last colon wins.
+            let mut colon = -1;
+            let mut m = 0;
+            while m < hostport.len() {
+                if (hostport[m] as i32) == 58 {
+                    colon = m;
+                }
+                m += 1;
+            }
+            if colon >= 0 {
+                u.host = byt_lower_substr(&hostport, 0, colon);
+                let ps = byt_substr(&hostport, colon + 1, hostport.len());
+                if ps.len() > 0 {
+                    u.port = url_parse_port(&ps);
+                    if u.port < 0 {
+                        u.error = String::from("bad port");
+                        return url_clone(&u);
+                    }
+                }
+            } else {
+                u.host = css_lower(&hostport);
+            }
+        }
+    }
+    if pos < q_end {
+        u.path = byt_substr(&s, pos, q_end);
+    }
+    if (u.scheme == "http" || u.scheme == "https") && u.host.len() == 0 {
+        u.error = String::from("missing host");
+        return url_clone(&u);
+    }
+    if u.path.len() == 0 && (u.scheme == "http" || u.scheme == "https") {
+        u.path = String::from("/");
+    }
+    if u.path.len() > 0 && (u.path[0] as i32) == 47 {
+        u.path = url_normalize_path(&u.path.clone());
+    }
+    u.valid = 1;
+    return url_clone(&u);
+}
+
+fn url_parse_port(s: &str) -> i32 {
+    if s.len() == 0 || s.len() > 5 {
+        return -1;
+    }
+    let mut v = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        v = v * 10 + (c - 48);
+        i += 1;
+    }
+    if v > 65535 {
+        return -1;
+    }
+    return v;
+}
+
+pub fn url_clone(u: &Url) -> Url {
+    return Url {
+        scheme: u.scheme.clone(), host: u.host.clone(), port: u.port,
+        path: u.path.clone(), query: u.query.clone(),
+        fragment: u.fragment.clone(), valid: u.valid,
+        error: u.error.clone(),
+    };
+}
+
+// Resolve reference `raw` against `base` (RFC 3986 5.2).
+pub fn url_resolve(base: &Url, raw: &str) -> Url {
+    let s = url_clean(raw);
+    if s.len() == 0 {
+        let mut u = url_clone(base);
+        u.fragment = String::from("");
+        return url_clone(&u);
+    }
+    // Absolute (has scheme)?
+    if byt_is_alpha(s[0] as i32) {
+        let mut i = 1;
+        while i < s.len() && url_is_scheme_char(s[i] as i32, false) {
+            i += 1;
+        }
+        if i < s.len() && (s[i] as i32) == 58 {
+            return url_parse(&s);
+        }
+    }
+    if base.valid == 0 {
+        let mut u = url_blank();
+        u.error = String::from("relative URL without base");
+        return url_clone(&u);
+    }
+    // Protocol-relative //host/path
+    if s.len() >= 2 && (s[0] as i32) == 47 && (s[1] as i32) == 47 {
+        let abs = format!("{}:{}", base.scheme.clone(), s);
+        return url_parse(&abs);
+    }
+    let mut u = url_clone(base);
+    u.fragment = String::from("");
+    // Split fragment / query off the reference.
+    let mut rest = s.clone();
+    let mut j = 0;
+    while j < rest.len() {
+        if (rest[j] as i32) == 35 {
+            u.fragment = byt_substr(&rest, j + 1, rest.len());
+            rest = byt_substr(&rest, 0, j);
+            break;
+        }
+        j += 1;
+    }
+    let mut ref_query = String::from("");
+    let mut has_query = false;
+    j = 0;
+    while j < rest.len() {
+        if (rest[j] as i32) == 63 {
+            ref_query = byt_substr(&rest, j + 1, rest.len());
+            rest = byt_substr(&rest, 0, j);
+            has_query = true;
+            break;
+        }
+        j += 1;
+    }
+    if rest.len() == 0 {
+        // Query-only or fragment-only: keep base path.
+        if has_query {
+            u.query = ref_query.clone();
+        }
+        return url_clone(&u);
+    }
+    if (rest[0] as i32) == 47 {
+        u.path = url_normalize_path(&rest);
+    } else {
+        // Merge with base path directory.
+        let bp = base.path.clone();
+        let mut cut = 0;
+        let mut k = 0;
+        while k < bp.len() {
+            if (bp[k] as i32) == 47 {
+                cut = k + 1;
+            }
+            k += 1;
+        }
+        let merged = format!("{}{}", byt_substr(&bp, 0, cut), rest);
+        u.path = url_normalize_path(&merged);
+    }
+    u.query = ref_query.clone();
+    u.valid = 1;
+    return url_clone(&u);
+}
+
+pub fn url_to_string(u: &Url) -> String {
+    let mut out = String::from("");
+    out.push_str(&u.scheme.clone());
+    out.push_str("://");
+    out.push_str(&url_host_header(u));
+    out.push_str(&u.path.clone());
+    if u.query.len() > 0 {
+        out.push_str("?");
+        out.push_str(&u.query.clone());
+    }
+    if u.fragment.len() > 0 {
+        out.push_str("#");
+        out.push_str(&u.fragment.clone());
+    }
+    return out;
+}
+
+// Host header value: host[:port], IPv6 bracketed, default
+// port omitted.
+pub fn url_host_header(u: &Url) -> String {
+    let mut h = u.host.clone();
+    if css_find(&h, ":", 0) >= 0 {
+        h = format!("[{}]", h);
+    }
+    if u.port > 0 && u.port != url_default_port(&u.scheme.clone()) {
+        return format!("{}:{}", h, u.port);
+    }
+    return h;
+}
+
+// Origin-form request target: path[?query].
+pub fn url_request_target(u: &Url) -> String {
+    let mut t = u.path.clone();
+    if t.len() == 0 {
+        t = String::from("/");
+    }
+    if u.query.len() > 0 {
+        t.push_str("?");
+        t.push_str(&u.query.clone());
+    }
+    return t;
+}
+
+// Percent-decode to bytes (%XX; "+" stays literal outside
+// form encoding).
+pub fn url_percent_decode(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 37 && i + 2 < s.len() {
+            let hi = url_hex_val(s[i + 1] as i32);
+            let lo = url_hex_val(s[i + 2] as i32);
+            if hi >= 0 && lo >= 0 {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(s[i] as u8);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn url_hex_val(c: i32) -> i32 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return -1;
+}
+
+#[test]
+fn url_parse_basic() {
+    let u = url_parse("https://Example.COM:8443/a/b?x=1#frag");
+    assert_eq!(u.valid, 1);
+    assert_eq!(u.scheme.clone(), "https");
+    assert_eq!(u.host.clone(), "example.com");
+    assert_eq!(u.port, 8443);
+    assert_eq!(u.path.clone(), "/a/b");
+    assert_eq!(u.query.clone(), "x=1");
+    assert_eq!(u.fragment.clone(), "frag");
+    assert_eq!(url_host_header(&u), "example.com:8443");
+    assert_eq!(url_request_target(&u), "/a/b?x=1");
+    let v = url_parse("http://example.com");
+    assert_eq!(v.path.clone(), "/");
+    assert_eq!(url_effective_port(&v), 80);
+    assert_eq!(url_host_header(&v), "example.com");
+    let w = url_parse("https://[::1]:443/x");
+    assert_eq!(w.host.clone(), "::1");
+    assert_eq!(url_host_header(&w), "[::1]");
+    assert_eq!(url_parse("not a url").valid, 0);
+    assert_eq!(url_parse("https:///path").valid, 0);
+}
+
+#[test]
+fn url_resolve_cases() {
+    let base = url_parse("https://en.wikipedia.org/wiki/Web_browser");
+    assert_eq!(url_to_string(&url_resolve(&base, "/static/style.css")),
+               "https://en.wikipedia.org/static/style.css");
+    assert_eq!(url_to_string(&url_resolve(&base, "Firefox")),
+               "https://en.wikipedia.org/wiki/Firefox");
+    assert_eq!(url_to_string(&url_resolve(&base, "../Main_Page")),
+               "https://en.wikipedia.org/Main_Page");
+    assert_eq!(url_to_string(&url_resolve(&base, "//upload.wikimedia.org/a.png")),
+               "https://upload.wikimedia.org/a.png");
+    assert_eq!(url_to_string(&url_resolve(&base, "?action=edit")),
+               "https://en.wikipedia.org/wiki/Web_browser?action=edit");
+    assert_eq!(url_to_string(&url_resolve(&base, "#History")),
+               "https://en.wikipedia.org/wiki/Web_browser#History");
+    assert_eq!(url_to_string(&url_resolve(&base, "https://example.com/x")),
+               "https://example.com/x");
+    assert_eq!(url_to_string(&url_resolve(&base, "./a/./b/../c")),
+               "https://en.wikipedia.org/wiki/a/c");
+}

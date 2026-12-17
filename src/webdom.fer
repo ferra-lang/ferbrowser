@@ -1,0 +1,3600 @@
+// webdom — Stage 5b DOM bindings: Node/Element/Document
+// wrappers, queries, mutation, classList/style/dataset,
+// events (capture/target/bubble), and the getter/setter/
+// method dispatch tables for DOM objects.
+//
+// Wrapper identity: one JS object per DOM node id, cached in
+// host.wrap and rooted for the page's life, so el === el and
+// addEventListener/removeEventListener see the same object.
+// The node id is stashed in the wrapper's o_fn and validated
+// against the cache before use (a forged/plain object cannot
+// impersonate a node).
+//
+// Property codes (getter/setter aux) and method codes are
+// allocated here and in webhost.fer; ranges:
+//   props   1..59 node/element, 60..89 document,
+//           90..109 window, 110..119 navigator,
+//           120..129 location, 130..139 history/storage,
+//           140..149 xhr, 150..159 response, 160..169 url,
+//           170..179 blob/formdata, 180..219 element extras
+//   props   1000+idx style camelCase property table
+//   props   2000+idx on* event handler table
+//   methods 1..99 node/element/document/window,
+//           100..119 classList/style, 120..149 storage/
+//           location/history/navigator/event, 160..229
+//           xhr/fetch/headers/url/formdata/blob/observers,
+//           900+ misc stubs (item/noop/measureText/...)
+
+// ---- wrapper cache -------------------------------------------
+
+fn web_grow_node_caches(vm: &mut JsVm, node: i32) {
+    while vm.host.wrap.len() <= node {
+        web_host_push_i32(&mut vm.host, 2, -1);
+        web_host_push_i32(&mut vm.host, 3, -1);
+        web_host_push_i32(&mut vm.host, 4, -1);
+    }
+}
+
+pub fn web_wrap_node(vm: &mut JsVm, node: i32) -> JsVal {
+    if node < 0 || node >= vm.host.doc.kinds.len() {
+        return js_null();
+    }
+    web_grow_node_caches(&mut *vm, node);
+    let cached = vm.host.wrap[node];
+    if cached >= 0 {
+        return js_objv(cached);
+    }
+    let kind = vm.host.doc.kinds[node];
+    let mut proto = vm.host.proto_node;
+    if kind == 0 {
+        proto = vm.host.proto_document;
+    } else if kind == 2 {
+        proto = vm.host.proto_html_element;
+    } else if kind == 3 {
+        proto = vm.host.proto_text;
+    } else if kind == 4 {
+        proto = vm.host.proto_comment;
+    } else if kind == 5 {
+        proto = vm.host.proto_fragment;
+    }
+    let obj = js_obj_new(&mut *vm, JS_O_PLAIN, proto);
+    vm.o_fn[obj] = node;
+    vm.host.wrap[node] = obj;
+    web_root(&mut *vm, obj);
+    if kind == 0 {
+        web_host_set_i32(&mut vm.host, 35, obj);
+    }
+    return js_objv(obj);
+}
+
+// Node id behind a JS value, or -1 if not a node wrapper.
+pub fn web_node_of(vm: &JsVm, v: &JsVal) -> i32 {
+    if v.k != 5 || v.o < 0 || v.o >= vm.o_kind.len() {
+        return -1;
+    }
+    if vm.o_kind[v.o] != JS_O_PLAIN {
+        return -1;
+    }
+    let node = vm.o_fn[v.o];
+    if node < 0 || node >= vm.host.wrap.len() {
+        return -1;
+    }
+    if vm.host.wrap[node] != v.o {
+        return -1;
+    }
+    return node;
+}
+
+pub fn web_this_node(vm: &mut JsVm, this_v: &JsVal) -> i32 {
+    let node = web_node_of(&*vm, this_v);
+    if node < 0 {
+        web_throw(&mut *vm, "TypeError",
+                  "Illegal invocation: not a DOM node");
+    }
+    return node;
+}
+
+// Wrap a list of node ids as a JS array snapshot.
+pub fn web_wrap_nodes(vm: &mut JsVm, nodes: &Vec<i32>) -> JsVal {
+    let mut items = web_vals_new();
+    let mut i = 0;
+    while i < nodes.len() {
+        web_vals_push(&mut items, &(web_wrap_node(&mut *vm, nodes[i])));
+        i += 1;
+    }
+    return web_array(&mut *vm, items);
+}
+
+// ---- queries -------------------------------------------------
+
+// Elements in the subtree of `scope` (scope excluded unless
+// include_scope), document order, connected or detached.
+pub fn web_descendant_elements(vm: &JsVm, scope: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let all = dom_subtree(&vm.host.doc, scope);
+    let mut i = 1;
+    while i < all.len() {
+        if vm.host.doc.kinds[all[i]] == 2 {
+            out.push(all[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Parse a selector list with the CSS engine: sel + "{}" gives
+// one rule per comma alternative. Returns the stylesheet, or
+// a sheet with zero live rules when the selector is invalid.
+pub fn web_parse_selector(sel: &str) -> Stylesheet {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, sel);
+    byt_push_str(&mut buf, " { color: red }");
+    return css_parse(&byt_to_string(&buf), 1);
+}
+
+pub fn web_selector_valid(sheet: &Stylesheet) -> bool {
+    let mut i = 0;
+    while i < sheet.rule_dropped.len() {
+        if sheet.rule_dropped[i] == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn web_matches_sheet(vm: &JsVm, sheet: &Stylesheet,
+                         node: i32) -> bool {
+    let mut i = 0;
+    while i < sheet.rule_dropped.len() {
+        if css_matches(sheet, i, &vm.host.doc, node) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// querySelectorAll core. `scope` is the scoping node (document
+// root for document queries); matching itself is against the
+// whole tree, results are scope descendants. :scope is
+// rewritten to a temporary attribute selector.
+pub fn web_query_all(vm: &mut JsVm, scope: i32,
+                     sel: &str) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut selector = String::from(sel);
+    let mut scoped = false;
+    if css_find(&selector, ":scope", 0) >= 0 && scope > 0 {
+        // Replace every :scope with [data-fer-scope].
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < selector.len() {
+            if byt_match_ci(&selector, i, ":scope") {
+                byt_push_str(&mut buf, "[data-fer-scope]");
+                i += 6;
+            } else {
+                buf.push(selector[i] as u8);
+                i += 1;
+            }
+        }
+        selector = byt_to_string(&buf);
+        web_dom_set_attr(&mut vm.host, scope, "data-fer-scope", "1");
+        scoped = true;
+    }
+    let sheet = web_parse_selector(&selector);
+    if !web_selector_valid(&sheet) {
+        if scoped {
+            web_dom_remove_attr(&mut vm.host, scope, "data-fer-scope");
+        }
+        web_throw(&mut *vm, "SyntaxError",
+                  "Failed to execute 'querySelector': invalid selector");
+    } else {
+        let candidates = web_descendant_elements(&*vm, scope);
+        let mut i = 0;
+        while i < candidates.len() {
+            if web_matches_sheet(&*vm, &sheet, candidates[i]) {
+                out.push(candidates[i]);
+            }
+            i += 1;
+        }
+        if scoped {
+            web_dom_remove_attr(&mut vm.host, scope,
+                            "data-fer-scope");
+        }
+    }
+    return out;
+}
+
+pub fn web_by_class(vm: &JsVm, scope: i32, names: &str) -> Vec<i32> {
+    let wanted = css_split_ws(names);
+    let mut out: Vec<i32> = Vec::new();
+    let candidates = if wanted.len() == 0 {
+        web_empty_nodes()
+    } else {
+        web_descendant_elements(&*vm, scope)
+    };
+    let mut i = 0;
+    while i < candidates.len() {
+        let cls = dom_get_attr(&vm.host.doc, candidates[i], "class");
+        let mut ok = true;
+        let mut k = 0;
+        while k < wanted.len() {
+            if !css_token_contains(&cls, &wanted[k].clone()) {
+                ok = false;
+                break;
+            }
+            k += 1;
+        }
+        if ok {
+            out.push(candidates[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn web_by_tag_scope(vm: &JsVm, scope: i32, tag: &str) -> Vec<i32> {
+    let wanted = css_lower(tag);
+    let mut out: Vec<i32> = Vec::new();
+    let candidates = web_descendant_elements(&*vm, scope);
+    let mut i = 0;
+    while i < candidates.len() {
+        if wanted == "*" ||
+           vm.host.doc.names[candidates[i]].clone() == wanted {
+            out.push(candidates[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---- mutation core -------------------------------------------
+// Every structural/attribute/text change funnels through here
+// so mutation_count (layout cache), MutationObserver records
+// and inline-handler registration stay consistent.
+
+pub fn web_record_mutation(vm: &mut JsVm, rec_type: &str,
+                           target: i32, added: &Vec<i32>,
+                           removed: &Vec<i32>, attr: &str,
+                           old_value: &str) {
+    web_bump_mutation(&mut *vm);
+    if vm.host.mo_obj.len() == 0 {
+        return;
+    }
+    let kind_bit = if rec_type == "childList" { 1 }
+        else if rec_type == "attributes" { 2 } else { 4 };
+    let mut r = 0;
+    while r < vm.host.mo_target.len() {
+        if (vm.host.mo_flags[r] & kind_bit) != 0 {
+            let observed = vm.host.mo_target[r];
+            let subtree = (vm.host.mo_flags[r] & 8) != 0;
+            let hit = observed == target ||
+                (subtree && dom_contains(&vm.host.doc, observed, target));
+            if hit {
+                let owner = vm.host.mo_owner[r];
+                let added_v = web_wrap_nodes(&mut *vm, added);
+                let removed_v = web_wrap_nodes(&mut *vm, removed);
+                web_host_push_i32(&mut vm.host, 36, owner);
+                web_host_push_string(&mut vm.host, 30, String::from(rec_type));
+                web_host_push_i32(&mut vm.host, 37, target);
+                web_host_push_i32(&mut vm.host, 38, added_v.o);
+                web_host_push_i32(&mut vm.host, 39, removed_v.o);
+                web_host_push_string(&mut vm.host, 31, String::from(attr));
+                web_host_push_string(&mut vm.host, 32, String::from(old_value));
+            }
+        }
+        r += 1;
+    }
+}
+
+fn web_empty_nodes() -> Vec<i32> {
+    let v: Vec<i32> = Vec::new();
+    return v;
+}
+
+// Insert child before ref (-1 append) with spec-ish checks.
+// Fragment children are moved in order. Returns inserted node
+// (for a fragment, the fragment itself per spec).
+pub fn web_insert_node(vm: &mut JsVm, parent: i32, child: i32,
+                       ref_node: i32) -> bool {
+    if child == parent ||
+       dom_contains(&vm.host.doc, child, parent) {
+        web_throw(&mut *vm, "HierarchyRequestError",
+                  "The new child element contains the parent");
+        return false;
+    }
+    if vm.host.doc.kinds[child] == 0 {
+        web_throw(&mut *vm, "HierarchyRequestError",
+                  "Cannot insert a document node");
+        return false;
+    }
+    if ref_node >= 0 && vm.host.doc.parents[ref_node] != parent {
+        web_throw(&mut *vm, "NotFoundError",
+                  "The reference child is not a child of this node");
+        return false;
+    }
+    if vm.host.doc.kinds[child] == 5 {
+        // Move fragment children in order.
+        let kids = dom_children(&vm.host.doc, child);
+        let mut i = 0;
+        while i < kids.len() {
+            web_dom_insert_before(&mut vm.host, parent, kids[i],
+                              ref_node);
+            i += 1;
+        }
+        web_record_mutation(&mut *vm, "childList", parent, &kids,
+                            &web_empty_nodes(), "", "");
+        let mut k = 0;
+        while k < kids.len() {
+            web_register_inline_handlers(&mut *vm, kids[k]);
+            web_on_inserted(&mut *vm, kids[k]);
+            k += 1;
+        }
+        return true;
+    }
+    let old_parent = vm.host.doc.parents[child];
+    web_dom_insert_before(&mut vm.host, parent, child, ref_node);
+    let mut added: Vec<i32> = Vec::new();
+    added.push(child);
+    web_record_mutation(&mut *vm, "childList", parent, &added,
+                        &web_empty_nodes(), "", "");
+    if old_parent >= 0 && old_parent != parent {
+        web_record_mutation(&mut *vm, "childList", old_parent,
+                            &web_empty_nodes(), &added, "", "");
+    }
+    web_register_inline_handlers(&mut *vm, child);
+    web_on_inserted(&mut *vm, child);
+    return true;
+}
+
+pub fn web_remove_node(vm: &mut JsVm, node: i32) {
+    let parent = vm.host.doc.parents[node];
+    if parent < 0 {
+        return;
+    }
+    web_dom_detach(&mut vm.host, node);
+    let mut removed: Vec<i32> = Vec::new();
+    removed.push(node);
+    web_record_mutation(&mut *vm, "childList", parent,
+                        &web_empty_nodes(), &removed, "", "");
+}
+
+// Replace all children with a single text node (or none).
+pub fn web_set_text_content(vm: &mut JsVm, node: i32, text: &str) {
+    let kind = vm.host.doc.kinds[node];
+    if kind == 3 || kind == 4 {
+        let old = vm.host.doc.texts[node].clone();
+        web_dom_set_text(&mut vm.host, node, text);
+        web_record_mutation(&mut *vm, "characterData", node,
+                            &web_empty_nodes(), &web_empty_nodes(),
+                            "", &old);
+        return;
+    }
+    let kids = dom_children(&vm.host.doc, node);
+    let mut i = 0;
+    while i < kids.len() {
+        web_dom_detach(&mut vm.host, kids[i]);
+        i += 1;
+    }
+    let mut added: Vec<i32> = Vec::new();
+    if text.len() > 0 {
+        let t = web_dom_add_node(&mut vm.host, 3, "", text);
+        web_dom_append_child(&mut vm.host, node, t);
+        added.push(t);
+    }
+    web_record_mutation(&mut *vm, "childList", node, &added, &kids,
+                        "", "");
+}
+
+// Parse an HTML fragment and return its top-level nodes cloned
+// into the live document (detached). Table-context fragments
+// (tr/td) are wrapped so the parser keeps them.
+pub fn web_parse_fragment(vm: &mut JsVm, html: &str) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let frag_doc = html_parse(html);
+    let kids = if frag_doc.body < 0 {
+        web_empty_nodes()
+    } else {
+        dom_children(&frag_doc, frag_doc.body)
+    };
+    let mut i = 0;
+    while i < kids.len() {
+        let copy = web_dom_clone_into(&mut vm.host, &frag_doc,
+                                  kids[i], true);
+        out.push(copy);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn web_set_inner_html(vm: &mut JsVm, node: i32, html: &str) {
+    let kids = dom_children(&vm.host.doc, node);
+    let mut i = 0;
+    while i < kids.len() {
+        web_dom_detach(&mut vm.host, kids[i]);
+        i += 1;
+    }
+    let fresh = web_parse_fragment(&mut *vm, html);
+    let mut k = 0;
+    while k < fresh.len() {
+        web_dom_append_child(&mut vm.host, node, fresh[k]);
+        web_register_inline_handlers(&mut *vm, fresh[k]);
+        k += 1;
+    }
+    web_record_mutation(&mut *vm, "childList", node, &fresh, &kids,
+                        "", "");
+}
+
+pub fn web_inner_html(vm: &JsVm, node: i32) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let kids = dom_children(&vm.host.doc, node);
+    let mut i = 0;
+    while i < kids.len() {
+        byt_push_str(&mut buf,
+                     &ser_serialize_node(&vm.host.doc, kids[i]));
+        i += 1;
+    }
+    return byt_to_string(&buf);
+}
+
+// ---- classList / style / dataset -----------------------------
+
+pub fn web_class_tokens(vm: &JsVm, node: i32) -> Vec<String> {
+    return css_split_ws(&dom_get_attr(&vm.host.doc, node, "class"));
+}
+
+pub fn web_set_class_tokens(vm: &mut JsVm, node: i32,
+                            tokens: &Vec<String>) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if i > 0 {
+            byt_push_str(&mut buf, " ");
+        }
+        byt_push_str(&mut buf, &tokens[i].clone());
+        i += 1;
+    }
+    let old = dom_get_attr(&vm.host.doc, node, "class");
+    web_dom_set_attr(&mut vm.host, node, "class", &byt_to_string(&buf));
+    web_record_mutation(&mut *vm, "attributes", node,
+                        &web_empty_nodes(), &web_empty_nodes(),
+                        "class", &old);
+}
+
+// Refresh index properties on a cached classList object.
+pub fn web_refresh_class_list(vm: &mut JsVm, node: i32) {
+    web_grow_node_caches(&mut *vm, node);
+    let obj = vm.host.class_obj[node];
+    if obj < 0 {
+        return;
+    }
+    let tokens = web_class_tokens(&*vm, node);
+    let mut i = 0;
+    while i < 64 {
+        let name = js_index_name(&mut *vm, i);
+        if i < tokens.len() {
+            let v = web_str(&mut *vm, &tokens[i].clone());
+            js_prop_define(&mut *vm, obj, name, &v,
+                           JS_P_W | JS_P_E | JS_P_C);
+        } else {
+            js_prop_delete(&mut *vm, obj, name);
+        }
+        i += 1;
+    }
+}
+
+pub fn web_class_list(vm: &mut JsVm, node: i32) -> JsVal {
+    web_grow_node_caches(&mut *vm, node);
+    let mut obj = vm.host.class_obj[node];
+    if obj < 0 {
+        obj = js_obj_new(&mut *vm, JS_O_PLAIN,
+                         vm.host.proto_class_list);
+        vm.o_fn[obj] = node;
+        vm.host.class_obj[node] = obj;
+        web_root(&mut *vm, obj);
+    }
+    web_refresh_class_list(&mut *vm, node);
+    return js_objv(obj);
+}
+
+pub fn web_class_node_of(vm: &JsVm, v: &JsVal) -> i32 {
+    if v.k != 5 {
+        return -1;
+    }
+    let node = vm.o_fn[v.o];
+    if node < 0 || node >= vm.host.class_obj.len() ||
+       vm.host.class_obj[node] != v.o {
+        return -1;
+    }
+    return node;
+}
+
+// Inline style declarations as (prop, value) pairs, parsed by
+// the CSS engine's declaration parser.
+pub fn web_style_decls(vm: &JsVm, node: i32) -> Stylesheet {
+    let text = dom_get_attr(&vm.host.doc, node, "style");
+    return css_parse_declarations(&text);
+}
+
+pub fn web_style_get(vm: &JsVm, node: i32, prop: &str) -> String {
+    let sheet = web_style_decls(&*vm, node);
+    let mut found = String::from("");
+    let mut i = 0;
+    while i < sheet.decl_prop.len() {
+        if sheet.decl_prop[i].clone() == prop {
+            found = sheet.decl_value[i].clone();
+        }
+        i += 1;
+    }
+    return found;
+}
+
+pub fn web_style_set(vm: &mut JsVm, node: i32, prop: &str,
+                     value: &str) {
+    let sheet = web_style_decls(&*vm, node);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < sheet.decl_prop.len() {
+        if sheet.decl_prop[i].clone() != prop {
+            byt_push_str(&mut buf, &sheet.decl_prop[i].clone());
+            byt_push_str(&mut buf, ": ");
+            byt_push_str(&mut buf, &sheet.decl_value[i].clone());
+            byt_push_str(&mut buf, "; ");
+        }
+        i += 1;
+    }
+    if value.len() > 0 {
+        byt_push_str(&mut buf, prop);
+        byt_push_str(&mut buf, ": ");
+        byt_push_str(&mut buf, value);
+        byt_push_str(&mut buf, ";");
+    }
+    let old = dom_get_attr(&vm.host.doc, node, "style");
+    let text = byt_to_string(&buf);
+    if css_trim(&text).len() == 0 {
+        web_dom_remove_attr(&mut vm.host, node, "style");
+    } else {
+        web_dom_set_attr(&mut vm.host, node, "style", &text);
+    }
+    web_record_mutation(&mut *vm, "attributes", node,
+                        &web_empty_nodes(), &web_empty_nodes(),
+                        "style", &old);
+}
+
+pub fn web_style_obj(vm: &mut JsVm, node: i32) -> JsVal {
+    web_grow_node_caches(&mut *vm, node);
+    let mut obj = vm.host.style_obj[node];
+    if obj < 0 {
+        obj = js_obj_new(&mut *vm, JS_O_PLAIN, vm.host.proto_style);
+        vm.o_fn[obj] = node;
+        vm.host.style_obj[node] = obj;
+        web_root(&mut *vm, obj);
+    }
+    return js_objv(obj);
+}
+
+pub fn web_style_node_of(vm: &JsVm, v: &JsVal) -> i32 {
+    if v.k != 5 {
+        return -1;
+    }
+    let node = vm.o_fn[v.o];
+    if node < 0 || node >= vm.host.style_obj.len() ||
+       vm.host.style_obj[node] != v.o {
+        return -1;
+    }
+    return node;
+}
+
+// camelCase style properties exposed as accessors on the style
+// prototype (aux = 1000 + index). Kebab names derive by
+// inserting '-' before capitals; cssFloat is special-cased.
+pub fn web_style_prop_names() -> Vec<String> {
+    let names = "display visibility color backgroundColor background backgroundImage opacity width height minWidth maxWidth minHeight maxHeight margin marginTop marginRight marginBottom marginLeft padding paddingTop paddingRight paddingBottom paddingLeft border borderTop borderRight borderBottom borderLeft borderWidth borderStyle borderColor borderRadius font fontSize fontFamily fontWeight fontStyle lineHeight textAlign textDecoration textIndent verticalAlign position top right bottom left zIndex float cssFloat clear overflow overflowX overflowY cursor whiteSpace wordBreak listStyleType flex flexDirection flexWrap justifyContent alignItems alignSelf flexGrow flexShrink flexBasis order gap rowGap columnGap transform transition animation boxSizing boxShadow pointerEvents userSelect objectFit aspectRatio gridTemplateColumns gridTemplateRows";
+    return css_split_ws(names);
+}
+
+pub fn web_camel_to_kebab(name: &str) -> String {
+    if name == "cssFloat" {
+        return String::from("float");
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < name.len() {
+        let c = name[i] as i32;
+        if c >= 65 && c <= 90 {
+            buf.push(45 as u8);
+            buf.push((c + 32) as u8);
+        } else {
+            buf.push(c as u8);
+        }
+        i += 1;
+    }
+    return byt_to_string(&buf);
+}
+
+// dataset: snapshot object built per access, with write-through
+// accessors for keys present at access time. New keys assigned
+// to the snapshot do not reflect (documented; no Proxy in the
+// engine core yet).
+pub fn web_dataset(vm: &mut JsVm, node: i32) -> JsVal {
+    let obj = js_plain(&mut *vm);
+    let count = vm.host.doc.attr_count[node];
+    let mut i = 0;
+    while i < count {
+        let name = dom_attr_name(&vm.host.doc, node, i);
+        if css_starts_with(&name, "data-") && name.len() > 5 {
+            let rest = byt_substr(&name, 5, name.len());
+            // data-foo-bar -> fooBar
+            let mut buf: Vec<u8> = Vec::new();
+            let mut k = 0;
+            let mut upper = false;
+            while k < rest.len() {
+                let c = rest[k] as i32;
+                if c == 45 {
+                    upper = true;
+                } else if upper && c >= 97 && c <= 122 {
+                    buf.push((c - 32) as u8);
+                    upper = false;
+                } else {
+                    buf.push(c as u8);
+                    upper = false;
+                }
+                k += 1;
+            }
+            let key = byt_to_string(&buf);
+            let value = dom_attr_value(&vm.host.doc, node, i);
+            let v = web_str(&mut *vm, &value);
+            web_value(&mut *vm, obj, &key, &v);
+        }
+        i += 1;
+    }
+    return js_objv(obj);
+}
+
+// ---- form control state --------------------------------------
+
+pub fn web_value_index(vm: &JsVm, node: i32) -> i32 {
+    let mut i = 0;
+    while i < vm.host.val_node.len() {
+        if vm.host.val_node[i] == node {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn web_control_value(vm: &JsVm, node: i32) -> String {
+    let idx = web_value_index(&*vm, node);
+    if idx >= 0 {
+        return vm.host.val_text[idx].clone();
+    }
+    let tag = vm.host.doc.names[node].clone();
+    if tag == "textarea" {
+        return dom_text_content(&vm.host.doc, node);
+    }
+    if tag == "select" {
+        let options = web_by_tag_scope(&*vm, node, "option");
+        let mut i = 0;
+        let mut first = String::from("");
+        while i < options.len() {
+            let v = dom_get_attr(&vm.host.doc, options[i], "value");
+            let text = if dom_has_attr(&vm.host.doc, options[i], "value") {
+                v
+            } else {
+                css_trim(&dom_text_content(&vm.host.doc, options[i]))
+            };
+            if i == 0 {
+                first = text.clone();
+            }
+            if dom_has_attr(&vm.host.doc, options[i], "selected") {
+                return text;
+            }
+            i += 1;
+        }
+        return first;
+    }
+    if tag == "button" || tag == "option" || tag == "meta" {
+        if dom_has_attr(&vm.host.doc, node, "value") {
+            return dom_get_attr(&vm.host.doc, node, "value");
+        }
+        if tag == "meta" {
+            return dom_get_attr(&vm.host.doc, node, "content");
+        }
+        return css_trim(&dom_text_content(&vm.host.doc, node));
+    }
+    let v = dom_get_attr(&vm.host.doc, node, "value");
+    if v.len() == 0 {
+        let t = css_lower(&dom_get_attr(&vm.host.doc, node, "type"));
+        if t == "checkbox" || t == "radio" {
+            return String::from("on");
+        }
+    }
+    return v;
+}
+
+pub fn web_set_control_value(vm: &mut JsVm, node: i32, value: &str) {
+    let idx = web_value_index(&*vm, node);
+    if idx >= 0 {
+        vm.host.val_text[idx] = String::from(value);
+    } else {
+        web_host_push_i32(&mut vm.host, 5, node);
+        web_host_push_string(&mut vm.host, 3, String::from(value));
+        web_host_push_i32(&mut vm.host, 6, -1);
+    }
+}
+
+pub fn web_control_checked(vm: &JsVm, node: i32) -> bool {
+    let idx = web_value_index(&*vm, node);
+    if idx >= 0 && vm.host.val_checked[idx] >= 0 {
+        return vm.host.val_checked[idx] == 1;
+    }
+    return dom_has_attr(&vm.host.doc, node, "checked");
+}
+
+pub fn web_set_control_checked(vm: &mut JsVm, node: i32, on: bool) {
+    let idx = web_value_index(&*vm, node);
+    if idx >= 0 {
+        vm.host.val_checked[idx] = if on { 1 } else { 0 };
+    } else {
+        let current = web_control_value(&*vm, node);
+        web_host_push_i32(&mut vm.host, 5, node);
+        web_host_push_string(&mut vm.host, 3, current);
+        web_host_push_i32(&mut vm.host, 6, if on { 1 } else { 0 });
+    }
+}
+
+// ---- events --------------------------------------------------
+// Listener target ids: node id, -2 = window. The document node
+// is 0, so document listeners use target 0 and propagation
+// runs target -> ... -> document -> window.
+
+pub fn web_event_types() -> Vec<String> {
+    let names = "click dblclick mousedown mouseup mouseover mouseout mouseenter mouseleave mousemove contextmenu wheel keydown keyup keypress input change submit reset focus blur focusin focusout load unload beforeunload resize scroll DOMContentLoaded readystatechange error abort select toggle play pause ended canplay loadedmetadata hashchange popstate storage online offline message animationstart animationend transitionend pointerdown pointerup pointermove pointerover pointerout touchstart touchmove touchend dragstart dragend drop dragover dragenter dragleave copy cut paste compositionstart compositionend invalid search";
+    return css_split_ws(names);
+}
+
+pub fn web_add_listener(vm: &mut JsVm, target: i32, ev_type: &str,
+                        fn_obj: i32, flags: i32) {
+    // Dedupe identical (target, type, fn, capture) registrations.
+    let mut i = 0;
+    while i < vm.host.ev_target.len() {
+        if vm.host.ev_target[i] == target &&
+           vm.host.ev_type[i].clone() == ev_type &&
+           vm.host.ev_fn[i] == fn_obj && fn_obj >= 0 &&
+           (vm.host.ev_flags[i] & 8) == 0 &&
+           (vm.host.ev_flags[i] & 1) == (flags & 1) &&
+           (vm.host.ev_flags[i] & 16) == (flags & 16) {
+            return;
+        }
+        i += 1;
+    }
+    web_host_push_i32(&mut vm.host, 7, target);
+    web_host_push_string(&mut vm.host, 4, String::from(ev_type));
+    web_host_push_i32(&mut vm.host, 8, fn_obj);
+    web_host_push_string(&mut vm.host, 5, String::from(""));
+    web_host_push_i32(&mut vm.host, 9, flags);
+    if fn_obj >= 0 {
+        web_root(&mut *vm, fn_obj);
+    }
+}
+
+pub fn web_remove_listener(vm: &mut JsVm, target: i32,
+                           ev_type: &str, fn_obj: i32,
+                           capture: bool) {
+    let mut i = 0;
+    while i < vm.host.ev_target.len() {
+        if vm.host.ev_target[i] == target &&
+           vm.host.ev_type[i].clone() == ev_type &&
+           vm.host.ev_fn[i] == fn_obj &&
+           ((vm.host.ev_flags[i] & 1) != 0) == capture {
+            vm.host.ev_flags[i] = vm.host.ev_flags[i] | 8;
+        }
+        i += 1;
+    }
+}
+
+// on* property handler: replace any previous one for the pair.
+pub fn web_set_handler(vm: &mut JsVm, target: i32, ev_type: &str,
+                       fn_obj: i32) {
+    let mut i = 0;
+    while i < vm.host.ev_target.len() {
+        if vm.host.ev_target[i] == target &&
+           vm.host.ev_type[i].clone() == ev_type &&
+           (vm.host.ev_flags[i] & 16) != 0 {
+            vm.host.ev_flags[i] = vm.host.ev_flags[i] | 8;
+        }
+        i += 1;
+    }
+    if fn_obj >= 0 {
+        web_add_listener(&mut *vm, target, ev_type, fn_obj, 16);
+    }
+}
+
+pub fn web_get_handler(vm: &JsVm, target: i32, ev_type: &str) -> i32 {
+    let mut i = 0;
+    let mut found = -1;
+    while i < vm.host.ev_target.len() {
+        if vm.host.ev_target[i] == target &&
+           vm.host.ev_type[i].clone() == ev_type &&
+           (vm.host.ev_flags[i] & 16) != 0 &&
+           (vm.host.ev_flags[i] & 8) == 0 {
+            found = vm.host.ev_fn[i];
+        }
+        i += 1;
+    }
+    return found;
+}
+
+// Register inline on* attributes in a subtree as lazily
+// compiled listeners (compiled on first dispatch, so a page
+// full of handlers costs nothing until used).
+pub fn web_register_inline_handlers(vm: &mut JsVm, root: i32) {
+    let types = web_event_types();
+    let nodes = dom_subtree(&vm.host.doc, root);
+    let mut i = 0;
+    while i < nodes.len() {
+        let node = nodes[i];
+        if vm.host.doc.kinds[node] == 2 {
+            let mut t = 0;
+            while t < types.len() {
+                let mut buf: Vec<u8> = Vec::new();
+                byt_push_str(&mut buf, "on");
+                byt_push_str(&mut buf, &css_lower(&types[t].clone()));
+                let attr = byt_to_string(&buf);
+                if dom_has_attr(&vm.host.doc, node, &attr) {
+                    let src = dom_get_attr(&vm.host.doc, node, &attr);
+                    // Skip if already registered for this node.
+                    let mut exists = false;
+                    let mut k = 0;
+                    while k < vm.host.ev_target.len() {
+                        if vm.host.ev_target[k] == node &&
+                           vm.host.ev_type[k].clone() == types[t].clone() &&
+                           vm.host.ev_src[k].len() > 0 &&
+                           (vm.host.ev_flags[k] & 8) == 0 {
+                            exists = true;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if !exists {
+                        // body onload etc. belong to window.
+                        let tag = vm.host.doc.names[node].clone();
+                        let target = if (tag == "body" || tag == "frameset") &&
+                            (types[t].clone() == "load" ||
+                             types[t].clone() == "unload" ||
+                             types[t].clone() == "resize" ||
+                             types[t].clone() == "scroll" ||
+                             types[t].clone() == "beforeunload" ||
+                             types[t].clone() == "hashchange") {
+                            -2
+                        } else {
+                            node
+                        };
+                        web_host_push_i32(&mut vm.host, 7, target);
+                        web_host_push_string(&mut vm.host, 4, types[t].clone());
+                        web_host_push_i32(&mut vm.host, 8, -1);
+                        web_host_push_string(&mut vm.host, 5, src);
+                        web_host_push_i32(&mut vm.host, 9, 16);
+                    }
+                }
+                t += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+// Build an Event object. Internal state rides in hidden
+// (non-enumerable) properties read back during dispatch.
+pub fn web_make_event(vm: &mut JsVm, ev_type: &str, bubbles: bool,
+                      cancelable: bool, trusted: bool) -> i32 {
+    let obj = js_obj_new(&mut *vm, JS_O_PLAIN, vm.host.proto_event);
+    web_set_str(&mut *vm, obj, "type", ev_type);
+    web_value(&mut *vm, obj, "bubbles", &js_bool(bubbles));
+    web_value(&mut *vm, obj, "cancelable", &js_bool(cancelable));
+    web_value(&mut *vm, obj, "composed", &js_bool(true));
+    web_value(&mut *vm, obj, "isTrusted", &js_bool(trusted));
+    web_value(&mut *vm, obj, "defaultPrevented", &js_bool(false));
+    web_value(&mut *vm, obj, "eventPhase", &js_num(0.0));
+    web_value(&mut *vm, obj, "target", &js_null());
+    web_value(&mut *vm, obj, "currentTarget", &js_null());
+    web_value(&mut *vm, obj, "srcElement", &js_null());
+    web_value(&mut *vm, obj, "returnValue", &js_bool(true));
+    let stamp = web_now_ms() - vm.host.start_ms;
+    web_value(&mut *vm, obj, "timeStamp", &js_num(stamp));
+    // Hidden dispatch state.
+    let hidden = JS_P_W | JS_P_C;
+    let n1 = js_intern(&mut *vm, "__ferStop");
+    js_prop_define(&mut *vm, obj, n1, &js_bool(false), hidden);
+    let n2 = js_intern(&mut *vm, "__ferStopImm");
+    js_prop_define(&mut *vm, obj, n2, &js_bool(false), hidden);
+    let n3 = js_intern(&mut *vm, "__ferPath");
+    js_prop_define(&mut *vm, obj, n3, &js_null(), hidden);
+    return obj;
+}
+
+pub fn web_event_flag(vm: &mut JsVm, ev_obj: i32, name: &str) -> bool {
+    let v = web_get_prop(&mut *vm, ev_obj, name);
+    return js_to_bool(&*vm, &v);
+}
+
+// Compile an inline handler body into a function value.
+// The handler scope approximation: element/document properties
+// are NOT in scope (no with-chain); `event` and `this` work.
+pub fn web_compile_inline(vm: &mut JsVm, src: &str) -> i32 {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, "(function(event) {\n");
+    byt_push_str(&mut buf, src);
+    byt_push_str(&mut buf, "\n})");
+    let code = byt_to_string(&buf);
+    let decl_env = vm.global_env;
+    let value = js_eval_code(&mut *vm, &code, decl_env, false);
+    if vm.flow == JS_F_THROW {
+        web_report_error(&mut *vm, "inline handler compile");
+        return -1;
+    }
+    vm.flow = JS_F_NORMAL;
+    if value.k == 5 {
+        web_root(&mut *vm, value.o);
+        return value.o;
+    }
+    return -1;
+}
+
+// Dispatch an event object at a target (node id or -2 window).
+// Returns false when a cancelable event was preventDefaulted.
+pub fn web_dispatch_event(vm: &mut JsVm, target: i32,
+                          ev_obj: i32) -> bool {
+    let type_v = web_get_prop(&mut *vm, ev_obj, "type");
+    let ev_type = js_to_string(&mut *vm, &type_v);
+    let bubbles = web_event_flag(&mut *vm, ev_obj, "bubbles");
+    let cancelable = web_event_flag(&mut *vm, ev_obj, "cancelable");
+    // Propagation path: target, ancestors, document, window.
+    let mut path: Vec<i32> = Vec::new();
+    if target < 0 {
+        path.push(target);
+    } else {
+        let mut cur = target;
+        let mut guard = 0;
+        while cur >= 0 && guard < 100000 {
+            path.push(cur);
+            cur = vm.host.doc.parents[cur];
+            guard += 1;
+        }
+        // Detached nodes still propagate to themselves only;
+        // connected ones end at document (0) then window.
+        if path.len() > 0 && path[path.len() - 1] == 0 {
+            path.push(-2);
+        }
+    }
+    // target / composedPath
+    let target_v = web_target_value(&mut *vm, target);
+    web_value(&mut *vm, ev_obj, "target", &target_v);
+    web_value(&mut *vm, ev_obj, "srcElement", &target_v);
+    let mut path_items = web_vals_new();
+    let mut pi = 0;
+    while pi < path.len() {
+        web_vals_push(&mut path_items, &(web_target_value(&mut *vm, path[pi])));
+        pi += 1;
+    }
+    let path_arr = web_array(&mut *vm, path_items);
+    let pn = js_intern(&mut *vm, "__ferPath");
+    js_prop_define(&mut *vm, ev_obj, pn, &path_arr, JS_P_W | JS_P_C);
+    let sn = js_intern(&mut *vm, "__ferStop");
+    js_prop_define(&mut *vm, ev_obj, sn, &js_bool(false), JS_P_W | JS_P_C);
+    let sin = js_intern(&mut *vm, "__ferStopImm");
+    js_prop_define(&mut *vm, ev_obj, sin, &js_bool(false), JS_P_W | JS_P_C);
+    // Phases: capture (window..parent), target, bubble.
+    let mut phase = 0;
+    while phase < 3 {
+        let mut order: Vec<i32> = Vec::new();
+        if phase == 0 {
+            let mut i = path.len() - 1;
+            while i >= 1 {
+                order.push(path[i]);
+                i -= 1;
+            }
+        } else if phase == 1 {
+            order.push(path[0]);
+        } else {
+            if !bubbles {
+                break;
+            }
+            let mut i = 1;
+            while i < path.len() {
+                order.push(path[i]);
+                i += 1;
+            }
+        }
+        let mut oi = 0;
+        while oi < order.len() {
+            let current = order[oi];
+            web_fire_at(&mut *vm, current, &ev_type, ev_obj,
+                        phase, target);
+            let stopped = web_event_flag(&mut *vm, ev_obj,
+                                         "__ferStop");
+            let stopped_imm = web_event_flag(&mut *vm, ev_obj,
+                                             "__ferStopImm");
+            if stopped || stopped_imm {
+                oi = order.len();
+                phase = 3;
+                break;
+            }
+            oi += 1;
+        }
+        phase += 1;
+    }
+    web_value(&mut *vm, ev_obj, "currentTarget", &js_null());
+    web_value(&mut *vm, ev_obj, "eventPhase", &js_num(0.0));
+    // No microtask checkpoint here: dispatch is often nested
+    // inside a script/listener task (element.click(), XHR
+    // readystatechange, focus/blur). The host drains microtasks
+    // at task boundaries (script end, lifecycle events, timer
+    // pump, host click) via web_drain_microtasks.
+    let prevented = web_event_flag(&mut *vm, ev_obj,
+                                   "defaultPrevented");
+    return !(cancelable && prevented);
+}
+
+// Fire listeners registered on one path node for one phase.
+// phase: 0 capture, 1 target, 2 bubble.
+pub fn web_fire_at(vm: &mut JsVm, current: i32, ev_type: &str,
+                   ev_obj: i32, phase: i32, target: i32) {
+    let current_v = web_target_value(&mut *vm, current);
+    web_value(&mut *vm, ev_obj, "currentTarget", &current_v);
+    let phase_num = if phase == 0 { 1.0 }
+        else if phase == 1 { 2.0 } else { 3.0 };
+    web_value(&mut *vm, ev_obj, "eventPhase", &js_num(phase_num));
+    // Snapshot matching listener indices: handlers may add or
+    // remove listeners during dispatch.
+    let mut indices: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < vm.host.ev_target.len() {
+        if vm.host.ev_target[i] == current &&
+           vm.host.ev_type[i].clone() == ev_type &&
+           (vm.host.ev_flags[i] & 8) == 0 {
+            let capture = (vm.host.ev_flags[i] & 1) != 0;
+            let wanted = phase == 1 || (phase == 0 && capture) ||
+                         (phase == 2 && !capture);
+            if wanted {
+                indices.push(i);
+            }
+        }
+        i += 1;
+    }
+    let mut k = 0;
+    while k < indices.len() {
+        let idx = indices[k];
+        if (vm.host.ev_flags[idx] & 8) == 0 {
+            if (vm.host.ev_flags[idx] & 2) != 0 {
+                vm.host.ev_flags[idx] = vm.host.ev_flags[idx] | 8;
+            }
+            let mut fn_obj = vm.host.ev_fn[idx];
+            if fn_obj < 0 && vm.host.ev_src[idx].len() > 0 {
+                let src = vm.host.ev_src[idx].clone();
+                fn_obj = web_compile_inline(&mut *vm, &src);
+                vm.host.ev_fn[idx] = fn_obj;
+            }
+            if fn_obj >= 0 {
+                let ev_v = js_objv(ev_obj);
+                let fn_v = js_objv(fn_obj);
+                if js_is_callable(&*vm, &fn_v) {
+                    web_call1(&mut *vm, &fn_v, &current_v, &ev_v);
+                } else {
+                    // handleEvent object.
+                    let handler = web_get_prop(&mut *vm, fn_obj,
+                                               "handleEvent");
+                    if js_is_callable(&*vm, &handler) {
+                        web_call1(&mut *vm, &handler, &fn_v, &ev_v);
+                    }
+                }
+                if vm.flow == JS_F_THROW {
+                    let mut buf: Vec<u8> = Vec::new();
+                    byt_push_str(&mut buf, "Uncaught in ");
+                    byt_push_str(&mut buf, ev_type);
+                    byt_push_str(&mut buf, " listener");
+                    web_report_error(&mut *vm, &byt_to_string(&buf));
+                }
+                vm.flow = JS_F_NORMAL;
+            }
+            if web_event_flag(&mut *vm, ev_obj, "__ferStopImm") {
+                return;
+            }
+        }
+        k += 1;
+    }
+    let _ = target;
+}
+
+// Convenience: create + dispatch a trusted event.
+pub fn web_fire(vm: &mut JsVm, target: i32, ev_type: &str,
+                bubbles: bool, cancelable: bool) -> bool {
+    let ev = web_make_event(&mut *vm, ev_type, bubbles,
+                            cancelable, true);
+    return web_dispatch_event(&mut *vm, target, ev);
+}
+
+// ---- layout cache / geometry ---------------------------------
+// getBoundingClientRect / offset* / getComputedStyle force a
+// synchronous style+layout pass, cached until the next DOM
+// mutation (mutation_count). Whole-document pass each time,
+// like Stage 2/3; fine for fixture-scale pages, noted in README.
+
+pub fn web_ensure_layout(vm: &mut JsVm) {
+    if vm.host.lay_valid == vm.host.mutation_count {
+        return;
+    }
+    if vm.host.font_loaded == 0 {
+        web_host_set_font(&mut vm.host, fnt_load());
+        web_host_set_i32(&mut vm.host, 11, 1);
+    }
+    let vw = vm.host.vw;
+    let vh = vm.host.vh;
+    let cs = sty_compute_sheets(&vm.host.doc, &vm.host.sheet_nodes,
+                                &vm.host.sheet_css, "", vw, vh);
+    web_host_set_lay_cs(&mut vm.host, cs);
+    let lay = lay_document(&vm.host.doc, &vm.host.lay_cs,
+                           &vm.host.font, vw, vh);
+    web_host_set_lay(&mut vm.host, lay);
+    let mutation_count = vm.host.mutation_count;
+    web_host_set_i32(&mut vm.host, 10, mutation_count);
+}
+
+// Border-box rect of a node: [x, y, w, h], zeros when the
+// element generates no box (display:none, detached, head...).
+pub fn web_node_rect(vm: &mut JsVm, node: i32) -> Vec<f64> {
+    web_ensure_layout(&mut *vm);
+    let mut out: Vec<f64> = Vec::new();
+    let b = lay_box_for_node(&vm.host.lay, node);
+    if b < 0 {
+        out.push(0.0); out.push(0.0); out.push(0.0); out.push(0.0);
+    } else {
+        out.push(vm.host.lay.x[b]);
+        out.push(vm.host.lay.y[b]);
+        out.push(vm.host.lay.w[b]);
+        out.push(vm.host.lay.h[b]);
+    }
+    return out;
+}
+
+pub fn web_rect_obj(vm: &mut JsVm, x: f64, y: f64,
+                    w: f64, h: f64) -> JsVal {
+    let obj = js_plain(&mut *vm);
+    web_value(&mut *vm, obj, "x", &js_num(x));
+    web_value(&mut *vm, obj, "y", &js_num(y));
+    web_value(&mut *vm, obj, "width", &js_num(w));
+    web_value(&mut *vm, obj, "height", &js_num(h));
+    web_value(&mut *vm, obj, "top", &js_num(y));
+    web_value(&mut *vm, obj, "left", &js_num(x));
+    web_value(&mut *vm, obj, "right", &js_num(x + w));
+    web_value(&mut *vm, obj, "bottom", &js_num(y + h));
+    web_method(&mut *vm, obj, "toJSON", 901, 0);
+    return js_objv(obj);
+}
+
+// ---- activation behaviour ------------------------------------
+
+// Element.click(): dispatch a bubbling cancelable click, then
+// run activation behaviour when not prevented (checkbox/radio
+// toggle + input/change, link navigation request, form submit
+// button, label forwarding to its control).
+pub fn web_click(vm: &mut JsVm, node: i32) {
+    if vm.host.doc.kinds[node] != 2 {
+        return;
+    }
+    if dom_has_attr(&vm.host.doc, node, "disabled") {
+        return;
+    }
+    let tag = vm.host.doc.names[node].clone();
+    let input_type = css_lower(&dom_get_attr(&vm.host.doc, node, "type"));
+    let is_checkbox = tag == "input" && input_type == "checkbox";
+    let is_radio = tag == "input" && input_type == "radio";
+    let was_checked = web_control_checked(&*vm, node);
+    if is_checkbox {
+        web_set_control_checked(&mut *vm, node, !was_checked);
+    } else if is_radio && !was_checked {
+        web_set_control_checked(&mut *vm, node, true);
+        // Uncheck same-name radios in the same form/document.
+        let name = dom_get_attr(&vm.host.doc, node, "name");
+        if name.len() > 0 {
+            let inputs = dom_by_tag(&vm.host.doc, "input");
+            let mut i = 0;
+            while i < inputs.len() {
+                let other = inputs[i];
+                if other != node &&
+                   css_lower(&dom_get_attr(&vm.host.doc, other,
+                                           "type")) == "radio" &&
+                   dom_get_attr(&vm.host.doc, other, "name") == name {
+                    web_set_control_checked(&mut *vm, other, false);
+                }
+                i += 1;
+            }
+        }
+    }
+    let proceeded = web_fire(&mut *vm, node, "click", true, true);
+    if !proceeded {
+        // Canceled click reverts the pre-activation toggle.
+        if is_checkbox || is_radio {
+            web_set_control_checked(&mut *vm, node, was_checked);
+        }
+        return;
+    }
+    if is_checkbox || is_radio {
+        web_fire(&mut *vm, node, "input", true, false);
+        web_fire(&mut *vm, node, "change", true, false);
+    }
+    if tag == "a" || tag == "area" {
+        let href = dom_get_attr(&vm.host.doc, node, "href");
+        if href.len() > 0 {
+            let resolved = web_resolve(&*vm, &href);
+            if css_starts_with(&css_lower(&resolved), "javascript:") {
+                let code = byt_substr(&resolved, 11, resolved.len());
+                let decoded = url_percent_decode(&code);
+                let src = net_bytes_to_string(&decoded, 0,
+                                              decoded.len());
+                let r = js_run(&mut *vm, &src);
+                if !r.ok {
+                    web_host_push_string(&mut vm.host, 1, r.error.clone());
+                }
+            } else if !css_starts_with(&resolved, "#") &&
+                      css_find(&resolved, "#", 0) != 0 {
+                web_host_set_string(&mut vm.host, 3, resolved);
+            }
+        }
+    }
+    if tag == "label" {
+        let for_id = dom_get_attr(&vm.host.doc, node, "for");
+        let mut control = -1;
+        if for_id.len() > 0 {
+            control = dom_by_id(&vm.host.doc, &for_id);
+        } else {
+            let inputs = web_by_tag_scope(&*vm, node, "input");
+            if inputs.len() > 0 {
+                control = inputs[0];
+            }
+        }
+        if control >= 0 && control != node {
+            web_click(&mut *vm, control);
+        }
+    }
+    let is_submit = (tag == "input" &&
+                     (input_type == "submit" || input_type == "image")) ||
+                    (tag == "button" &&
+                     (input_type.len() == 0 || input_type == "submit"));
+    if is_submit {
+        let form = web_ancestor_tag(&*vm, node, "form");
+        if form >= 0 {
+            web_submit_form(&mut *vm, form);
+        }
+    }
+    if tag == "input" && input_type == "reset" {
+        let form = web_ancestor_tag(&*vm, node, "form");
+        if form >= 0 {
+            web_fire(&mut *vm, form, "reset", true, true);
+        }
+    }
+}
+
+pub fn web_ancestor_tag(vm: &JsVm, node: i32, tag: &str) -> i32 {
+    let mut cur = vm.host.doc.parents[node];
+    let mut guard = 0;
+    while cur >= 0 && guard < 100000 {
+        if vm.host.doc.kinds[cur] == 2 &&
+           vm.host.doc.names[cur].clone() == tag {
+            return cur;
+        }
+        cur = vm.host.doc.parents[cur];
+        guard += 1;
+    }
+    return -1;
+}
+
+// Form submission: fire submit; when not prevented, record a
+// navigation to the action URL with the form data set encoded
+// (GET) — no actual navigation in this stage, the host reads
+// nav_url and decides.
+pub fn web_submit_form(vm: &mut JsVm, form: i32) {
+    let proceeded = web_fire(&mut *vm, form, "submit", true, true);
+    if !proceeded {
+        return;
+    }
+    let action = dom_get_attr(&vm.host.doc, form, "action");
+    let method = css_lower(&dom_get_attr(&vm.host.doc, form, "method"));
+    let target = if action.len() > 0 {
+        web_resolve(&*vm, &action)
+    } else {
+        vm.host.url.clone()
+    };
+    if method == "post" {
+        web_host_set_string(&mut vm.host, 3, target.clone());
+        return;
+    }
+    // Build the query from successful controls.
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, &target);
+    let mut first = css_find(&target, "?", 0) < 0;
+    let controls = web_descendant_elements(&*vm, form);
+    let mut i = 0;
+    while i < controls.len() {
+        let node = controls[i];
+        let tag = vm.host.doc.names[node].clone();
+        if tag == "input" || tag == "select" || tag == "textarea" {
+            let name = dom_get_attr(&vm.host.doc, node, "name");
+            let t = css_lower(&dom_get_attr(&vm.host.doc, node, "type"));
+            let skip = name.len() == 0 ||
+                dom_has_attr(&vm.host.doc, node, "disabled") ||
+                t == "submit" || t == "button" || t == "reset" ||
+                t == "file" ||
+                ((t == "checkbox" || t == "radio") &&
+                 !web_control_checked(&*vm, node));
+            if !skip {
+                byt_push_str(&mut buf, if first { "?" } else { "&" });
+                first = false;
+                byt_push_str(&mut buf, &web_url_encode(&name));
+                byt_push_str(&mut buf, "=");
+                byt_push_str(&mut buf,
+                             &web_url_encode(
+                                 &web_control_value(&*vm, node)));
+            }
+        }
+        i += 1;
+    }
+    web_host_set_string(&mut vm.host, 3, byt_to_string(&buf));
+}
+
+pub fn web_url_encode(s: &str) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let hex = "0123456789ABCDEF";
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if byt_is_alnum(c) || c == 45 || c == 95 || c == 46 ||
+           c == 126 {
+            buf.push(c as u8);
+        } else if c == 32 {
+            buf.push(43 as u8);
+        } else {
+            buf.push(37 as u8);
+            buf.push(hex[(c >> 4) & 15] as u8);
+            buf.push(hex[c & 15] as u8);
+        }
+        i += 1;
+    }
+    return byt_to_string(&buf);
+}
+
+pub fn web_focus(vm: &mut JsVm, node: i32) {
+    let old = vm.host.active_element;
+    if old == node {
+        return;
+    }
+    web_host_set_i32(&mut vm.host, 4, node);
+    if old >= 0 {
+        web_fire(&mut *vm, old, "blur", false, false);
+        web_fire(&mut *vm, old, "focusout", true, false);
+    }
+    if node >= 0 {
+        web_fire(&mut *vm, node, "focus", false, false);
+        web_fire(&mut *vm, node, "focusin", true, false);
+    }
+}
+
+// ---- getter dispatch -----------------------------------------
+
+pub fn web_is_instance(vm: &JsVm, obj: i32, proto: i32) -> bool {
+    let mut cur = obj;
+    let mut guard = 0;
+    while cur >= 0 && guard < 100 {
+        if cur == proto {
+            return true;
+        }
+        cur = vm.o_proto[cur];
+        guard += 1;
+    }
+    return false;
+}
+
+pub fn web_upper(s: &str) -> String {
+    return String::from(s).to_uppercase();
+}
+
+pub fn web_node_name(vm: &JsVm, node: i32) -> String {
+    let kind = vm.host.doc.kinds[node];
+    if kind == 0 {
+        return String::from("#document");
+    }
+    if kind == 1 {
+        return vm.host.doc.names[node].clone();
+    }
+    if kind == 2 {
+        return web_upper(&vm.host.doc.names[node].clone());
+    }
+    if kind == 3 {
+        return String::from("#text");
+    }
+    if kind == 4 {
+        return String::from("#comment");
+    }
+    return String::from("#document-fragment");
+}
+
+pub fn web_element_children(vm: &JsVm, node: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let kids = dom_children(&vm.host.doc, node);
+    let mut i = 0;
+    while i < kids.len() {
+        if vm.host.doc.kinds[kids[i]] == 2 {
+            out.push(kids[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn web_sibling_element(vm: &JsVm, node: i32, dir: i32) -> i32 {
+    let mut cur = if dir > 0 {
+        vm.host.doc.next_sibling[node]
+    } else {
+        vm.host.doc.prev_sibling[node]
+    };
+    while cur >= 0 {
+        if vm.host.doc.kinds[cur] == 2 {
+            return cur;
+        }
+        cur = if dir > 0 {
+            vm.host.doc.next_sibling[cur]
+        } else {
+            vm.host.doc.prev_sibling[cur]
+        };
+    }
+    return -1;
+}
+
+// Reflected URL attribute (href/src/action/...): absolute
+// resolved value, "" when the attribute is absent.
+pub fn web_reflected_url(vm: &JsVm, node: i32, attr: &str) -> String {
+    if !dom_has_attr(&vm.host.doc, node, attr) {
+        return String::from("");
+    }
+    return web_resolve(&*vm, &dom_get_attr(&vm.host.doc, node, attr));
+}
+
+pub fn web_getter(vm: &mut JsVm, code: i32, this_v: &JsVal) -> JsVal {
+    // Style camelCase properties.
+    if code >= 1000 && code < 2000 {
+        let node = web_style_node_of(&*vm, this_v);
+        if node < 0 {
+            return web_str(&mut *vm, "");
+        }
+        let names = web_style_prop_names();
+        let idx = code - 1000;
+        if idx >= names.len() {
+            return web_str(&mut *vm, "");
+        }
+        let kebab = web_camel_to_kebab(&names[idx].clone());
+        let value = web_style_get(&*vm, node, &kebab);
+        return web_str(&mut *vm, &value);
+    }
+    // on* handler properties.
+    if code >= 2000 {
+        let types = web_event_types();
+        let idx = code - 2000;
+        if idx >= types.len() {
+            return js_null();
+        }
+        let target = web_handler_target(&*vm, this_v);
+        if target == -999 {
+            return js_null();
+        }
+        let fn_obj = web_get_handler(&*vm, target, &types[idx].clone());
+        if fn_obj < 0 {
+            return js_null();
+        }
+        return js_objv(fn_obj);
+    }
+    let node = web_node_of(&*vm, this_v);
+    // ---- window ----
+    if this_v.k == 5 && this_v.o == vm.global_obj {
+        return web_window_getter(&mut *vm, code);
+    }
+    if this_v.k == 5 && this_v.o == vm.host.obj_navigator {
+        return web_navigator_getter(&mut *vm, code);
+    }
+    if this_v.k == 5 && this_v.o == vm.host.obj_location {
+        let href = vm.host.url.clone();
+        return web_location_getter(&mut *vm, code, &href);
+    }
+    if this_v.k == 5 && this_v.o == vm.host.obj_history {
+        if code == 130 {
+            return js_num(1.0);
+        }
+        if code == 131 {
+            if vm.host.history_state >= 0 {
+                return js_objv(vm.host.history_state);
+            }
+            return js_null();
+        }
+        return js_undef();
+    }
+    if this_v.k == 5 &&
+       (this_v.o == vm.host.obj_local_storage ||
+        this_v.o == vm.host.obj_session_storage) {
+        if code == 132 {
+            web_storage_sync(&mut *vm,
+                             this_v.o == vm.host.obj_local_storage);
+            let n = if this_v.o == vm.host.obj_local_storage {
+                vm.host.ls_keys.len()
+            } else {
+                vm.host.ss_keys.len()
+            };
+            return js_num(n as f64);
+        }
+        return js_undef();
+    }
+    // ---- classList / style ----
+    let class_node = web_class_node_of(&*vm, this_v);
+    if class_node >= 0 {
+        if code == 133 {
+            return js_num(web_class_tokens(&*vm, class_node).len() as f64);
+        }
+        if code == 134 {
+            let v = dom_get_attr(&vm.host.doc, class_node, "class");
+            return web_str(&mut *vm, &v);
+        }
+        return js_undef();
+    }
+    let style_node = web_style_node_of(&*vm, this_v);
+    if style_node >= 0 {
+        if code == 135 {
+            let v = dom_get_attr(&vm.host.doc, style_node, "style");
+            return web_str(&mut *vm, &v);
+        }
+        if code == 136 {
+            let sheet = web_style_decls(&*vm, style_node);
+            return js_num(sheet.decl_prop.len() as f64);
+        }
+        return js_undef();
+    }
+    // ---- XHR / Response / URL / Blob instances ----
+    if this_v.k == 5 && web_is_instance(&*vm, this_v.o,
+                                        vm.host.proto_xhr) {
+        return web_xhr_getter(&mut *vm, code, this_v.o);
+    }
+    if this_v.k == 5 && web_is_instance(&*vm, this_v.o,
+                                        vm.host.proto_response) {
+        return web_response_getter(&mut *vm, code, this_v.o);
+    }
+    if this_v.k == 5 && web_is_instance(&*vm, this_v.o,
+                                        vm.host.proto_url) {
+        let href = web_url_href(&*vm, this_v.o);
+        if code == 169 {
+            return web_make_url_params(&mut *vm, &href);
+        }
+        return web_location_getter(&mut *vm, code - 40, &href);
+    }
+    if this_v.k == 5 && web_is_instance(&*vm, this_v.o,
+                                        vm.host.proto_blob) {
+        let idx = web_blob_index(&*vm, this_v.o);
+        if idx >= 0 {
+            if code == 170 {
+                return js_num(vm.host.blob_body[idx].len() as f64);
+            }
+            if code == 171 {
+                let t = vm.host.blob_type[idx].clone();
+                return web_str(&mut *vm, &t);
+            }
+        }
+        return js_undef();
+    }
+    if node < 0 {
+        return js_undef();
+    }
+    return web_node_getter(&mut *vm, code, node);
+}
+
+// Target id for on* handlers / addEventListener `this`:
+// node id, -2 window, -999 invalid.
+pub fn web_handler_target(vm: &JsVm, this_v: &JsVal) -> i32 {
+    if this_v.k == 5 && this_v.o == vm.global_obj {
+        return -2;
+    }
+    if this_v.k == 5 &&
+       web_is_instance(&*vm, this_v.o, vm.host.proto_xhr) {
+        let idx = web_xhr_index(&*vm, this_v.o);
+        if idx >= 0 {
+            return -1000 - idx;
+        }
+    }
+    let node = web_node_of(&*vm, this_v);
+    if node >= 0 {
+        return node;
+    }
+    return -999;
+}
+
+// JS value for an event target id (node / window / XHR).
+pub fn web_target_value(vm: &mut JsVm, target: i32) -> JsVal {
+    if target == -2 {
+        return js_objv(vm.global_obj);
+    }
+    if target <= -1000 {
+        let idx = -1000 - target;
+        if idx >= 0 && idx < vm.host.xhr_obj.len() {
+            return js_objv(vm.host.xhr_obj[idx]);
+        }
+        return js_null();
+    }
+    return web_wrap_node(&mut *vm, target);
+}
+
+pub fn web_window_getter(vm: &mut JsVm, code: i32) -> JsVal {
+    if code == 90 || code == 92 {
+        return js_num(vm.host.vw);
+    }
+    if code == 91 || code == 93 {
+        return js_num(vm.host.vh);
+    }
+    if code == 94 {
+        return js_num(1.0);
+    }
+    if code == 95 || code == 96 {
+        return js_num(0.0);
+    }
+    if code == 98 {
+        return js_objv(vm.host.obj_location);
+    }
+    if code == 99 {
+        return web_str(&mut *vm, "");
+    }
+    if code == 100 {
+        return js_bool(false);
+    }
+    if code == 101 {
+        return js_null();
+    }
+    if code == 102 {
+        return js_objv(vm.host.obj_history);
+    }
+    if code == 103 {
+        return js_objv(vm.host.obj_local_storage);
+    }
+    if code == 104 {
+        return js_objv(vm.host.obj_session_storage);
+    }
+    if code == 105 {
+        return js_objv(vm.host.obj_performance);
+    }
+    if code == 106 {
+        return js_objv(vm.host.obj_screen);
+    }
+    if code == 107 {
+        let origin = web_origin(&vm.host.url.clone());
+        return web_str(&mut *vm, &origin);
+    }
+    if code == 214 {
+        let u = vm.host.url.clone();
+        return js_bool(css_starts_with(&u, "https:") ||
+                       css_starts_with(&u, "http://localhost") ||
+                       css_starts_with(&u, "http://127."));
+    }
+    if code == 215 {
+        return js_bool(false);
+    }
+    if code == 216 {
+        return js_num(0.0);
+    }
+    return js_undef();
+}
+
+pub fn web_origin(href: &str) -> String {
+    let u = url_parse(href);
+    if u.valid == 0 || u.host.len() == 0 {
+        return String::from("null");
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, &u.scheme.clone());
+    byt_push_str(&mut buf, "://");
+    byt_push_str(&mut buf, &url_host_header(&u));
+    return byt_to_string(&buf);
+}
+
+pub fn web_navigator_getter(vm: &mut JsVm, code: i32) -> JsVal {
+    if code == 110 {
+        // Honest identity, per PLAN.md: no Chrome impersonation.
+        return web_str(&mut *vm,
+            NET_USER_AGENT);
+    }
+    if code == 111 {
+        return web_str(&mut *vm, "en");
+    }
+    if code == 112 {
+        let mut items = web_vals_new();
+        web_vals_push(&mut items, &(web_str(&mut *vm, "en")));
+        return web_array(&mut *vm, items);
+    }
+    if code == 113 {
+        return web_str(&mut *vm, "Linux x86_64");
+    }
+    if code == 114 {
+        return js_bool(true);
+    }
+    if code == 115 {
+        return js_bool(true);
+    }
+    if code == 116 {
+        return web_str(&mut *vm, "");
+    }
+    if code == 118 {
+        return js_num(0.0);
+    }
+    return js_undef();
+}
+
+// Location/URL component getters. Codes 120..128 (URL objects
+// pass code-40 from their 160..168 range).
+pub fn web_location_getter(vm: &mut JsVm, code: i32,
+                           href: &str) -> JsVal {
+    let u = url_parse(href);
+    if code == 120 {
+        return web_str(&mut *vm, href);
+    }
+    if code == 121 {
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, &u.scheme.clone());
+        byt_push_str(&mut buf, ":");
+        return web_str(&mut *vm, &byt_to_string(&buf));
+    }
+    if code == 122 {
+        let h = url_host_header(&u);
+        return web_str(&mut *vm, &h);
+    }
+    if code == 123 {
+        let h = u.host.clone();
+        return web_str(&mut *vm, &h);
+    }
+    if code == 124 {
+        if u.port > 0 {
+            return web_str(&mut *vm, &css_int_string(u.port));
+        }
+        return web_str(&mut *vm, "");
+    }
+    if code == 125 {
+        let p = if u.path.len() > 0 { u.path.clone() }
+            else { String::from("/") };
+        return web_str(&mut *vm, &p);
+    }
+    if code == 126 {
+        if u.query.len() > 0 {
+            let mut buf: Vec<u8> = Vec::new();
+            byt_push_str(&mut buf, "?");
+            byt_push_str(&mut buf, &u.query.clone());
+            return web_str(&mut *vm, &byt_to_string(&buf));
+        }
+        return web_str(&mut *vm, "");
+    }
+    if code == 127 {
+        if u.fragment.len() > 0 {
+            let mut buf: Vec<u8> = Vec::new();
+            byt_push_str(&mut buf, "#");
+            byt_push_str(&mut buf, &u.fragment.clone());
+            return web_str(&mut *vm, &byt_to_string(&buf));
+        }
+        return web_str(&mut *vm, "");
+    }
+    if code == 128 {
+        let origin = web_origin(href);
+        return web_str(&mut *vm, &origin);
+    }
+    return js_undef();
+}
+
+pub fn web_node_getter(vm: &mut JsVm, code: i32, node: i32) -> JsVal {
+    let kind = vm.host.doc.kinds[node];
+    let tag = vm.host.doc.names[node].clone();
+    if code == 1 {
+        // textContent (document/doctype: null)
+        if kind == 0 || kind == 1 {
+            return js_null();
+        }
+        let text = dom_text_content(&vm.host.doc, node);
+        return web_str(&mut *vm, &text);
+    }
+    if code == 2 {
+        let html = web_inner_html(&*vm, node);
+        return web_str(&mut *vm, &html);
+    }
+    if code == 3 {
+        let html = ser_serialize_node(&vm.host.doc, node);
+        return web_str(&mut *vm, &html);
+    }
+    if code == 4 {
+        let t = if kind == 0 { 9 } else if kind == 1 { 10 }
+            else if kind == 2 { 1 } else if kind == 3 { 3 }
+            else if kind == 4 { 8 } else { 11 };
+        return js_num(t as f64);
+    }
+    if code == 5 {
+        let name = web_node_name(&*vm, node);
+        return web_str(&mut *vm, &name);
+    }
+    if code == 6 {
+        let name = web_upper(&tag);
+        return web_str(&mut *vm, &name);
+    }
+    if code == 7 {
+        return web_str(&mut *vm, &tag);
+    }
+    if code == 8 {
+        let v = dom_get_attr(&vm.host.doc, node, "id");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 9 {
+        let v = dom_get_attr(&vm.host.doc, node, "class");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 10 {
+        return web_class_list(&mut *vm, node);
+    }
+    if code == 11 {
+        return web_style_obj(&mut *vm, node);
+    }
+    if code == 12 {
+        return web_dataset(&mut *vm, node);
+    }
+    if code == 13 {
+        let p = vm.host.doc.parents[node];
+        if p < 0 {
+            return js_null();
+        }
+        return web_wrap_node(&mut *vm, p);
+    }
+    if code == 14 {
+        let p = vm.host.doc.parents[node];
+        if p < 0 || vm.host.doc.kinds[p] != 2 {
+            return js_null();
+        }
+        return web_wrap_node(&mut *vm, p);
+    }
+    if code == 15 {
+        let kids = dom_children(&vm.host.doc, node);
+        return web_wrap_nodes(&mut *vm, &kids);
+    }
+    if code == 16 {
+        let kids = web_element_children(&*vm, node);
+        return web_wrap_nodes(&mut *vm, &kids);
+    }
+    if code == 17 {
+        let c = vm.host.doc.first_child[node];
+        if c < 0 { return js_null(); }
+        return web_wrap_node(&mut *vm, c);
+    }
+    if code == 18 {
+        let c = vm.host.doc.last_child[node];
+        if c < 0 { return js_null(); }
+        return web_wrap_node(&mut *vm, c);
+    }
+    if code == 19 {
+        let kids = web_element_children(&*vm, node);
+        if kids.len() == 0 { return js_null(); }
+        return web_wrap_node(&mut *vm, kids[0]);
+    }
+    if code == 20 {
+        let kids = web_element_children(&*vm, node);
+        if kids.len() == 0 { return js_null(); }
+        return web_wrap_node(&mut *vm, kids[kids.len() - 1]);
+    }
+    if code == 21 {
+        let c = vm.host.doc.next_sibling[node];
+        if c < 0 { return js_null(); }
+        return web_wrap_node(&mut *vm, c);
+    }
+    if code == 22 {
+        let c = vm.host.doc.prev_sibling[node];
+        if c < 0 { return js_null(); }
+        return web_wrap_node(&mut *vm, c);
+    }
+    if code == 23 {
+        let c = web_sibling_element(&*vm, node, 1);
+        if c < 0 { return js_null(); }
+        return web_wrap_node(&mut *vm, c);
+    }
+    if code == 24 {
+        let c = web_sibling_element(&*vm, node, -1);
+        if c < 0 { return js_null(); }
+        return web_wrap_node(&mut *vm, c);
+    }
+    if code == 25 {
+        if kind == 0 {
+            return js_null();
+        }
+        return web_wrap_node(&mut *vm, 0);
+    }
+    if code == 26 {
+        return js_bool(dom_is_connected(&vm.host.doc, node));
+    }
+    if code == 27 {
+        if kind == 3 || kind == 4 {
+            let text = vm.host.doc.texts[node].clone();
+            return web_str(&mut *vm, &text);
+        }
+        return js_null();
+    }
+    if code == 28 {
+        // attributes: array snapshot of {name, value} with
+        // getNamedItem.
+        let mut items = web_vals_new();
+        let count = vm.host.doc.attr_count[node];
+        let mut i = 0;
+        while i < count {
+            let attr_obj = js_plain(&mut *vm);
+            let name = dom_attr_name(&vm.host.doc, node, i);
+            let value = dom_attr_value(&vm.host.doc, node, i);
+            web_set_str(&mut *vm, attr_obj, "name", &name);
+            web_set_str(&mut *vm, attr_obj, "value", &value);
+            web_set_str(&mut *vm, attr_obj, "localName", &name);
+            web_value(&mut *vm, attr_obj, "specified",
+                      &js_bool(true));
+            let owner_v = web_wrap_node(&mut *vm, node);
+            web_value(&mut *vm, attr_obj, "ownerElement",
+                      &owner_v);
+            web_vals_push(&mut items, &(js_objv(attr_obj)));
+            i += 1;
+        }
+        let arr = web_array(&mut *vm, items);
+        web_method(&mut *vm, arr.o, "getNamedItem", 913, 1);
+        return arr;
+    }
+    if code == 29 {
+        return js_bool(dom_has_attr(&vm.host.doc, node, "hidden"));
+    }
+    if code == 30 {
+        let v = dom_get_attr(&vm.host.doc, node, "title");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 31 {
+        let v = web_control_value(&*vm, node);
+        return web_str(&mut *vm, &v);
+    }
+    if code == 32 {
+        return js_bool(web_control_checked(&*vm, node));
+    }
+    if code == 33 {
+        return js_bool(dom_has_attr(&vm.host.doc, node, "disabled"));
+    }
+    if code == 34 {
+        let v = dom_get_attr(&vm.host.doc, node, "name");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 35 {
+        let mut v = css_lower(&dom_get_attr(&vm.host.doc, node,
+                                            "type"));
+        if v.len() == 0 {
+            if tag == "input" {
+                v = String::from("text");
+            } else if tag == "button" {
+                v = String::from("submit");
+            } else if tag == "script" {
+                v = String::from("");
+            }
+        }
+        return web_str(&mut *vm, &v);
+    }
+    if code == 36 {
+        let v = web_reflected_url(&*vm, node, "href");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 37 {
+        let v = web_reflected_url(&*vm, node, "src");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 38 {
+        let v = dom_get_attr(&vm.host.doc, node, "alt");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 39 {
+        let v = dom_get_attr(&vm.host.doc, node, "placeholder");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 40 {
+        // selectedIndex
+        let options = web_by_tag_scope(&*vm, node, "option");
+        let current = web_control_value(&*vm, node);
+        let mut i = 0;
+        while i < options.len() {
+            let v = if dom_has_attr(&vm.host.doc, options[i], "value") {
+                dom_get_attr(&vm.host.doc, options[i], "value")
+            } else {
+                css_trim(&dom_text_content(&vm.host.doc, options[i]))
+            };
+            if v == current {
+                return js_num(i as f64);
+            }
+            i += 1;
+        }
+        return js_num(-1.0);
+    }
+    if code >= 41 && code <= 48 {
+        let rect = web_node_rect(&mut *vm, node);
+        if code == 41 || code == 45 || code == 47 {
+            return js_num(rect[2]);
+        }
+        if code == 42 || code == 46 || code == 48 {
+            return js_num(rect[3]);
+        }
+        if code == 43 {
+            return js_num(rect[1]);
+        }
+        return js_num(rect[0]);
+    }
+    // ---- document ----
+    if kind == 0 {
+        return web_document_getter(&mut *vm, code);
+    }
+    // ---- element extras ----
+    if code == 180 {
+        return js_num(0.0);
+    }
+    if code == 181 {
+        let mut items = web_vals_new();
+        return web_array(&mut *vm, items);
+    }
+    if code == 183 {
+        let options = web_by_tag_scope(&*vm, node, "option");
+        return web_wrap_nodes(&mut *vm, &options);
+    }
+    if code >= 186 && code <= 192 {
+        let href = web_reflected_url(&*vm, node, "href");
+        let mapped = if code == 186 { 121 } else if code == 187 { 122 }
+            else if code == 188 { 123 } else if code == 189 { 125 }
+            else if code == 190 { 126 } else if code == 191 { 127 }
+            else { 128 };
+        return web_location_getter(&mut *vm, mapped, &href);
+    }
+    if code == 193 || code == 194 {
+        let attr = if code == 193 { "width" } else { "height" };
+        let v = net_parse_int(&dom_get_attr(&vm.host.doc, node, attr));
+        return js_num(v as f64);
+    }
+    if code == 195 {
+        return js_bool(true);
+    }
+    if code == 196 {
+        let v = web_reflected_url(&*vm, node, "src");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 197 {
+        return js_bool(dom_has_attr(&vm.host.doc, node, "async"));
+    }
+    if code == 198 {
+        return js_bool(dom_has_attr(&vm.host.doc, node, "defer"));
+    }
+    if code == 199 {
+        let v = dom_get_attr(&vm.host.doc, node, "rel");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 201 || code == 202 {
+        let v = if tag == "textarea" {
+            dom_text_content(&vm.host.doc, node)
+        } else {
+            dom_get_attr(&vm.host.doc, node, "value")
+        };
+        return web_str(&mut *vm, &v);
+    }
+    if code == 203 {
+        return web_str(&mut *vm, "http://www.w3.org/1999/xhtml");
+    }
+    if code == 204 {
+        return js_null();
+    }
+    if code == 205 {
+        let base = vm.host.base_url.clone();
+        return web_str(&mut *vm, &base);
+    }
+    if code == 206 {
+        return js_num(web_element_children(&*vm, node).len() as f64);
+    }
+    if code == 208 || code == 209 {
+        return js_num(0.0);
+    }
+    if code == 230 {
+        let v = dom_get_attr(&vm.host.doc, node, "lang");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 231 {
+        let v = dom_get_attr(&vm.host.doc, node, "dir");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 232 {
+        if dom_has_attr(&vm.host.doc, node, "tabindex") {
+            let v = net_parse_int(&dom_get_attr(&vm.host.doc, node,
+                                                "tabindex"));
+            return js_num(v as f64);
+        }
+        let focusable = tag == "a" || tag == "button" ||
+            tag == "input" || tag == "select" || tag == "textarea";
+        return js_num(if focusable { 0.0 } else { -1.0 });
+    }
+    if code == 233 {
+        let v = css_lower(&dom_get_attr(&vm.host.doc, node,
+                                        "contenteditable"));
+        if v.len() == 0 {
+            return web_str(&mut *vm, "inherit");
+        }
+        return web_str(&mut *vm, &v);
+    }
+    if code == 234 {
+        let v = css_lower(&dom_get_attr(&vm.host.doc, node,
+                                        "draggable"));
+        return js_bool(v == "true");
+    }
+    if code == 235 {
+        let v = css_lower(&dom_get_attr(&vm.host.doc, node,
+                                        "spellcheck"));
+        return js_bool(v != "false");
+    }
+    if code == 236 {
+        return js_null();
+    }
+    if code == 217 {
+        // form element's elements / fieldset etc.
+        let controls = web_descendant_elements(&*vm, node);
+        let mut out: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < controls.len() {
+            let t = vm.host.doc.names[controls[i]].clone();
+            if t == "input" || t == "select" || t == "textarea" ||
+               t == "button" || t == "fieldset" {
+                out.push(controls[i]);
+            }
+            i += 1;
+        }
+        return web_wrap_nodes(&mut *vm, &out);
+    }
+    if code == 218 {
+        // input.form / button.form
+        let form = web_ancestor_tag(&*vm, node, "form");
+        if form < 0 {
+            return js_null();
+        }
+        return web_wrap_node(&mut *vm, form);
+    }
+    if code == 219 {
+        // label.control
+        let for_id = dom_get_attr(&vm.host.doc, node, "for");
+        if for_id.len() > 0 {
+            let control = dom_by_id(&vm.host.doc, &for_id);
+            if control >= 0 {
+                return web_wrap_node(&mut *vm, control);
+            }
+            return js_null();
+        }
+        let inputs = web_by_tag_scope(&*vm, node, "input");
+        if inputs.len() > 0 {
+            return web_wrap_node(&mut *vm, inputs[0]);
+        }
+        return js_null();
+    }
+    if code == 220 {
+        let v = dom_get_attr(&vm.host.doc, node, "htmlFor");
+        let v2 = dom_get_attr(&vm.host.doc, node, "for");
+        return web_str(&mut *vm, if v.len() > 0 { &v } else { &v2 });
+    }
+    if code == 221 {
+        let v = dom_get_attr(&vm.host.doc, node, "action");
+        if v.len() == 0 {
+            return web_str(&mut *vm, "");
+        }
+        let resolved = web_resolve(&*vm, &v);
+        return web_str(&mut *vm, &resolved);
+    }
+    if code == 222 {
+        let v = css_lower(&dom_get_attr(&vm.host.doc, node, "method"));
+        return web_str(&mut *vm, if v.len() > 0 { &v } else { "get" });
+    }
+    if code == 223 {
+        let v = dom_get_attr(&vm.host.doc, node, "target");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 224 {
+        // length: form controls / select options / table rows
+        if tag == "select" {
+            return js_num(web_by_tag_scope(&*vm, node, "option").len()
+                          as f64);
+        }
+        if tag == "form" {
+            let controls = web_descendant_elements(&*vm, node);
+            let mut n = 0;
+            let mut i = 0;
+            while i < controls.len() {
+                let t = vm.host.doc.names[controls[i]].clone();
+                if t == "input" || t == "select" || t == "textarea" ||
+                   t == "button" {
+                    n += 1;
+                }
+                i += 1;
+            }
+            return js_num(n as f64);
+        }
+        return js_num(0.0);
+    }
+    if code == 225 {
+        let v = dom_get_attr(&vm.host.doc, node, "content");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 226 {
+        return js_bool(dom_has_attr(&vm.host.doc, node, "readOnly") ||
+                       dom_has_attr(&vm.host.doc, node, "readonly"));
+    }
+    if code == 227 {
+        return js_bool(dom_has_attr(&vm.host.doc, node, "required"));
+    }
+    if code == 228 {
+        let v = dom_get_attr(&vm.host.doc, node, "min");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 229 {
+        let v = dom_get_attr(&vm.host.doc, node, "max");
+        return web_str(&mut *vm, &v);
+    }
+    return js_undef();
+}
+
+pub fn web_document_getter(vm: &mut JsVm, code: i32) -> JsVal {
+    if code == 60 {
+        let html = vm.host.doc.html;
+        if html < 0 { return js_null(); }
+        return web_wrap_node(&mut *vm, html);
+    }
+    if code == 61 {
+        let head = vm.host.doc.head;
+        if head < 0 { return js_null(); }
+        return web_wrap_node(&mut *vm, head);
+    }
+    if code == 62 {
+        let body = vm.host.doc.body;
+        if body < 0 { return js_null(); }
+        return web_wrap_node(&mut *vm, body);
+    }
+    if code == 63 {
+        let title = dom_title(&vm.host.doc);
+        return web_str(&mut *vm, &title);
+    }
+    if code == 64 {
+        let state = if vm.host.ready_state == 0 { "loading" }
+            else if vm.host.ready_state == 1 { "interactive" }
+            else { "complete" };
+        return web_str(&mut *vm, state);
+    }
+    if code == 65 || code == 66 {
+        let url = vm.host.url.clone();
+        return web_str(&mut *vm, &url);
+    }
+    if code == 67 {
+        let u = url_parse(&vm.host.url.clone());
+        let host = u.host.clone();
+        return web_str(&mut *vm, &host);
+    }
+    if code == 68 {
+        return web_str(&mut *vm, "");
+    }
+    if code == 69 {
+        let u = url_parse(&vm.host.url.clone());
+        if u.valid == 1 {
+            let header = net_jar_header(&vm.host.client.jar, &u);
+            return web_str(&mut *vm, &header);
+        }
+        return web_str(&mut *vm, "");
+    }
+    if code == 70 {
+        let active = vm.host.active_element;
+        if active >= 0 {
+            return web_wrap_node(&mut *vm, active);
+        }
+        let body = vm.host.doc.body;
+        if body >= 0 {
+            return web_wrap_node(&mut *vm, body);
+        }
+        return js_null();
+    }
+    if code == 71 {
+        let current = vm.host.current_script;
+        if current < 0 {
+            return js_null();
+        }
+        return web_wrap_node(&mut *vm, current);
+    }
+    if code == 72 {
+        let nodes = dom_by_tag(&vm.host.doc, "form");
+        return web_wrap_nodes(&mut *vm, &nodes);
+    }
+    if code == 73 {
+        let nodes = dom_by_tag(&vm.host.doc, "img");
+        return web_wrap_nodes(&mut *vm, &nodes);
+    }
+    if code == 74 {
+        let mut out: Vec<i32> = Vec::new();
+        let anchors = dom_by_tag(&vm.host.doc, "a");
+        let mut i = 0;
+        while i < anchors.len() {
+            if dom_has_attr(&vm.host.doc, anchors[i], "href") {
+                out.push(anchors[i]);
+            }
+            i += 1;
+        }
+        return web_wrap_nodes(&mut *vm, &out);
+    }
+    if code == 75 {
+        let nodes = dom_by_tag(&vm.host.doc, "script");
+        return web_wrap_nodes(&mut *vm, &nodes);
+    }
+    if code == 76 {
+        return web_str(&mut *vm, "CSS1Compat");
+    }
+    if code == 77 {
+        return web_str(&mut *vm, "UTF-8");
+    }
+    if code == 78 {
+        return web_str(&mut *vm, "text/html");
+    }
+    if code == 79 {
+        return js_objv(vm.host.obj_location);
+    }
+    if code == 80 {
+        return js_objv(vm.global_obj);
+    }
+    if code == 81 {
+        return js_bool(false);
+    }
+    if code == 82 {
+        return web_str(&mut *vm, "visible");
+    }
+    if code == 83 {
+        let obj = js_plain(&mut *vm);
+        web_method(&mut *vm, obj, "hasFeature", 909, 0);
+        web_method(&mut *vm, obj, "createDocumentType", 912, 0);
+        return js_objv(obj);
+    }
+    if code == 84 {
+        let kids = dom_children(&vm.host.doc, 0);
+        let mut i = 0;
+        while i < kids.len() {
+            if vm.host.doc.kinds[kids[i]] == 1 {
+                return web_wrap_node(&mut *vm, kids[i]);
+            }
+            i += 1;
+        }
+        return js_null();
+    }
+    if code == 210 {
+        let html = vm.host.doc.html;
+        if html < 0 { return js_null(); }
+        return web_wrap_node(&mut *vm, html);
+    }
+    if code == 211 {
+        return js_null();
+    }
+    if code == 212 {
+        let mut items = web_vals_new();
+        return web_array(&mut *vm, items);
+    }
+    return js_undef();
+}
+
+// ---- setter dispatch -----------------------------------------
+
+pub fn web_set_attr_recorded(vm: &mut JsVm, node: i32,
+                             name: &str, value: &str) {
+    let old = dom_get_attr(&vm.host.doc, node, name);
+    web_dom_set_attr(&mut vm.host, node, name, value);
+    web_record_mutation(&mut *vm, "attributes", node,
+                        &web_empty_nodes(), &web_empty_nodes(),
+                        name, &old);
+    if css_starts_with(name, "on") && name.len() > 2 {
+        web_register_inline_handlers(&mut *vm, node);
+    }
+}
+
+pub fn web_setter(vm: &mut JsVm, code: i32, this_v: &JsVal,
+                  value: &JsVal) -> JsVal {
+    if code >= 1000 && code < 2000 {
+        let node = web_style_node_of(&*vm, this_v);
+        if node >= 0 {
+            let names = web_style_prop_names();
+            let idx = code - 1000;
+            if idx < names.len() {
+                let kebab = web_camel_to_kebab(&names[idx].clone());
+                let text = js_to_string(&mut *vm, value);
+                // Strip a trailing !important (priority not kept).
+                let clean = css_trim(&text);
+                let stripped = if css_ends_with(&css_lower(&clean),
+                                                "!important") {
+                    css_trim(&byt_substr(&clean, 0, clean.len() - 10))
+                } else {
+                    clean.clone()
+                };
+                web_style_set(&mut *vm, node, &kebab, &stripped);
+            }
+        }
+        return js_clone(value);
+    }
+    if code >= 2000 {
+        let types = web_event_types();
+        let idx = code - 2000;
+        if idx < types.len() {
+            let target = web_handler_target(&*vm, this_v);
+            if target != -999 {
+                let fn_obj = if value.k == 5 { value.o } else { -1 };
+                web_set_handler(&mut *vm, target,
+                                &types[idx].clone(), fn_obj);
+            }
+        }
+        return js_clone(value);
+    }
+    // Location href and components: record navigation.
+    if this_v.k == 5 && this_v.o == vm.host.obj_location {
+        if code == 120 {
+            let text = js_to_string(&mut *vm, value);
+            let made_nav_url = web_resolve(&*vm, &text);
+            web_host_set_string(&mut vm.host, 3, made_nav_url);
+        } else if code == 127 {
+            let text = js_to_string(&mut *vm, value);
+            let u = url_parse(&vm.host.url.clone());
+            let mut buf: Vec<u8> = Vec::new();
+            byt_push_str(&mut buf, &vm.host.url.clone());
+            // Replace existing fragment crudely.
+            let hash = css_find(&vm.host.url.clone(), "#", 0);
+            let base = if hash >= 0 {
+                byt_substr(&vm.host.url.clone(), 0, hash)
+            } else {
+                vm.host.url.clone()
+            };
+            let mut buf2: Vec<u8> = Vec::new();
+            byt_push_str(&mut buf2, &base);
+            if text.len() > 0 {
+                if !css_starts_with(&text, "#") {
+                    byt_push_str(&mut buf2, "#");
+                }
+                byt_push_str(&mut buf2, &text);
+            }
+            web_host_set_string(&mut vm.host, 1, byt_to_string(&buf2));
+            let _ = u;
+            let _ = buf;
+        }
+        return js_clone(value);
+    }
+    if this_v.k == 5 && web_is_instance(&*vm, this_v.o,
+                                        vm.host.proto_xhr) {
+        return web_xhr_setter(&mut *vm, code, this_v.o, value);
+    }
+    if this_v.k == 5 && web_is_instance(&*vm, this_v.o,
+                                        vm.host.proto_url) {
+        if code == 160 {
+            let text = js_to_string(&mut *vm, value);
+            web_url_set_href(&mut *vm, this_v.o, &text);
+        }
+        return js_clone(value);
+    }
+    let class_node = web_class_node_of(&*vm, this_v);
+    if class_node >= 0 && code == 134 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, class_node, "class", &text);
+        web_refresh_class_list(&mut *vm, class_node);
+        return js_clone(value);
+    }
+    let style_node = web_style_node_of(&*vm, this_v);
+    if style_node >= 0 && code == 135 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, style_node, "style", &text);
+        return js_clone(value);
+    }
+    let node = web_node_of(&*vm, this_v);
+    if node < 0 {
+        return js_clone(value);
+    }
+    let kind = vm.host.doc.kinds[node];
+    let tag = vm.host.doc.names[node].clone();
+    if code == 1 {
+        let text = if value.k == 1 {
+            String::from("")
+        } else {
+            js_to_string(&mut *vm, value)
+        };
+        web_set_text_content(&mut *vm, node, &text);
+        return js_clone(value);
+    }
+    if code == 2 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_inner_html(&mut *vm, node, &text);
+        return js_clone(value);
+    }
+    if code == 3 {
+        // outerHTML: replace node with parsed fragment.
+        let text = js_to_string(&mut *vm, value);
+        let parent = vm.host.doc.parents[node];
+        if parent >= 0 {
+            let fresh = web_parse_fragment(&mut *vm, &text);
+            let mut i = 0;
+            while i < fresh.len() {
+                web_dom_insert_before(&mut vm.host, parent, fresh[i],
+                                  node);
+                web_register_inline_handlers(&mut *vm, fresh[i]);
+                i += 1;
+            }
+            web_remove_node(&mut *vm, node);
+            web_record_mutation(&mut *vm, "childList", parent,
+                                &fresh, &web_empty_nodes(), "", "");
+        }
+        return js_clone(value);
+    }
+    if code == 8 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "id", &text);
+        return js_clone(value);
+    }
+    if code == 9 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "class", &text);
+        return js_clone(value);
+    }
+    if code == 27 {
+        if kind == 3 || kind == 4 {
+            let text = js_to_string(&mut *vm, value);
+            web_set_text_content(&mut *vm, node, &text);
+        }
+        return js_clone(value);
+    }
+    if code == 29 {
+        if js_to_bool(&*vm, value) {
+            web_set_attr_recorded(&mut *vm, node, "hidden", "");
+        } else {
+            let old = dom_get_attr(&vm.host.doc, node, "hidden");
+            web_dom_remove_attr(&mut vm.host, node, "hidden");
+            web_record_mutation(&mut *vm, "attributes", node,
+                                &web_empty_nodes(),
+                                &web_empty_nodes(), "hidden", &old);
+        }
+        return js_clone(value);
+    }
+    if code == 30 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "title", &text);
+        return js_clone(value);
+    }
+    if code == 31 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_control_value(&mut *vm, node, &text);
+        return js_clone(value);
+    }
+    if code == 32 {
+        let on = js_to_bool(&*vm, value);
+        web_set_control_checked(&mut *vm, node, on);
+        return js_clone(value);
+    }
+    if code == 33 {
+        if js_to_bool(&*vm, value) {
+            web_set_attr_recorded(&mut *vm, node, "disabled", "");
+        } else {
+            web_dom_remove_attr(&mut vm.host, node, "disabled");
+            web_bump_mutation(&mut *vm);
+        }
+        return js_clone(value);
+    }
+    if code == 34 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "name", &text);
+        return js_clone(value);
+    }
+    if code == 35 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "type", &text);
+        return js_clone(value);
+    }
+    if code == 36 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "href", &text);
+        return js_clone(value);
+    }
+    if code == 37 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "src", &text);
+        return js_clone(value);
+    }
+    if code == 38 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "alt", &text);
+        return js_clone(value);
+    }
+    if code == 39 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "placeholder", &text);
+        return js_clone(value);
+    }
+    if code == 40 {
+        let idx = js_to_number(&mut *vm, value) as i32;
+        let options = web_by_tag_scope(&*vm, node, "option");
+        if idx >= 0 && idx < options.len() {
+            let opt = options[idx];
+            let v = if dom_has_attr(&vm.host.doc, opt, "value") {
+                dom_get_attr(&vm.host.doc, opt, "value")
+            } else {
+                css_trim(&dom_text_content(&vm.host.doc, opt))
+            };
+            web_set_control_value(&mut *vm, node, &v);
+        }
+        return js_clone(value);
+    }
+    // Document setters.
+    if kind == 0 && code == 63 {
+        let text = js_to_string(&mut *vm, value);
+        let titles = dom_by_tag(&vm.host.doc, "title");
+        if titles.len() > 0 {
+            web_set_text_content(&mut *vm, titles[0], &text);
+        } else if vm.host.doc.head >= 0 {
+            let head = vm.host.doc.head;
+            let t = web_dom_add_node(&mut vm.host, 2, "title", "");
+            web_dom_append_child(&mut vm.host, head, t);
+            web_set_text_content(&mut *vm, t, &text);
+        }
+        return js_clone(value);
+    }
+    if kind == 0 && code == 69 {
+        let text = js_to_string(&mut *vm, value);
+        let u = url_parse(&vm.host.url.clone());
+        if u.valid == 1 {
+            web_net_jar_store(&mut vm.host, &u, &text);
+        }
+        return js_clone(value);
+    }
+    if kind == 0 && code == 62 {
+        let new_body = web_node_of(&*vm, value);
+        if new_body >= 0 && vm.host.doc.names[new_body].clone() == "body" {
+            let old_body = vm.host.doc.body;
+            let html = vm.host.doc.html;
+            if old_body >= 0 && html >= 0 {
+                web_dom_insert_before(&mut vm.host, html, new_body,
+                                  old_body);
+                web_remove_node(&mut *vm, old_body);
+            }
+            web_host_set_body(&mut vm.host, new_body);
+            web_bump_mutation(&mut *vm);
+        }
+        return js_clone(value);
+    }
+    if code == 199 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "rel", &text);
+        return js_clone(value);
+    }
+    if code == 220 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "for", &text);
+        return js_clone(value);
+    }
+    if code == 221 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "action", &text);
+        return js_clone(value);
+    }
+    if code == 222 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "method", &text);
+        return js_clone(value);
+    }
+    if code == 223 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "target", &text);
+        return js_clone(value);
+    }
+    if code == 225 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "content", &text);
+        return js_clone(value);
+    }
+    if code >= 230 && code <= 235 {
+        let attr = if code == 230 { "lang" }
+            else if code == 231 { "dir" }
+            else if code == 232 { "tabindex" }
+            else if code == 233 { "contenteditable" }
+            else if code == 234 { "draggable" }
+            else { "spellcheck" };
+        let text = if code == 234 || code == 235 {
+            if js_to_bool(&*vm, value) {
+                String::from("true")
+            } else {
+                String::from("false")
+            }
+        } else {
+            js_to_string(&mut *vm, value)
+        };
+        web_set_attr_recorded(&mut *vm, node, attr, &text);
+        return js_clone(value);
+    }
+    let _ = tag;
+    return js_clone(value);
+}
+
+// ---- method dispatch (DOM) -----------------------------------
+
+// Argument as a node id: wrapper, or string -> text node.
+pub fn web_arg_node(vm: &mut JsVm, base: i32, argc: i32,
+                    i: i32) -> i32 {
+    let v = js_arg_at(&mut *vm, base, i, argc);
+    let node = web_node_of(&*vm, &v);
+    if node >= 0 {
+        return node;
+    }
+    let text = js_to_string(&mut *vm, &v);
+    return web_dom_add_node(&mut vm.host, 3, "", &text);
+}
+
+pub fn web_dom_method(vm: &mut JsVm, code: i32, this_v: &JsVal,
+                      base: i32, argc: i32) -> JsVal {
+    // Event methods (this = event object).
+    if code >= 150 && code <= 154 {
+        return web_event_method(&mut *vm, code, this_v, base, argc);
+    }
+    // classList methods.
+    let class_node = web_class_node_of(&*vm, this_v);
+    if class_node >= 0 && code >= 100 && code <= 109 {
+        return web_class_method(&mut *vm, code, class_node,
+                                base, argc);
+    }
+    // Style methods.
+    let style_node = web_style_node_of(&*vm, this_v);
+    if style_node >= 0 && code >= 110 && code <= 119 {
+        return web_style_method(&mut *vm, code, style_node,
+                                base, argc);
+    }
+    // Window/global methods that also live on document/element
+    // prototypes (addEventListener etc.) fall through to the
+    // target handling below.
+    let target = web_handler_target(&*vm, this_v);
+    let node = web_node_of(&*vm, this_v);
+    if code == 36 || code == 37 || code == 38 {
+        if target == -999 {
+            return web_throw(&mut *vm, "TypeError",
+                             "Illegal invocation");
+        }
+        if code == 38 {
+            let ev = js_arg_at(&mut *vm, base, 0, argc);
+            if ev.k != 5 {
+                return web_throw(&mut *vm, "TypeError",
+                                 "dispatchEvent: not an Event");
+            }
+            let proceeded = web_dispatch_event(&mut *vm, target,
+                                               ev.o);
+            return js_bool(proceeded);
+        }
+        let ev_type = web_arg_str(&mut *vm, base, argc, 0);
+        let listener = js_arg_at(&mut *vm, base, 1, argc);
+        let mut flags = 0;
+        if argc > 2 {
+            let opts = js_arg_at(&mut *vm, base, 2, argc);
+            if opts.k == 5 {
+                if web_prop_bool(&mut *vm, opts.o, "capture") {
+                    flags = flags | 1;
+                }
+                if web_prop_bool(&mut *vm, opts.o, "once") {
+                    flags = flags | 2;
+                }
+                if web_prop_bool(&mut *vm, opts.o, "passive") {
+                    flags = flags | 4;
+                }
+            } else if js_to_bool(&*vm, &opts) {
+                flags = flags | 1;
+            }
+        }
+        if listener.k == 5 {
+            if code == 36 {
+                web_add_listener(&mut *vm, target, &ev_type,
+                                 listener.o, flags);
+            } else {
+                web_remove_listener(&mut *vm, target, &ev_type,
+                                    listener.o,
+                                    (flags & 1) != 0);
+            }
+        }
+        return js_undef();
+    }
+    if node < 0 {
+        // Window-only methods are handled in webhost dispatch;
+        // anything reaching here with a non-node this is a
+        // plain illegal invocation.
+        return web_throw(&mut *vm, "TypeError",
+                         "Illegal invocation: not a DOM node");
+    }
+    let kind = vm.host.doc.kinds[node];
+    if code == 1 {
+        let child = web_arg_node(&mut *vm, base, argc, 0);
+        if web_insert_node(&mut *vm, node, child, -1) {
+            return web_wrap_node(&mut *vm, child);
+        }
+        return js_undef();
+    }
+    if code == 2 {
+        let child = web_arg_node(&mut *vm, base, argc, 0);
+        let ref_v = js_arg_at(&mut *vm, base, 1, argc);
+        let ref_node = if ref_v.k == 1 || ref_v.k == 0 {
+            -1
+        } else {
+            web_node_of(&*vm, &ref_v)
+        };
+        if web_insert_node(&mut *vm, node, child, ref_node) {
+            return web_wrap_node(&mut *vm, child);
+        }
+        return js_undef();
+    }
+    if code == 3 {
+        let child = web_arg_node(&mut *vm, base, argc, 0);
+        if vm.host.doc.parents[child] != node {
+            return web_throw(&mut *vm, "NotFoundError",
+                             "The node to be removed is not a child");
+        }
+        web_remove_node(&mut *vm, child);
+        return web_wrap_node(&mut *vm, child);
+    }
+    if code == 4 {
+        let new_child = web_arg_node(&mut *vm, base, argc, 0);
+        let old_child = web_arg_node(&mut *vm, base, argc, 1);
+        if vm.host.doc.parents[old_child] != node {
+            return web_throw(&mut *vm, "NotFoundError",
+                             "The node to be replaced is not a child");
+        }
+        if new_child != old_child {
+            if web_insert_node(&mut *vm, node, new_child, old_child) {
+                web_remove_node(&mut *vm, old_child);
+            }
+        }
+        return web_wrap_node(&mut *vm, old_child);
+    }
+    if code == 5 {
+        web_remove_node(&mut *vm, node);
+        return js_undef();
+    }
+    if code == 6 || code == 7 {
+        // append / prepend (nodes or strings)
+        let mut ref_node = -1;
+        if code == 7 {
+            ref_node = vm.host.doc.first_child[node];
+        }
+        let mut i = 0;
+        while i < argc {
+            let child = web_arg_node(&mut *vm, base, argc, i);
+            web_insert_node(&mut *vm, node, child, ref_node);
+            i += 1;
+        }
+        return js_undef();
+    }
+    if code == 8 || code == 9 || code == 10 {
+        // before / after / replaceWith
+        let parent = vm.host.doc.parents[node];
+        if parent < 0 {
+            return js_undef();
+        }
+        let mut ref_node = node;
+        if code == 9 {
+            ref_node = vm.host.doc.next_sibling[node];
+        }
+        let mut i = 0;
+        while i < argc {
+            let child = web_arg_node(&mut *vm, base, argc, i);
+            if child != node {
+                web_insert_node(&mut *vm, parent, child, ref_node);
+            }
+            i += 1;
+        }
+        if code == 10 {
+            web_remove_node(&mut *vm, node);
+        }
+        return js_undef();
+    }
+    if code == 11 {
+        let deep = argc > 0 && web_arg_bool(&mut *vm, base, argc, 0);
+        let copy = web_dom_clone_node(&mut vm.host, node, deep);
+        return web_wrap_node(&mut *vm, copy);
+    }
+    if code == 12 {
+        let other_v = js_arg_at(&mut *vm, base, 0, argc);
+        let other = web_node_of(&*vm, &other_v);
+        if other < 0 {
+            return js_bool(false);
+        }
+        return js_bool(dom_contains(&vm.host.doc, node, other));
+    }
+    if code == 13 {
+        return js_bool(vm.host.doc.first_child[node] >= 0);
+    }
+    if code == 14 {
+        return web_wrap_node(&mut *vm, 0);
+    }
+    if code == 15 {
+        // normalize: merge adjacent text nodes, drop empties.
+        let kids = dom_children(&vm.host.doc, node);
+        let mut prev_text = -1;
+        let mut i = 0;
+        while i < kids.len() {
+            let kid = kids[i];
+            if vm.host.doc.kinds[kid] == 3 {
+                if prev_text >= 0 {
+                    let merged = format!("{}{}",
+                        vm.host.doc.texts[prev_text].clone(),
+                        vm.host.doc.texts[kid].clone());
+                    web_dom_set_text(&mut vm.host, prev_text, &merged);
+                    web_remove_node(&mut *vm, kid);
+                } else if vm.host.doc.texts[kid].len() == 0 {
+                    web_remove_node(&mut *vm, kid);
+                } else {
+                    prev_text = kid;
+                }
+            } else {
+                prev_text = -1;
+                // Recurse into element children via a worklist
+                // would be ideal; one level is the common case
+                // and deeper text still renders identically.
+            }
+            i += 1;
+        }
+        return js_undef();
+    }
+    if code == 16 || code == 17 {
+        let sel = web_arg_str(&mut *vm, base, argc, 0);
+        let found = web_query_all(&mut *vm, node, &sel);
+        if vm.flow == JS_F_THROW {
+            return js_undef();
+        }
+        if code == 16 {
+            if found.len() == 0 {
+                return js_null();
+            }
+            return web_wrap_node(&mut *vm, found[0]);
+        }
+        return web_wrap_nodes(&mut *vm, &found);
+    }
+    if code == 18 {
+        let tag = web_arg_str(&mut *vm, base, argc, 0);
+        let found = web_by_tag_scope(&*vm, node, &tag);
+        return web_wrap_nodes(&mut *vm, &found);
+    }
+    if code == 19 {
+        let names = web_arg_str(&mut *vm, base, argc, 0);
+        let found = web_by_class(&*vm, node, &names);
+        return web_wrap_nodes(&mut *vm, &found);
+    }
+    if code == 20 {
+        let sel = web_arg_str(&mut *vm, base, argc, 0);
+        let sheet = web_parse_selector(&sel);
+        if !web_selector_valid(&sheet) {
+            return web_throw(&mut *vm, "SyntaxError",
+                             "matches: invalid selector");
+        }
+        return js_bool(web_matches_sheet(&*vm, &sheet, node));
+    }
+    if code == 21 {
+        let sel = web_arg_str(&mut *vm, base, argc, 0);
+        let sheet = web_parse_selector(&sel);
+        if !web_selector_valid(&sheet) {
+            return web_throw(&mut *vm, "SyntaxError",
+                             "closest: invalid selector");
+        }
+        let mut cur = node;
+        let mut guard = 0;
+        while cur >= 0 && guard < 100000 {
+            if vm.host.doc.kinds[cur] == 2 &&
+               web_matches_sheet(&*vm, &sheet, cur) {
+                return web_wrap_node(&mut *vm, cur);
+            }
+            cur = vm.host.doc.parents[cur];
+            guard += 1;
+        }
+        return js_null();
+    }
+    if code == 22 {
+        let name = css_lower(&web_arg_str(&mut *vm, base, argc, 0));
+        if !dom_has_attr(&vm.host.doc, node, &name) {
+            return js_null();
+        }
+        let v = dom_get_attr(&vm.host.doc, node, &name);
+        return web_str(&mut *vm, &v);
+    }
+    if code == 23 {
+        let name = css_lower(&web_arg_str(&mut *vm, base, argc, 0));
+        let value = web_arg_str(&mut *vm, base, argc, 1);
+        web_set_attr_recorded(&mut *vm, node, &name, &value);
+        return js_undef();
+    }
+    if code == 24 {
+        let name = css_lower(&web_arg_str(&mut *vm, base, argc, 0));
+        let old = dom_get_attr(&vm.host.doc, node, &name);
+        web_dom_remove_attr(&mut vm.host, node, &name);
+        web_record_mutation(&mut *vm, "attributes", node,
+                            &web_empty_nodes(), &web_empty_nodes(),
+                            &name, &old);
+        return js_undef();
+    }
+    if code == 25 {
+        let name = css_lower(&web_arg_str(&mut *vm, base, argc, 0));
+        return js_bool(dom_has_attr(&vm.host.doc, node, &name));
+    }
+    if code == 26 {
+        let name = css_lower(&web_arg_str(&mut *vm, base, argc, 0));
+        let has = dom_has_attr(&vm.host.doc, node, &name);
+        let force = if argc > 1 {
+            web_arg_bool(&mut *vm, base, argc, 1)
+        } else {
+            !has
+        };
+        if force && !has {
+            web_set_attr_recorded(&mut *vm, node, &name, "");
+        } else if !force && has {
+            web_dom_remove_attr(&mut vm.host, node, &name);
+            web_bump_mutation(&mut *vm);
+        }
+        return js_bool(force);
+    }
+    if code == 27 {
+        let mut items = web_vals_new();
+        let count = vm.host.doc.attr_count[node];
+        let mut i = 0;
+        while i < count {
+            let name = dom_attr_name(&vm.host.doc, node, i);
+            web_vals_push(&mut items, &(web_str(&mut *vm, &name)));
+            i += 1;
+        }
+        return web_array(&mut *vm, items);
+    }
+    if code == 28 || code == 29 || code == 30 {
+        let position = css_lower(&web_arg_str(&mut *vm, base,
+                                               argc, 0));
+        let mut fresh: Vec<i32> = Vec::new();
+        if code == 28 {
+            let html = web_arg_str(&mut *vm, base, argc, 1);
+            fresh = web_parse_fragment(&mut *vm, &html);
+        } else if code == 29 {
+            let el = web_arg_node(&mut *vm, base, argc, 1);
+            fresh.push(el);
+        } else {
+            let text = web_arg_str(&mut *vm, base, argc, 1);
+            let t = web_dom_add_node(&mut vm.host, 3, "", &text);
+            fresh.push(t);
+        }
+        let parent = vm.host.doc.parents[node];
+        let mut i = 0;
+        while i < fresh.len() {
+            if position == "beforebegin" && parent >= 0 {
+                web_insert_node(&mut *vm, parent, fresh[i], node);
+            } else if position == "afterbegin" {
+                let ref_node = vm.host.doc.first_child[node];
+                web_insert_node(&mut *vm, node, fresh[i], ref_node);
+            } else if position == "beforeend" {
+                web_insert_node(&mut *vm, node, fresh[i], -1);
+            } else if position == "afterend" && parent >= 0 {
+                let ref_node = vm.host.doc.next_sibling[node];
+                web_insert_node(&mut *vm, parent, fresh[i], ref_node);
+            }
+            i += 1;
+        }
+        if code == 29 && fresh.len() > 0 {
+            return web_wrap_node(&mut *vm, fresh[0]);
+        }
+        return js_undef();
+    }
+    if code == 31 {
+        web_click(&mut *vm, node);
+        return js_undef();
+    }
+    if code == 32 {
+        web_focus(&mut *vm, node);
+        return js_undef();
+    }
+    if code == 33 {
+        if vm.host.active_element == node {
+            web_focus(&mut *vm, -1);
+        }
+        return js_undef();
+    }
+    if code == 34 {
+        let rect = web_node_rect(&mut *vm, node);
+        return web_rect_obj(&mut *vm, rect[0], rect[1],
+                            rect[2], rect[3]);
+    }
+    if code == 35 || code == 73 {
+        return js_undef();
+    }
+    // Document-only methods.
+    if kind == 0 {
+        return web_document_method(&mut *vm, code, base, argc);
+    }
+    if code == 63 {
+        web_submit_form(&mut *vm, node);
+        return js_undef();
+    }
+    if code == 64 {
+        web_fire(&mut *vm, node, "reset", true, true);
+        return js_undef();
+    }
+    if code == 65 {
+        web_submit_form(&mut *vm, node);
+        return js_undef();
+    }
+    if code == 66 {
+        web_focus(&mut *vm, node);
+        return js_undef();
+    }
+    if code == 67 || code == 68 || code == 71 {
+        return js_undef();
+    }
+    if code == 69 || code == 70 {
+        return js_bool(true);
+    }
+    if code == 55 {
+        let promise = js_promise_new(&mut *vm);
+        let v = js_undef();
+        js_promise_resolve(&mut *vm, promise, &v);
+        return js_objv(promise);
+    }
+    if code == 56 || code == 57 || code == 61 || code == 62 {
+        return js_undef();
+    }
+    if code == 58 {
+        // Element.animate: finished promise, no visual effect.
+        let obj = js_plain(&mut *vm);
+        let promise = js_promise_new(&mut *vm);
+        let v = js_undef();
+        js_promise_resolve(&mut *vm, promise, &v);
+        web_value(&mut *vm, obj, "finished", &js_objv(promise));
+        web_method(&mut *vm, obj, "cancel", 902, 0);
+        web_method(&mut *vm, obj, "play", 902, 0);
+        web_method(&mut *vm, obj, "pause", 902, 0);
+        web_method(&mut *vm, obj, "finish", 902, 0);
+        return js_objv(obj);
+    }
+    if code == 59 {
+        let mut items = web_vals_new();
+        return web_array(&mut *vm, items);
+    }
+    if code == 60 {
+        return js_bool(true);
+    }
+    if code == 245 {
+        // canvas.getContext: 2d stub, webgl honestly null.
+        let ctx_type = web_arg_str(&mut *vm, base, argc, 0);
+        if ctx_type != "2d" {
+            return js_null();
+        }
+        return web_canvas_context(&mut *vm, node);
+    }
+    if code == 247 {
+        return web_str(&mut *vm, "data:,");
+    }
+    return web_throw(&mut *vm, "TypeError",
+                     "Unknown DOM method");
+}
+
+pub fn web_canvas_context(vm: &mut JsVm, node: i32) -> JsVal {
+    let obj = js_plain(&mut *vm);
+    let canvas_v = web_wrap_node(&mut *vm, node);
+    web_value(&mut *vm, obj, "canvas", &canvas_v);
+    let methods = "fillRect strokeRect clearRect beginPath closePath moveTo lineTo quadraticCurveTo bezierCurveTo arc arcTo ellipse rect fill stroke clip save restore translate rotate scale transform setTransform resetTransform drawImage putImageData fillText strokeText setLineDash";
+    let names = css_split_ws(methods);
+    let mut i = 0;
+    while i < names.len() {
+        web_method(&mut *vm, obj, &names[i].clone(), 902, 0);
+        i += 1;
+    }
+    web_method(&mut *vm, obj, "measureText", 903, 1);
+    web_method(&mut *vm, obj, "getImageData", 914, 4);
+    web_method(&mut *vm, obj, "createLinearGradient", 915, 4);
+    web_method(&mut *vm, obj, "createRadialGradient", 915, 6);
+    web_method(&mut *vm, obj, "createPattern", 912, 2);
+    web_set_str(&mut *vm, obj, "fillStyle", "#000000");
+    web_set_str(&mut *vm, obj, "strokeStyle", "#000000");
+    web_set_str(&mut *vm, obj, "font", "10px sans-serif");
+    web_value(&mut *vm, obj, "globalAlpha", &js_num(1.0));
+    web_value(&mut *vm, obj, "lineWidth", &js_num(1.0));
+    return js_objv(obj);
+}
+
+pub fn web_document_method(vm: &mut JsVm, code: i32,
+                           base: i32, argc: i32) -> JsVal {
+    if code == 40 {
+        let name = web_arg_str(&mut *vm, base, argc, 0);
+        let mut out: Vec<i32> = Vec::new();
+        let els = dom_elements(&vm.host.doc);
+        let mut i = 0;
+        while i < els.len() {
+            if dom_get_attr(&vm.host.doc, els[i], "name") == name {
+                out.push(els[i]);
+            }
+            i += 1;
+        }
+        return web_wrap_nodes(&mut *vm, &out);
+    }
+    if code == 41 || code == 230 {
+        let raw = web_arg_str(&mut *vm, base, argc, 0);
+        let tag = css_lower(&css_trim(&raw));
+        if tag.len() == 0 {
+            return web_throw(&mut *vm, "InvalidCharacterError",
+                             "createElement: empty tag name");
+        }
+        let el = web_dom_add_node(&mut vm.host, 2, &tag, "");
+        // Custom element constructor recorded but not upgraded
+        // (documented): the element is a plain HTMLElement.
+        return web_wrap_node(&mut *vm, el);
+    }
+    if code == 42 {
+        let text = if argc > 0 {
+            web_arg_str(&mut *vm, base, argc, 0)
+        } else {
+            String::from("")
+        };
+        let t = web_dom_add_node(&mut vm.host, 3, "", &text);
+        return web_wrap_node(&mut *vm, t);
+    }
+    if code == 43 {
+        let text = if argc > 0 {
+            web_arg_str(&mut *vm, base, argc, 0)
+        } else {
+            String::from("")
+        };
+        let t = web_dom_add_node(&mut vm.host, 4, "", &text);
+        return web_wrap_node(&mut *vm, t);
+    }
+    if code == 44 {
+        let f = web_dom_add_node(&mut vm.host, 5, "", "");
+        return web_wrap_node(&mut *vm, f);
+    }
+    if code == 45 {
+        let id = web_arg_str(&mut *vm, base, argc, 0);
+        let found = dom_by_id(&vm.host.doc, &id);
+        if found < 0 {
+            return js_null();
+        }
+        return web_wrap_node(&mut *vm, found);
+    }
+    if code == 46 || code == 47 {
+        // document.write: scripts run after parsing in this
+        // stage, so written markup is appended to body (or
+        // html) instead of parser-inserted. Documented.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < argc {
+            byt_push_str(&mut buf,
+                         &web_arg_str(&mut *vm, base, argc, i));
+            i += 1;
+        }
+        if code == 47 {
+            byt_push_str(&mut buf, "\n");
+        }
+        let html = byt_to_string(&buf);
+        let parent = if vm.host.current_script >= 0 &&
+                        vm.host.doc.parents[vm.host.current_script] >= 0 {
+            vm.host.doc.parents[vm.host.current_script]
+        } else if vm.host.doc.body >= 0 {
+            vm.host.doc.body
+        } else {
+            vm.host.doc.html
+        };
+        if parent >= 0 {
+            let fresh = web_parse_fragment(&mut *vm, &html);
+            let mut k = 0;
+            while k < fresh.len() {
+                web_insert_node(&mut *vm, parent, fresh[k], -1);
+                k += 1;
+            }
+        }
+        return js_undef();
+    }
+    if code == 48 {
+        return web_wrap_node(&mut *vm, 0);
+    }
+    if code == 49 {
+        return js_undef();
+    }
+    if code == 50 {
+        return js_bool(true);
+    }
+    if code == 51 {
+        let ev_type = css_lower(&web_arg_str(&mut *vm, base,
+                                             argc, 0));
+        let name = if css_starts_with(&ev_type, "mouse") {
+            "click"
+        } else if css_starts_with(&ev_type, "key") {
+            "keydown"
+        } else {
+            "event"
+        };
+        let ev = web_make_event(&mut *vm, name, false, false,
+                                false);
+        return js_objv(ev);
+    }
+    if code == 52 {
+        return js_null();
+    }
+    if code == 53 {
+        return web_selection_obj(&mut *vm);
+    }
+    if code == 54 {
+        return js_bool(false);
+    }
+    if code == 231 {
+        let name = css_lower(&web_arg_str(&mut *vm, base, argc, 0));
+        let obj = js_plain(&mut *vm);
+        web_set_str(&mut *vm, obj, "name", &name);
+        web_set_str(&mut *vm, obj, "value", "");
+        web_set_str(&mut *vm, obj, "localName", &name);
+        return js_objv(obj);
+    }
+    if code == 232 || code == 233 {
+        let other = web_arg_node(&mut *vm, base, argc, 0);
+        let deep = argc > 1 && web_arg_bool(&mut *vm, base, argc, 1);
+        if code == 232 {
+            let copy = web_dom_clone_node(&mut vm.host, other, deep);
+            return web_wrap_node(&mut *vm, copy);
+        }
+        web_remove_node(&mut *vm, other);
+        return web_wrap_node(&mut *vm, other);
+    }
+    if code == 234 || code == 235 {
+        // TreeWalker/NodeIterator over a snapshot.
+        let root_v = js_arg_at(&mut *vm, base, 0, argc);
+        let root = web_node_of(&*vm, &root_v);
+        let obj = js_plain(&mut *vm);
+        web_value(&mut *vm, obj, "root", &root_v);
+        web_value(&mut *vm, obj, "currentNode", &root_v);
+        if root >= 0 {
+            let nodes = dom_subtree(&vm.host.doc, root);
+            let wrapped = web_wrap_nodes(&mut *vm, &nodes);
+            let hn = js_intern(&mut *vm, "__ferWalkNodes");
+            js_prop_define(&mut *vm, obj, hn, &wrapped,
+                           JS_P_W | JS_P_C);
+            let hi = js_intern(&mut *vm, "__ferWalkIdx");
+            js_prop_define(&mut *vm, obj, hi, &js_num(0.0),
+                           JS_P_W | JS_P_C);
+        }
+        web_method(&mut *vm, obj, "nextNode", 916, 0);
+        web_method(&mut *vm, obj, "previousNode", 917, 0);
+        web_method(&mut *vm, obj, "firstChild", 912, 0);
+        web_method(&mut *vm, obj, "nextSibling", 912, 0);
+        return js_objv(obj);
+    }
+    return web_throw(&mut *vm, "TypeError",
+                     "Unknown document method");
+}
+
+pub fn web_selection_obj(vm: &mut JsVm) -> JsVal {
+    let obj = js_plain(&mut *vm);
+    web_value(&mut *vm, obj, "anchorNode", &js_null());
+    web_value(&mut *vm, obj, "focusNode", &js_null());
+    web_value(&mut *vm, obj, "anchorOffset", &js_num(0.0));
+    web_value(&mut *vm, obj, "focusOffset", &js_num(0.0));
+    web_value(&mut *vm, obj, "isCollapsed", &js_bool(true));
+    web_value(&mut *vm, obj, "rangeCount", &js_num(0.0));
+    web_set_str(&mut *vm, obj, "type", "None");
+    web_method(&mut *vm, obj, "toString", 910, 0);
+    web_method(&mut *vm, obj, "removeAllRanges", 902, 0);
+    web_method(&mut *vm, obj, "addRange", 902, 1);
+    web_method(&mut *vm, obj, "collapse", 902, 2);
+    web_method(&mut *vm, obj, "selectAllChildren", 902, 1);
+    web_method(&mut *vm, obj, "getRangeAt", 912, 1);
+    return js_objv(obj);
+}
+
+pub fn web_event_method(vm: &mut JsVm, code: i32, this_v: &JsVal,
+                        base: i32, argc: i32) -> JsVal {
+    if this_v.k != 5 {
+        return js_undef();
+    }
+    let obj = this_v.o;
+    if code == 150 {
+        if web_event_flag(&mut *vm, obj, "cancelable") {
+            web_value(&mut *vm, obj, "defaultPrevented",
+                      &js_bool(true));
+            web_value(&mut *vm, obj, "returnValue",
+                      &js_bool(false));
+        }
+        return js_undef();
+    }
+    if code == 151 {
+        let n = js_intern(&mut *vm, "__ferStop");
+        js_prop_define(&mut *vm, obj, n, &js_bool(true),
+                       JS_P_W | JS_P_C);
+        return js_undef();
+    }
+    if code == 152 {
+        let n = js_intern(&mut *vm, "__ferStopImm");
+        js_prop_define(&mut *vm, obj, n, &js_bool(true),
+                       JS_P_W | JS_P_C);
+        let n2 = js_intern(&mut *vm, "__ferStop");
+        js_prop_define(&mut *vm, obj, n2, &js_bool(true),
+                       JS_P_W | JS_P_C);
+        return js_undef();
+    }
+    if code == 153 {
+        let path = web_get_prop(&mut *vm, obj, "__ferPath");
+        if path.k == 5 {
+            return path;
+        }
+        let mut items = web_vals_new();
+        return web_array(&mut *vm, items);
+    }
+    if code == 154 {
+        let ev_type = web_arg_str(&mut *vm, base, argc, 0);
+        let bubbles = argc > 1 && web_arg_bool(&mut *vm, base,
+                                                argc, 1);
+        let cancelable = argc > 2 && web_arg_bool(&mut *vm, base,
+                                                   argc, 2);
+        web_set_str(&mut *vm, obj, "type", &ev_type);
+        web_value(&mut *vm, obj, "bubbles", &js_bool(bubbles));
+        web_value(&mut *vm, obj, "cancelable",
+                  &js_bool(cancelable));
+        return js_undef();
+    }
+    return js_undef();
+}
+
+pub fn web_class_method(vm: &mut JsVm, code: i32, node: i32,
+                        base: i32, argc: i32) -> JsVal {
+    let mut tokens = web_class_tokens(&*vm, node);
+    if code == 100 {
+        let mut i = 0;
+        while i < argc {
+            let token = web_arg_str(&mut *vm, base, argc, i);
+            if token.len() > 0 &&
+               !css_token_contains(&dom_get_attr(&vm.host.doc, node,
+                                                 "class"), &token) {
+                let mut exists = false;
+                let mut k = 0;
+                while k < tokens.len() {
+                    if tokens[k].clone() == token {
+                        exists = true;
+                    }
+                    k += 1;
+                }
+                if !exists {
+                    tokens.push(token);
+                }
+            }
+            i += 1;
+        }
+        web_set_class_tokens(&mut *vm, node, &tokens);
+        web_refresh_class_list(&mut *vm, node);
+        return js_undef();
+    }
+    if code == 101 {
+        let mut i = 0;
+        while i < argc {
+            let token = web_arg_str(&mut *vm, base, argc, i);
+            let mut kept: Vec<String> = Vec::new();
+            let mut k = 0;
+            while k < tokens.len() {
+                if tokens[k].clone() != token {
+                    kept.push(tokens[k].clone());
+                }
+                k += 1;
+            }
+            tokens = kept;
+            i += 1;
+        }
+        web_set_class_tokens(&mut *vm, node, &tokens);
+        web_refresh_class_list(&mut *vm, node);
+        return js_undef();
+    }
+    if code == 102 {
+        let token = web_arg_str(&mut *vm, base, argc, 0);
+        let mut present = false;
+        let mut k = 0;
+        while k < tokens.len() {
+            if tokens[k].clone() == token {
+                present = true;
+            }
+            k += 1;
+        }
+        let force = if argc > 1 {
+            web_arg_bool(&mut *vm, base, argc, 1)
+        } else {
+            !present
+        };
+        if force && !present {
+            tokens.push(token);
+        } else if !force && present {
+            let mut kept: Vec<String> = Vec::new();
+            let mut j = 0;
+            while j < tokens.len() {
+                if tokens[j].clone() != token {
+                    kept.push(tokens[j].clone());
+                }
+                j += 1;
+            }
+            tokens = kept;
+        }
+        web_set_class_tokens(&mut *vm, node, &tokens);
+        web_refresh_class_list(&mut *vm, node);
+        return js_bool(force);
+    }
+    if code == 103 {
+        let token = web_arg_str(&mut *vm, base, argc, 0);
+        let cls = dom_get_attr(&vm.host.doc, node, "class");
+        return js_bool(css_token_contains(&cls, &token));
+    }
+    if code == 104 {
+        let old_token = web_arg_str(&mut *vm, base, argc, 0);
+        let new_token = web_arg_str(&mut *vm, base, argc, 1);
+        let mut found = false;
+        let mut k = 0;
+        while k < tokens.len() {
+            if tokens[k].clone() == old_token {
+                tokens[k] = new_token.clone();
+                found = true;
+            }
+            k += 1;
+        }
+        if found {
+            web_set_class_tokens(&mut *vm, node, &tokens);
+            web_refresh_class_list(&mut *vm, node);
+        }
+        return js_bool(found);
+    }
+    if code == 105 {
+        let idx = web_arg_num(&mut *vm, base, argc, 0) as i32;
+        if idx >= 0 && idx < tokens.len() {
+            return web_str(&mut *vm, &tokens[idx].clone());
+        }
+        return js_null();
+    }
+    if code == 106 {
+        let v = dom_get_attr(&vm.host.doc, node, "class");
+        return web_str(&mut *vm, &v);
+    }
+    if code == 107 {
+        // forEach(callback, thisArg)
+        let cb = js_arg_at(&mut *vm, base, 0, argc);
+        let this_arg = js_arg_at(&mut *vm, base, 1, argc);
+        let mut i = 0;
+        while i < tokens.len() {
+            let mut args = web_vals_new();
+            web_vals_push(&mut args, &(web_str(&mut *vm, &tokens[i].clone())));
+            web_vals_push(&mut args, &(js_num(i as f64)));
+            web_call(&mut *vm, &cb, &this_arg, args);
+            if vm.flow == JS_F_THROW {
+                return js_undef();
+            }
+            i += 1;
+        }
+        return js_undef();
+    }
+    return js_undef();
+}
+
+pub fn web_style_method(vm: &mut JsVm, code: i32, node: i32,
+                        base: i32, argc: i32) -> JsVal {
+    if code == 110 {
+        let prop = css_lower(&web_arg_str(&mut *vm, base, argc, 0));
+        let value = web_style_get(&*vm, node, &prop);
+        return web_str(&mut *vm, &value);
+    }
+    if code == 111 {
+        let prop = css_lower(&web_arg_str(&mut *vm, base, argc, 0));
+        let value = web_arg_str(&mut *vm, base, argc, 1);
+        web_style_set(&mut *vm, node, &prop, &css_trim(&value));
+        return js_undef();
+    }
+    if code == 112 {
+        let prop = css_lower(&web_arg_str(&mut *vm, base, argc, 0));
+        let old = web_style_get(&*vm, node, &prop);
+        web_style_set(&mut *vm, node, &prop, "");
+        return web_str(&mut *vm, &old);
+    }
+    if code == 113 {
+        return web_str(&mut *vm, "");
+    }
+    if code == 114 {
+        let idx = web_arg_num(&mut *vm, base, argc, 0) as i32;
+        let sheet = web_style_decls(&*vm, node);
+        if idx >= 0 && idx < sheet.decl_prop.len() {
+            return web_str(&mut *vm, &sheet.decl_prop[idx].clone());
+        }
+        return web_str(&mut *vm, "");
+    }
+    return js_undef();
+}

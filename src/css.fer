@@ -1,0 +1,3147 @@
+// css — CSS tokenizer/parser, selector arena, matching (Stage 2).
+//
+// Same arena idiom as the DOM: parallel Vec columns, i32 ids, no
+// Vec<struct>, no closures. A Stylesheet holds four arenas:
+//
+//   rules      one row per selector (comma lists are expanded into
+//              one rule per selector, sharing the declaration range;
+//              specificity and matching are per-selector anyway)
+//   compounds  a selector is a chain of compounds; each compound
+//              stores the combinator joining it to the previous one
+//              (0 first, 1 descendant, 2 child, 3 adjacent sibling,
+//              4 general sibling)
+//   simples    simple selectors inside a compound (kind codes
+//              below); nth-child stores its an+b in simp_a/simp_b
+//   decls      longhand declarations only: shorthands (margin,
+//              padding, border*, background, font, list-style,
+//              overflow) are expanded at parse time, values kept
+//              as raw trimmed strings for the cascade to resolve
+//              (var() needs per-element custom properties, so
+//              values cannot be fully resolved here)
+//
+// Origins: 0 user-agent, 1 author. Inline style is parsed with
+// css_parse_declarations and handled by the cascade directly.
+//
+// Error recovery follows CSS Syntax: a bad declaration is skipped
+// to the next ';' or '}', a rule with an invalid selector in its
+// list is dropped whole (rule_dropped), unknown at-rules are
+// skipped with their block, unterminated constructs end at EOF.
+// @import is recorded in `imports`, never fetched (Stage 4).
+// @media width/height/orientation conditions are stored per rule
+// and evaluated against the viewport at cascade time; @supports
+// is approximated (see css_supports_ok).
+//
+// Simple selector kinds:
+//   0 universal        1 type            2 class          3 id
+//   4 [attr]           5 [attr=v]        6 [attr~=v]      7 [attr|=v]
+//   8 [attr^=v]        9 [attr$=v]      10 [attr*=v]
+//  11 :first-child    12 :last-child    13 :nth-child    14 :root
+//  15 :empty          16 :link          17 :only-child   18 :nth-of-type
+//  19 :first-of-type  20 :last-of-type  21 :checked      22 :disabled
+//  23 :enabled        24 dynamic pseudo (:hover etc, never matches
+//                      in a static computed-style pass)
+//  25 :not(compound)  inner simples live in the not_* arena,
+//                      simp_a/simp_b = range there
+//  26 ::pseudo-element (parsed so it does not poison a selector
+//                      list; never matches an element — pseudo
+//                      boxes are Stage 3 generated content)
+
+pub struct Stylesheet {
+    rule_sel_first: Vec<i32>,
+    rule_sel_count: Vec<i32>,
+    rule_decl_first: Vec<i32>,
+    rule_decl_count: Vec<i32>,
+    rule_origin: Vec<i32>,
+    rule_order: Vec<i32>,
+    rule_spec_a: Vec<i32>,
+    rule_spec_b: Vec<i32>,
+    rule_spec_c: Vec<i32>,
+    rule_media_min_w: Vec<f64>,
+    rule_media_max_w: Vec<f64>,
+    rule_media_min_h: Vec<f64>,
+    rule_media_max_h: Vec<f64>,
+    rule_media_orient: Vec<i32>, // 0 any, 1 portrait, 2 landscape
+    rule_media_never: Vec<i32>,
+    rule_dropped: Vec<i32>,
+    rule_key_kind: Vec<i32>, // rightmost-compound index key: 0 any, 1 type, 2 class, 3 id
+    rule_key_name: Vec<String>,
+    comp_first: Vec<i32>,
+    comp_count: Vec<i32>,
+    comp_combinator: Vec<i32>,
+    simp_kind: Vec<i32>,
+    simp_name: Vec<String>,
+    simp_value: Vec<String>,
+    simp_a: Vec<i32>,
+    simp_b: Vec<i32>,
+    not_kind: Vec<i32>,
+    not_name: Vec<String>,
+    not_value: Vec<String>,
+    not_a: Vec<i32>,
+    not_b: Vec<i32>,
+    decl_prop: Vec<String>,
+    decl_value: Vec<String>,
+    decl_important: Vec<i32>,
+    imports: Vec<String>,
+    next_order: i32,
+    parse_errors: i32,
+    skipped_decls: i32,
+    skipped_rules: i32,
+}
+
+pub fn css_new_sheet() -> Stylesheet {
+    let a1: Vec<i32> = Vec::new();
+    let a2: Vec<i32> = Vec::new();
+    let a3: Vec<i32> = Vec::new();
+    let a4: Vec<i32> = Vec::new();
+    let a5: Vec<i32> = Vec::new();
+    let a6: Vec<i32> = Vec::new();
+    let a7: Vec<i32> = Vec::new();
+    let a8: Vec<i32> = Vec::new();
+    let a9: Vec<i32> = Vec::new();
+    let f1: Vec<f64> = Vec::new();
+    let f2: Vec<f64> = Vec::new();
+    let f3: Vec<f64> = Vec::new();
+    let f4: Vec<f64> = Vec::new();
+    let a10: Vec<i32> = Vec::new();
+    let a11: Vec<i32> = Vec::new();
+    let a12: Vec<i32> = Vec::new();
+    let a13: Vec<i32> = Vec::new();
+    let s1: Vec<String> = Vec::new();
+    let a14: Vec<i32> = Vec::new();
+    let a15: Vec<i32> = Vec::new();
+    let a16: Vec<i32> = Vec::new();
+    let a17: Vec<i32> = Vec::new();
+    let s2: Vec<String> = Vec::new();
+    let s3: Vec<String> = Vec::new();
+    let a18: Vec<i32> = Vec::new();
+    let a19: Vec<i32> = Vec::new();
+    let nk: Vec<i32> = Vec::new();
+    let nn: Vec<String> = Vec::new();
+    let nv: Vec<String> = Vec::new();
+    let na: Vec<i32> = Vec::new();
+    let nb: Vec<i32> = Vec::new();
+    let s4: Vec<String> = Vec::new();
+    let s5: Vec<String> = Vec::new();
+    let a20: Vec<i32> = Vec::new();
+    let s6: Vec<String> = Vec::new();
+    return Stylesheet {
+        rule_sel_first: a1,
+        rule_sel_count: a2,
+        rule_decl_first: a3,
+        rule_decl_count: a4,
+        rule_origin: a5,
+        rule_order: a6,
+        rule_spec_a: a7,
+        rule_spec_b: a8,
+        rule_spec_c: a9,
+        rule_media_min_w: f1,
+        rule_media_max_w: f2,
+        rule_media_min_h: f3,
+        rule_media_max_h: f4,
+        rule_media_orient: a10,
+        rule_media_never: a11,
+        rule_dropped: a12,
+        rule_key_kind: a13,
+        rule_key_name: s1,
+        comp_first: a14,
+        comp_count: a15,
+        comp_combinator: a16,
+        simp_kind: a17,
+        simp_name: s2,
+        simp_value: s3,
+        simp_a: a18,
+        simp_b: a19,
+        not_kind: nk,
+        not_name: nn,
+        not_value: nv,
+        not_a: na,
+        not_b: nb,
+        decl_prop: s4,
+        decl_value: s5,
+        decl_important: a20,
+        imports: s6,
+        next_order: 0,
+        parse_errors: 0,
+        skipped_decls: 0,
+        skipped_rules: 0,
+    };
+}
+
+pub fn css_rule_count(sheet: &Stylesheet) -> i32 {
+    return sheet.rule_sel_first.len();
+}
+
+pub fn css_decl_count(sheet: &Stylesheet) -> i32 {
+    return sheet.decl_prop.len();
+}
+
+// ---- small string helpers (byte-oriented; CSS delimiters are ASCII) ----
+
+pub fn css_lower(s: &str) -> String {
+    return byt_lower_substr(s, 0, s.len());
+}
+
+pub fn css_trim(s: &str) -> String {
+    let mut a = 0;
+    let mut b = s.len();
+    while a < b && byt_is_ws(s[a] as i32) {
+        a += 1;
+    }
+    while b > a && byt_is_ws(s[b - 1] as i32) {
+        b -= 1;
+    }
+    return byt_substr(s, a, b);
+}
+
+pub fn css_starts_with(s: &str, prefix: &str) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if s[i] as i32 != prefix[i] as i32 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn css_ends_with(s: &str, suffix: &str) -> bool {
+    if s.len() < suffix.len() {
+        return false;
+    }
+    let off = s.len() - suffix.len();
+    let mut i = 0;
+    while i < suffix.len() {
+        if s[off + i] as i32 != suffix[i] as i32 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Index of needle in s at/after `from`, or -1. Byte search.
+pub fn css_find(s: &str, needle: &str, from: i32) -> i32 {
+    if needle.len() == 0 {
+        return from;
+    }
+    let mut i = from;
+    while i + needle.len() <= s.len() {
+        let mut ok = true;
+        let mut j = 0;
+        while j < needle.len() {
+            if s[i + j] as i32 != needle[j] as i32 {
+                ok = false;
+            }
+            j += 1;
+        }
+        if ok {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Split on top-level whitespace, respecting (), [] and strings.
+// "1px solid rgb(1, 2, 3)" -> ["1px", "solid", "rgb(1, 2, 3)"].
+pub fn css_split_ws(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut depth = 0;
+    let mut quote = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if quote != 0 {
+            buf.push(c as u8);
+            if c == 92 && i + 1 < s.len() {
+                i += 1;
+                buf.push(s[i] as u8);
+            } else if c == quote {
+                quote = 0;
+            }
+        } else if c == 34 || c == 39 {
+            quote = c;
+            buf.push(c as u8);
+        } else if c == 40 || c == 91 {
+            depth += 1;
+            buf.push(c as u8);
+        } else if c == 41 || c == 93 {
+            if depth > 0 {
+                depth -= 1;
+            }
+            buf.push(c as u8);
+        } else if byt_is_ws(c) && depth == 0 {
+            if buf.len() > 0 {
+                out.push(byt_to_string(&buf));
+                let fresh: Vec<u8> = Vec::new();
+                buf = fresh;
+            }
+        } else {
+            buf.push(c as u8);
+        }
+        i += 1;
+    }
+    if buf.len() > 0 {
+        out.push(byt_to_string(&buf));
+    }
+    return out;
+}
+
+// Split on a top-level separator byte (usually ','), trimmed parts.
+pub fn css_split_top(s: &str, sep: i32) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut depth = 0;
+    let mut quote = 0;
+    let mut start = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if quote != 0 {
+            if c == 92 {
+                i += 1;
+            } else if c == quote {
+                quote = 0;
+            }
+        } else if c == 34 || c == 39 {
+            quote = c;
+        } else if c == 40 || c == 91 || c == 123 {
+            depth += 1;
+        } else if c == 41 || c == 93 || c == 125 {
+            if depth > 0 {
+                depth -= 1;
+            }
+        } else if c == sep && depth == 0 {
+            out.push(css_trim(&byt_substr(s, start, i)));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(css_trim(&byt_substr(s, start, s.len())));
+    return out;
+}
+
+// Whitespace-separated token membership (class lists, rel, ~="").
+pub fn css_token_contains(list: &str, token: &str) -> bool {
+    if token.len() == 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < list.len() {
+        while i < list.len() && byt_is_ws(list[i] as i32) {
+            i += 1;
+        }
+        let start = i;
+        while i < list.len() && !byt_is_ws(list[i] as i32) {
+            i += 1;
+        }
+        if i - start == token.len() {
+            let mut ok = true;
+            let mut j = 0;
+            while j < token.len() {
+                if list[start + j] as i32 != token[j] as i32 {
+                    ok = false;
+                }
+                j += 1;
+            }
+            if ok {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+pub fn css_split_tokens(list: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < list.len() {
+        while i < list.len() && byt_is_ws(list[i] as i32) {
+            i += 1;
+        }
+        let start = i;
+        while i < list.len() && !byt_is_ws(list[i] as i32) {
+            i += 1;
+        }
+        if i > start {
+            out.push(byt_substr(list, start, i));
+        }
+    }
+    return out;
+}
+
+// ---- numbers, lengths, colors (value primitives for the cascade) ----
+
+pub struct CssNum {
+    value: f64,
+    len: i32, // bytes consumed
+    ok: i32,
+}
+
+// Parse a CSS <number> prefix: [+-]? (digits [.digits]? | .digits)
+// ([eE][+-]?digits)?. Hand-rolled: Ferra has no float parse that
+// reports where it stopped, and values arrive as "1.6em" etc.
+pub fn css_parse_number(s: &str) -> CssNum {
+    let n = s.len();
+    let mut i = 0;
+    let mut sign = 1.0;
+    if i < n && (s[i] as i32 == 43 || s[i] as i32 == 45) {
+        if s[i] as i32 == 45 {
+            sign = -1.0;
+        }
+        i += 1;
+    }
+    let mut value = 0.0;
+    let mut digits = 0;
+    while i < n && s[i] as i32 >= 48 && s[i] as i32 <= 57 {
+        value = value * 10.0 + (s[i] as i32 - 48) as f64;
+        digits += 1;
+        i += 1;
+    }
+    if i < n && s[i] as i32 == 46 {
+        // '.' only part of the number if a digit follows.
+        if i + 1 < n && s[i + 1] as i32 >= 48 && s[i + 1] as i32 <= 57 {
+            i += 1;
+            let mut scale = 0.1;
+            while i < n && s[i] as i32 >= 48 && s[i] as i32 <= 57 {
+                value += (s[i] as i32 - 48) as f64 * scale;
+                scale = scale * 0.1;
+                digits += 1;
+                i += 1;
+            }
+        }
+    }
+    if digits == 0 {
+        return CssNum { value: 0.0, len: 0, ok: 0 };
+    }
+    if i < n && (s[i] as i32 == 101 || s[i] as i32 == 69) {
+        let mut j = i + 1;
+        let mut esign = 1;
+        if j < n && (s[j] as i32 == 43 || s[j] as i32 == 45) {
+            if s[j] as i32 == 45 {
+                esign = -1;
+            }
+            j += 1;
+        }
+        let mut exp = 0;
+        let mut edigits = 0;
+        while j < n && s[j] as i32 >= 48 && s[j] as i32 <= 57 {
+            exp = exp * 10 + (s[j] as i32 - 48);
+            edigits += 1;
+            j += 1;
+        }
+        if edigits > 0 {
+            if exp > 300 {
+                exp = 300;
+            }
+            let mut k = 0;
+            while k < exp {
+                if esign > 0 {
+                    value = value * 10.0;
+                } else {
+                    value = value / 10.0;
+                }
+                k += 1;
+            }
+            i = j;
+        }
+    }
+    return CssNum { value: sign * value, len: i, ok: 1 };
+}
+
+pub struct CssLen {
+    kind: i32, // 0 invalid, 1 resolved px, 2 percent, 3 auto/none keyword
+    px: f64,
+    pct: f64, // percent number (50 means 50%) when kind == 2
+}
+
+pub fn css_len_invalid() -> CssLen {
+    return CssLen { kind: 0, px: 0.0, pct: 0.0 };
+}
+
+// Parse one length/percentage token. em/rem/vw/vh/pt/pc/in/cm/mm
+// resolve to px here; % stays symbolic (kind 2) because its base
+// is the containing block, which only layout knows. ex/ch are
+// approximated as 0.5em (no font metrics until Stage 3/4).
+// Unitless is accepted as px (spec allows only 0; lenient here,
+// noted in README). calc()/min()/max()/clamp() are not supported
+// yet and parse as invalid.
+pub fn css_parse_length(tok: &str, em: f64, rem: f64, vw: f64, vh: f64) -> CssLen {
+    let t = css_lower(&css_trim(tok));
+    if t == "auto" || t == "none" || t == "normal" {
+        return CssLen { kind: 3, px: 0.0, pct: 0.0 };
+    }
+    let num = css_parse_number(&t);
+    if num.ok == 0 {
+        return css_len_invalid();
+    }
+    let unit = byt_substr(&t, num.len, t.len());
+    let v = num.value;
+    if unit == "" || unit == "px" {
+        return CssLen { kind: 1, px: v, pct: 0.0 };
+    }
+    if unit == "%" {
+        return CssLen { kind: 2, px: 0.0, pct: v };
+    }
+    if unit == "em" {
+        return CssLen { kind: 1, px: v * em, pct: 0.0 };
+    }
+    if unit == "rem" {
+        return CssLen { kind: 1, px: v * rem, pct: 0.0 };
+    }
+    if unit == "vw" || unit == "svw" || unit == "dvw" || unit == "lvw" {
+        return CssLen { kind: 1, px: v * vw / 100.0, pct: 0.0 };
+    }
+    if unit == "vh" || unit == "svh" || unit == "dvh" || unit == "lvh" {
+        return CssLen { kind: 1, px: v * vh / 100.0, pct: 0.0 };
+    }
+    if unit == "vmin" {
+        let m = if vw < vh { vw } else { vh };
+        return CssLen { kind: 1, px: v * m / 100.0, pct: 0.0 };
+    }
+    if unit == "vmax" {
+        let m = if vw > vh { vw } else { vh };
+        return CssLen { kind: 1, px: v * m / 100.0, pct: 0.0 };
+    }
+    if unit == "pt" {
+        return CssLen { kind: 1, px: v * 96.0 / 72.0, pct: 0.0 };
+    }
+    if unit == "pc" {
+        return CssLen { kind: 1, px: v * 16.0, pct: 0.0 };
+    }
+    if unit == "in" {
+        return CssLen { kind: 1, px: v * 96.0, pct: 0.0 };
+    }
+    if unit == "cm" {
+        return CssLen { kind: 1, px: v * 96.0 / 2.54, pct: 0.0 };
+    }
+    if unit == "mm" {
+        return CssLen { kind: 1, px: v * 96.0 / 25.4, pct: 0.0 };
+    }
+    if unit == "ex" || unit == "ch" {
+        return CssLen { kind: 1, px: v * 0.5 * em, pct: 0.0 };
+    }
+    return css_len_invalid();
+}
+
+pub fn css_pack_color(r: i32, g: i32, b: i32, a: i32) -> i64 {
+    let rr = css_clamp255(r) as i64;
+    let gg = css_clamp255(g) as i64;
+    let bb = css_clamp255(b) as i64;
+    let aa = css_clamp255(a) as i64;
+    return rr * 16777216 + gg * 65536 + bb * 256 + aa;
+}
+
+fn css_clamp255(v: i32) -> i32 {
+    if v < 0 {
+        return 0;
+    }
+    if v > 255 {
+        return 255;
+    }
+    return v;
+}
+
+pub fn css_color_r(c: i64) -> i32 {
+    return (c / 16777216) as i32;
+}
+
+pub fn css_color_g(c: i64) -> i32 {
+    return ((c / 65536) % 256) as i32;
+}
+
+pub fn css_color_b(c: i64) -> i32 {
+    return ((c / 256) % 256) as i32;
+}
+
+pub fn css_color_a(c: i64) -> i32 {
+    return (c % 256) as i32;
+}
+
+fn css_hex_val(c: i32) -> i32 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    return -1;
+}
+
+// Named colors: the common subset (full CSS table has 148; the
+// long tail of near-duplicates is a documented gap).
+fn css_named_color(name: &str) -> i64 {
+    if name == "transparent" { return 0; }
+    if name == "black" { return css_pack_color(0, 0, 0, 255); }
+    if name == "white" { return css_pack_color(255, 255, 255, 255); }
+    if name == "red" { return css_pack_color(255, 0, 0, 255); }
+    if name == "green" { return css_pack_color(0, 128, 0, 255); }
+    if name == "blue" { return css_pack_color(0, 0, 255, 255); }
+    if name == "yellow" { return css_pack_color(255, 255, 0, 255); }
+    if name == "cyan" || name == "aqua" { return css_pack_color(0, 255, 255, 255); }
+    if name == "magenta" || name == "fuchsia" { return css_pack_color(255, 0, 255, 255); }
+    if name == "gray" || name == "grey" { return css_pack_color(128, 128, 128, 255); }
+    if name == "silver" { return css_pack_color(192, 192, 192, 255); }
+    if name == "maroon" { return css_pack_color(128, 0, 0, 255); }
+    if name == "olive" { return css_pack_color(128, 128, 0, 255); }
+    if name == "lime" { return css_pack_color(0, 255, 0, 255); }
+    if name == "navy" { return css_pack_color(0, 0, 128, 255); }
+    if name == "purple" { return css_pack_color(128, 0, 128, 255); }
+    if name == "teal" { return css_pack_color(0, 128, 128, 255); }
+    if name == "orange" { return css_pack_color(255, 165, 0, 255); }
+    if name == "pink" { return css_pack_color(255, 192, 203, 255); }
+    if name == "brown" { return css_pack_color(165, 42, 42, 255); }
+    if name == "gold" { return css_pack_color(255, 215, 0, 255); }
+    if name == "beige" { return css_pack_color(245, 245, 220, 255); }
+    if name == "ivory" { return css_pack_color(255, 255, 240, 255); }
+    if name == "coral" { return css_pack_color(255, 127, 80, 255); }
+    if name == "salmon" { return css_pack_color(250, 128, 114, 255); }
+    if name == "khaki" { return css_pack_color(240, 230, 140, 255); }
+    if name == "lavender" { return css_pack_color(230, 230, 250, 255); }
+    if name == "violet" { return css_pack_color(238, 130, 238, 255); }
+    if name == "indigo" { return css_pack_color(75, 0, 130, 255); }
+    if name == "crimson" { return css_pack_color(220, 20, 60, 255); }
+    if name == "tomato" { return css_pack_color(255, 99, 71, 255); }
+    if name == "turquoise" { return css_pack_color(64, 224, 208, 255); }
+    if name == "skyblue" { return css_pack_color(135, 206, 235, 255); }
+    if name == "steelblue" { return css_pack_color(70, 130, 180, 255); }
+    if name == "royalblue" { return css_pack_color(65, 105, 225, 255); }
+    if name == "darkblue" { return css_pack_color(0, 0, 139, 255); }
+    if name == "darkgreen" { return css_pack_color(0, 100, 0, 255); }
+    if name == "darkgray" || name == "darkgrey" { return css_pack_color(169, 169, 169, 255); }
+    if name == "lightgray" || name == "lightgrey" { return css_pack_color(211, 211, 211, 255); }
+    if name == "lightblue" { return css_pack_color(173, 216, 230, 255); }
+    if name == "lightgreen" { return css_pack_color(144, 238, 144, 255); }
+    if name == "whitesmoke" { return css_pack_color(245, 245, 245, 255); }
+    if name == "snow" { return css_pack_color(255, 250, 250, 255); }
+    if name == "rebeccapurple" { return css_pack_color(102, 51, 153, 255); }
+    return -1;
+}
+
+// One rgb() channel: number 0-255 or percentage.
+fn css_channel(tok: &str) -> i32 {
+    let t = css_trim(tok);
+    let num = css_parse_number(&t);
+    if num.ok == 0 {
+        return -1;
+    }
+    if css_ends_with(&t, "%") {
+        return (num.value * 255.0 / 100.0 + 0.5) as i32;
+    }
+    return (num.value + 0.5) as i32;
+}
+
+fn css_alpha(tok: &str) -> i32 {
+    let t = css_trim(tok);
+    let num = css_parse_number(&t);
+    if num.ok == 0 {
+        return -1;
+    }
+    if css_ends_with(&t, "%") {
+        return (num.value * 255.0 / 100.0 + 0.5) as i32;
+    }
+    return (num.value * 255.0 + 0.5) as i32;
+}
+
+fn css_hsl_to_rgb(h: f64, s: f64, l: f64, a: i32) -> i64 {
+    let mut hh = h;
+    while hh < 0.0 {
+        hh += 360.0;
+    }
+    while hh >= 360.0 {
+        hh -= 360.0;
+    }
+    let c = (1.0 - css_abs_f64(2.0 * l - 1.0)) * s;
+    let x = c * (1.0 - css_abs_f64(css_mod_f64(hh / 60.0, 2.0) - 1.0));
+    let m = l - c / 2.0;
+    let mut r = 0.0;
+    let mut g = 0.0;
+    let mut b = 0.0;
+    if hh < 60.0 {
+        r = c; g = x;
+    } else if hh < 120.0 {
+        r = x; g = c;
+    } else if hh < 180.0 {
+        g = c; b = x;
+    } else if hh < 240.0 {
+        g = x; b = c;
+    } else if hh < 300.0 {
+        r = x; b = c;
+    } else {
+        r = c; b = x;
+    }
+    return css_pack_color(
+        ((r + m) * 255.0 + 0.5) as i32,
+        ((g + m) * 255.0 + 0.5) as i32,
+        ((b + m) * 255.0 + 0.5) as i32,
+        a,
+    );
+}
+
+pub fn css_abs_f64(v: f64) -> f64 {
+    if v < 0.0 {
+        return -v;
+    }
+    return v;
+}
+
+pub fn css_mod_f64(v: f64, m: f64) -> f64 {
+    let q = (v / m) as i32;
+    let mut r = v - (q as f64) * m;
+    if r < 0.0 {
+        r += m;
+    }
+    return r;
+}
+
+// Parse a <color>: #rgb/#rgba/#rrggbb/#rrggbbaa, rgb()/rgba()
+// (comma and space/slash forms, % channels), hsl()/hsla(), named
+// subset, transparent, light-dark(a, b) resolved to the light
+// value (color-scheme is assumed light in Stage 2). Returns the
+// packed 0xRRGGBBAA value, or -1 if invalid. currentColor is the
+// caller's problem (it needs the element's own color).
+pub fn css_parse_color(s: &str) -> i64 {
+    let t = css_lower(&css_trim(s));
+    if t.len() == 0 {
+        return -1;
+    }
+    if t[0] as i32 == 35 {
+        // '#'
+        let hex = byt_substr(&t, 1, t.len());
+        let n = hex.len();
+        if n != 3 && n != 4 && n != 6 && n != 8 {
+            return -1;
+        }
+        let mut vals: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let v = css_hex_val(hex[i] as i32);
+            if v < 0 {
+                return -1;
+            }
+            vals.push(v);
+            i += 1;
+        }
+        if n == 3 {
+            return css_pack_color(vals[0] * 17, vals[1] * 17, vals[2] * 17, 255);
+        }
+        if n == 4 {
+            return css_pack_color(vals[0] * 17, vals[1] * 17, vals[2] * 17, vals[3] * 17);
+        }
+        let r = vals[0] * 16 + vals[1];
+        let g = vals[2] * 16 + vals[3];
+        let b = vals[4] * 16 + vals[5];
+        let mut a = 255;
+        if n == 8 {
+            a = vals[6] * 16 + vals[7];
+        }
+        return css_pack_color(r, g, b, a);
+    }
+    if css_starts_with(&t, "light-dark(") && css_ends_with(&t, ")") {
+        let inner = byt_substr(&t, 11, t.len() - 1);
+        let parts = css_split_top(&inner, 44);
+        if parts.len() >= 1 {
+            return css_parse_color(&parts[0].clone());
+        }
+        return -1;
+    }
+    let is_rgb = css_starts_with(&t, "rgb(") || css_starts_with(&t, "rgba(");
+    let is_hsl = css_starts_with(&t, "hsl(") || css_starts_with(&t, "hsla(");
+    if (is_rgb || is_hsl) && css_ends_with(&t, ")") {
+        let open = css_find(&t, "(", 0);
+        let inner = byt_substr(&t, open + 1, t.len() - 1);
+        // Normalize space/slash form to comma form.
+        let mut norm: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < inner.len() {
+            let c = inner[i] as i32;
+            if c == 47 {
+                byt_push_str(&mut norm, " / ");
+            } else {
+                norm.push(c as u8);
+            }
+            i += 1;
+        }
+        let inner2 = byt_to_string(&norm);
+        let mut parts = css_split_top(&inner2, 44);
+        if parts.len() == 1 {
+            let toks = css_split_ws(&inner2);
+            let mut filtered: Vec<String> = Vec::new();
+            let mut ti = 0;
+            while ti < toks.len() {
+                if toks[ti].clone() != "/" {
+                    filtered.push(toks[ti].clone());
+                }
+                ti += 1;
+            }
+            parts = filtered;
+        }
+        if parts.len() < 3 {
+            return -1;
+        }
+        let mut alpha = 255;
+        if parts.len() >= 4 {
+            alpha = css_alpha(&parts[3].clone());
+            if alpha < 0 {
+                return -1;
+            }
+        }
+        if is_rgb {
+            let r = css_channel(&parts[0].clone());
+            let g = css_channel(&parts[1].clone());
+            let b = css_channel(&parts[2].clone());
+            if r < 0 || g < 0 || b < 0 {
+                return -1;
+            }
+            return css_pack_color(r, g, b, alpha);
+        }
+        let hnum = css_parse_number(&parts[0].clone());
+        let snum = css_parse_number(&parts[1].clone());
+        let lnum = css_parse_number(&parts[2].clone());
+        if hnum.ok == 0 || snum.ok == 0 || lnum.ok == 0 {
+            return -1;
+        }
+        let mut sat = snum.value / 100.0;
+        let mut lig = lnum.value / 100.0;
+        if sat < 0.0 { sat = 0.0; }
+        if sat > 1.0 { sat = 1.0; }
+        if lig < 0.0 { lig = 0.0; }
+        if lig > 1.0 { lig = 1.0; }
+        return css_hsl_to_rgb(hnum.value, sat, lig, alpha);
+    }
+    return css_named_color(&t);
+}
+
+pub fn css_color_string(c: i64) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, "rgba(");
+    byt_push_str(&mut buf, &css_int_string(css_color_r(c)));
+    byt_push_str(&mut buf, ",");
+    byt_push_str(&mut buf, &css_int_string(css_color_g(c)));
+    byt_push_str(&mut buf, ",");
+    byt_push_str(&mut buf, &css_int_string(css_color_b(c)));
+    byt_push_str(&mut buf, ",");
+    byt_push_str(&mut buf, &css_int_string(css_color_a(c)));
+    byt_push_str(&mut buf, ")");
+    return byt_to_string(&buf);
+}
+
+pub fn css_int_string(v: i32) -> String {
+    if v == 0 {
+        return String::from("0");
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut x = v;
+    if x < 0 {
+        buf.push(45 as u8);
+        x = -x;
+    }
+    let mut digits: Vec<i32> = Vec::new();
+    while x > 0 {
+        digits.push(x % 10);
+        x = x / 10;
+    }
+    let mut i = digits.len() - 1;
+    while i >= 0 {
+        buf.push((48 + digits[i]) as u8);
+        i -= 1;
+    }
+    return byt_to_string(&buf);
+}
+
+// ---- parser core ----
+
+struct CssParser {
+    src: String,
+    pos: i32,
+}
+
+fn css_peek(p: &CssParser) -> i32 {
+    if p.pos >= p.src.len() {
+        return -1;
+    }
+    return p.src[p.pos] as i32;
+}
+
+fn css_peek_at(p: &CssParser, off: i32) -> i32 {
+    if p.pos + off >= p.src.len() {
+        return -1;
+    }
+    return p.src[p.pos + off] as i32;
+}
+
+// Skip whitespace and /* */ comments. Returns true if anything
+// was skipped (selector parsing cares: ws = descendant combinator).
+fn css_skip_ws(p: &mut CssParser) -> bool {
+    let mut skipped = false;
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos] as i32;
+        if byt_is_ws(c) {
+            p.pos += 1;
+            skipped = true;
+        } else if c == 47 && p.pos + 1 < p.src.len() && p.src[p.pos + 1] as i32 == 42 {
+            // comment; unterminated comment runs to EOF (spec)
+            p.pos += 2;
+            skipped = true;
+            while p.pos < p.src.len() {
+                if p.src[p.pos] as i32 == 42 && css_peek_at(&*p, 1) == 47 {
+                    p.pos += 2;
+                    break;
+                }
+                p.pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    return skipped;
+}
+
+fn css_is_ident_start(c: i32) -> bool {
+    return byt_is_alpha(c) || c == 95 || c >= 128;
+}
+
+fn css_is_ident_char(c: i32) -> bool {
+    return byt_is_alnum(c) || c == 95 || c == 45 || c >= 128;
+}
+
+// Read a CSS identifier, decoding escapes (\X literal, \HHHHHH
+// code point). Returns "" if none at the cursor.
+fn css_read_ident(p: &mut CssParser) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    // Leading '-' is allowed (vendor prefixes, --custom, -n).
+    if css_peek(&*p) == 45 {
+        let n1 = css_peek_at(&*p, 1);
+        if css_is_ident_start(n1) || n1 == 45 || n1 == 92 {
+            buf.push(45 as u8);
+            p.pos += 1;
+            if css_peek(&*p) == 45 {
+                buf.push(45 as u8);
+                p.pos += 1;
+            }
+        }
+    }
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos] as i32;
+        if c == 92 {
+            // escape
+            let n1 = css_peek_at(&*p, 1);
+            if n1 < 0 || n1 == 10 {
+                break;
+            }
+            if css_hex_val(n1) >= 0 {
+                let mut cp = 0;
+                let mut count = 0;
+                p.pos += 1;
+                while count < 6 && p.pos < p.src.len() && css_hex_val(p.src[p.pos] as i32) >= 0 {
+                    cp = cp * 16 + css_hex_val(p.src[p.pos] as i32);
+                    p.pos += 1;
+                    count += 1;
+                }
+                if p.pos < p.src.len() && byt_is_ws(p.src[p.pos] as i32) {
+                    p.pos += 1;
+                }
+                if cp == 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+                    cp = 65533;
+                }
+                byt_push_cp(&mut buf, cp);
+            } else {
+                // escaped literal byte (multi-byte UTF-8 passes
+                // through byte by byte on later iterations)
+                p.pos += 1;
+                buf.push(p.src[p.pos] as u8);
+                p.pos += 1;
+            }
+        } else if css_is_ident_char(c) && (buf.len() > 0 || css_is_ident_start(c) || c == 45) {
+            buf.push(c as u8);
+            p.pos += 1;
+        } else {
+            break;
+        }
+    }
+    return byt_to_string(&buf);
+}
+
+// Read a quoted string at the cursor (cursor on the quote).
+// Escapes: \X literal, \<newline> line continuation, hex escapes.
+fn css_read_string(p: &mut CssParser) -> String {
+    let quote = css_peek(&*p);
+    p.pos += 1;
+    let mut buf: Vec<u8> = Vec::new();
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos] as i32;
+        if c == quote {
+            p.pos += 1;
+            break;
+        }
+        if c == 10 {
+            // unescaped newline ends a (bad) string per spec
+            break;
+        }
+        if c == 92 {
+            let n1 = css_peek_at(&*p, 1);
+            if n1 < 0 {
+                p.pos += 1;
+                break;
+            }
+            if n1 == 10 {
+                p.pos += 2;
+            } else if css_hex_val(n1) >= 0 {
+                let mut cp = 0;
+                let mut count = 0;
+                p.pos += 1;
+                while count < 6 && p.pos < p.src.len() && css_hex_val(p.src[p.pos] as i32) >= 0 {
+                    cp = cp * 16 + css_hex_val(p.src[p.pos] as i32);
+                    p.pos += 1;
+                    count += 1;
+                }
+                if p.pos < p.src.len() && byt_is_ws(p.src[p.pos] as i32) {
+                    p.pos += 1;
+                }
+                if cp == 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+                    cp = 65533;
+                }
+                byt_push_cp(&mut buf, cp);
+            } else {
+                p.pos += 1;
+                buf.push(p.src[p.pos] as u8);
+                p.pos += 1;
+            }
+        } else {
+            buf.push(c as u8);
+            p.pos += 1;
+        }
+    }
+    return byt_to_string(&buf);
+}
+
+// Consume a balanced { ... } block (cursor just past '{') and
+// return its inner text. Strings/comments respected. EOF ends it.
+fn css_read_block(p: &mut CssParser) -> String {
+    let start = p.pos;
+    let mut depth = 1;
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos] as i32;
+        if c == 34 || c == 39 {
+            let _s = css_read_string(&mut *p);
+        } else if c == 47 && p.pos + 1 < p.src.len() && p.src[p.pos + 1] as i32 == 42 {
+            let _w = css_skip_ws(&mut *p);
+        } else if c == 123 {
+            depth += 1;
+            p.pos += 1;
+        } else if c == 125 {
+            depth -= 1;
+            if depth == 0 {
+                let src_clone = p.src.clone();
+                let inner = byt_substr(&src_clone, start, p.pos);
+                p.pos += 1;
+                return inner;
+            }
+            p.pos += 1;
+        } else {
+            p.pos += 1;
+        }
+    }
+    let src_clone = p.src.clone();
+    return byt_substr(&src_clone, start, p.pos);
+}
+
+// Skip an at-rule prelude: to ';' (consumed) or a block (consumed
+// and returned), whichever first. Returns "" for the ';' form;
+// css_at_prelude below keeps the prelude text when needed.
+fn css_skip_at_rest(p: &mut CssParser) -> String {
+    let mut depth = 0;
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos] as i32;
+        if c == 34 || c == 39 {
+            let _s = css_read_string(&mut *p);
+        } else if c == 47 && p.pos + 1 < p.src.len() && p.src[p.pos + 1] as i32 == 42 {
+            let _w = css_skip_ws(&mut *p);
+        } else if c == 40 || c == 91 {
+            depth += 1;
+            p.pos += 1;
+        } else if c == 41 || c == 93 {
+            if depth > 0 {
+                depth -= 1;
+            }
+            p.pos += 1;
+        } else if c == 59 && depth == 0 {
+            p.pos += 1;
+            return String::from("");
+        } else if c == 123 && depth == 0 {
+            p.pos += 1;
+            return css_read_block(&mut *p);
+        } else {
+            p.pos += 1;
+        }
+    }
+    return String::from("");
+}
+
+// Read an at-rule prelude up to '{' (block follows, cursor past
+// '{') or ';'/EOF (no block). Returns prelude; sets *has_block
+// via the returned flag struct — Ferra has no tuples, so callers
+// use CssPrelude.
+struct CssPrelude {
+    text: String,
+    has_block: i32,
+}
+
+fn css_read_prelude(p: &mut CssParser) -> CssPrelude {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut depth = 0;
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos] as i32;
+        if c == 34 || c == 39 {
+            let start = p.pos;
+            let _s = css_read_string(&mut *p);
+            let src_clone = p.src.clone();
+            let piece = byt_substr(&src_clone, start, p.pos);
+            byt_push_str(&mut buf, &piece);
+        } else if c == 47 && p.pos + 1 < p.src.len() && p.src[p.pos + 1] as i32 == 42 {
+            let _w = css_skip_ws(&mut *p);
+            buf.push(32 as u8);
+        } else if c == 40 || c == 91 {
+            depth += 1;
+            buf.push(c as u8);
+            p.pos += 1;
+        } else if c == 41 || c == 93 {
+            if depth > 0 {
+                depth -= 1;
+            }
+            buf.push(c as u8);
+            p.pos += 1;
+        } else if c == 123 && depth == 0 {
+            p.pos += 1;
+            return CssPrelude { text: byt_to_string(&buf), has_block: 1 };
+        } else if c == 59 && depth == 0 {
+            p.pos += 1;
+            return CssPrelude { text: byt_to_string(&buf), has_block: 0 };
+        } else {
+            buf.push(c as u8);
+            p.pos += 1;
+        }
+    }
+    return CssPrelude { text: byt_to_string(&buf), has_block: 0 };
+}
+
+// ---- declarations ----
+
+fn css_push_decl(sheet: &mut Stylesheet, prop: &str, value: &str, important: i32) {
+    sheet.decl_prop.push(String::from(prop));
+    sheet.decl_value.push(String::from(value));
+    sheet.decl_important.push(important);
+}
+
+// 1-4 value box shorthand -> four longhands (top/right/bottom/left).
+fn css_expand_box(sheet: &mut Stylesheet, base: &str, suffix: &str, value: &str, important: i32) {
+    let parts = css_split_ws(value);
+    if parts.len() == 0 || parts.len() > 4 {
+        sheet.skipped_decls += 1;
+        return;
+    }
+    let top = parts[0].clone();
+    let mut right = top.clone();
+    let mut bottom = top.clone();
+    let mut left = top.clone();
+    if parts.len() >= 2 {
+        right = parts[1].clone();
+        left = parts[1].clone();
+    }
+    if parts.len() >= 3 {
+        bottom = parts[2].clone();
+    }
+    if parts.len() >= 4 {
+        left = parts[3].clone();
+    }
+    let sides: Vec<String> = css_split_tokens("top right bottom left");
+    let vals0 = top;
+    let vals1 = right;
+    let vals2 = bottom;
+    let vals3 = left;
+    let mut i = 0;
+    while i < 4 {
+        let mut name: Vec<u8> = Vec::new();
+        byt_push_str(&mut name, base);
+        byt_push_str(&mut name, "-");
+        byt_push_str(&mut name, &sides[i].clone());
+        if suffix.len() > 0 {
+            byt_push_str(&mut name, "-");
+            byt_push_str(&mut name, suffix);
+        }
+        let v = if i == 0 { vals0.clone() } else if i == 1 { vals1.clone() } else if i == 2 { vals2.clone() } else { vals3.clone() };
+        css_push_decl(&mut *sheet, &byt_to_string(&name), &v, important);
+        i += 1;
+    }
+}
+
+fn css_is_border_style(tok: &str) -> bool {
+    let t = css_lower(tok);
+    return t == "none" || t == "hidden" || t == "solid" || t == "dashed" || t == "dotted" || t == "double" || t == "groove" || t == "ridge" || t == "inset" || t == "outset";
+}
+
+fn css_is_border_width_tok(tok: &str) -> bool {
+    let t = css_lower(tok);
+    if t == "thin" || t == "medium" || t == "thick" {
+        return true;
+    }
+    let l = css_parse_length(&t, 16.0, 16.0, 0.0, 0.0);
+    return l.kind == 1;
+}
+
+// border / border-top / ... : width + style + color in any order,
+// missing parts reset to medium/none/currentColor (shorthand rule).
+fn css_expand_border(sheet: &mut Stylesheet, prop: &str, value: &str, important: i32) {
+    let low = css_lower(&css_trim(value));
+    if low == "inherit" || low == "initial" || low == "unset" || low == "revert" {
+        css_expand_box(&mut *sheet, "border", "width", &low, important);
+        css_expand_box(&mut *sheet, "border", "style", &low, important);
+        css_expand_box(&mut *sheet, "border", "color", &low, important);
+        return;
+    }
+    let parts = css_split_ws(value);
+    let mut width = String::from("medium");
+    let mut style = String::from("none");
+    let mut color = String::from("currentcolor");
+    let mut i = 0;
+    while i < parts.len() {
+        let tok = parts[i].clone();
+        if css_is_border_style(&tok) {
+            style = css_lower(&tok);
+        } else if css_is_border_width_tok(&tok) {
+            width = tok.clone();
+        } else {
+            color = tok.clone();
+        }
+        i += 1;
+    }
+    if prop == "border" {
+        css_expand_box(&mut *sheet, "border", "width", &width, important);
+        css_expand_box(&mut *sheet, "border", "style", &style, important);
+        css_expand_box(&mut *sheet, "border", "color", &color, important);
+    } else {
+        // border-top etc: prop is the side prefix
+        let mut n1: Vec<u8> = Vec::new();
+        byt_push_str(&mut n1, prop);
+        byt_push_str(&mut n1, "-width");
+        css_push_decl(&mut *sheet, &byt_to_string(&n1), &width, important);
+        let mut n2: Vec<u8> = Vec::new();
+        byt_push_str(&mut n2, prop);
+        byt_push_str(&mut n2, "-style");
+        css_push_decl(&mut *sheet, &byt_to_string(&n2), &style, important);
+        let mut n3: Vec<u8> = Vec::new();
+        byt_push_str(&mut n3, prop);
+        byt_push_str(&mut n3, "-color");
+        css_push_decl(&mut *sheet, &byt_to_string(&n3), &color, important);
+    }
+}
+
+// background subset: only background-color is modelled. The
+// shorthand resets it: first color token wins, else transparent.
+// url()/gradient layers are ignored (Stage 3/4 paint gap).
+fn css_expand_background(sheet: &mut Stylesheet, value: &str, important: i32) {
+    let low = css_lower(&css_trim(value));
+    if low == "inherit" || low == "initial" || low == "unset" || low == "revert" {
+        css_push_decl(&mut *sheet, "background-color", &low, important);
+        return;
+    }
+    let layers = css_split_top(value, 44);
+    let first = if layers.len() > 0 { layers[0].clone() } else { String::from("") };
+    let parts = css_split_ws(&first);
+    let mut found = String::from("transparent");
+    let mut i = 0;
+    while i < parts.len() {
+        let tok = parts[i].clone();
+        if css_parse_color(&tok) >= 0 || css_lower(&tok) == "currentcolor" || css_starts_with(&css_lower(&tok), "var(") {
+            found = tok.clone();
+            break;
+        }
+        i += 1;
+    }
+    css_push_decl(&mut *sheet, "background-color", &found, important);
+}
+
+fn css_is_font_size_tok(tok: &str) -> bool {
+    let t = css_lower(tok);
+    if t == "xx-small" || t == "x-small" || t == "small" || t == "medium" || t == "large" || t == "x-large" || t == "xx-large" || t == "smaller" || t == "larger" {
+        return true;
+    }
+    // size may carry /line-height: "16px/1.6"
+    let slash = css_find(&t, "/", 0);
+    let size_part = if slash >= 0 { byt_substr(&t, 0, slash) } else { t.clone() };
+    let l = css_parse_length(&size_part, 16.0, 16.0, 0.0, 0.0);
+    return l.kind == 1 || l.kind == 2;
+}
+
+// font subset: [style|variant|weight]* size[/line-height] family+
+// e.g. "italic bold 16px/1.6 system-ui, sans-serif" (example.com).
+fn css_expand_font(sheet: &mut Stylesheet, value: &str, important: i32) {
+    let low = css_lower(&css_trim(value));
+    if low == "inherit" || low == "initial" || low == "unset" || low == "revert" {
+        css_push_decl(&mut *sheet, "font-style", &low, important);
+        css_push_decl(&mut *sheet, "font-weight", &low, important);
+        css_push_decl(&mut *sheet, "font-size", &low, important);
+        css_push_decl(&mut *sheet, "line-height", &low, important);
+        css_push_decl(&mut *sheet, "font-family", &low, important);
+        return;
+    }
+    let parts = css_split_ws(value);
+    let mut size_idx = -1;
+    let mut i = 0;
+    while i < parts.len() {
+        if css_is_font_size_tok(&parts[i].clone()) {
+            size_idx = i;
+            break;
+        }
+        i += 1;
+    }
+    if size_idx < 0 || size_idx + 1 >= parts.len() {
+        // system-font keywords (caption, menu, ...) and malformed
+        // shorthands: dropped, counted.
+        sheet.skipped_decls += 1;
+        return;
+    }
+    let mut style = String::from("normal");
+    let mut weight = String::from("normal");
+    let mut j = 0;
+    while j < size_idx {
+        let tok = css_lower(&parts[j].clone());
+        if tok == "italic" || tok == "oblique" {
+            style = tok.clone();
+        } else if tok == "bold" || tok == "bolder" || tok == "lighter" || css_parse_number(&tok).ok == 1 {
+            weight = tok.clone();
+        }
+        // small-caps / normal / stretch keywords: ignored subset
+        j += 1;
+    }
+    let size_tok = parts[size_idx].clone();
+    let slash = css_find(&size_tok, "/", 0);
+    let mut size = size_tok.clone();
+    let mut line_height = String::from("normal");
+    let mut family_start = size_idx + 1;
+    if slash >= 0 {
+        size = byt_substr(&size_tok, 0, slash);
+        let rest = byt_substr(&size_tok, slash + 1, size_tok.len());
+        if rest.len() > 0 {
+            line_height = rest;
+        } else if family_start < parts.len() {
+            line_height = parts[family_start].clone();
+            family_start += 1;
+        }
+    } else if family_start + 1 < parts.len() && parts[family_start].clone() == "/" {
+        line_height = parts[family_start + 1].clone();
+        family_start += 2;
+    }
+    if family_start >= parts.len() {
+        sheet.skipped_decls += 1;
+        return;
+    }
+    let mut fam: Vec<u8> = Vec::new();
+    let mut k = family_start;
+    while k < parts.len() {
+        if k > family_start {
+            byt_push_str(&mut fam, " ");
+        }
+        byt_push_str(&mut fam, &parts[k].clone());
+        k += 1;
+    }
+    css_push_decl(&mut *sheet, "font-style", &style, important);
+    css_push_decl(&mut *sheet, "font-weight", &weight, important);
+    css_push_decl(&mut *sheet, "font-size", &size, important);
+    css_push_decl(&mut *sheet, "line-height", &line_height, important);
+    css_push_decl(&mut *sheet, "font-family", &byt_to_string(&fam), important);
+}
+
+// flex shorthand: none | auto | initial | <grow> [<shrink>] [<basis>]
+fn css_expand_flex(sheet: &mut Stylesheet, value: &str, important: i32) {
+    let low = css_lower(&css_trim(value));
+    if low == "none" {
+        css_push_decl(&mut *sheet, "flex-grow", "0", important);
+        css_push_decl(&mut *sheet, "flex-shrink", "0", important);
+        css_push_decl(&mut *sheet, "flex-basis", "auto", important);
+        return;
+    }
+    if low == "auto" {
+        css_push_decl(&mut *sheet, "flex-grow", "1", important);
+        css_push_decl(&mut *sheet, "flex-shrink", "1", important);
+        css_push_decl(&mut *sheet, "flex-basis", "auto", important);
+        return;
+    }
+    if low == "initial" {
+        css_push_decl(&mut *sheet, "flex-grow", "0", important);
+        css_push_decl(&mut *sheet, "flex-shrink", "1", important);
+        css_push_decl(&mut *sheet, "flex-basis", "auto", important);
+        return;
+    }
+    let parts = css_split_ws(value);
+    let mut grow = String::from("");
+    let mut shrink = String::from("1");
+    let mut basis = String::from("0%");
+    let mut i = 0;
+    while i < parts.len() {
+        let tok = parts[i].clone();
+        let n = css_parse_number(&tok);
+        if n.ok == 1 && n.len == tok.len() {
+            if grow.len() == 0 {
+                grow = tok.clone();
+            } else {
+                shrink = tok.clone();
+            }
+        } else {
+            basis = tok.clone();
+        }
+        i += 1;
+    }
+    if grow.len() == 0 {
+        grow = String::from("1");
+    }
+    css_push_decl(&mut *sheet, "flex-grow", &grow, important);
+    css_push_decl(&mut *sheet, "flex-shrink", &shrink, important);
+    css_push_decl(&mut *sheet, "flex-basis", &basis, important);
+}
+
+// Add one declaration, expanding shorthands. `prop` is already
+// lowercased (custom properties keep their case, handled by caller
+// passing them through with prop starting "--").
+fn css_add_declaration(sheet: &mut Stylesheet, prop: &str, value: &str, important: i32) {
+    if prop == "margin" || prop == "padding" {
+        css_expand_box(&mut *sheet, prop, "", value, important);
+    } else if prop == "border-width" {
+        css_expand_box(&mut *sheet, "border", "width", value, important);
+    } else if prop == "border-style" {
+        css_expand_box(&mut *sheet, "border", "style", value, important);
+    } else if prop == "border-color" {
+        css_expand_box(&mut *sheet, "border", "color", value, important);
+    } else if prop == "border" || prop == "border-top" || prop == "border-right" || prop == "border-bottom" || prop == "border-left" {
+        css_expand_border(&mut *sheet, prop, value, important);
+    } else if prop == "background" {
+        css_expand_background(&mut *sheet, value, important);
+    } else if prop == "font" {
+        css_expand_font(&mut *sheet, value, important);
+    } else if prop == "overflow" {
+        let parts = css_split_ws(value);
+        if parts.len() >= 1 {
+            css_push_decl(&mut *sheet, "overflow-x", &parts[0].clone(), important);
+            let y = if parts.len() >= 2 { parts[1].clone() } else { parts[0].clone() };
+            css_push_decl(&mut *sheet, "overflow-y", &y, important);
+        }
+    } else if prop == "inset" {
+        let parts = css_split_ws(value);
+        if parts.len() >= 1 && parts.len() <= 4 {
+            let t = parts[0].clone();
+            let r = if parts.len() >= 2 { parts[1].clone() } else { t.clone() };
+            let b = if parts.len() >= 3 { parts[2].clone() } else { t.clone() };
+            let l = if parts.len() >= 4 { parts[3].clone() } else { r.clone() };
+            css_push_decl(&mut *sheet, "top", &t, important);
+            css_push_decl(&mut *sheet, "right", &r, important);
+            css_push_decl(&mut *sheet, "bottom", &b, important);
+            css_push_decl(&mut *sheet, "left", &l, important);
+        } else {
+            sheet.skipped_decls += 1;
+        }
+    } else if prop == "gap" {
+        let parts = css_split_ws(value);
+        if parts.len() >= 1 {
+            css_push_decl(&mut *sheet, "row-gap", &parts[0].clone(), important);
+            let cg = if parts.len() >= 2 { parts[1].clone() } else { parts[0].clone() };
+            css_push_decl(&mut *sheet, "column-gap", &cg, important);
+        }
+    } else if prop == "flex-flow" {
+        let parts = css_split_ws(value);
+        let mut i = 0;
+        while i < parts.len() {
+            let tok = css_lower(&parts[i].clone());
+            if tok == "row" || tok == "row-reverse" || tok == "column" || tok == "column-reverse" {
+                css_push_decl(&mut *sheet, "flex-direction", &tok, important);
+            } else if tok == "nowrap" || tok == "wrap" || tok == "wrap-reverse" {
+                css_push_decl(&mut *sheet, "flex-wrap", &tok, important);
+            }
+            i += 1;
+        }
+    } else if prop == "flex" {
+        css_expand_flex(&mut *sheet, value, important);
+    } else if prop == "list-style" {
+        let parts = css_split_ws(value);
+        let mut i = 0;
+        let mut done = false;
+        while i < parts.len() && !done {
+            let tok = css_lower(&parts[i].clone());
+            if tok == "none" || tok == "disc" || tok == "circle" || tok == "square" || tok == "decimal" || css_starts_with(&tok, "lower-") || css_starts_with(&tok, "upper-") {
+                css_push_decl(&mut *sheet, "list-style-type", &tok, important);
+                done = true;
+            }
+            i += 1;
+        }
+        if !done {
+            css_push_decl(&mut *sheet, "list-style-type", "disc", important);
+        }
+    } else {
+        css_push_decl(&mut *sheet, prop, value, important);
+    }
+}
+
+// Strip a trailing !important (ws allowed: "! important").
+// Returns the value without it; important flag via CssPrelude-like
+// struct reuse: text=value, has_block=important.
+fn css_strip_important(value: &str) -> CssPrelude {
+    let t = css_trim(value);
+    let low = css_lower(&t);
+    if css_ends_with(&low, "important") {
+        let mut i = t.len() - 9;
+        while i > 0 && byt_is_ws(t[i - 1] as i32) {
+            i -= 1;
+        }
+        if i > 0 && t[i - 1] as i32 == 33 {
+            return CssPrelude { text: css_trim(&byt_substr(&t, 0, i - 1)), has_block: 1 };
+        }
+    }
+    return CssPrelude { text: t, has_block: 0 };
+}
+
+// Parse declarations until '}' (consumed, when in_block) or EOF.
+// Error recovery: a declaration without ':' or with an empty
+// value is skipped to the next ';' / '}' and counted.
+fn css_parse_decl_block(sheet: &mut Stylesheet, p: &mut CssParser, in_block: i32) {
+    while true {
+        let _w = css_skip_ws(&mut *p);
+        let c = css_peek(&*p);
+        if c < 0 {
+            return;
+        }
+        if c == 125 {
+            p.pos += 1;
+            if in_block == 1 {
+                return;
+            }
+            continue;
+        }
+        if c == 59 {
+            p.pos += 1;
+            continue;
+        }
+        // Nested rule inside a declaration block (CSS nesting) is
+        // not supported: skip its block so siblings still parse.
+        let prop_raw = css_read_ident(&mut *p);
+        let _w2 = css_skip_ws(&mut *p);
+        if prop_raw.len() == 0 || css_peek(&*p) != 58 {
+            sheet.skipped_decls += 1;
+            sheet.parse_errors += 1;
+            // recover: skip to ';' or '}' (block-aware for nesting)
+            let mut depth = 0;
+            while p.pos < p.src.len() {
+                let ch = p.src[p.pos] as i32;
+                if ch == 34 || ch == 39 {
+                    let _s = css_read_string(&mut *p);
+                } else if ch == 123 {
+                    depth += 1;
+                    p.pos += 1;
+                } else if ch == 125 {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    p.pos += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                } else if ch == 59 && depth == 0 {
+                    p.pos += 1;
+                    break;
+                } else {
+                    p.pos += 1;
+                }
+            }
+            continue;
+        }
+        p.pos += 1; // ':'
+        // Value: to ';' or '}' at paren/bracket depth 0.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut depth = 0;
+        while p.pos < p.src.len() {
+            let ch = p.src[p.pos] as i32;
+            if ch == 34 || ch == 39 {
+                let start = p.pos;
+                let _s = css_read_string(&mut *p);
+                let src_clone = p.src.clone();
+            let piece = byt_substr(&src_clone, start, p.pos);
+            byt_push_str(&mut buf, &piece);
+            } else if ch == 47 && p.pos + 1 < p.src.len() && p.src[p.pos + 1] as i32 == 42 {
+                let _w3 = css_skip_ws(&mut *p);
+                buf.push(32 as u8);
+            } else if ch == 40 || ch == 91 || ch == 123 {
+                depth += 1;
+                buf.push(ch as u8);
+                p.pos += 1;
+            } else if ch == 41 || ch == 93 {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                buf.push(ch as u8);
+                p.pos += 1;
+            } else if ch == 125 {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                buf.push(ch as u8);
+                p.pos += 1;
+            } else if ch == 59 && depth == 0 {
+                p.pos += 1;
+                break;
+            } else {
+                buf.push(ch as u8);
+                p.pos += 1;
+            }
+        }
+        let raw_value = byt_to_string(&buf);
+        let stripped = css_strip_important(&raw_value);
+        let stripped_text = stripped.text.clone();
+        let value = css_trim(&stripped_text);
+        if value.len() == 0 {
+            sheet.skipped_decls += 1;
+            continue;
+        }
+        let mut prop = prop_raw.clone();
+        if !css_starts_with(&prop, "--") {
+            prop = css_lower(&prop);
+            // Vendor prefixes map onto the standard property
+            // (approximation; the alternative is dropping them).
+            if css_starts_with(&prop, "-webkit-") {
+                prop = byt_substr(&prop, 8, prop.len());
+            } else if css_starts_with(&prop, "-moz-") {
+                prop = byt_substr(&prop, 5, prop.len());
+            } else if css_starts_with(&prop, "-ms-") {
+                prop = byt_substr(&prop, 4, prop.len());
+            } else if css_starts_with(&prop, "-o-") {
+                prop = byt_substr(&prop, 3, prop.len());
+            }
+        }
+        css_add_declaration(&mut *sheet, &prop, &value, stripped.has_block);
+    }
+}
+
+// Parse a declaration list (style attribute). Returns a sheet
+// whose decl arena holds the (expanded) declarations, no rules.
+pub fn css_parse_declarations(text: &str) -> Stylesheet {
+    let mut sheet = css_new_sheet();
+    let mut p = CssParser { src: String::from(text), pos: 0 };
+    css_parse_decl_block(&mut sheet, &mut p, 0);
+    return sheet;
+}
+
+// ---- selectors ----
+
+fn css_push_simple(sheet: &mut Stylesheet, kind: i32, name: &str, value: &str, a: i32, b: i32) {
+    sheet.simp_kind.push(kind);
+    sheet.simp_name.push(String::from(name));
+    sheet.simp_value.push(String::from(value));
+    sheet.simp_a.push(a);
+    sheet.simp_b.push(b);
+}
+
+// Parse an+b microsyntax: odd, even, n, -n+3, 2n+1, +3, -2, 0n+5.
+// Returns ok flag in CssNum.ok, a in value... a/b need two ints:
+// encode into CssPrelude: has_block=ok, text="a,b" is ugly; use a
+// dedicated struct.
+struct CssNth {
+    a: i32,
+    b: i32,
+    ok: i32,
+}
+
+fn css_parse_nth(arg: &str) -> CssNth {
+    // Remove whitespace, lowercase.
+    let mut buf: Vec<u8> = Vec::new();
+    let low = css_lower(arg);
+    let mut i = 0;
+    while i < low.len() {
+        let c = low[i] as i32;
+        if !byt_is_ws(c) {
+            buf.push(c as u8);
+        }
+        i += 1;
+    }
+    let t = byt_to_string(&buf);
+    if t == "odd" {
+        return CssNth { a: 2, b: 1, ok: 1 };
+    }
+    if t == "even" {
+        return CssNth { a: 2, b: 0, ok: 1 };
+    }
+    let npos = css_find(&t, "n", 0);
+    if npos < 0 {
+        let num = css_parse_number(&t);
+        if num.ok == 1 && num.len == t.len() {
+            return CssNth { a: 0, b: num.value as i32, ok: 1 };
+        }
+        return CssNth { a: 0, b: 0, ok: 0 };
+    }
+    let apart = byt_substr(&t, 0, npos);
+    let mut a = 1;
+    if apart == "-" {
+        a = -1;
+    } else if apart == "+" || apart == "" {
+        a = 1;
+    } else {
+        let num = css_parse_number(&apart);
+        if num.ok == 0 || num.len != apart.len() {
+            return CssNth { a: 0, b: 0, ok: 0 };
+        }
+        a = num.value as i32;
+    }
+    let bpart = byt_substr(&t, npos + 1, t.len());
+    let mut b = 0;
+    if bpart.len() > 0 {
+        let num = css_parse_number(&bpart);
+        if num.ok == 0 || num.len != bpart.len() {
+            return CssNth { a: 0, b: 0, ok: 0 };
+        }
+        b = num.value as i32;
+    }
+    return CssNth { a: a, b: b, ok: 1 };
+}
+
+fn css_pseudo_kind(name: &str) -> i32 {
+    if name == "first-child" { return 11; }
+    if name == "last-child" { return 12; }
+    if name == "nth-child" { return 13; }
+    if name == "root" { return 14; }
+    if name == "empty" { return 15; }
+    if name == "link" { return 16; }
+    if name == "only-child" { return 17; }
+    if name == "nth-of-type" { return 18; }
+    if name == "first-of-type" { return 19; }
+    if name == "last-of-type" { return 20; }
+    if name == "not" { return 25; }
+    if name == "before" || name == "after" || name == "first-line" || name == "first-letter" || name == "selection" || name == "marker" || name == "placeholder" { return 26; }
+    if name == "checked" { return 21; }
+    if name == "disabled" { return 22; }
+    if name == "enabled" { return 23; }
+    // Dynamic / state pseudos a static pass cannot satisfy. They
+    // parse (so a selector list is not dropped) but never match.
+    if name == "hover" || name == "focus" || name == "active" || name == "visited" || name == "target" || name == "focus-within" || name == "focus-visible" || name == "placeholder-shown" || name == "valid" || name == "invalid" || name == "required" || name == "optional" || name == "read-only" || name == "read-write" {
+        return 24;
+    }
+    return -1;
+}
+
+// Parse one compound selector at the cursor, appending simples.
+// Returns simple count, or -1 if invalid. Stops at ws/combinator/
+// comma/EOF. Namespace prefixes (svg|a, *|a) are accepted and the
+// namespace ignored (HTML-only matching).
+fn css_parse_compound(sheet: &mut Stylesheet, p: &mut CssParser) -> i32 {
+    let start = sheet.simp_kind.len();
+    let mut first = true;
+    while true {
+        let c = css_peek(&*p);
+        if c == 42 {
+            // '*': universal, or namespace *|type
+            if css_peek_at(&*p, 1) == 124 {
+                p.pos += 2;
+                if !first {
+                    return -1;
+                }
+                let name = css_read_ident(&mut *p);
+                if name.len() == 0 {
+                    if css_peek(&*p) == 42 {
+                        p.pos += 1;
+                        css_push_simple(&mut *sheet, 0, "", "", 0, 0);
+                    } else {
+                        return -1;
+                    }
+                } else {
+                    css_push_simple(&mut *sheet, 1, &css_lower(&name), "", 0, 0);
+                }
+            } else {
+                if !first {
+                    return -1;
+                }
+                p.pos += 1;
+                css_push_simple(&mut *sheet, 0, "", "", 0, 0);
+            }
+        } else if c == 46 {
+            // .class (case-sensitive)
+            p.pos += 1;
+            let name = css_read_ident(&mut *p);
+            if name.len() == 0 {
+                return -1;
+            }
+            css_push_simple(&mut *sheet, 2, &name, "", 0, 0);
+        } else if c == 35 {
+            // #id
+            p.pos += 1;
+            let name = css_read_ident(&mut *p);
+            if name.len() == 0 {
+                return -1;
+            }
+            css_push_simple(&mut *sheet, 3, &name, "", 0, 0);
+        } else if c == 91 {
+            // [attr ...]
+            p.pos += 1;
+            let _w = css_skip_ws(&mut *p);
+            let mut name = css_read_ident(&mut *p);
+            if css_peek(&*p) == 124 && css_peek_at(&*p, 1) != 61 {
+                // namespace|attr — keep local name
+                p.pos += 1;
+                name = css_read_ident(&mut *p);
+            }
+            if name.len() == 0 {
+                return -1;
+            }
+            name = css_lower(&name);
+            let _w2 = css_skip_ws(&mut *p);
+            let ch = css_peek(&*p);
+            if ch == 93 {
+                p.pos += 1;
+                css_push_simple(&mut *sheet, 4, &name, "", 0, 0);
+            } else {
+                let mut kind = -1;
+                if ch == 61 {
+                    kind = 5;
+                    p.pos += 1;
+                } else if css_peek_at(&*p, 1) == 61 {
+                    if ch == 126 { kind = 6; }
+                    if ch == 124 { kind = 7; }
+                    if ch == 94 { kind = 8; }
+                    if ch == 36 { kind = 9; }
+                    if ch == 42 { kind = 10; }
+                    if kind < 0 {
+                        return -1;
+                    }
+                    p.pos += 2;
+                } else {
+                    return -1;
+                }
+                let _w3 = css_skip_ws(&mut *p);
+                let mut value = String::from("");
+                let vc = css_peek(&*p);
+                if vc == 34 || vc == 39 {
+                    value = css_read_string(&mut *p);
+                } else {
+                    value = css_read_ident(&mut *p);
+                    if value.len() == 0 {
+                        return -1;
+                    }
+                }
+                let _w4 = css_skip_ws(&mut *p);
+                // Optional i/s case modifier: i = insensitive.
+                let mut ci = 0;
+                let mc = css_peek(&*p);
+                if mc == 105 || mc == 73 || mc == 115 || mc == 83 {
+                    let modname = css_read_ident(&mut *p);
+                    if css_lower(&modname) == "i" {
+                        ci = 1;
+                    }
+                    let _w5 = css_skip_ws(&mut *p);
+                }
+                if css_peek(&*p) != 93 {
+                    return -1;
+                }
+                p.pos += 1;
+                css_push_simple(&mut *sheet, kind, &name, &value, ci, 0);
+            }
+        } else if c == 58 {
+            // :pseudo or ::pseudo-element
+            if p.pos + 1 < p.src.len() && p.src[p.pos + 1] as i32 == 58 {
+                p.pos += 2;
+                let pename = css_lower(&css_read_ident(&mut *p));
+                if pename.len() == 0 {
+                    return -1;
+                }
+                if css_peek(&*p) == 40 {
+                    // functional pseudo-element: skip its argument
+                    let mut depth = 0;
+                    while p.pos < p.src.len() {
+                        let ch = p.src[p.pos] as i32;
+                        if ch == 40 {
+                            depth += 1;
+                        } else if ch == 41 {
+                            depth -= 1;
+                            if depth == 0 {
+                                p.pos += 1;
+                                break;
+                            }
+                        }
+                        p.pos += 1;
+                    }
+                }
+                css_push_simple(&mut *sheet, 26, &pename, "", 0, 0);
+                first = false;
+                continue;
+            }
+            p.pos += 1;
+            let name = css_lower(&css_read_ident(&mut *p));
+            let kind = css_pseudo_kind(&name);
+            if kind < 0 {
+                return -1;
+            }
+            if kind == 25 {
+                // :not(compound) — single compound argument only;
+                // complex/list arguments are a documented gap.
+                if css_peek(&*p) != 40 {
+                    return -1;
+                }
+                p.pos += 1;
+                let arg_start = p.pos;
+                let mut depth = 1;
+                while p.pos < p.src.len() && depth > 0 {
+                    let ch = p.src[p.pos] as i32;
+                    if ch == 40 {
+                        depth += 1;
+                    } else if ch == 41 {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    p.pos += 1;
+                }
+                if depth != 0 {
+                    return -1;
+                }
+                let src_clone = p.src.clone();
+                let arg = byt_substr(&src_clone, arg_start, p.pos);
+                p.pos += 1;
+                let mut temp = css_new_sheet();
+                let mut tp = CssParser { src: arg.clone(), pos: 0 };
+                tp.pos = 0;
+                let _tw = css_skip_ws(&mut tp);
+                let inner_count = css_parse_compound(&mut temp, &mut tp);
+                let _tw2 = css_skip_ws(&mut tp);
+                if inner_count < 0 || css_peek(&tp) >= 0 {
+                    return -1;
+                }
+                // Copy nested :not arguments first, then the inner
+                // simples, adjusting nested ranges by the base.
+                let nested_base = sheet.not_kind.len();
+                let mut ni = 0;
+                while ni < temp.not_kind.len() {
+                    sheet.not_kind.push(temp.not_kind[ni]);
+                    sheet.not_name.push(temp.not_name[ni].clone());
+                    sheet.not_value.push(temp.not_value[ni].clone());
+                    if temp.not_kind[ni] == 25 {
+                        sheet.not_a.push(temp.not_a[ni] + nested_base);
+                    } else {
+                        sheet.not_a.push(temp.not_a[ni]);
+                    }
+                    sheet.not_b.push(temp.not_b[ni]);
+                    ni += 1;
+                }
+                let arg_first = sheet.not_kind.len();
+                let mut ii = 0;
+                while ii < inner_count {
+                    sheet.not_kind.push(temp.simp_kind[ii]);
+                    sheet.not_name.push(temp.simp_name[ii].clone());
+                    sheet.not_value.push(temp.simp_value[ii].clone());
+                    if temp.simp_kind[ii] == 25 {
+                        sheet.not_a.push(temp.simp_a[ii] + nested_base);
+                    } else {
+                        sheet.not_a.push(temp.simp_a[ii]);
+                    }
+                    sheet.not_b.push(temp.simp_b[ii]);
+                    ii += 1;
+                }
+                css_push_simple(&mut *sheet, 25, &name, "", arg_first, inner_count);
+            } else if css_peek(&*p) == 40 {
+                // functional pseudo: only nth-* supported
+                if kind != 13 && kind != 18 {
+                    return -1;
+                }
+                p.pos += 1;
+                let arg_start = p.pos;
+                let mut depth = 1;
+                while p.pos < p.src.len() && depth > 0 {
+                    let ch = p.src[p.pos] as i32;
+                    if ch == 40 {
+                        depth += 1;
+                    } else if ch == 41 {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    p.pos += 1;
+                }
+                let src_clone = p.src.clone();
+                let arg = byt_substr(&src_clone, arg_start, p.pos);
+                if css_peek(&*p) == 41 {
+                    p.pos += 1;
+                } else {
+                    return -1;
+                }
+                // ":nth-child(2n of .x)" — the of-S part is a gap.
+                if css_find(&css_lower(&arg), " of ", 0) >= 0 {
+                    return -1;
+                }
+                let nth = css_parse_nth(&arg);
+                if nth.ok == 0 {
+                    return -1;
+                }
+                css_push_simple(&mut *sheet, kind, &name, "", nth.a, nth.b);
+            } else {
+                if kind == 13 || kind == 18 {
+                    return -1;
+                }
+                css_push_simple(&mut *sheet, kind, &name, "", 0, 0);
+            }
+        } else if css_is_ident_start(c) || c == 45 || c == 92 {
+            if !first {
+                return -1;
+            }
+            let mut name = css_read_ident(&mut *p);
+            if name.len() == 0 {
+                return -1;
+            }
+            if css_peek(&*p) == 124 {
+                // namespace|type
+                p.pos += 1;
+                if css_peek(&*p) == 42 {
+                    p.pos += 1;
+                    css_push_simple(&mut *sheet, 0, "", "", 0, 0);
+                } else {
+                    name = css_read_ident(&mut *p);
+                    if name.len() == 0 {
+                        return -1;
+                    }
+                    css_push_simple(&mut *sheet, 1, &css_lower(&name), "", 0, 0);
+                }
+            } else {
+                css_push_simple(&mut *sheet, 1, &css_lower(&name), "", 0, 0);
+            }
+        } else {
+            break;
+        }
+        first = false;
+    }
+    let count = sheet.simp_kind.len() - start;
+    if count == 0 {
+        return -1;
+    }
+    return count;
+}
+
+struct CssMedia {
+    min_w: f64,
+    max_w: f64,
+    min_h: f64,
+    max_h: f64,
+    orient: i32,
+    never: i32,
+}
+
+fn css_media_any() -> CssMedia {
+    return CssMedia { min_w: -1.0, max_w: -1.0, min_h: -1.0, max_h: -1.0, orient: 0, never: 0 };
+}
+
+// Ferra's move checker is flow-insensitive across branches:
+// returning `m` in one branch makes later uses of `m` an error
+// even on paths that never took that branch. Clone on the way
+// out of early returns instead.
+fn css_media_clone(m: &CssMedia) -> CssMedia {
+    return CssMedia {
+        min_w: m.min_w,
+        max_w: m.max_w,
+        min_h: m.min_h,
+        max_h: m.max_h,
+        orient: m.orient,
+        never: m.never,
+    };
+}
+
+// Parse a selector list, appending one rule per selector sharing
+// the declaration range. If any selector is invalid, every rule
+// from this list is marked dropped (CSS error handling) — the
+// arena rows stay, flagged, because Vec has no truncate.
+fn css_add_rules(
+    sheet: &mut Stylesheet,
+    selector_text: &str,
+    decl_first: i32,
+    decl_count: i32,
+    origin: i32,
+    media: &CssMedia,
+) {
+    let mut p = CssParser { src: String::from(selector_text), pos: 0 };
+    let first_rule = sheet.rule_sel_first.len();
+    let mut valid = true;
+    while true {
+        let _w = css_skip_ws(&mut p);
+        if css_peek(&p) < 0 {
+            break;
+        }
+        let sel_first = sheet.comp_first.len();
+        let mut combinator = 0;
+        let mut compounds = 0;
+        while true {
+            let _w2 = css_skip_ws(&mut p);
+            let simp_first = sheet.simp_kind.len();
+            let count = css_parse_compound(&mut *sheet, &mut p);
+            if count < 0 {
+                valid = false;
+                break;
+            }
+            sheet.comp_first.push(simp_first);
+            sheet.comp_count.push(count);
+            sheet.comp_combinator.push(combinator);
+            compounds += 1;
+            if compounds > 64 {
+                valid = false;
+                break;
+            }
+            let had_ws = css_skip_ws(&mut p);
+            let c = css_peek(&p);
+            if c < 0 || c == 44 {
+                break;
+            }
+            if c == 62 {
+                combinator = 2;
+                p.pos += 1;
+            } else if c == 43 {
+                combinator = 3;
+                p.pos += 1;
+            } else if c == 126 {
+                combinator = 4;
+                p.pos += 1;
+            } else if had_ws {
+                combinator = 1;
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        // Specificity + index key from the parsed simples.
+        let mut spec_a = 0;
+        let mut spec_b = 0;
+        let mut spec_c = 0;
+        let mut ci = 0;
+        while ci < compounds {
+            let comp = sel_first + ci;
+            let mut si = 0;
+            while si < sheet.comp_count[comp] {
+                let sidx = sheet.comp_first[comp] + si;
+                let kind = sheet.simp_kind[sidx];
+                if kind == 3 {
+                    spec_a += 1;
+                } else if kind == 1 || kind == 26 {
+                    spec_c += 1;
+                } else if kind == 25 {
+                    let mut ni = 0;
+                    while ni < sheet.simp_b[sidx] {
+                        let nk = sheet.not_kind[sheet.simp_a[sidx] + ni];
+                        if nk == 3 {
+                            spec_a += 1;
+                        } else if nk == 1 || nk == 26 {
+                            spec_c += 1;
+                        } else if nk != 0 {
+                            spec_b += 1;
+                        }
+                        ni += 1;
+                    }
+                } else if kind != 0 {
+                    spec_b += 1;
+                }
+                si += 1;
+            }
+            ci += 1;
+        }
+        let mut key_kind = 0;
+        let mut key_name = String::from("");
+        if compounds > 0 {
+            let last = sel_first + compounds - 1;
+            let mut si = 0;
+            while si < sheet.comp_count[last] {
+                let idx = sheet.comp_first[last] + si;
+                let kind = sheet.simp_kind[idx];
+                if kind == 3 {
+                    key_kind = 3;
+                    key_name = sheet.simp_name[idx].clone();
+                } else if kind == 2 && key_kind < 2 {
+                    key_kind = 2;
+                    key_name = sheet.simp_name[idx].clone();
+                } else if kind == 1 && key_kind == 0 {
+                    key_kind = 1;
+                    key_name = sheet.simp_name[idx].clone();
+                }
+                si += 1;
+            }
+        }
+        sheet.rule_sel_first.push(sel_first);
+        sheet.rule_sel_count.push(compounds);
+        sheet.rule_decl_first.push(decl_first);
+        sheet.rule_decl_count.push(decl_count);
+        sheet.rule_origin.push(origin);
+        sheet.rule_order.push(sheet.next_order);
+        sheet.next_order += 1;
+        sheet.rule_spec_a.push(spec_a);
+        sheet.rule_spec_b.push(spec_b);
+        sheet.rule_spec_c.push(spec_c);
+        sheet.rule_media_min_w.push(media.min_w);
+        sheet.rule_media_max_w.push(media.max_w);
+        sheet.rule_media_min_h.push(media.min_h);
+        sheet.rule_media_max_h.push(media.max_h);
+        sheet.rule_media_orient.push(media.orient);
+        sheet.rule_media_never.push(media.never);
+        sheet.rule_dropped.push(0);
+        sheet.rule_key_kind.push(key_kind);
+        sheet.rule_key_name.push(key_name);
+        if !valid {
+            break;
+        }
+        let _w3 = css_skip_ws(&mut p);
+        if css_peek(&p) == 44 {
+            p.pos += 1;
+            // trailing comma / empty selector is invalid
+            let mut q = CssParser { src: p.src.clone(), pos: p.pos };
+            q.pos = p.pos; // struct-literal scalars go stale in loops (see @media)
+            let _w4 = css_skip_ws(&mut q);
+            if css_peek(&q) < 0 || css_peek(&q) == 44 {
+                valid = false;
+                break;
+            }
+            continue;
+        }
+        if css_peek(&p) >= 0 {
+            valid = false;
+        }
+        break;
+    }
+    if sheet.rule_sel_first.len() == first_rule {
+        valid = false;
+    }
+    if !valid {
+        let mut r = first_rule;
+        while r < sheet.rule_sel_first.len() {
+            sheet.rule_dropped[r] = 1;
+            r += 1;
+        }
+        sheet.skipped_rules += 1;
+        sheet.parse_errors += 1;
+    }
+}
+
+// ---- @media / @supports ----
+
+// One media query -> conditions. Subset: [only|not] [type]
+// (and (feature: value))* ; features min/max-width/height,
+// width/height, orientation. Unknown feature/type: never matches
+// (except "not <unknown>" which is true on screen — handled for
+// plain type negation only). em/rem in media = initial 16px.
+fn css_parse_media_query(query: &str) -> CssMedia {
+    let mut m = css_media_any();
+    let q = css_lower(&css_trim(query));
+    if q.len() == 0 {
+        m.never = 1;
+        return css_media_clone(&m);
+    }
+    let mut rest = q.clone();
+    let mut negate = false;
+    if css_starts_with(&rest, "only ") {
+        rest = css_trim(&byt_substr(&rest, 5, rest.len()));
+    } else if css_starts_with(&rest, "not ") {
+        negate = true;
+        rest = css_trim(&byt_substr(&rest, 4, rest.len()));
+    }
+    // Media type, if the query does not start with '('.
+    let mut type_ok = true;
+    let mut has_type = false;
+    if rest.len() > 0 && rest[0] as i32 != 40 {
+        let parts = css_split_ws(&rest);
+        if parts.len() > 0 {
+            let ty = parts[0].clone();
+            has_type = true;
+            if ty != "all" && ty != "screen" {
+                type_ok = false;
+            }
+            // strip the type token
+            let idx = css_find(&rest, &ty, 0);
+            rest = css_trim(&byt_substr(&rest, idx + ty.len(), rest.len()));
+        }
+    }
+    if negate {
+        if has_type && !type_ok && rest.len() == 0 {
+            return css_media_clone(&m); // not print -> matches screen
+        }
+        if has_type && type_ok && rest.len() == 0 {
+            m.never = 1; // not screen
+            return css_media_clone(&m);
+        }
+        // Negated conditions are out of subset: never match
+        // rather than match wrongly.
+        m.never = 1;
+        return css_media_clone(&m);
+    }
+    if !type_ok {
+        m.never = 1;
+        return css_media_clone(&m);
+    }
+    // Conditions: every (...) group; joiners must be "and".
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] as i32 == 40 {
+            let mut depth = 1;
+            let mut j = i + 1;
+            while j < rest.len() && depth > 0 {
+                if rest[j] as i32 == 40 {
+                    depth += 1;
+                } else if rest[j] as i32 == 41 {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            let cond = byt_substr(&rest, i + 1, j);
+            let colon = css_find(&cond, ":", 0);
+            if colon < 0 {
+                // boolean feature like (color): assume true for
+                // color/hover-capable screen subset
+                let feat = css_trim(&cond);
+                if feat != "color" && feat != "hover" && feat != "pointer" {
+                    m.never = 1;
+                }
+            } else {
+                let feat = css_trim(&byt_substr(&cond, 0, colon));
+                let val = css_trim(&byt_substr(&cond, colon + 1, cond.len()));
+                if feat == "orientation" {
+                    if val == "portrait" {
+                        m.orient = 1;
+                    } else if val == "landscape" {
+                        m.orient = 2;
+                    } else {
+                        m.never = 1;
+                    }
+                } else {
+                    let l = css_parse_length(&val, 16.0, 16.0, 0.0, 0.0);
+                    if l.kind != 1 {
+                        m.never = 1;
+                    } else if feat == "min-width" {
+                        m.min_w = l.px;
+                    } else if feat == "max-width" {
+                        m.max_w = l.px;
+                    } else if feat == "width" {
+                        m.min_w = l.px;
+                        m.max_w = l.px;
+                    } else if feat == "min-height" {
+                        m.min_h = l.px;
+                    } else if feat == "max-height" {
+                        m.max_h = l.px;
+                    } else if feat == "height" {
+                        m.min_h = l.px;
+                        m.max_h = l.px;
+                    } else {
+                        m.never = 1;
+                    }
+                }
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    return css_media_clone(&m);
+}
+
+fn css_media_combine(outer: &CssMedia, inner: &CssMedia) -> CssMedia {
+    let mut m = css_media_any();
+    m.min_w = outer.min_w;
+    if inner.min_w > m.min_w {
+        m.min_w = inner.min_w;
+    }
+    m.max_w = outer.max_w;
+    if inner.max_w >= 0.0 && (m.max_w < 0.0 || inner.max_w < m.max_w) {
+        m.max_w = inner.max_w;
+    }
+    m.min_h = outer.min_h;
+    if inner.min_h > m.min_h {
+        m.min_h = inner.min_h;
+    }
+    m.max_h = outer.max_h;
+    if inner.max_h >= 0.0 && (m.max_h < 0.0 || inner.max_h < m.max_h) {
+        m.max_h = inner.max_h;
+    }
+    m.orient = outer.orient;
+    if inner.orient != 0 {
+        if m.orient != 0 && m.orient != inner.orient {
+            m.never = 1;
+        }
+        m.orient = inner.orient;
+    }
+    if outer.never == 1 || inner.never == 1 {
+        m.never = 1;
+    }
+    return m;
+}
+
+pub fn css_media_matches(sheet: &Stylesheet, rule: i32, vw: f64, vh: f64) -> bool {
+    if sheet.rule_media_never[rule] == 1 {
+        return false;
+    }
+    if sheet.rule_media_min_w[rule] >= 0.0 && vw < sheet.rule_media_min_w[rule] {
+        return false;
+    }
+    if sheet.rule_media_max_w[rule] >= 0.0 && vw > sheet.rule_media_max_w[rule] {
+        return false;
+    }
+    if sheet.rule_media_min_h[rule] >= 0.0 && vh < sheet.rule_media_min_h[rule] {
+        return false;
+    }
+    if sheet.rule_media_max_h[rule] >= 0.0 && vh > sheet.rule_media_max_h[rule] {
+        return false;
+    }
+    if sheet.rule_media_orient[rule] == 1 && vh < vw {
+        return false;
+    }
+    if sheet.rule_media_orient[rule] == 2 && vw < vh {
+        return false;
+    }
+    return true;
+}
+
+// @supports approximation: (prop: value) is true when the
+// property is one the cascade knows (sty_prop_known lives in
+// style.fer; a local list avoids a module cycle in reading
+// order — Ferra modules are flat, so this is for humans).
+// "not (...)" negates; and/or chains evaluate the first term
+// only. Documented approximation.
+fn css_supports_ok(prelude: &str) -> bool {
+    let t = css_trim(&css_lower(prelude));
+    if css_starts_with(&t, "not ") {
+        return !css_supports_ok(&byt_substr(&t, 4, t.len()));
+    }
+    let open = css_find(&t, "(", 0);
+    if open < 0 {
+        return false;
+    }
+    let colon = css_find(&t, ":", open);
+    if colon < 0 {
+        return false;
+    }
+    let prop = css_trim(&byt_substr(&t, open + 1, colon));
+    return css_known_property(&prop);
+}
+
+pub fn css_known_property(prop: &str) -> bool {
+    let known = "display visibility color background-color font-size font-weight font-family font-style line-height text-align white-space list-style-type direction width height max-width max-height min-width min-height box-sizing position float clear overflow overflow-x overflow-y opacity text-decoration text-decoration-line vertical-align margin margin-top margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom padding-left border border-width border-style border-color background font flex grid gap transform transition animation content cursor top right bottom left flex-direction flex-wrap justify-content align-items align-self align-content flex-grow flex-shrink flex-basis row-gap column-gap order z-index border-radius text-indent inset flex-flow place-items place-content";
+    return css_token_contains(known, prop);
+}
+
+// ---- stylesheet parsing ----
+
+fn css_parse_rules(sheet: &mut Stylesheet, p: &mut CssParser, origin: i32, media: &CssMedia, depth: i32) {
+    while true {
+        let _w = css_skip_ws(&mut *p);
+        let c = css_peek(&*p);
+        if c < 0 {
+            return;
+        }
+        if c == 125 {
+            // stray '}' at rule level: skip (recovery)
+            p.pos += 1;
+            sheet.parse_errors += 1;
+            continue;
+        }
+        if c == 64 {
+            // at-rule
+            p.pos += 1;
+            let name = css_lower(&css_read_ident(&mut *p));
+            if name == "import" {
+                let pre = css_read_prelude(&mut *p);
+                if pre.has_block == 1 {
+                    let _b = css_read_block(&mut *p);
+                }
+                // Record the URL, never fetch (Stage 4). First
+                // string or url(...) in the prelude.
+                let text = pre.text.clone();
+                let mut url = String::from("");
+                let uidx = css_find(&css_lower(&text), "url(", 0);
+                if uidx >= 0 {
+                    let inner = byt_substr(&text, uidx + 4, text.len());
+                    let close = css_find(&inner, ")", 0);
+                    let raw = if close >= 0 { byt_substr(&inner, 0, close) } else { inner.clone() };
+                    url = css_trim(&raw);
+                    if url.len() >= 2 && (url[0] as i32 == 34 || url[0] as i32 == 39) {
+                        url = byt_substr(&url, 1, url.len() - 1);
+                    }
+                } else {
+                    let mut q = CssParser { src: text.clone(), pos: 0 };
+                    let _w2 = css_skip_ws(&mut q);
+                    if css_peek(&q) == 34 || css_peek(&q) == 39 {
+                        url = css_read_string(&mut q);
+                    }
+                }
+                if url.len() > 0 {
+                    sheet.imports.push(url);
+                }
+            } else if name == "charset" || name == "namespace" {
+                let _x = css_skip_at_rest(&mut *p);
+            } else if name == "media" {
+                let pre = css_read_prelude(&mut *p);
+                if pre.has_block == 0 {
+                    sheet.parse_errors += 1;
+                    continue;
+                }
+                let inner = css_read_block(&mut *p);
+                if depth >= 8 {
+                    sheet.skipped_rules += 1;
+                    continue;
+                }
+                // Comma = OR: parse the block once per query.
+                let pre_text = pre.text.clone();
+                let queries = css_split_top(&pre_text, 44);
+                let mut qi = 0;
+                while qi < queries.len() {
+                    let qm = css_parse_media_query(&queries[qi].clone());
+                    let combined = css_media_combine(media, &qm);
+                    let inner_copy = byt_substr(&inner, 0, inner.len());
+                    let mut sub = CssParser { src: inner_copy, pos: 0 };
+                    sub.pos = 0; // struct-literal scalar not reinitialised in loop (4.9.0)
+                    css_parse_rules(&mut *sheet, &mut sub, origin, &combined, depth + 1);
+                    qi += 1;
+                }
+            } else if name == "supports" {
+                let pre = css_read_prelude(&mut *p);
+                if pre.has_block == 0 {
+                    sheet.parse_errors += 1;
+                    continue;
+                }
+                let inner = css_read_block(&mut *p);
+                let pre_text2 = pre.text.clone();
+                if depth < 8 && css_supports_ok(&pre_text2) {
+                    let inner_copy = byt_substr(&inner, 0, inner.len());
+                    let mut sub = CssParser { src: inner_copy, pos: 0 };
+                    sub.pos = 0; // struct-literal scalar not reinitialised in loop (4.9.0)
+                    css_parse_rules(&mut *sheet, &mut sub, origin, media, depth + 1);
+                } else {
+                    sheet.skipped_rules += 1;
+                }
+            } else if name == "layer" {
+                // Cascade layers: contents apply, layer ordering
+                // is not modelled (documented gap).
+                let pre = css_read_prelude(&mut *p);
+                if pre.has_block == 1 {
+                    let inner = css_read_block(&mut *p);
+                    if depth < 8 {
+                        let inner_copy = byt_substr(&inner, 0, inner.len());
+                    let mut sub = CssParser { src: inner_copy, pos: 0 };
+                    sub.pos = 0; // struct-literal scalar not reinitialised in loop (4.9.0)
+                        css_parse_rules(&mut *sheet, &mut sub, origin, media, depth + 1);
+                    }
+                }
+            } else {
+                // @font-face, @keyframes, @page, unknown: skip.
+                let _x = css_skip_at_rest(&mut *p);
+                sheet.skipped_rules += 1;
+            }
+            continue;
+        }
+        // Qualified rule: selector prelude, then declaration block.
+        let pre = css_read_prelude(&mut *p);
+        if pre.has_block == 0 {
+            let pre_text3 = pre.text.clone();
+            if css_trim(&pre_text3).len() > 0 {
+                sheet.parse_errors += 1;
+                sheet.skipped_rules += 1;
+            }
+            continue;
+        }
+        let decl_first = sheet.decl_prop.len();
+        css_parse_decl_block(&mut *sheet, &mut *p, 1);
+        let decl_count = sheet.decl_prop.len() - decl_first;
+        let pre_text4 = pre.text.clone();
+        css_add_rules(&mut *sheet, &pre_text4, decl_first, decl_count, origin, media);
+    }
+}
+
+// Parse a stylesheet and append its rules to `sheet` (origin
+// 0 = UA, 1 = author). Source order continues across calls, so
+// the cascade appends UA first, then <style> elements in
+// document order.
+pub fn css_parse_into(sheet: &mut Stylesheet, css: &str, origin: i32) {
+    let mut p = CssParser { src: String::from(css), pos: 0 };
+    let media = css_media_any();
+    css_parse_rules(&mut *sheet, &mut p, origin, &media, 0);
+}
+
+pub fn css_parse(css: &str, origin: i32) -> Stylesheet {
+    let mut sheet = css_new_sheet();
+    css_parse_into(&mut sheet, css, origin);
+    return sheet;
+}
+
+// ---- selector matching against the DOM arena ----
+
+fn css_doc_attr(doc: &Document, node: i32, name: &str) -> String {
+    let mut i = 0;
+    while i < doc.attr_count[node] {
+        let idx = doc.attr_first[node] + i;
+        if doc.attr_names[idx] == name {
+            return doc.attr_values[idx].clone();
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+fn css_doc_has_attr(doc: &Document, node: i32, name: &str) -> bool {
+    let mut i = 0;
+    while i < doc.attr_count[node] {
+        if doc.attr_names[doc.attr_first[node] + i] == name {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn css_prev_element_sibling(doc: &Document, node: i32) -> i32 {
+    let mut s = doc.prev_sibling[node];
+    while s >= 0 && doc.kinds[s] != 2 {
+        s = doc.prev_sibling[s];
+    }
+    return s;
+}
+
+fn css_parent_element(doc: &Document, node: i32) -> i32 {
+    let par = doc.parents[node];
+    if par >= 0 && doc.kinds[par] == 2 {
+        return par;
+    }
+    return -1;
+}
+
+// 1-based index among element siblings (of_type: same tag only),
+// and the total count. Encoded as CssNth {a: index, b: total}.
+fn css_sibling_index(doc: &Document, node: i32, of_type: i32) -> CssNth {
+    let par = doc.parents[node];
+    if par < 0 {
+        return CssNth { a: 1, b: 1, ok: 1 };
+    }
+    let mut index = 0;
+    let mut total = 0;
+    let mut child = doc.first_child[par];
+    while child >= 0 {
+        if doc.kinds[child] == 2 && (of_type == 0 || doc.names[child] == doc.names[node].clone()) {
+            total += 1;
+            if child == node {
+                index = total;
+            }
+        }
+        child = doc.next_sibling[child];
+    }
+    return CssNth { a: index, b: total, ok: 1 };
+}
+
+fn css_nth_matches(a: i32, b: i32, index: i32) -> bool {
+    if a == 0 {
+        return index == b;
+    }
+    let diff = index - b;
+    if a > 0 {
+        return diff >= 0 && diff % a == 0;
+    }
+    return diff <= 0 && diff % a == 0;
+}
+
+fn css_match_compound(sheet: &Stylesheet, comp: i32, doc: &Document, node: i32) -> bool {
+    return css_match_simples(sheet, 0, sheet.comp_first[comp], sheet.comp_count[comp], doc, node);
+}
+
+// Match a range of simple selectors against an element. arena
+// 0 = simp_* (compound), 1 = not_* (:not argument).
+fn css_match_simples(sheet: &Stylesheet, arena: i32, first: i32, count: i32, doc: &Document, node: i32) -> bool {
+    if doc.kinds[node] != 2 {
+        return false;
+    }
+    let mut si = 0;
+    while si < count {
+        let idx = first + si;
+        let kind = if arena == 1 { sheet.not_kind[idx] } else { sheet.simp_kind[idx] };
+        let name = if arena == 1 { sheet.not_name[idx].clone() } else { sheet.simp_name[idx].clone() };
+        let svalue = if arena == 1 { sheet.not_value[idx].clone() } else { sheet.simp_value[idx].clone() };
+        let sa = if arena == 1 { sheet.not_a[idx] } else { sheet.simp_a[idx] };
+        let sb = if arena == 1 { sheet.not_b[idx] } else { sheet.simp_b[idx] };
+        if kind == 0 {
+            // universal: always
+        } else if kind == 1 {
+            if doc.names[node] != name {
+                return false;
+            }
+        } else if kind == 2 {
+            if !css_token_contains(&css_doc_attr(doc, node, "class"), &name) {
+                return false;
+            }
+        } else if kind == 3 {
+            if css_doc_attr(doc, node, "id") != name {
+                return false;
+            }
+        } else if kind >= 4 && kind <= 10 {
+            if !css_doc_has_attr(doc, node, &name) {
+                return false;
+            }
+            if kind > 4 {
+                let mut actual = css_doc_attr(doc, node, &name);
+                let mut wanted = svalue.clone();
+                if sa == 1 {
+                    actual = css_lower(&actual);
+                    wanted = css_lower(&wanted);
+                }
+                if kind == 5 {
+                    if actual != wanted {
+                        return false;
+                    }
+                } else if kind == 6 {
+                    if !css_token_contains(&actual, &wanted) {
+                        return false;
+                    }
+                } else if kind == 7 {
+                    if actual != wanted && !css_starts_with(&actual, &css_concat(&wanted, "-")) {
+                        return false;
+                    }
+                } else if kind == 8 {
+                    if wanted.len() == 0 || !css_starts_with(&actual, &wanted) {
+                        return false;
+                    }
+                } else if kind == 9 {
+                    if wanted.len() == 0 || !css_ends_with(&actual, &wanted) {
+                        return false;
+                    }
+                } else if kind == 10 {
+                    if wanted.len() == 0 || css_find(&actual, &wanted, 0) < 0 {
+                        return false;
+                    }
+                }
+            }
+        } else if kind == 11 {
+            if css_sibling_index(doc, node, 0).a != 1 {
+                return false;
+            }
+        } else if kind == 12 {
+            let s = css_sibling_index(doc, node, 0);
+            if s.a != s.b {
+                return false;
+            }
+        } else if kind == 13 {
+            let s = css_sibling_index(doc, node, 0);
+            if !css_nth_matches(sa, sb, s.a) {
+                return false;
+            }
+        } else if kind == 14 {
+            if node != doc.html {
+                return false;
+            }
+        } else if kind == 15 {
+            let mut child = doc.first_child[node];
+            while child >= 0 {
+                if doc.kinds[child] == 2 {
+                    return false;
+                }
+                if doc.kinds[child] == 3 && doc.texts[child].len() > 0 {
+                    return false;
+                }
+                child = doc.next_sibling[child];
+            }
+        } else if kind == 16 {
+            let tag = doc.names[node].clone();
+            if (tag != "a" && tag != "area" && tag != "link") || !css_doc_has_attr(doc, node, "href") {
+                return false;
+            }
+        } else if kind == 17 {
+            if css_sibling_index(doc, node, 0).b != 1 {
+                return false;
+            }
+        } else if kind == 18 {
+            let s = css_sibling_index(doc, node, 1);
+            if !css_nth_matches(sa, sb, s.a) {
+                return false;
+            }
+        } else if kind == 19 {
+            if css_sibling_index(doc, node, 1).a != 1 {
+                return false;
+            }
+        } else if kind == 20 {
+            let s = css_sibling_index(doc, node, 1);
+            if s.a != s.b {
+                return false;
+            }
+        } else if kind == 21 {
+            if !css_doc_has_attr(doc, node, "checked") && !css_doc_has_attr(doc, node, "selected") {
+                return false;
+            }
+        } else if kind == 22 {
+            if !css_doc_has_attr(doc, node, "disabled") {
+                return false;
+            }
+        } else if kind == 23 {
+            let tag = doc.names[node].clone();
+            let form = tag == "button" || tag == "input" || tag == "select" || tag == "textarea" || tag == "optgroup" || tag == "option" || tag == "fieldset";
+            if !form || css_doc_has_attr(doc, node, "disabled") {
+                return false;
+            }
+        } else if kind == 25 {
+            if css_match_simples(sheet, 1, sa, sb, doc, node) {
+                return false;
+            }
+        } else {
+            // kind 24 dynamic pseudo and 26 pseudo-element:
+            // never match an element in a static pass
+            return false;
+        }
+        si += 1;
+    }
+    return true;
+}
+
+pub fn css_concat(a: &str, b: &str) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, a);
+    byt_push_str(&mut buf, b);
+    return byt_to_string(&buf);
+}
+
+// Right-to-left matching with backtracking for descendant and
+// general-sibling combinators. Recursion depth is the compound
+// count, capped at 64 by the parser — never DOM depth.
+fn css_match_from(sheet: &Stylesheet, rule: i32, comp_idx: i32, doc: &Document, node: i32) -> bool {
+    let comp = sheet.rule_sel_first[rule] + comp_idx;
+    if !css_match_compound(sheet, comp, doc, node) {
+        return false;
+    }
+    if comp_idx == 0 {
+        return true;
+    }
+    let combinator = sheet.comp_combinator[comp];
+    if combinator == 2 {
+        let par = css_parent_element(doc, node);
+        if par < 0 {
+            return false;
+        }
+        return css_match_from(sheet, rule, comp_idx - 1, doc, par);
+    }
+    if combinator == 1 {
+        let mut par = css_parent_element(doc, node);
+        while par >= 0 {
+            if css_match_from(sheet, rule, comp_idx - 1, doc, par) {
+                return true;
+            }
+            par = css_parent_element(doc, par);
+        }
+        return false;
+    }
+    if combinator == 3 {
+        let sib = css_prev_element_sibling(doc, node);
+        if sib < 0 {
+            return false;
+        }
+        return css_match_from(sheet, rule, comp_idx - 1, doc, sib);
+    }
+    // general sibling
+    let mut sib = css_prev_element_sibling(doc, node);
+    while sib >= 0 {
+        if css_match_from(sheet, rule, comp_idx - 1, doc, sib) {
+            return true;
+        }
+        sib = css_prev_element_sibling(doc, sib);
+    }
+    return false;
+}
+
+pub fn css_matches(sheet: &Stylesheet, rule: i32, doc: &Document, node: i32) -> bool {
+    if sheet.rule_dropped[rule] == 1 || sheet.rule_sel_count[rule] == 0 {
+        return false;
+    }
+    return css_match_from(sheet, rule, sheet.rule_sel_count[rule] - 1, doc, node);
+}
+
+// Reconstruct selector text for dumps/debugging.
+pub fn css_rule_selector_text(sheet: &Stylesheet, rule: i32) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut ci = 0;
+    while ci < sheet.rule_sel_count[rule] {
+        let comp = sheet.rule_sel_first[rule] + ci;
+        if ci > 0 {
+            let comb = sheet.comp_combinator[comp];
+            if comb == 2 {
+                byt_push_str(&mut buf, " > ");
+            } else if comb == 3 {
+                byt_push_str(&mut buf, " + ");
+            } else if comb == 4 {
+                byt_push_str(&mut buf, " ~ ");
+            } else {
+                byt_push_str(&mut buf, " ");
+            }
+        }
+        let mut si = 0;
+        while si < sheet.comp_count[comp] {
+            let idx = sheet.comp_first[comp] + si;
+            let kind = sheet.simp_kind[idx];
+            let name = sheet.simp_name[idx].clone();
+            if kind == 0 {
+                byt_push_str(&mut buf, "*");
+            } else if kind == 1 {
+                byt_push_str(&mut buf, &name);
+            } else if kind == 2 {
+                byt_push_str(&mut buf, ".");
+                byt_push_str(&mut buf, &name);
+            } else if kind == 3 {
+                byt_push_str(&mut buf, "#");
+                byt_push_str(&mut buf, &name);
+            } else if kind >= 4 && kind <= 10 {
+                byt_push_str(&mut buf, "[");
+                byt_push_str(&mut buf, &name);
+                if kind > 4 {
+                    let op = if kind == 5 { "=" } else if kind == 6 { "~=" } else if kind == 7 { "|=" } else if kind == 8 { "^=" } else if kind == 9 { "$=" } else { "*=" };
+                    byt_push_str(&mut buf, op);
+                    byt_push_str(&mut buf, "\"");
+                    byt_push_str(&mut buf, &sheet.simp_value[idx].clone());
+                    byt_push_str(&mut buf, "\"");
+                }
+                byt_push_str(&mut buf, "]");
+            } else if kind == 25 {
+                byt_push_str(&mut buf, ":not(");
+                let mut ni = 0;
+                while ni < sheet.simp_b[idx] {
+                    let nidx = sheet.simp_a[idx] + ni;
+                    let nk = sheet.not_kind[nidx];
+                    if nk == 2 {
+                        byt_push_str(&mut buf, ".");
+                    } else if nk == 3 {
+                        byt_push_str(&mut buf, "#");
+                    }
+                    byt_push_str(&mut buf, &sheet.not_name[nidx].clone());
+                    ni += 1;
+                }
+                byt_push_str(&mut buf, ")");
+            } else if kind == 26 {
+                byt_push_str(&mut buf, "::");
+                byt_push_str(&mut buf, &name);
+            } else {
+                byt_push_str(&mut buf, ":");
+                byt_push_str(&mut buf, &name);
+                if kind == 13 || kind == 18 {
+                    byt_push_str(&mut buf, "(");
+                    byt_push_str(&mut buf, &css_int_string(sheet.simp_a[idx]));
+                    byt_push_str(&mut buf, "n+");
+                    byt_push_str(&mut buf, &css_int_string(sheet.simp_b[idx]));
+                    byt_push_str(&mut buf, ")");
+                }
+            }
+            si += 1;
+        }
+        ci += 1;
+    }
+    return byt_to_string(&buf);
+}
+
+// ---- tests ----
+
+#[test]
+fn css_parse_basic_rules() {
+    let sheet = css_parse("p { color: red; margin: 1px 2px } .x, #y > a { display: block }", 1);
+    assert_eq!(css_rule_count(&sheet), 3);
+    // margin expands to 4 longhands: color + 4 = 5 decls in rule 0
+    assert_eq!(sheet.rule_decl_count[0], 5);
+    assert_eq!(sheet.decl_prop[0].clone(), "color");
+    assert_eq!(sheet.decl_prop[1].clone(), "margin-top");
+    assert_eq!(sheet.decl_value[1].clone(), "1px");
+    assert_eq!(sheet.decl_value[2].clone(), "2px");
+    assert_eq!(sheet.decl_value[3].clone(), "1px");
+    assert_eq!(sheet.decl_value[4].clone(), "2px");
+    // comma rules share declarations, keep own specificity
+    assert_eq!(sheet.rule_decl_first[1], sheet.rule_decl_first[2]);
+    assert_eq!(sheet.rule_spec_b[1], 1);
+    assert_eq!(sheet.rule_spec_a[2], 1);
+    assert_eq!(sheet.rule_spec_c[2], 1);
+}
+
+#[test]
+fn css_comments_important_and_recovery() {
+    let sheet = css_parse(
+        "/* c */ p { color: /*x*/ red ! important; bogus; width: ; height: 5px } $$ { color: blue } div { color: green }",
+        1,
+    );
+    assert_eq!(sheet.decl_value[0].clone(), "red");
+    assert_eq!(sheet.decl_important[0], 1);
+    assert!(sheet.skipped_decls >= 2);
+    // $$ rule dropped, div rule survives
+    assert_eq!(css_rule_count(&sheet), 3);
+    assert_eq!(sheet.rule_dropped[1], 1);
+    assert_eq!(sheet.rule_dropped[2], 0);
+    // unterminated comment / block end at EOF without hanging
+    let sheet2 = css_parse("p { color: red /* never closed", 1);
+    assert_eq!(css_rule_count(&sheet2), 1);
+}
+
+#[test]
+fn css_shorthands() {
+    let sheet = css_parse(
+        "a { border: 1px solid #a2a9b1; background: url(x.png) #f8f9fa; font: italic bold 16px/1.6 system-ui, sans-serif; padding: 0 }",
+        1,
+    );
+    // border 12 + background-color 1 + font 5 + padding 4
+    assert_eq!(css_decl_count(&sheet), 22);
+    assert_eq!(sheet.decl_prop[0].clone(), "border-top-width");
+    assert_eq!(sheet.decl_value[0].clone(), "1px");
+    assert_eq!(sheet.decl_prop[4].clone(), "border-top-style");
+    assert_eq!(sheet.decl_value[4].clone(), "solid");
+    assert_eq!(sheet.decl_prop[8].clone(), "border-top-color");
+    assert_eq!(sheet.decl_value[8].clone(), "#a2a9b1");
+    assert_eq!(sheet.decl_prop[12].clone(), "background-color");
+    assert_eq!(sheet.decl_value[12].clone(), "#f8f9fa");
+    assert_eq!(sheet.decl_prop[13].clone(), "font-style");
+    assert_eq!(sheet.decl_value[13].clone(), "italic");
+    assert_eq!(sheet.decl_value[14].clone(), "bold");
+    assert_eq!(sheet.decl_value[15].clone(), "16px");
+    assert_eq!(sheet.decl_value[16].clone(), "1.6");
+    assert!(sheet.decl_value[17].clone().contains("system-ui"));
+    // background with no color resets to transparent
+    let sheet2 = css_parse("a { background: none }", 1);
+    assert_eq!(sheet2.decl_value[0].clone(), "transparent");
+    // example.com font shorthand
+    let sheet3 = css_parse("body { font: 16px/1.6 system-ui,sans-serif }", 1);
+    assert_eq!(sheet3.decl_value[2].clone(), "16px");
+    assert_eq!(sheet3.decl_value[3].clone(), "1.6");
+}
+
+#[test]
+fn css_media_and_import() {
+    let sheet = css_parse(
+        "@import url(\"theme.css\"); @import 'print.css' print; @media (min-width: 640px) { p { color: red } } @media print { p { color: blue } } @media screen and (max-width: 600px), (orientation: portrait) { div { color: green } } @font-face { font-family: X; src: url(x.woff) } p { color: black }",
+        1,
+    );
+    assert_eq!(sheet.imports.len(), 2);
+    assert_eq!(sheet.imports[0].clone(), "theme.css");
+    assert_eq!(sheet.imports[1].clone(), "print.css");
+    assert_eq!(css_rule_count(&sheet), 5);
+    // min-width rule: inactive at 500, active at 800
+    assert!(!css_media_matches(&sheet, 0, 500.0, 800.0));
+    assert!(css_media_matches(&sheet, 0, 800.0, 600.0));
+    // print never matches on screen
+    assert!(!css_media_matches(&sheet, 1, 800.0, 600.0));
+    // OR list: two rules; first max-width, second portrait
+    assert!(css_media_matches(&sheet, 2, 500.0, 800.0));
+    assert!(!css_media_matches(&sheet, 2, 900.0, 600.0));
+    assert!(css_media_matches(&sheet, 3, 500.0, 800.0));
+    assert!(!css_media_matches(&sheet, 3, 900.0, 600.0));
+    assert!(css_media_matches(&sheet, 4, 900.0, 600.0));
+}
+
+#[test]
+fn css_specificity() {
+    let sheet = css_parse("* {a:b} p {a:b} .x.y {a:b} #i {a:b} p.x[href]:first-child {a:b} div > p + span ~ a {a:b}", 1);
+    assert_eq!(sheet.rule_spec_a[0] + sheet.rule_spec_b[0] + sheet.rule_spec_c[0], 0);
+    assert_eq!(sheet.rule_spec_c[1], 1);
+    assert_eq!(sheet.rule_spec_b[2], 2);
+    assert_eq!(sheet.rule_spec_a[3], 1);
+    assert_eq!(sheet.rule_spec_a[4], 0);
+    assert_eq!(sheet.rule_spec_b[4], 3);
+    assert_eq!(sheet.rule_spec_c[4], 1);
+    assert_eq!(sheet.rule_spec_c[5], 4);
+}
+
+#[test]
+fn css_selector_matching() {
+    let doc = html_parse("<html><body><div id=main class='wrap wide'><p class=intro>one</p><p data-x='a-b'>two <a href='/x'>link</a></p><span>three</span></div><ul><li>1<li>2<li>3<li>4</ul></body></html>");
+    let ps = dom_by_tag(&doc, "p");
+    let sheet = css_parse(
+        "div p {a:b} div > p {a:b} body > p {a:b} p + p {a:b} p ~ span {a:b} .wrap.wide {a:b} #main {a:b} [data-x] {a:b} [data-x='a-b'] {a:b} [data-x|='a'] {a:b} [class~='wide'] {a:b} p:first-child {a:b} li:nth-child(2n+1) {a:b} li:last-child {a:b} :root {a:b} span:empty {a:b} a:link {a:b} li:nth-child(-n+2) {a:b}",
+        1,
+    );
+    assert!(css_matches(&sheet, 0, &doc, ps[0]));
+    assert!(css_matches(&sheet, 1, &doc, ps[1]));
+    assert!(!css_matches(&sheet, 2, &doc, ps[0]));
+    assert!(!css_matches(&sheet, 3, &doc, ps[0]));
+    assert!(css_matches(&sheet, 3, &doc, ps[1]));
+    let span = dom_by_tag(&doc, "span")[0];
+    assert!(css_matches(&sheet, 4, &doc, span));
+    let div = dom_by_tag(&doc, "div")[0];
+    assert!(css_matches(&sheet, 5, &doc, div));
+    assert!(css_matches(&sheet, 6, &doc, div));
+    assert!(!css_matches(&sheet, 7, &doc, ps[0]));
+    assert!(css_matches(&sheet, 7, &doc, ps[1]));
+    assert!(css_matches(&sheet, 8, &doc, ps[1]));
+    assert!(css_matches(&sheet, 9, &doc, ps[1]));
+    assert!(css_matches(&sheet, 10, &doc, div));
+    assert!(css_matches(&sheet, 11, &doc, ps[0]));
+    assert!(!css_matches(&sheet, 11, &doc, ps[1]));
+    let lis = dom_by_tag(&doc, "li");
+    assert!(css_matches(&sheet, 12, &doc, lis[0]));
+    assert!(!css_matches(&sheet, 12, &doc, lis[1]));
+    assert!(css_matches(&sheet, 12, &doc, lis[2]));
+    assert!(css_matches(&sheet, 13, &doc, lis[3]));
+    assert!(css_matches(&sheet, 14, &doc, doc.html));
+    assert!(!css_matches(&sheet, 14, &doc, doc.body));
+    assert!(!css_matches(&sheet, 15, &doc, span)); // span has text
+    let a = dom_by_tag(&doc, "a")[0];
+    assert!(css_matches(&sheet, 16, &doc, a));
+    assert!(css_matches(&sheet, 17, &doc, lis[0]));
+    assert!(css_matches(&sheet, 17, &doc, lis[1]));
+    assert!(!css_matches(&sheet, 17, &doc, lis[2]));
+    assert_eq!(css_rule_selector_text(&sheet, 1), "div > p");
+}
+
+#[test]
+fn css_values() {
+    assert_eq!(css_parse_color("#eee"), css_pack_color(238, 238, 238, 255));
+    assert_eq!(css_parse_color("#a2a9b1"), css_pack_color(162, 169, 177, 255));
+    assert_eq!(css_parse_color("rgb(1, 2, 3)"), css_pack_color(1, 2, 3, 255));
+    assert_eq!(css_parse_color("rgba(255, 0, 0, 0.5)"), css_pack_color(255, 0, 0, 128));
+    assert_eq!(css_parse_color("rgb(100% 0% 0% / 50%)"), css_pack_color(255, 0, 0, 128));
+    assert_eq!(css_parse_color("hsl(0, 100%, 50%)"), css_pack_color(255, 0, 0, 255));
+    assert_eq!(css_parse_color("hsl(120, 100%, 25%)"), css_pack_color(0, 128, 0, 255));
+    assert_eq!(css_parse_color("rebeccapurple"), css_pack_color(102, 51, 153, 255));
+    assert_eq!(css_parse_color("transparent"), 0);
+    assert_eq!(css_parse_color("light-dark(#eee, #222)"), css_pack_color(238, 238, 238, 255));
+    assert_eq!(css_parse_color("notacolor"), -1);
+    let l1 = css_parse_length("1.6em", 10.0, 16.0, 800.0, 600.0);
+    assert!(l1.kind == 1 && l1.px > 15.9 && l1.px < 16.1);
+    let l2 = css_parse_length("25vh", 16.0, 16.0, 800.0, 600.0);
+    assert!(l2.px > 149.9 && l2.px < 150.1);
+    let l3 = css_parse_length("50%", 16.0, 16.0, 800.0, 600.0);
+    assert!(l3.kind == 2 && l3.pct > 49.9 && l3.pct < 50.1);
+    let l4 = css_parse_length("12pt", 16.0, 16.0, 800.0, 600.0);
+    assert!(l4.px > 15.9 && l4.px < 16.1);
+    assert_eq!(css_parse_length("calc(1px + 2px)", 16.0, 16.0, 800.0, 600.0).kind, 0);
+    let n = css_parse_number("-.5e2em");
+    assert!(n.ok == 1 && n.value < -49.9 && n.value > -50.1 && n.len == 5);
+}
+
+#[test]
+fn css_inline_declarations() {
+    let sheet = css_parse_declarations("width: 8.75em; height: 1.375em; display:none");
+    assert_eq!(css_decl_count(&sheet), 3);
+    assert_eq!(sheet.decl_prop[2].clone(), "display");
+    assert_eq!(sheet.decl_value[2].clone(), "none");
+    // custom property keeps case; vendor prefix maps to standard
+    let sheet2 = css_parse_declarations("--MyColor: red; -webkit-box-sizing: border-box");
+    assert_eq!(sheet2.decl_prop[0].clone(), "--MyColor");
+    assert_eq!(sheet2.decl_prop[1].clone(), "box-sizing");
+}
+
+#[test]
+fn css_not_and_pseudo_element() {
+    let doc = html_parse("<html><body class='skin-vector'><p class=a>1</p><p>2</p></body></html>");
+    let sheet = css_parse("p:not(.a) {a:b} body:not(.skin-timeless) p {a:b} p::before {a:b} p, span::after {a:b} :not(p) {a:b}", 1);
+    let ps = dom_by_tag(&doc, "p");
+    assert!(!css_matches(&sheet, 0, &doc, ps[0]));
+    assert!(css_matches(&sheet, 0, &doc, ps[1]));
+    assert!(css_matches(&sheet, 1, &doc, ps[0]));
+    // pseudo-element rule parses but never matches the element,
+    // and does not poison its selector-list mate
+    assert!(!css_matches(&sheet, 2, &doc, ps[0]));
+    assert_eq!(sheet.rule_dropped[2], 0);
+    assert!(css_matches(&sheet, 3, &doc, ps[0]));
+    assert_eq!(sheet.rule_dropped[4], 0);
+    assert!(!css_matches(&sheet, 5, &doc, ps[0]));
+    assert!(css_matches(&sheet, 5, &doc, doc.body));
+    // specificity: :not counts its argument, ::before counts as type
+    assert_eq!(sheet.rule_spec_b[0], 1);
+    assert_eq!(sheet.rule_spec_c[0], 1);
+    assert_eq!(sheet.rule_spec_c[2], 2);
+    assert_eq!(css_rule_selector_text(&sheet, 0), "p:not(.a)");
+}

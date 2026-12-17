@@ -1,0 +1,877 @@
+// paint — Stage 3: display list + software rasterizer.
+//
+// Layout -> DisplayList (rects, borders, text runs, replaced
+// placeholders, list markers, decoration lines, each with a
+// clip rect and accumulated opacity) -> RGB framebuffer ->
+// PNG (src/png.fer). The display list is the seam where FerOS
+// GPU compositing will later attach; on Linux it rasterizes
+// to a viewport-sized image at a scroll offset.
+//
+// Painting order approximation: box background/borders, its
+// text runs and markers, normal-flow children, floated
+// children, then positioned children sorted by z-index. Full
+// CSS painting order (stacking contexts, negative z-index
+// behind parent backgrounds) is a documented gap.
+// visibility:hidden suppresses a box's own paint but children
+// may override back to visible. overflow != visible clips
+// descendants to the padding box.
+
+pub struct DisplayList {
+    kind: Vec<i32>, // 0 rect, 1 text, 2 placeholder, 3 marker shape, 4 line
+    x: Vec<f64>,
+    y: Vec<f64>,
+    w: Vec<f64>,
+    h: Vec<f64>,
+    color: Vec<i64>,
+    node: Vec<i32>,
+    text: Vec<String>,
+    clip_x: Vec<f64>,
+    clip_y: Vec<f64>,
+    clip_w: Vec<f64>,
+    clip_h: Vec<f64>,
+    alpha: Vec<f64>,
+    radius: Vec<f64>,
+    extra: Vec<i32>, // border style / marker shape / decoration
+}
+
+fn pai_new_list() -> DisplayList {
+    let kind: Vec<i32> = Vec::new();
+    let x: Vec<f64> = Vec::new();
+    let y: Vec<f64> = Vec::new();
+    let w: Vec<f64> = Vec::new();
+    let h: Vec<f64> = Vec::new();
+    let color: Vec<i64> = Vec::new();
+    let node: Vec<i32> = Vec::new();
+    let text: Vec<String> = Vec::new();
+    let clip_x: Vec<f64> = Vec::new();
+    let clip_y: Vec<f64> = Vec::new();
+    let clip_w: Vec<f64> = Vec::new();
+    let clip_h: Vec<f64> = Vec::new();
+    let alpha: Vec<f64> = Vec::new();
+    let radius: Vec<f64> = Vec::new();
+    let extra: Vec<i32> = Vec::new();
+    return DisplayList {
+        kind: kind, x: x, y: y, w: w, h: h, color: color, node: node,
+        text: text, clip_x: clip_x, clip_y: clip_y, clip_w: clip_w,
+        clip_h: clip_h, alpha: alpha, radius: radius, extra: extra,
+    };
+}
+
+struct Clip {
+    x: f64, y: f64, w: f64, h: f64,
+}
+
+fn pai_push(dl: &mut DisplayList, kind: i32, x: f64, y: f64, w: f64, h: f64,
+            color: i64, node: i32, text: &str, clip: &Clip, alpha: f64,
+            radius: f64, extra: i32) {
+    dl.kind.push(kind);
+    dl.x.push(x);
+    dl.y.push(y);
+    dl.w.push(w);
+    dl.h.push(h);
+    dl.color.push(color);
+    dl.node.push(node);
+    dl.text.push(String::from(text));
+    dl.clip_x.push(clip.x);
+    dl.clip_y.push(clip.y);
+    dl.clip_w.push(clip.w);
+    dl.clip_h.push(clip.h);
+    dl.alpha.push(alpha);
+    dl.radius.push(radius);
+    dl.extra.push(extra);
+}
+
+// Canvas background: html background propagates to the canvas,
+// else body's, else white. Returns packed colour.
+pub fn pai_canvas_color(doc: &Document, cs: &ComputedStyles) -> i64 {
+    if doc.html >= 0 && css_color_a(cs.background_color[doc.html]) > 0 {
+        return cs.background_color[doc.html];
+    }
+    if doc.body >= 0 && css_color_a(cs.background_color[doc.body]) > 0 {
+        return cs.background_color[doc.body];
+    }
+    return css_pack_color(255, 255, 255, 255);
+}
+
+fn pai_propagated_node(doc: &Document, cs: &ComputedStyles) -> i32 {
+    if doc.html >= 0 && css_color_a(cs.background_color[doc.html]) > 0 {
+        return doc.html;
+    }
+    if doc.body >= 0 && css_color_a(cs.background_color[doc.body]) > 0 {
+        return doc.body;
+    }
+    return -1;
+}
+
+pub fn pai_build(doc: &Document, cs: &ComputedStyles, lay: &Layout) -> DisplayList {
+    let mut dl = pai_new_list();
+    if lay.root >= 0 {
+        let clip = Clip { x: -100000.0, y: -100000.0, w: 200000.0, h: 400000.0 };
+        let propagated = pai_propagated_node(doc, cs);
+        pai_walk(doc, cs, lay, &mut dl, lay.root, &clip, 1.0, propagated, 0);
+    }
+    return dl;
+}
+
+fn pai_walk(doc: &Document, cs: &ComputedStyles, lay: &Layout, dl: &mut DisplayList,
+            box_id: i32, clip: &Clip, alpha: f64, propagated: i32, depth: i32) {
+    if depth > 300 || lay.kind[box_id] == 9 {
+        return;
+    }
+    let node = lay.node[box_id];
+    let mut box_alpha = alpha;
+    let mut visible = true;
+    if node >= 0 && lay.kind[box_id] != 1 {
+        box_alpha = alpha * cs.opacity[node];
+        visible = cs.visibility[node] == 0;
+    }
+    let x = lay.x[box_id];
+    let y = lay.y[box_id];
+    let w = lay.w[box_id];
+    let h = lay.h[box_id];
+    if visible && node >= 0 && lay.kind[box_id] != 1 && node != propagated {
+        let bg = cs.background_color[node];
+        if css_color_a(bg) > 0 && w > 0.0 && h > 0.0 {
+            pai_push(&mut *dl, 0, x, y, w, h, bg, node, "", clip, box_alpha,
+                     cs.border_radius[node], 0);
+        }
+        pai_borders(cs, lay, &mut *dl, box_id, node, clip, box_alpha);
+    }
+    // Clip for descendants.
+    let mut child_clip = Clip { x: clip.x, y: clip.y, w: clip.w, h: clip.h };
+    if node >= 0 && lay.kind[box_id] != 1 &&
+       (cs.overflow_x[node] != 0 || cs.overflow_y[node] != 0) {
+        let px = x + cs.border_left_width[node];
+        let py = y + cs.border_top_width[node];
+        let pw = w - cs.border_left_width[node] - cs.border_right_width[node];
+        let ph = h - cs.border_top_width[node] - cs.border_bottom_width[node];
+        let nx = lay_max(clip.x, px);
+        let ny = lay_max(clip.y, py);
+        let nr = lay_min(clip.x + clip.w, px + pw);
+        let nb = lay_min(clip.y + clip.h, py + ph);
+        child_clip = Clip { x: nx, y: ny, w: lay_max(0.0, nr - nx), h: lay_max(0.0, nb - ny) };
+    }
+    // Replaced placeholder label.
+    if visible && lay.kind[box_id] == 6 && node >= 0 && lay_is_replaced(doc, node) {
+        let label = pai_placeholder_label(doc, node);
+        pai_push(&mut *dl, 2, x, y, w, h, cs.color[node], node, &label,
+                 clip, box_alpha, cs.border_radius[node], 0);
+    }
+    // Text runs owned by this box.
+    if lay.run_first[box_id] >= 0 {
+        let mut r = lay.run_first[box_id];
+        let end = r + lay.run_count[box_id];
+        while r < end {
+            let rnode = lay.run_node[r];
+            if cs.visibility[rnode] == 0 {
+                let fs = cs.font_size[rnode];
+                if lay.run_bg[r] != 0 && css_color_a(lay.run_bg[r]) > 0 {
+                    pai_push(&mut *dl, 0, lay.run_x[r], lay.run_y[r] - fs * 0.85,
+                             lay.run_w[r], fs * 1.15, lay.run_bg[r], rnode, "",
+                             &child_clip, box_alpha * lay.run_alpha[r], 0.0, 0);
+                }
+                pai_push(&mut *dl, 1, lay.run_x[r], lay.run_y[r], lay.run_w[r], fs,
+                         cs.color[rnode], rnode, &lay.run_text[r].clone(),
+                         &child_clip, box_alpha * lay.run_alpha[r], 0.0, lay.run_deco[r]);
+                // Decorations.
+                let deco = lay.run_deco[r];
+                if deco % 2 == 1 {
+                    pai_push(&mut *dl, 4, lay.run_x[r], lay.run_y[r] + fs * 0.12,
+                             lay.run_w[r], lay_max(1.0, fs / 14.0), cs.color[rnode],
+                             rnode, "", &child_clip, box_alpha * lay.run_alpha[r], 0.0, 0);
+                }
+                if (deco / 2) % 2 == 1 {
+                    pai_push(&mut *dl, 4, lay.run_x[r], lay.run_y[r] - fs * 0.28,
+                             lay.run_w[r], lay_max(1.0, fs / 14.0), cs.color[rnode],
+                             rnode, "", &child_clip, box_alpha * lay.run_alpha[r], 0.0, 0);
+                }
+                if (deco / 4) % 2 == 1 {
+                    pai_push(&mut *dl, 4, lay.run_x[r], lay.run_y[r] - fs * 0.85,
+                             lay.run_w[r], lay_max(1.0, fs / 14.0), cs.color[rnode],
+                             rnode, "", &child_clip, box_alpha * lay.run_alpha[r], 0.0, 0);
+                }
+            }
+            r += 1;
+        }
+    }
+    // List markers owned by this box.
+    let mut m = 0;
+    while m < lay.mk_node.len() {
+        if lay.mk_box[m] == box_id {
+            let mnode = lay.mk_node[m];
+            if cs.visibility[mnode] == 0 {
+                if lay.mk_kind[m] == 3 {
+                    pai_push(&mut *dl, 1, lay.mk_x[m], lay.mk_y[m], 0.0,
+                             cs.font_size[mnode], cs.color[mnode], mnode,
+                             &lay.mk_text[m].clone(), &child_clip, box_alpha, 0.0, 0);
+                } else {
+                    pai_push(&mut *dl, 3, lay.mk_x[m], lay.mk_y[m], 0.0,
+                             cs.font_size[mnode], cs.color[mnode], mnode, "",
+                             &child_clip, box_alpha, 0.0, lay.mk_kind[m]);
+                }
+            }
+        }
+        m += 1;
+    }
+    // Children: normal, then floats, then positioned by z-index.
+    let mut normal: Vec<i32> = Vec::new();
+    let mut floats: Vec<i32> = Vec::new();
+    let mut positioned: Vec<i32> = Vec::new();
+    let mut child = lay.first_child[box_id];
+    while child >= 0 {
+        let cnode = lay.node[child];
+        if cnode >= 0 && lay.kind[child] != 1 && cs.position[cnode] != 0 {
+            positioned.push(child);
+        } else if cnode >= 0 && lay.kind[child] != 1 && cs.float_kind[cnode] != 0 {
+            floats.push(child);
+        } else {
+            normal.push(child);
+        }
+        child = lay.next_sibling[child];
+    }
+    let mut i = 0;
+    while i < normal.len() {
+        pai_walk(doc, cs, lay, &mut *dl, normal[i], &child_clip, box_alpha, propagated, depth + 1);
+        i += 1;
+    }
+    let mut i2 = 0;
+    while i2 < floats.len() {
+        pai_walk(doc, cs, lay, &mut *dl, floats[i2], &child_clip, box_alpha, propagated, depth + 1);
+        i2 += 1;
+    }
+    // Stable insertion sort by z-index.
+    let mut a = 1;
+    while a < positioned.len() {
+        let mut b = a;
+        while b > 0 {
+            let prev = positioned[b - 1];
+            let cur = positioned[b];
+            if cs.z_index[lay.node[cur]] < cs.z_index[lay.node[prev]] {
+                positioned[b - 1] = cur;
+                positioned[b] = prev;
+                b -= 1;
+            } else {
+                break;
+            }
+        }
+        a += 1;
+    }
+    let mut i3 = 0;
+    while i3 < positioned.len() {
+        pai_walk(doc, cs, lay, &mut *dl, positioned[i3], &child_clip, box_alpha, propagated, depth + 1);
+        i3 += 1;
+    }
+}
+
+fn pai_borders(cs: &ComputedStyles, lay: &Layout, dl: &mut DisplayList,
+               box_id: i32, node: i32, clip: &Clip, alpha: f64) {
+    let x = lay.x[box_id];
+    let y = lay.y[box_id];
+    let w = lay.w[box_id];
+    let h = lay.h[box_id];
+    if cs.border_top_width[node] > 0.0 {
+        pai_push(&mut *dl, 0, x, y, w, cs.border_top_width[node],
+                 cs.border_top_color[node], node, "", clip, alpha, 0.0,
+                 cs.border_top_style[node]);
+    }
+    if cs.border_bottom_width[node] > 0.0 {
+        pai_push(&mut *dl, 0, x, y + h - cs.border_bottom_width[node], w,
+                 cs.border_bottom_width[node], cs.border_bottom_color[node],
+                 node, "", clip, alpha, 0.0, cs.border_bottom_style[node]);
+    }
+    if cs.border_left_width[node] > 0.0 {
+        pai_push(&mut *dl, 0, x, y, cs.border_left_width[node], h,
+                 cs.border_left_color[node], node, "", clip, alpha, 0.0,
+                 cs.border_left_style[node]);
+    }
+    if cs.border_right_width[node] > 0.0 {
+        pai_push(&mut *dl, 0, x + w - cs.border_right_width[node], y,
+                 cs.border_right_width[node], h, cs.border_right_color[node],
+                 node, "", clip, alpha, 0.0, cs.border_right_style[node]);
+    }
+}
+
+fn pai_placeholder_label(doc: &Document, node: i32) -> String {
+    let tag = doc.names[node].clone();
+    if tag == "img" {
+        return dom_get_attr(doc, node, "alt");
+    }
+    if tag == "input" {
+        let ty = css_lower(&dom_get_attr(doc, node, "type"));
+        if ty == "checkbox" || ty == "radio" {
+            return String::from("");
+        }
+        let value = dom_get_attr(doc, node, "value");
+        if value.len() > 0 {
+            return value.clone();
+        }
+        if ty == "submit" {
+            return String::from("Submit");
+        }
+        return dom_get_attr(doc, node, "placeholder");
+    }
+    if tag == "button" || tag == "textarea" {
+        return css_trim(&dom_text_content(doc, node));
+    }
+    if tag == "select" {
+        let options = dom_by_tag(doc, "option");
+        let mut i = 0;
+        while i < options.len() {
+            if dom_parent(doc, options[i]) == node {
+                return css_trim(&dom_text_content(doc, options[i]));
+            }
+            i += 1;
+        }
+        return String::from("");
+    }
+    return String::from("");
+}
+
+// ---- rasterizer ----
+
+struct Framebuffer {
+    w: i32,
+    h: i32,
+    // Packed XRGB. Vec<u8> RGB cost 3 slots per pixel (Ferra
+    // Vec elements are 8-byte slots); packed is 1, which
+    // matters under the FerOS shell's 56 MiB heap cap.
+    px: Vec<u32>,
+}
+
+fn pai_blend(fb: &mut Framebuffer, x: i32, y: i32, r: i32, g: i32, b: i32, a: i32) {
+    if x < 0 || y < 0 || x >= fb.w || y >= fb.h || a <= 0 {
+        return;
+    }
+    let idx = y * fb.w + x;
+    if a >= 255 {
+        fb.px[idx] = ((r << 16) | (g << 8) | b) as u32;
+        return;
+    }
+    let ia = 255 - a;
+    let old = fb.px[idx] as i32;
+    let nr = (r * a + ((old >> 16) & 255) * ia) / 255;
+    let ng = (g * a + ((old >> 8) & 255) * ia) / 255;
+    let nb = (b * a + (old & 255) * ia) / 255;
+    fb.px[idx] = ((nr << 16) | (ng << 8) | nb) as u32;
+}
+
+fn pai_fill_rect(fb: &mut Framebuffer, x: f64, y: f64, w: f64, h: f64,
+                 color: i64, alpha: f64, radius: f64, style: i32,
+                 clip_x: f64, clip_y: f64, clip_w: f64, clip_h: f64) {
+    let a = ((css_color_a(color) as f64) * alpha) as i32;
+    if a <= 0 || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let r = css_color_r(color);
+    let g = css_color_g(color);
+    let b = css_color_b(color);
+    let x0 = lay_max(x, clip_x).floor() as i32;
+    let y0 = lay_max(y, clip_y).floor() as i32;
+    let x1 = lay_min(x + w, clip_x + clip_w).ceil() as i32;
+    let y1 = lay_min(y + h, clip_y + clip_h).ceil() as i32;
+    let rad = lay_min(radius, lay_min(w, h) / 2.0);
+    let mut py = y0;
+    while py < y1 {
+        let mut px = x0;
+        while px < x1 {
+            // Coverage: pixel centre inside rect (with corners).
+            let cxp = (px as f64) + 0.5;
+            let cyp = (py as f64) + 0.5;
+            let mut inside = cxp >= x && cxp < x + w && cyp >= y && cyp < y + h;
+            if inside && rad > 0.5 {
+                let mut ccx = -1.0;
+                let mut ccy = -1.0;
+                if cxp < x + rad && cyp < y + rad {
+                    ccx = x + rad;
+                    ccy = y + rad;
+                } else if cxp > x + w - rad && cyp < y + rad {
+                    ccx = x + w - rad;
+                    ccy = y + rad;
+                } else if cxp < x + rad && cyp > y + h - rad {
+                    ccx = x + rad;
+                    ccy = y + h - rad;
+                } else if cxp > x + w - rad && cyp > y + h - rad {
+                    ccx = x + w - rad;
+                    ccy = y + h - rad;
+                }
+                if ccx >= 0.0 {
+                    let dx = cxp - ccx;
+                    let dy = cyp - ccy;
+                    if dx * dx + dy * dy > rad * rad {
+                        inside = false;
+                    }
+                }
+            }
+            if inside {
+                // dashed (3) / dotted (4) border styles
+                let mut draw = true;
+                if style == 3 {
+                    let period = 8;
+                    let pos = if w >= h { px } else { py };
+                    if ((pos % period) + period) % period >= 5 {
+                        draw = false;
+                    }
+                } else if style == 4 {
+                    let period = 4;
+                    let pos = if w >= h { px } else { py };
+                    if ((pos % period) + period) % period >= 2 {
+                        draw = false;
+                    }
+                }
+                if draw {
+                    pai_blend(&mut *fb, px, py, r, g, b, a);
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+fn pai_metric(font: &Font, bold: bool, idx: i32) -> i32 {
+    if bold {
+        return font.semi_metrics[idx] as i32;
+    }
+    return font.reg_metrics[idx] as i32;
+}
+
+// Draw one glyph bitmap scaled, with bilinear alpha sampling.
+fn pai_glyph(fb: &mut Framebuffer, font: &Font, cp: i32, pen_x: f64, baseline: f64,
+             font_size: f64, weight: i32, italic: bool, color: i64, alpha: f64,
+             clip_x: f64, clip_y: f64, clip_w: f64, clip_h: f64) {
+    let g = fnt_glyph(font, if cp == 160 { 32 } else { cp });
+    let bold = fnt_is_bold(weight);
+    let base = g * 7;
+    let bx = pai_metric(font, bold, base + 1) - 8;
+    let by = pai_metric(font, bold, base + 2) - 32;
+    let gw = pai_metric(font, bold, base + 3);
+    let gh = pai_metric(font, bold, base + 4);
+    let off = pai_metric(font, bold, base + 5) + pai_metric(font, bold, base + 6) * 256;
+    if gw <= 0 || gh <= 0 {
+        return;
+    }
+    let scale = font_size / 13.0;
+    let dest_x = pen_x + (bx as f64) * scale;
+    let dest_y = baseline + (by as f64) * scale;
+    let dest_w = (gw as f64) * scale;
+    let dest_h = (gh as f64) * scale;
+    let a_max = ((css_color_a(color) as f64) * alpha) as i32;
+    if a_max <= 0 {
+        return;
+    }
+    let r = css_color_r(color);
+    let gg = css_color_g(color);
+    let b = css_color_b(color);
+    let embolden = if weight >= 700 { lay_min(0.8, scale * 0.35) } else { 0.0 };
+    let mut pass = 0;
+    let passes = if embolden > 0.3 { 2 } else { 1 };
+    while pass < passes {
+        let shift = if pass == 1 { embolden } else { 0.0 };
+        let x0 = lay_max(dest_x + shift - 1.0, clip_x).floor() as i32;
+        let y0 = lay_max(dest_y - 1.0, clip_y).floor() as i32;
+        let x1 = lay_min(dest_x + shift + dest_w + 2.0, clip_x + clip_w).ceil() as i32;
+        let y1 = lay_min(dest_y + dest_h + 1.0, clip_y + clip_h).ceil() as i32;
+        let mut py = y0;
+        while py < y1 {
+            let mut px = x0;
+            while px < x1 {
+                let mut sx = ((px as f64) + 0.5 - dest_x - shift) / scale;
+                let sy = ((py as f64) + 0.5 - dest_y) / scale;
+                if italic {
+                    sx -= (baseline - ((py as f64) + 0.5)) * 0.22 / scale;
+                }
+                // Bilinear sample of the alpha bitmap.
+                let fx = sx - 0.5;
+                let fy = sy - 0.5;
+                let ix = fx.floor() as i32;
+                let iy = fy.floor() as i32;
+                let tx = fx - (ix as f64);
+                let ty = fy - (iy as f64);
+                let mut acc = 0.0;
+                let mut dy = 0;
+                while dy < 2 {
+                    let mut dx = 0;
+                    while dx < 2 {
+                        let gx = ix + dx;
+                        let gy = iy + dy;
+                        if gx >= 0 && gx < gw && gy >= 0 && gy < gh {
+                            let av = if bold {
+                                font.semi_alpha[off + gy * gw + gx] as i32
+                            } else {
+                                font.reg_alpha[off + gy * gw + gx] as i32
+                            };
+                            let wx = if dx == 0 { 1.0 - tx } else { tx };
+                            let wy = if dy == 0 { 1.0 - ty } else { ty };
+                            acc += (av as f64) * wx * wy;
+                        }
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
+                let a = (acc * (a_max as f64) / 255.0) as i32;
+                if a > 0 {
+                    pai_blend(&mut *fb, px, py, r, gg, b, a);
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+        pass += 1;
+    }
+}
+
+fn pai_text(fb: &mut Framebuffer, cs: &ComputedStyles, font: &Font, node: i32,
+            text: &str, x: f64, baseline: f64, color: i64, alpha: f64,
+            clip_x: f64, clip_y: f64, clip_w: f64, clip_h: f64) {
+    let fs = cs.font_size[node];
+    let weight = cs.font_weight[node];
+    let mono = fnt_is_mono(&cs.font_family[node].clone());
+    let italic = cs.font_style[node] != 0;
+    let mut pen = x;
+    let mut i = 0;
+    while i < text.len() {
+        let packed = fnt_utf8_at(text, i);
+        let cp = packed / 8;
+        pai_glyph(&mut *fb, font, cp, pen, baseline, fs, weight, italic, color,
+                  alpha, clip_x, clip_y, clip_w, clip_h);
+        pen += fnt_advance(font, cp, fs, weight, mono);
+        i += packed % 8;
+    }
+}
+
+// Rasterize the display list into an RGB image of w x h at the
+// given scroll offset (document y shown at the top).
+pub fn pai_raster(doc: &Document, cs: &ComputedStyles, font: &Font,
+                  dl: &DisplayList, width: i32, height: i32, scroll_y: f64,
+                  canvas: i64) -> Vec<u8> {
+    let images = img_arena_new();
+    return pai_raster_images(doc, cs, font, dl, width, height, scroll_y,
+                             canvas, &images);
+}
+
+// Rasterize with decoded images: an <img> with a decoded image
+// in the arena paints the image (nearest-neighbour scaled to
+// the content box, alpha-blended, clipped); otherwise the
+// alt-text placeholder paints as before. object-fit is not
+// honoured yet (documented gap).
+pub fn pai_raster_images(doc: &Document, cs: &ComputedStyles, font: &Font,
+                         dl: &DisplayList, width: i32, height: i32,
+                         scroll_y: f64, canvas: i64,
+                         images: &Images) -> Vec<u8> {
+    let packed = pai_raster_packed_images(doc, cs, font, dl, width,
+                                          height, scroll_y, canvas,
+                                          images);
+    let mut px: Vec<u8> = Vec::new();
+    px.reserve(width * height * 3);
+    let mut i = 0;
+    while i < width * height {
+        let c = packed[i] as i32;
+        px.push(((c >> 16) & 255) as u8);
+        px.push(((c >> 8) & 255) as u8);
+        px.push((c & 255) as u8);
+        i += 1;
+    }
+    return px;
+}
+
+// Packed XRGB raster (FerOS shell: no RGB conversion buffer).
+pub fn pai_raster_packed(doc: &Document, cs: &ComputedStyles,
+                         font: &Font, dl: &DisplayList, width: i32,
+                         height: i32, scroll_y: f64,
+                         canvas: i64) -> Vec<u32> {
+    let images = img_arena_new();
+    return pai_raster_packed_images(doc, cs, font, dl, width, height,
+                                    scroll_y, canvas, &images);
+}
+
+pub fn pai_raster_packed_images(doc: &Document, cs: &ComputedStyles,
+                                font: &Font, dl: &DisplayList,
+                                width: i32, height: i32,
+                                scroll_y: f64, canvas: i64,
+                                images: &Images) -> Vec<u32> {
+    let mut px: Vec<u32> = Vec::new();
+    // Reserve once: push-growth copies are pure churn (the
+    // FerOS shell rasters under a 56 MiB heap cap).
+    px.reserve(width * height);
+    let fill = ((css_color_r(canvas) << 16)
+        | (css_color_g(canvas) << 8) | css_color_b(canvas)) as u32;
+    let mut i = 0;
+    while i < width * height {
+        px.push(fill);
+        i += 1;
+    }
+    let mut fb = Framebuffer { w: width, h: height, px: px };
+    fb.w = width;
+    fb.h = height;
+    let mut item = 0;
+    while item < dl.kind.len() {
+        let kind = dl.kind[item];
+        let x = dl.x[item];
+        let y = dl.y[item] - scroll_y;
+        let w = dl.w[item];
+        let h = dl.h[item];
+        let clip_x = dl.clip_x[item];
+        let clip_y = dl.clip_y[item] - scroll_y;
+        let clip_w = dl.clip_w[item];
+        let clip_h = dl.clip_h[item];
+        // Viewport cull.
+        if y + h + 40.0 < 0.0 || y - 40.0 > (height as f64) ||
+           x + w + 40.0 < 0.0 || x - 40.0 > (width as f64) {
+            item += 1;
+            continue;
+        }
+        if kind == 0 || kind == 4 {
+            pai_fill_rect(&mut fb, x, y, w, h, dl.color[item], dl.alpha[item],
+                          dl.radius[item], dl.extra[item],
+                          clip_x, clip_y, clip_w, clip_h);
+        } else if kind == 1 {
+            pai_text(&mut fb, cs, font, dl.node[item], &dl.text[item].clone(),
+                     x, y, dl.color[item], dl.alpha[item],
+                     clip_x, clip_y, clip_w, clip_h);
+        } else if kind == 3 {
+            pai_marker_shape(&mut fb, x, y, h, dl.color[item], dl.alpha[item],
+                             dl.extra[item], clip_x, clip_y, clip_w, clip_h);
+        } else if kind == 2 {
+            let node = dl.node[item];
+            let img_idx = if doc.names[node].clone() == "img" {
+                img_arena_find(images, node)
+            } else {
+                -1
+            };
+            if img_idx >= 0 {
+                pai_image(&mut fb, cs, dl, item, x, y, images, img_idx,
+                          clip_x, clip_y, clip_w, clip_h);
+            } else {
+                pai_placeholder(&mut fb, doc, cs, font, dl, item, x, y,
+                                clip_x, clip_y, clip_w, clip_h);
+            }
+        }
+        item += 1;
+    }
+    return fb.px;
+}
+
+fn pai_marker_shape(fb: &mut Framebuffer, x: f64, baseline: f64, fs: f64,
+                    color: i64, alpha: f64, shape: i32,
+                    clip_x: f64, clip_y: f64, clip_w: f64, clip_h: f64) {
+    let a = ((css_color_a(color) as f64) * alpha) as i32;
+    if a <= 0 {
+        return;
+    }
+    let r = css_color_r(color);
+    let g = css_color_g(color);
+    let b = css_color_b(color);
+    let size = lay_max(3.0, fs * 0.32);
+    let cxp = x + size / 2.0 + 2.0;
+    let cyp = baseline - fs * 0.32;
+    if shape == 2 {
+        pai_fill_rect(&mut *fb, cxp - size / 2.0, cyp - size / 2.0, size, size,
+                      color, alpha, 0.0, 0, clip_x, clip_y, clip_w, clip_h);
+        return;
+    }
+    let rad = size / 2.0;
+    let x0 = (cxp - rad - 1.0).floor() as i32;
+    let y0 = (cyp - rad - 1.0).floor() as i32;
+    let x1 = (cxp + rad + 1.0).ceil() as i32;
+    let y1 = (cyp + rad + 1.0).ceil() as i32;
+    let mut py = y0;
+    while py < y1 {
+        let mut px = x0;
+        while px < x1 {
+            if (px as f64) >= clip_x && (px as f64) < clip_x + clip_w &&
+               (py as f64) >= clip_y && (py as f64) < clip_y + clip_h {
+                let dx = (px as f64) + 0.5 - cxp;
+                let dy = (py as f64) + 0.5 - cyp;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let mut draw = false;
+                if shape == 0 {
+                    draw = dist <= rad;
+                } else {
+                    draw = dist <= rad && dist >= rad - 1.2;
+                }
+                if draw {
+                    pai_blend(&mut *fb, px, py, r, g, b, a);
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+fn pai_placeholder(fb: &mut Framebuffer, doc: &Document, cs: &ComputedStyles,
+                   font: &Font, dl: &DisplayList, item: i32, x: f64, y: f64,
+                   clip_x: f64, clip_y: f64, clip_w: f64, clip_h: f64) {
+    let node = dl.node[item];
+    let w = dl.w[item];
+    let h = dl.h[item];
+    let tag = doc.names[node].clone();
+    if tag == "img" || tag == "iframe" || tag == "video" || tag == "canvas" ||
+       tag == "svg" || tag == "embed" || tag == "object" {
+        // Broken/unsupported-image placeholder: light fill, grey
+        // frame, alt text (decoded images paint in pai_image).
+        if cs.background_color[node] == 0 {
+            pai_fill_rect(&mut *fb, x, y, w, h, css_pack_color(240, 240, 240, 255),
+                          dl.alpha[item], dl.radius[item], 0,
+                          clip_x, clip_y, clip_w, clip_h);
+        }
+        let grey = css_pack_color(160, 160, 160, 255);
+        pai_fill_rect(&mut *fb, x, y, w, 1.0, grey, dl.alpha[item], 0.0, 0,
+                      clip_x, clip_y, clip_w, clip_h);
+        pai_fill_rect(&mut *fb, x, y + h - 1.0, w, 1.0, grey, dl.alpha[item], 0.0, 0,
+                      clip_x, clip_y, clip_w, clip_h);
+        pai_fill_rect(&mut *fb, x, y, 1.0, h, grey, dl.alpha[item], 0.0, 0,
+                      clip_x, clip_y, clip_w, clip_h);
+        pai_fill_rect(&mut *fb, x + w - 1.0, y, 1.0, h, grey, dl.alpha[item], 0.0, 0,
+                      clip_x, clip_y, clip_w, clip_h);
+    }
+    let label = dl.text[item].clone();
+    if label.len() > 0 && w > 8.0 && h > 8.0 {
+        let fs = cs.font_size[node];
+        let centred = tag == "button" ||
+            (tag == "input" && (css_lower(&dom_get_attr(doc, node, "type")) == "submit" ||
+                                css_lower(&dom_get_attr(doc, node, "type")) == "button"));
+        let baseline = if centred {
+            y + h / 2.0 + fs * 0.35
+        } else {
+            y + lay_min(h - 4.0, fs * 1.1)
+        };
+        let mut label_x = x + 4.0;
+        if centred {
+            let lw2 = fnt_measure(font, &label, fs, cs.font_weight[node], 0);
+            label_x = x + lay_max(2.0, (w - lw2) / 2.0);
+        }
+        // Clip label to the placeholder box.
+        let lx = lay_max(clip_x, x + 2.0);
+        let lw = lay_min(clip_x + clip_w, x + w - 2.0) - lx;
+        pai_text(&mut *fb, cs, font, node, &label, label_x, baseline,
+                 dl.color[item], dl.alpha[item], lx, clip_y, lay_max(0.0, lw), clip_h);
+    }
+    if tag == "input" {
+        let ty = css_lower(&dom_get_attr(doc, node, "type"));
+        if (ty == "checkbox" || ty == "radio") && dom_has_attr(doc, node, "checked") {
+            pai_fill_rect(&mut *fb, x + w * 0.25, y + h * 0.25, w * 0.5, h * 0.5,
+                          css_pack_color(30, 100, 220, 255), dl.alpha[item], 0.0, 0,
+                          clip_x, clip_y, clip_w, clip_h);
+        }
+    }
+    if tag == "select" {
+        // Dropdown chevron block at the right edge.
+        pai_fill_rect(&mut *fb, x + w - 16.0, y + h / 2.0 - 3.0, 8.0, 6.0,
+                      css_pack_color(90, 90, 90, 255), dl.alpha[item], 0.0, 0,
+                      clip_x, clip_y, clip_w, clip_h);
+    }
+}
+
+fn pai_image(fb: &mut Framebuffer, cs: &ComputedStyles, dl: &DisplayList,
+             item: i32, x: f64, y: f64, images: &Images, img_idx: i32,
+             clip_x: f64, clip_y: f64, clip_w: f64, clip_h: f64) {
+    let node = dl.node[item];
+    // Content box = border box minus borders and padding.
+    let cx = x + cs.border_left_width[node] + cs.padding_left[node];
+    let cy = y + cs.border_top_width[node] + cs.padding_top[node];
+    let cw = dl.w[item] - cs.border_left_width[node] -
+        cs.border_right_width[node] - cs.padding_left[node] -
+        cs.padding_right[node];
+    let ch = dl.h[item] - cs.border_top_width[node] -
+        cs.border_bottom_width[node] - cs.padding_top[node] -
+        cs.padding_bottom[node];
+    let iw = images.w[img_idx];
+    let ih = images.h[img_idx];
+    if cw <= 0.0 || ch <= 0.0 || iw <= 0 || ih <= 0 {
+        return;
+    }
+    let off = images.off[img_idx];
+    let alpha = dl.alpha[item];
+    let x0 = lay_max(cx, clip_x).floor() as i32;
+    let y0 = lay_max(cy, clip_y).floor() as i32;
+    let x1 = lay_min(cx + cw, clip_x + clip_w).ceil() as i32;
+    let y1 = lay_min(cy + ch, clip_y + clip_h).ceil() as i32;
+    let mut py = y0;
+    while py < y1 {
+        let sy = (((py as f64) + 0.5 - cy) / ch * (ih as f64)) as i32;
+        if sy >= 0 && sy < ih {
+            let mut px = x0;
+            while px < x1 {
+                let sx = (((px as f64) + 0.5 - cx) / cw * (iw as f64)) as i32;
+                if sx >= 0 && sx < iw {
+                    let src = off + (sy * iw + sx) * 4;
+                    let a = ((images.pixels[src + 3] as f64) * alpha) as i32;
+                    if a > 0 {
+                        pai_blend(&mut *fb, px, py,
+                                  images.pixels[src] as i32,
+                                  images.pixels[src + 1] as i32,
+                                  images.pixels[src + 2] as i32, a);
+                    }
+                }
+                px += 1;
+            }
+        }
+        py += 1;
+    }
+}
+
+// Full pipeline convenience: layout -> PNG bytes at a viewport.
+pub fn pai_render_png(doc: &Document, cs: &ComputedStyles, font: &Font,
+                      lay: &Layout, width: i32, height: i32, scroll_y: f64) -> Vec<u8> {
+    let images = img_arena_new();
+    return pai_render_png_images(doc, cs, font, lay, width, height,
+                                 scroll_y, &images);
+}
+
+pub fn pai_render_png_images(doc: &Document, cs: &ComputedStyles,
+                             font: &Font, lay: &Layout, width: i32,
+                             height: i32, scroll_y: f64,
+                             images: &Images) -> Vec<u8> {
+    let dl = pai_build(doc, cs, lay);
+    let canvas = pai_canvas_color(doc, cs);
+    let pixels = pai_raster_images(doc, cs, font, &dl, width, height,
+                                   scroll_y, canvas, images);
+    return png_encode_rgb(width, height, &pixels);
+}
+
+#[test]
+fn pai_render_simple_page() {
+    let doc = html_parse("<html><body><p>hi</p></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let dl = pai_build(&doc, &cs, &lay);
+    assert!(dl.kind.len() >= 1);
+    let png = pai_render_png(&doc, &cs, &font, &lay, 800, 600, 0.0);
+    assert!(png_dimensions(&png) == 80000600i64);
+}
+
+#[test]
+fn pai_fixture_example_com_pixels() {
+    let html = lay_read_fixture("tests/fixtures/example.html");
+    let doc = html_parse(&html);
+    let cs = sty_compute(&doc, 1280.0, 800.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 1280.0, 800.0);
+    let dl = pai_build(&doc, &cs, &lay);
+    let canvas = pai_canvas_color(&doc, &cs);
+    assert_eq!(canvas, css_pack_color(238, 238, 238, 255));
+    let pixels = pai_raster(&doc, &cs, &font, &dl, 1280, 800, 0.0, canvas);
+    // Corner is the propagated #eee canvas.
+    assert_eq!(pixels[0] as i32, 238);
+    assert_eq!(pixels[1] as i32, 238);
+    // Some dark text pixels exist in the centred column.
+    let mut dark = 0;
+    let mut y = 180;
+    while y < 340 {
+        let mut x = 400;
+        while x < 880 {
+            let idx = (y * 1280 + x) * 3;
+            if (pixels[idx] as i32) < 100 {
+                dark += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    assert!(dark > 200);
+    let png = png_encode_rgb(1280, 800, &pixels);
+    assert!(png_dimensions(&png) == 128000800i64);
+    assert!(png.len() < 200000);
+}

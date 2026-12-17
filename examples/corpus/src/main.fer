@@ -1,0 +1,107 @@
+// corpus — Stage 7 real-site compatibility corpus probe.
+//
+// Fetches each URL's document with the honest FerBrowser
+// identity (redirects, cookies, gzip, ALPN http/1.1) and
+// prints one TSV row per site:
+//   url, classification, status, challenge, widget, bytes,
+//   alpn, elapsed_ms, final_url, title, error
+// Classification is loads / challenged / blocked / error
+// (compat::cmp_classify). This is a document-level probe:
+// subresources and page JavaScript are not exercised here,
+// so "loads" means the document itself was served to
+// FerBrowser, not that the full app works. scripts/corpus.sh
+// runs one process per site (memory isolation) and renders
+// the Markdown table in docs/CORPUS.md.
+//
+// Usage: corpus [url ...]   (defaults to the fixed site list)
+
+fn clean(s: &str) -> String {
+    // TSV-safe: tabs/newlines become spaces.
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 9 || c == 10 || c == 13 {
+            out.push_str(" ");
+        } else {
+            out.push_str(&ferbrowser::bytes::byt_substr(s, i, i + 1));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn main() {
+    let args = std::env::args();
+    let mut urls: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        urls.push(args[i].clone());
+        i += 1;
+    }
+    if urls.len() == 0 {
+        urls.push(String::from("https://example.com/"));
+        urls.push(String::from(
+            "https://en.wikipedia.org/wiki/Web_browser"));
+        urls.push(String::from("https://news.ycombinator.com/"));
+        urls.push(String::from("https://developer.mozilla.org/"));
+        urls.push(String::from("https://www.rust-lang.org/"));
+        urls.push(String::from("https://github.com/"));
+        urls.push(String::from("https://www.cloudflare.com/"));
+        urls.push(String::from("https://discord.com/"));
+        urls.push(String::from("https://stackoverflow.com/"));
+        urls.push(String::from("https://www.google.com/"));
+    }
+    let mut client = ferbrowser::net::net_client_new();
+    client.timeout_ms = 20000;
+    let mut k = 0;
+    while k < urls.len() {
+        let url = urls[k].clone();
+        let started = std::time::unix_now_millis();
+        ferbrowser::net::net_client_set_context(
+            &mut client, "", "", "document", "navigate", 0, 0);
+        let resp = ferbrowser::net::net_fetch(&mut client, &url);
+        ferbrowser::net::net_client_clear_context(&mut client);
+        let elapsed = std::time::unix_now_millis() - started;
+        let text = if resp.body.len() > 0 {
+            ferbrowser::net::net_body_text(&resp)
+        } else {
+            String::from("")
+        };
+        let challenge = ferbrowser::compat::cmp_challenge_kind(
+            resp.status, &resp.header_names, &resp.header_values,
+            &text);
+        let widget = ferbrowser::compat::cmp_challenge_widget(&text);
+        let class = ferbrowser::compat::cmp_classify(
+            resp.status, &challenge);
+        let title = if text.len() > 0 {
+            ferbrowser::dom::dom_title(
+                &ferbrowser::parser::html_parse(&text))
+        } else {
+            String::from("")
+        };
+        println!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                 url, class, resp.status,
+                 if challenge.len() > 0 {
+                     challenge.clone()
+                 } else {
+                     String::from("-")
+                 },
+                 if widget.len() > 0 {
+                     widget.clone()
+                 } else {
+                     String::from("-")
+                 },
+                 resp.body.len(),
+                 if resp.alpn.len() > 0 {
+                     resp.alpn.clone()
+                 } else {
+                     String::from("-")
+                 },
+                 elapsed,
+                 clean(&resp.final_url.clone()),
+                 clean(&title),
+                 clean(&resp.error.clone()));
+        k += 1;
+    }
+}

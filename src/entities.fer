@@ -1,0 +1,919 @@
+// entities — HTML character reference decoding (&amp; &#169;
+// &#x1F600;), a subset of the WHATWG named-reference table.
+//
+// Supported: numeric decimal/hex (semicolon optional, per spec
+// error recovery), the common named references below (semicolon
+// required), and the legacy named references that HTML allows
+// without a semicolon (amp, lt, gt, quot, copy, reg, nbsp, ...)
+// when not followed by an alphanumeric or '=' inside an attribute
+// value. The full WHATWG table has ~2231 entries; extending this
+// table is mechanical and tracked as a known gap in README.md.
+//
+// Invalid code points (0, surrogates, > U+10FFFF) become U+FFFD;
+// C1 controls (0x80..0x9F) are remapped through the WHATWG
+// windows-1252 table, as the spec requires.
+
+// Named reference -> code point, or -1. Names are case-sensitive.
+fn ent_named(name: &str) -> i32 {
+    if name == "amp" {
+        return 38;
+    }
+    if name == "AMP" {
+        return 38;
+    }
+    if name == "lt" {
+        return 60;
+    }
+    if name == "LT" {
+        return 60;
+    }
+    if name == "gt" {
+        return 62;
+    }
+    if name == "GT" {
+        return 62;
+    }
+    if name == "quot" {
+        return 34;
+    }
+    if name == "QUOT" {
+        return 34;
+    }
+    if name == "apos" {
+        return 39;
+    }
+    if name == "nbsp" {
+        return 160;
+    }
+    if name == "iexcl" {
+        return 161;
+    }
+    if name == "cent" {
+        return 162;
+    }
+    if name == "pound" {
+        return 163;
+    }
+    if name == "curren" {
+        return 164;
+    }
+    if name == "yen" {
+        return 165;
+    }
+    if name == "brvbar" {
+        return 166;
+    }
+    if name == "sect" {
+        return 167;
+    }
+    if name == "uml" {
+        return 168;
+    }
+    if name == "copy" {
+        return 169;
+    }
+    if name == "COPY" {
+        return 169;
+    }
+    if name == "ordf" {
+        return 170;
+    }
+    if name == "laquo" {
+        return 171;
+    }
+    if name == "not" {
+        return 172;
+    }
+    if name == "shy" {
+        return 173;
+    }
+    if name == "reg" {
+        return 174;
+    }
+    if name == "REG" {
+        return 174;
+    }
+    if name == "macr" {
+        return 175;
+    }
+    if name == "deg" {
+        return 176;
+    }
+    if name == "plusmn" {
+        return 177;
+    }
+    if name == "sup2" {
+        return 178;
+    }
+    if name == "sup3" {
+        return 179;
+    }
+    if name == "acute" {
+        return 180;
+    }
+    if name == "micro" {
+        return 181;
+    }
+    if name == "para" {
+        return 182;
+    }
+    if name == "middot" {
+        return 183;
+    }
+    if name == "cedil" {
+        return 184;
+    }
+    if name == "sup1" {
+        return 185;
+    }
+    if name == "ordm" {
+        return 186;
+    }
+    if name == "raquo" {
+        return 187;
+    }
+    if name == "frac14" {
+        return 188;
+    }
+    if name == "frac12" {
+        return 189;
+    }
+    if name == "frac34" {
+        return 190;
+    }
+    if name == "iquest" {
+        return 191;
+    }
+    if name == "Agrave" {
+        return 192;
+    }
+    if name == "Aacute" {
+        return 193;
+    }
+    if name == "Acirc" {
+        return 194;
+    }
+    if name == "Atilde" {
+        return 195;
+    }
+    if name == "Auml" {
+        return 196;
+    }
+    if name == "Aring" {
+        return 197;
+    }
+    if name == "AElig" {
+        return 198;
+    }
+    if name == "Ccedil" {
+        return 199;
+    }
+    if name == "Egrave" {
+        return 200;
+    }
+    if name == "Eacute" {
+        return 201;
+    }
+    if name == "Ecirc" {
+        return 202;
+    }
+    if name == "Euml" {
+        return 203;
+    }
+    if name == "Igrave" {
+        return 204;
+    }
+    if name == "Iacute" {
+        return 205;
+    }
+    if name == "Icirc" {
+        return 206;
+    }
+    if name == "Iuml" {
+        return 207;
+    }
+    if name == "ETH" {
+        return 208;
+    }
+    if name == "Ntilde" {
+        return 209;
+    }
+    if name == "Ograve" {
+        return 210;
+    }
+    if name == "Oacute" {
+        return 211;
+    }
+    if name == "Ocirc" {
+        return 212;
+    }
+    if name == "Otilde" {
+        return 213;
+    }
+    if name == "Ouml" {
+        return 214;
+    }
+    if name == "times" {
+        return 215;
+    }
+    if name == "Oslash" {
+        return 216;
+    }
+    if name == "Ugrave" {
+        return 217;
+    }
+    if name == "Uacute" {
+        return 218;
+    }
+    if name == "Ucirc" {
+        return 219;
+    }
+    if name == "Uuml" {
+        return 220;
+    }
+    if name == "Yacute" {
+        return 221;
+    }
+    if name == "THORN" {
+        return 222;
+    }
+    if name == "szlig" {
+        return 223;
+    }
+    if name == "agrave" {
+        return 224;
+    }
+    if name == "aacute" {
+        return 225;
+    }
+    if name == "acirc" {
+        return 226;
+    }
+    if name == "atilde" {
+        return 227;
+    }
+    if name == "auml" {
+        return 228;
+    }
+    if name == "aring" {
+        return 229;
+    }
+    if name == "aelig" {
+        return 230;
+    }
+    if name == "ccedil" {
+        return 231;
+    }
+    if name == "egrave" {
+        return 232;
+    }
+    if name == "eacute" {
+        return 233;
+    }
+    if name == "ecirc" {
+        return 234;
+    }
+    if name == "euml" {
+        return 235;
+    }
+    if name == "igrave" {
+        return 236;
+    }
+    if name == "iacute" {
+        return 237;
+    }
+    if name == "icirc" {
+        return 238;
+    }
+    if name == "iuml" {
+        return 239;
+    }
+    if name == "eth" {
+        return 240;
+    }
+    if name == "ntilde" {
+        return 241;
+    }
+    if name == "ograve" {
+        return 242;
+    }
+    if name == "oacute" {
+        return 243;
+    }
+    if name == "ocirc" {
+        return 244;
+    }
+    if name == "otilde" {
+        return 245;
+    }
+    if name == "ouml" {
+        return 246;
+    }
+    if name == "divide" {
+        return 247;
+    }
+    if name == "oslash" {
+        return 248;
+    }
+    if name == "ugrave" {
+        return 249;
+    }
+    if name == "uacute" {
+        return 250;
+    }
+    if name == "ucirc" {
+        return 251;
+    }
+    if name == "uuml" {
+        return 252;
+    }
+    if name == "yacute" {
+        return 253;
+    }
+    if name == "thorn" {
+        return 254;
+    }
+    if name == "yuml" {
+        return 255;
+    }
+    if name == "OElig" {
+        return 338;
+    }
+    if name == "oelig" {
+        return 339;
+    }
+    if name == "Scaron" {
+        return 352;
+    }
+    if name == "scaron" {
+        return 353;
+    }
+    if name == "Yuml" {
+        return 376;
+    }
+    if name == "fnof" {
+        return 402;
+    }
+    if name == "circ" {
+        return 710;
+    }
+    if name == "tilde" {
+        return 732;
+    }
+    if name == "Alpha" {
+        return 913;
+    }
+    if name == "Beta" {
+        return 914;
+    }
+    if name == "Gamma" {
+        return 915;
+    }
+    if name == "Delta" {
+        return 916;
+    }
+    if name == "Epsilon" {
+        return 917;
+    }
+    if name == "Omega" {
+        return 937;
+    }
+    if name == "alpha" {
+        return 945;
+    }
+    if name == "beta" {
+        return 946;
+    }
+    if name == "gamma" {
+        return 947;
+    }
+    if name == "delta" {
+        return 948;
+    }
+    if name == "epsilon" {
+        return 949;
+    }
+    if name == "theta" {
+        return 952;
+    }
+    if name == "lambda" {
+        return 955;
+    }
+    if name == "mu" {
+        return 956;
+    }
+    if name == "pi" {
+        return 960;
+    }
+    if name == "sigma" {
+        return 963;
+    }
+    if name == "tau" {
+        return 964;
+    }
+    if name == "phi" {
+        return 966;
+    }
+    if name == "omega" {
+        return 969;
+    }
+    if name == "ensp" {
+        return 8194;
+    }
+    if name == "emsp" {
+        return 8195;
+    }
+    if name == "thinsp" {
+        return 8201;
+    }
+    if name == "zwnj" {
+        return 8204;
+    }
+    if name == "zwj" {
+        return 8205;
+    }
+    if name == "lrm" {
+        return 8206;
+    }
+    if name == "rlm" {
+        return 8207;
+    }
+    if name == "ndash" {
+        return 8211;
+    }
+    if name == "mdash" {
+        return 8212;
+    }
+    if name == "lsquo" {
+        return 8216;
+    }
+    if name == "rsquo" {
+        return 8217;
+    }
+    if name == "sbquo" {
+        return 8218;
+    }
+    if name == "ldquo" {
+        return 8220;
+    }
+    if name == "rdquo" {
+        return 8221;
+    }
+    if name == "bdquo" {
+        return 8222;
+    }
+    if name == "dagger" {
+        return 8224;
+    }
+    if name == "Dagger" {
+        return 8225;
+    }
+    if name == "bull" {
+        return 8226;
+    }
+    if name == "hellip" {
+        return 8230;
+    }
+    if name == "permil" {
+        return 8240;
+    }
+    if name == "prime" {
+        return 8242;
+    }
+    if name == "Prime" {
+        return 8243;
+    }
+    if name == "lsaquo" {
+        return 8249;
+    }
+    if name == "rsaquo" {
+        return 8250;
+    }
+    if name == "oline" {
+        return 8254;
+    }
+    if name == "frasl" {
+        return 8260;
+    }
+    if name == "euro" {
+        return 8364;
+    }
+    if name == "image" {
+        return 8465;
+    }
+    if name == "weierp" {
+        return 8472;
+    }
+    if name == "real" {
+        return 8476;
+    }
+    if name == "trade" {
+        return 8482;
+    }
+    if name == "alefsym" {
+        return 8501;
+    }
+    if name == "larr" {
+        return 8592;
+    }
+    if name == "uarr" {
+        return 8593;
+    }
+    if name == "rarr" {
+        return 8594;
+    }
+    if name == "darr" {
+        return 8595;
+    }
+    if name == "harr" {
+        return 8596;
+    }
+    if name == "crarr" {
+        return 8629;
+    }
+    if name == "forall" {
+        return 8704;
+    }
+    if name == "exist" {
+        return 8707;
+    }
+    if name == "empty" {
+        return 8709;
+    }
+    if name == "nabla" {
+        return 8711;
+    }
+    if name == "isin" {
+        return 8712;
+    }
+    if name == "notin" {
+        return 8713;
+    }
+    if name == "ni" {
+        return 8715;
+    }
+    if name == "prod" {
+        return 8719;
+    }
+    if name == "sum" {
+        return 8721;
+    }
+    if name == "minus" {
+        return 8722;
+    }
+    if name == "lowast" {
+        return 8727;
+    }
+    if name == "radic" {
+        return 8730;
+    }
+    if name == "prop" {
+        return 8733;
+    }
+    if name == "infin" {
+        return 8734;
+    }
+    if name == "ang" {
+        return 8736;
+    }
+    if name == "and" {
+        return 8743;
+    }
+    if name == "or" {
+        return 8744;
+    }
+    if name == "cap" {
+        return 8745;
+    }
+    if name == "cup" {
+        return 8746;
+    }
+    if name == "int" {
+        return 8747;
+    }
+    if name == "there4" {
+        return 8756;
+    }
+    if name == "sim" {
+        return 8764;
+    }
+    if name == "cong" {
+        return 8773;
+    }
+    if name == "asymp" {
+        return 8776;
+    }
+    if name == "ne" {
+        return 8800;
+    }
+    if name == "equiv" {
+        return 8801;
+    }
+    if name == "le" {
+        return 8804;
+    }
+    if name == "ge" {
+        return 8805;
+    }
+    if name == "sub" {
+        return 8834;
+    }
+    if name == "sup" {
+        return 8835;
+    }
+    if name == "nsub" {
+        return 8836;
+    }
+    if name == "sube" {
+        return 8838;
+    }
+    if name == "supe" {
+        return 8839;
+    }
+    if name == "oplus" {
+        return 8853;
+    }
+    if name == "otimes" {
+        return 8855;
+    }
+    if name == "perp" {
+        return 8869;
+    }
+    if name == "sdot" {
+        return 8901;
+    }
+    if name == "lceil" {
+        return 8968;
+    }
+    if name == "rceil" {
+        return 8969;
+    }
+    if name == "lfloor" {
+        return 8970;
+    }
+    if name == "rfloor" {
+        return 8971;
+    }
+    if name == "lang" {
+        return 9001;
+    }
+    if name == "rang" {
+        return 9002;
+    }
+    if name == "loz" {
+        return 9674;
+    }
+    if name == "spades" {
+        return 9824;
+    }
+    if name == "clubs" {
+        return 9827;
+    }
+    if name == "hearts" {
+        return 9829;
+    }
+    if name == "diams" {
+        return 9830;
+    }
+    return -1;
+}
+
+// Names HTML historically allows without a trailing semicolon.
+fn ent_legacy(name: &str) -> bool {
+    return name == "amp" || name == "AMP" || name == "lt" || name == "LT" || name == "gt" || name == "GT" || name == "quot" || name == "QUOT" || name == "copy" || name == "COPY" || name == "reg" || name == "REG" || name == "nbsp" || name == "not" || name == "deg" || name == "plusmn" || name == "times" || name == "divide" || name == "frac12" || name == "frac14" || name == "frac34" || name == "iexcl" || name == "iquest" || name == "cent" || name == "pound" || name == "yen" || name == "curren" || name == "sect" || name == "para" || name == "middot" || name == "laquo" || name == "raquo" || name == "micro" || name == "uml" || name == "ordf" || name == "ordm" || name == "macr" || name == "acute" || name == "cedil" || name == "sup1" || name == "sup2" || name == "sup3" || name == "brvbar" || name == "shy";
+}
+
+// WHATWG numeric-reference fixups.
+fn ent_fixup(cp: i32) -> i32 {
+    if cp == 0 {
+        return 65533;
+    }
+    if cp > 1114111 {
+        return 65533;
+    }
+    if cp >= 55296 && cp <= 57343 {
+        return 65533;
+    }
+    // C1 controls remap through windows-1252.
+    if cp == 128 {
+        return 8364;
+    }
+    if cp == 130 {
+        return 8218;
+    }
+    if cp == 131 {
+        return 402;
+    }
+    if cp == 132 {
+        return 8222;
+    }
+    if cp == 133 {
+        return 8230;
+    }
+    if cp == 134 {
+        return 8224;
+    }
+    if cp == 135 {
+        return 8225;
+    }
+    if cp == 136 {
+        return 710;
+    }
+    if cp == 137 {
+        return 8240;
+    }
+    if cp == 138 {
+        return 352;
+    }
+    if cp == 139 {
+        return 8249;
+    }
+    if cp == 140 {
+        return 338;
+    }
+    if cp == 142 {
+        return 381;
+    }
+    if cp == 145 {
+        return 8216;
+    }
+    if cp == 146 {
+        return 8217;
+    }
+    if cp == 147 {
+        return 8220;
+    }
+    if cp == 148 {
+        return 8221;
+    }
+    if cp == 149 {
+        return 8226;
+    }
+    if cp == 150 {
+        return 8211;
+    }
+    if cp == 151 {
+        return 8212;
+    }
+    if cp == 152 {
+        return 732;
+    }
+    if cp == 153 {
+        return 8482;
+    }
+    if cp == 154 {
+        return 353;
+    }
+    if cp == 155 {
+        return 8250;
+    }
+    if cp == 156 {
+        return 339;
+    }
+    if cp == 158 {
+        return 382;
+    }
+    if cp == 159 {
+        return 376;
+    }
+    return cp;
+}
+
+// Try to decode a character reference at s[i] (s[i] must be '&').
+// On success appends the decoded bytes to `out` and returns the
+// index just past the reference. On failure returns -1 and appends
+// nothing (the caller emits '&' literally). `in_attr` applies the
+// attribute-value rule for semicolon-less legacy references.
+pub fn ent_decode(s: &str, i: i32, in_attr: bool, out: &mut Vec<u8>) -> i32 {
+    let n = s.len();
+    if i + 1 >= n {
+        return -1;
+    }
+    let c1 = s[i + 1] as i32;
+    if c1 == 35 {
+        // Numeric: &#123; or &#x1F600; (semicolon optional).
+        let mut j = i + 2;
+        let mut hex = false;
+        if j < n && (s[j] as i32 == 120 || s[j] as i32 == 88) {
+            hex = true;
+            j += 1;
+        }
+        let start = j;
+        let mut value = 0;
+        while j < n {
+            let c = s[j] as i32;
+            let mut digit = -1;
+            if c >= 48 && c <= 57 {
+                digit = c - 48;
+            } else if hex && c >= 97 && c <= 102 {
+                digit = c - 87;
+            } else if hex && c >= 65 && c <= 70 {
+                digit = c - 55;
+            }
+            if digit < 0 {
+                break;
+            }
+            if hex {
+                value = value * 16 + digit;
+            } else {
+                value = value * 10 + digit;
+            }
+            if value > 1114111 {
+                value = 1114112;
+            } // clamp; fixup -> FFFD
+            j += 1;
+        }
+        if j == start {
+            return -1;
+        } // no digits: literal text
+        if j < n && s[j] as i32 == 59 {
+            j += 1;
+        }
+        byt_push_cp(&mut *out, ent_fixup(value));
+        return j;
+    }
+    if !byt_is_alpha(c1) {
+        return -1;
+    }
+    // Named: scan the alphanumeric run, then try longest match.
+    let mut j = i + 1;
+    while j < n && byt_is_alnum(s[j] as i32) && j - i <= 32 {
+        j += 1;
+    }
+    // With semicolon: the whole run must be a known name.
+    if j < n && s[j] as i32 == 59 {
+        let name = byt_substr(s, i + 1, j);
+        let cp = ent_named(&name);
+        if cp >= 0 {
+            byt_push_cp(&mut *out, cp);
+            return j + 1;
+        }
+    }
+    // Without semicolon: longest legacy prefix wins.
+    let mut len = j - (i + 1);
+    while len >= 2 {
+        let name = byt_substr(s, i + 1, i + 1 + len);
+        if ent_legacy(&name) {
+            let after = i + 1 + len;
+            // In attribute values, a legacy reference followed by
+            // an alphanumeric or '=' is literal text (spec).
+            if in_attr && after < n {
+                let c = s[after] as i32;
+                if byt_is_alnum(c) || c == 61 {
+                    return -1;
+                }
+            }
+            byt_push_cp(&mut *out, ent_named(&name));
+            return after;
+        }
+        len -= 1;
+    }
+    return -1;
+}
+
+// Decode every character reference in `s` (used by tests and for
+// RCDATA content). CR/CRLF normalization is the tokenizer's job.
+pub fn ent_decode_all(s: &str) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] as i32 == 38 {
+            let next = ent_decode(s, i, false, &mut out);
+            if next >= 0 {
+                i = next;
+            } else {
+                out.push(38 as u8);
+                i += 1;
+            }
+        } else {
+            out.push(s[i] as u8);
+            i += 1;
+        }
+    }
+    return byt_to_string(&out);
+}
+
+#[test]
+fn ent_basic_named() {
+    assert_eq!(
+        ent_decode_all("a &amp; b &lt;tag&gt; &quot;q&quot; &apos;x&apos;"),
+        "a & b <tag> \"q\" 'x'",
+    );
+    assert_eq!(ent_decode_all("&copy; 2026 &mdash; caf&eacute; &euro;5"), "© 2026 — café €5");
+    assert_eq!(ent_decode_all("&nbsp;x"), " x");
+}
+
+#[test]
+fn ent_numeric() {
+    assert_eq!(ent_decode_all("&#169; &#xA9; &#XA9; &#128512; &#x1F600;"), "© © © 😀 😀");
+    assert_eq!(ent_decode_all("&#169 no semicolon"), "© no semicolon");
+    assert_eq!(ent_decode_all("&#0; &#xD800; &#x110000;"), "� � �");
+    assert_eq!(ent_decode_all("&#150;"), "–"); // C1 remap to en dash
+}
+
+#[test]
+fn ent_not_a_reference() {
+    assert_eq!(ent_decode_all("AT&T; &unknown; &#; &#x; &;"), "AT&T; &unknown; &#; &#x; &;");
+    assert_eq!(ent_decode_all("&ampx"), "&x"); // legacy prefix in text
+    assert_eq!(ent_decode_all("100 &amp;amp;"), "100 &amp;");
+}

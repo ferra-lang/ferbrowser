@@ -1,0 +1,1092 @@
+// jsbuiltin2 — Array and String native methods (ids 300-499).
+// Methods are generic over array-like objects where the spec
+// says so. Callback methods honour thisArg and skip holes.
+
+pub fn js_make_iterator(vm: &mut JsVm, src: &JsVal, mode: i32, kind: &str) -> JsVal {
+    let obj = js_plain(&mut *vm);
+    let src_name = js_intern(&mut *vm, "__src");
+    js_prop_define(&mut *vm, obj, src_name, src, 0);
+    let idx_name = js_intern(&mut *vm, "__idx");
+    let zero = js_num(0.0);
+    js_prop_define(&mut *vm, obj, idx_name, &zero, JS_P_W);
+    let mode_name = js_intern(&mut *vm, "__mode");
+    let mv = js_num(mode as f64);
+    js_prop_define(&mut *vm, obj, mode_name, &mv, 0);
+    let kind_name = js_intern(&mut *vm, "__kind");
+    let kv = js_str_val(&mut *vm, String::from(kind));
+    js_prop_define(&mut *vm, obj, kind_name, &kv, 0);
+    let next_fn = js_make_native(&mut *vm, "next", 1700, 0);
+    let nv = js_objv(next_fn);
+    let nm = vm.nm_next;
+    js_prop_define(&mut *vm, obj, nm, &nv, JS_P_W | JS_P_C);
+    let self_fn = js_make_native(&mut *vm, "[Symbol.iterator]", 1702, 0);
+    let sv = js_objv(self_fn);
+    let iter_name = js_sym_prop_name(&mut *vm, vm.sym_iterator);
+    js_prop_define(&mut *vm, obj, iter_name, &sv, JS_P_W | JS_P_C);
+    return js_objv(obj);
+}
+pub fn js_nat_array(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32, fn_obj: i32) -> JsVal {
+    let _ = fn_obj;
+    if id == 300 {
+        let proto_parent = if new_target >= 0 {
+            let pn = vm.nm_prototype;
+            let p = js_get(&mut *vm, new_target, pn);
+            if p.k == 5 { p.o } else { vm.proto_array }
+        } else {
+            vm.proto_array
+        };
+        if argc == 1 {
+            let arg = js_arg_at(&mut *vm, base, 0, argc);
+            if arg.k == 3 {
+                let u = js_to_uint32(arg.n);
+                if u != arg.n {
+                    js_throw_range(&mut *vm, "Invalid array length");
+                    return js_undef();
+                }
+                let arr = js_obj_new(&mut *vm, JS_O_ARRAY, proto_parent);
+                vm.o_len[arr] = u as i32;
+                return js_objv(arr);
+            }
+        }
+        let arr = js_obj_new(&mut *vm, JS_O_ARRAY, proto_parent);
+        vm.o_len[arr] = argc;
+        let mut i = 0;
+        while i < argc {
+            let v = js_arg_at(&mut *vm, base, i, argc);
+            js_set_index(&mut *vm, arr, i, &v);
+            i += 1;
+        }
+        return js_objv(arr);
+    }
+    if id == 301 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        return js_bool(arg.k == 5 && vm.o_kind[arg.o] == JS_O_ARRAY);
+    }
+    if id == 302 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        let map_fn = js_arg_at(&mut *vm, base, 1, argc);
+        let this_arg = js_arg_at(&mut *vm, base, 2, argc);
+        let mut items = -1;
+        let iter_m = js_get_value_sym(&mut *vm, &arg, vm.sym_iterator);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        if js_is_callable(&*vm, &iter_m) && arg.k != 4 {
+            items = js_iterate_to_array(&mut *vm, &arg);
+        } else if arg.k == 4 {
+            items = js_iterate_to_array(&mut *vm, &arg);
+        } else if arg.k == 5 {
+            let len = js_array_length(&mut *vm, arg.o);
+            items = js_array_new(&mut *vm, len);
+            let mut i = 0;
+            while i < len {
+                let v = js_get_index(&mut *vm, arg.o, i);
+                js_set_index(&mut *vm, items, i, &v);
+                i += 1;
+            }
+        } else {
+            return js_objv(js_array_new(&mut *vm, 0));
+        }
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        if js_is_callable(&*vm, &map_fn) {
+            let out = js_array_new(&mut *vm, vm.o_len[items]);
+            let mut i = 0;
+            while i < vm.o_len[items] {
+                let v = js_get_index(&mut *vm, items, i);
+                let iv = js_num(i as f64);
+                let r = js_call2(&mut *vm, &map_fn, &this_arg, &v, &iv);
+                if vm.flow == JS_F_THROW { return js_undef(); }
+                js_set_index(&mut *vm, out, i, &r);
+                i += 1;
+            }
+            return js_objv(out);
+        }
+        return js_objv(items);
+    }
+    if id == 303 {
+        let arr = js_array_new(&mut *vm, argc);
+        let mut i = 0;
+        while i < argc {
+            let v = js_arg_at(&mut *vm, base, i, argc);
+            js_set_index(&mut *vm, arr, i, &v);
+            i += 1;
+        }
+        return js_objv(arr);
+    }
+    // Prototype methods: generic array-like.
+    let ov = js_to_object(&mut *vm, this_v);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    let obj = ov.o;
+    let len = js_array_length(&mut *vm, obj);
+    if id == 311 {
+        let mut i = 0;
+        while i < argc {
+            let v = js_arg_at(&mut *vm, base, i, argc);
+            js_set_index(&mut *vm, obj, len + i, &v);
+            i += 1;
+        }
+        let new_len = len + argc;
+        if vm.o_kind[obj] == JS_O_ARRAY { vm.o_len[obj] = new_len; }
+        else {
+            let lv = js_num(new_len as f64);
+            let nm = vm.nm_length;
+            js_set(&mut *vm, obj, nm, &lv, false);
+        }
+        return js_num(new_len as f64);
+    }
+    if id == 312 {
+        if len == 0 { return js_undef(); }
+        let v = js_get_index(&mut *vm, obj, len - 1);
+        js_delete_index(&mut *vm, obj, len - 1);
+        if vm.o_kind[obj] == JS_O_ARRAY { vm.o_len[obj] = len - 1; }
+        else {
+            let lv = js_num((len - 1) as f64);
+            let nm = vm.nm_length;
+            js_set(&mut *vm, obj, nm, &lv, false);
+        }
+        return v;
+    }
+    if id == 313 {
+        if len == 0 { return js_undef(); }
+        let v = js_get_index(&mut *vm, obj, 0);
+        let mut i = 1;
+        while i < len {
+            if js_has_index(&mut *vm, obj, i) {
+                let iv = js_get_index(&mut *vm, obj, i);
+                js_set_index(&mut *vm, obj, i - 1, &iv);
+            } else {
+                js_delete_index(&mut *vm, obj, i - 1);
+            }
+            i += 1;
+        }
+        js_delete_index(&mut *vm, obj, len - 1);
+        if vm.o_kind[obj] == JS_O_ARRAY { vm.o_len[obj] = len - 1; }
+        else {
+            let lv = js_num((len - 1) as f64);
+            let nm = vm.nm_length;
+            js_set(&mut *vm, obj, nm, &lv, false);
+        }
+        return v;
+    }
+    if id == 314 {
+        let mut i = len - 1;
+        while i >= 0 {
+            if js_has_index(&mut *vm, obj, i) {
+                let v = js_get_index(&mut *vm, obj, i);
+                js_set_index(&mut *vm, obj, i + argc, &v);
+            } else {
+                js_delete_index(&mut *vm, obj, i + argc);
+            }
+            i -= 1;
+        }
+        let mut j = 0;
+        while j < argc {
+            let v = js_arg_at(&mut *vm, base, j, argc);
+            js_set_index(&mut *vm, obj, j, &v);
+            j += 1;
+        }
+        let new_len = len + argc;
+        if vm.o_kind[obj] == JS_O_ARRAY { vm.o_len[obj] = new_len; }
+        else {
+            let lv = js_num(new_len as f64);
+            let nm = vm.nm_length;
+            js_set(&mut *vm, obj, nm, &lv, false);
+        }
+        return js_num(new_len as f64);
+    }
+    if id == 315 || id == 346 || id == 347 || id == 348 || id == 345 {
+        return js_nat_array_copy(&mut *vm, id, obj, len, base, argc);
+    }
+    if id == 316 {
+        return js_nat_array_splice(&mut *vm, obj, len, base, argc);
+    }
+    if id == 317 {
+        let out = js_array_new(&mut *vm, 0);
+        let mut n = 0;
+        let mut arg_i = -1;
+        while arg_i < argc {
+            let item = if arg_i < 0 { js_clone(this_v) } else { js_arg_at(&mut *vm, base, arg_i, argc) };
+            let spreadable = item.k == 5 && vm.o_kind[item.o] == JS_O_ARRAY;
+            if spreadable {
+                let ilen = js_array_length(&mut *vm, item.o);
+                let mut i = 0;
+                while i < ilen {
+                    if js_has_index(&mut *vm, item.o, i) {
+                        let v = js_get_index(&mut *vm, item.o, i);
+                        js_set_index(&mut *vm, out, n, &v);
+                    }
+                    n += 1;
+                    i += 1;
+                }
+            } else {
+                js_set_index(&mut *vm, out, n, &item);
+                n += 1;
+            }
+            arg_i += 1;
+        }
+        vm.o_len[out] = n;
+        return js_objv(out);
+    }
+    if id == 318 || id == 343 || id == 344 {
+        let sep_arg = js_arg_at(&mut *vm, base, 0, argc);
+        let sep = if id != 318 || sep_arg.k == 0 {
+            String::from(",")
+        } else {
+            js_to_string(&mut *vm, &sep_arg)
+        };
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < len {
+            if i > 0 { byt_push_str(&mut buf, &sep); }
+            let v = js_get_index(&mut *vm, obj, i);
+            if v.k != 0 && v.k != 1 {
+                let s = js_to_string(&mut *vm, &v);
+                if vm.flow == JS_F_THROW { return js_undef(); }
+                byt_push_str(&mut buf, &s);
+            }
+            i += 1;
+        }
+        return js_str_val(&mut *vm, byt_to_string(&buf));
+    }
+    if id == 319 || id == 320 || id == 321 {
+        let needle = js_arg_at(&mut *vm, base, 0, argc);
+        let from = if argc > 1 { js_arg_integer(&mut *vm, base, 1, argc) } else { 0.0 };
+        if id == 321 {
+            let mut i = if argc > 1 {
+                let f = from as i32;
+                if f < 0 { len + f } else if f >= len { len - 1 } else { f }
+            } else {
+                len - 1
+            };
+            while i >= 0 {
+                if js_has_index(&mut *vm, obj, i) {
+                    let v = js_get_index(&mut *vm, obj, i);
+                    if js_strict_eq(&*vm, &v, &needle) {
+                        return js_num(i as f64);
+                    }
+                }
+                i -= 1;
+            }
+            return js_num(-1.0);
+        }
+        let mut i = from as i32;
+        if i < 0 { i = len + i; if i < 0 { i = 0; } }
+        while i < len {
+            if id == 320 || js_has_index(&mut *vm, obj, i) {
+                let v = js_get_index(&mut *vm, obj, i);
+                let eq = if id == 320 {
+                    js_same_value_zero(&*vm, &v, &needle)
+                } else {
+                    js_strict_eq(&*vm, &v, &needle)
+                };
+                if eq {
+                    if id == 320 { return js_bool(true); }
+                    return js_num(i as f64);
+                }
+            }
+            i += 1;
+        }
+        if id == 320 { return js_bool(false); }
+        return js_num(-1.0);
+    }
+    if id == 322 {
+        let value = js_arg_at(&mut *vm, base, 0, argc);
+        let start = js_rel_index(&mut *vm, base, 1, argc, len, 0);
+        let end = js_rel_index(&mut *vm, base, 2, argc, len, len);
+        let mut i = start;
+        while i < end {
+            js_set_index(&mut *vm, obj, i, &value);
+            i += 1;
+        }
+        return js_clone(this_v);
+    }
+    if id == 323 {
+        let target = js_rel_index(&mut *vm, base, 0, argc, len, 0);
+        let start = js_rel_index(&mut *vm, base, 1, argc, len, 0);
+        let end = js_rel_index(&mut *vm, base, 2, argc, len, len);
+        let count = if end - start < len - target { end - start } else { len - target };
+        let mut i = 0;
+        if start < target {
+            i = count - 1;
+            while i >= 0 {
+                if js_has_index(&mut *vm, obj, start + i) {
+                    let v = js_get_index(&mut *vm, obj, start + i);
+                    js_set_index(&mut *vm, obj, target + i, &v);
+                } else {
+                    js_delete_index(&mut *vm, obj, target + i);
+                }
+                i -= 1;
+            }
+        } else {
+            while i < count {
+                if js_has_index(&mut *vm, obj, start + i) {
+                    let v = js_get_index(&mut *vm, obj, start + i);
+                    js_set_index(&mut *vm, obj, target + i, &v);
+                } else {
+                    js_delete_index(&mut *vm, obj, target + i);
+                }
+                i += 1;
+            }
+        }
+        return js_clone(this_v);
+    }
+    if id == 324 || id == 325 {
+        let depth = if id == 325 { 1 } else if argc > 0 {
+            let d = js_arg_integer(&mut *vm, base, 0, argc);
+            if d < 0.0 { 0 } else if d > 1000.0 { 1000 } else { d as i32 }
+        } else { 1 };
+        let out = js_array_new(&mut *vm, 0);
+        if id == 325 {
+            let cb = js_arg_at(&mut *vm, base, 0, argc);
+            let this_arg = js_arg_at(&mut *vm, base, 1, argc);
+            let mapped = js_array_map(&mut *vm, obj, len, &cb, &this_arg);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            js_flatten_into(&mut *vm, mapped, depth, out);
+        } else {
+            js_flatten_into(&mut *vm, obj, depth, out);
+        }
+        return js_objv(out);
+    }
+    if id >= 326 && id <= 336 {
+        return js_nat_array_callback(&mut *vm, id, obj, len, base, argc);
+    }
+    if id == 337 {
+        return js_nat_array_sort(&mut *vm, obj, len, base, argc, this_v);
+    }
+    if id == 338 {
+        let mut i = 0;
+        while i < len / 2 {
+            let j = len - 1 - i;
+            let has_i = js_has_index(&mut *vm, obj, i);
+            let has_j = js_has_index(&mut *vm, obj, j);
+            let vi = js_get_index(&mut *vm, obj, i);
+            let vj = js_get_index(&mut *vm, obj, j);
+            if has_j { js_set_index(&mut *vm, obj, i, &vj); }
+            else { js_delete_index(&mut *vm, obj, i); }
+            if has_i { js_set_index(&mut *vm, obj, j, &vi); }
+            else { js_delete_index(&mut *vm, obj, j); }
+            i += 1;
+        }
+        return js_clone(this_v);
+    }
+    if id == 339 {
+        let idx = js_arg_integer(&mut *vm, base, 0, argc) as i32;
+        let real = if idx < 0 { len + idx } else { idx };
+        if real < 0 || real >= len { return js_undef(); }
+        return js_get_index(&mut *vm, obj, real);
+    }
+    if id == 340 || id == 341 || id == 342 {
+        let mode = if id == 340 { 0 } else if id == 341 { 1 } else { 2 };
+        return js_make_iterator(&mut *vm, this_v, mode, "array");
+    }
+    return js_undef();
+}
+pub fn js_rel_index(vm: &mut JsVm, base: i32, i: i32, argc: i32, len: i32, default_v: i32) -> i32 {
+    if i >= argc { return default_v; }
+    let arg = js_arg_at(&mut *vm, base, i, argc);
+    if arg.k == 0 { return default_v; }
+    let x = js_to_integer(&mut *vm, &arg);
+    if x < 0.0 {
+        let r = len + (x as i32);
+        if r < 0 { return 0; }
+        return r;
+    }
+    if x > len as f64 { return len; }
+    return x as i32;
+}
+
+pub fn js_nat_array_copy(vm: &mut JsVm, id: i32, obj: i32, len: i32, base: i32, argc: i32) -> JsVal {
+    if id == 315 {
+        let start = js_rel_index(&mut *vm, base, 0, argc, len, 0);
+        let end = js_rel_index(&mut *vm, base, 1, argc, len, len);
+        let out = js_array_new(&mut *vm, 0);
+        let mut n = 0;
+        let mut i = start;
+        while i < end {
+            if js_has_index(&mut *vm, obj, i) {
+                let v = js_get_index(&mut *vm, obj, i);
+                js_set_index(&mut *vm, out, n, &v);
+            }
+            n += 1;
+            i += 1;
+        }
+        vm.o_len[out] = n;
+        return js_objv(out);
+    }
+    if id == 346 {
+        let out = js_array_new(&mut *vm, len);
+        let mut i = 0;
+        while i < len {
+            let v = js_get_index(&mut *vm, obj, len - 1 - i);
+            js_set_index(&mut *vm, out, i, &v);
+            i += 1;
+        }
+        return js_objv(out);
+    }
+    if id == 345 {
+        let idx = js_arg_integer(&mut *vm, base, 0, argc) as i32;
+        let real = if idx < 0 { len + idx } else { idx };
+        if real < 0 || real >= len {
+            js_throw_range(&mut *vm, "Invalid index");
+            return js_undef();
+        }
+        let value = js_arg_at(&mut *vm, base, 1, argc);
+        let out = js_array_new(&mut *vm, len);
+        let mut i = 0;
+        while i < len {
+            let v = if i == real { js_clone(&value) } else { js_get_index(&mut *vm, obj, i) };
+            js_set_index(&mut *vm, out, i, &v);
+            i += 1;
+        }
+        return js_objv(out);
+    }
+    if id == 347 {
+        let out = js_array_new(&mut *vm, len);
+        let mut i = 0;
+        while i < len {
+            let v = js_get_index(&mut *vm, obj, i);
+            js_set_index(&mut *vm, out, i, &v);
+            i += 1;
+        }
+        let ov = js_objv(out);
+        return js_nat_array_sort(&mut *vm, out, len, base, argc, &ov);
+    }
+    // toSpliced
+    let start = js_rel_index(&mut *vm, base, 0, argc, len, 0);
+    let delete_count = if argc < 2 {
+        len - start
+    } else {
+        let d = js_arg_integer(&mut *vm, base, 1, argc) as i32;
+        if d < 0 { 0 } else if d > len - start { len - start } else { d }
+    };
+    let out = js_array_new(&mut *vm, 0);
+    let mut n = 0;
+    let mut i = 0;
+    while i < start {
+        let v = js_get_index(&mut *vm, obj, i);
+        js_set_index(&mut *vm, out, n, &v);
+        n += 1; i += 1;
+    }
+    let mut j = 2;
+    while j < argc {
+        let v = js_arg_at(&mut *vm, base, j, argc);
+        js_set_index(&mut *vm, out, n, &v);
+        n += 1; j += 1;
+    }
+    i = start + delete_count;
+    while i < len {
+        let v = js_get_index(&mut *vm, obj, i);
+        js_set_index(&mut *vm, out, n, &v);
+        n += 1; i += 1;
+    }
+    vm.o_len[out] = n;
+    return js_objv(out);
+}
+pub fn js_nat_array_splice(vm: &mut JsVm, obj: i32, len: i32, base: i32, argc: i32) -> JsVal {
+    let start = js_rel_index(&mut *vm, base, 0, argc, len, 0);
+    let delete_count = if argc == 0 {
+        0
+    } else if argc == 1 {
+        len - start
+    } else {
+        let d = js_arg_integer(&mut *vm, base, 1, argc) as i32;
+        if d < 0 { 0 } else if d > len - start { len - start } else { d }
+    };
+    let insert_count = if argc > 2 { argc - 2 } else { 0 };
+    let removed = js_array_new(&mut *vm, delete_count);
+    let mut i = 0;
+    while i < delete_count {
+        if js_has_index(&mut *vm, obj, start + i) {
+            let v = js_get_index(&mut *vm, obj, start + i);
+            js_set_index(&mut *vm, removed, i, &v);
+        }
+        i += 1;
+    }
+    let new_len = len - delete_count + insert_count;
+    if insert_count < delete_count {
+        let mut j = start;
+        while j + delete_count < len {
+            let from = j + delete_count;
+            let to = j + insert_count;
+            if js_has_index(&mut *vm, obj, from) {
+                let v = js_get_index(&mut *vm, obj, from);
+                js_set_index(&mut *vm, obj, to, &v);
+            } else {
+                js_delete_index(&mut *vm, obj, to);
+            }
+            j += 1;
+        }
+        let mut k = len - 1;
+        while k >= new_len {
+            js_delete_index(&mut *vm, obj, k);
+            k -= 1;
+        }
+    } else if insert_count > delete_count {
+        let mut j = len - delete_count - 1;
+        while j >= 0 {
+            let from = start + delete_count + j;
+            let to = start + insert_count + j;
+            if js_has_index(&mut *vm, obj, from) {
+                let v = js_get_index(&mut *vm, obj, from);
+                js_set_index(&mut *vm, obj, to, &v);
+            } else {
+                js_delete_index(&mut *vm, obj, to);
+            }
+            j -= 1;
+        }
+    }
+    let mut j = 0;
+    while j < insert_count {
+        let v = js_arg_at(&mut *vm, base, 2 + j, argc);
+        js_set_index(&mut *vm, obj, start + j, &v);
+        j += 1;
+    }
+    if vm.o_kind[obj] == JS_O_ARRAY { vm.o_len[obj] = new_len; }
+    else {
+        let lv = js_num(new_len as f64);
+        let nm = vm.nm_length;
+        js_set(&mut *vm, obj, nm, &lv, false);
+    }
+    return js_objv(removed);
+}
+pub fn js_flatten_into(vm: &mut JsVm, obj: i32, depth: i32, out: i32) {
+    let len = js_array_length(&mut *vm, obj);
+    let mut i = 0;
+    while i < len {
+        if js_has_index(&mut *vm, obj, i) {
+            let v = js_get_index(&mut *vm, obj, i);
+            if depth > 0 && v.k == 5 && vm.o_kind[v.o] == JS_O_ARRAY {
+                js_flatten_into(&mut *vm, v.o, depth - 1, out);
+            } else {
+                let n = vm.o_len[out];
+                js_set_index(&mut *vm, out, n, &v);
+                vm.o_len[out] = n + 1;
+            }
+        }
+        i += 1;
+    }
+}
+pub fn js_array_map(vm: &mut JsVm, obj: i32, len: i32, cb: &JsVal, this_arg: &JsVal) -> i32 {
+    let out = js_array_new(&mut *vm, len);
+    let ov = js_objv(obj);
+    let mut i = 0;
+    while i < len {
+        if js_has_index(&mut *vm, obj, i) {
+            let v = js_get_index(&mut *vm, obj, i);
+            let iv = js_num(i as f64);
+            let r = js_call3(&mut *vm, cb, this_arg, &v, &iv, &ov);
+            if vm.flow == JS_F_THROW { return out; }
+            js_set_index(&mut *vm, out, i, &r);
+        }
+        i += 1;
+    }
+    return out;
+}
+pub fn js_nat_array_callback(vm: &mut JsVm, id: i32, obj: i32, len: i32, base: i32, argc: i32) -> JsVal {
+    let cb = js_arg_at(&mut *vm, base, 0, argc);
+    if !js_is_callable(&*vm, &cb) {
+        js_throw_type(&mut *vm, "Callback is not a function");
+        return js_undef();
+    }
+    let this_arg = js_arg_at(&mut *vm, base, 1, argc);
+    let ov = js_objv(obj);
+    if id == 326 {
+        let out = js_array_map(&mut *vm, obj, len, &cb, &this_arg);
+        return js_objv(out);
+    }
+    if id == 327 {
+        let out = js_array_new(&mut *vm, 0);
+        let mut n = 0;
+        let mut i = 0;
+        while i < len {
+            if js_has_index(&mut *vm, obj, i) {
+                let v = js_get_index(&mut *vm, obj, i);
+                let iv = js_num(i as f64);
+                let r = js_call3(&mut *vm, &cb, &this_arg, &v, &iv, &ov);
+                if vm.flow == JS_F_THROW { return js_undef(); }
+                if js_to_bool(&*vm, &r) {
+                    js_set_index(&mut *vm, out, n, &v);
+                    n += 1;
+                }
+            }
+            i += 1;
+        }
+        vm.o_len[out] = n;
+        return js_objv(out);
+    }
+    if id == 330 {
+        let mut i = 0;
+        while i < len {
+            if js_has_index(&mut *vm, obj, i) {
+                let v = js_get_index(&mut *vm, obj, i);
+                let iv = js_num(i as f64);
+                js_call3(&mut *vm, &cb, &this_arg, &v, &iv, &ov);
+                if vm.flow == JS_F_THROW { return js_undef(); }
+            }
+            i += 1;
+        }
+        return js_undef();
+    }
+    if id == 328 || id == 329 {
+        let mut acc = js_arg_at(&mut *vm, base, 1, argc);
+        let mut i = if id == 328 { 0 } else { len - 1 };
+        if argc < 2 {
+            let mut found = false;
+            while i >= 0 && i < len {
+                if js_has_index(&mut *vm, obj, i) {
+                    acc = js_get_index(&mut *vm, obj, i);
+                    found = true;
+                    i += if id == 328 { 1 } else { -1 };
+                    break;
+                }
+                i += if id == 328 { 1 } else { -1 };
+            }
+            if !found {
+                js_throw_type(&mut *vm, "Reduce of empty array with no initial value");
+                return js_undef();
+            }
+        }
+        while i >= 0 && i < len {
+            if js_has_index(&mut *vm, obj, i) {
+                let v = js_get_index(&mut *vm, obj, i);
+                let iv = js_num(i as f64);
+                let nbase = vm.arg_k.len();
+                js_arg_push(&mut *vm, &acc);
+                js_arg_push(&mut *vm, &v);
+                js_arg_push(&mut *vm, &iv);
+                js_arg_push(&mut *vm, &ov);
+                let undef = js_undef();
+                acc = js_call(&mut *vm, &cb, &undef, nbase, 4, -1);
+                vm.arg_k.truncate(nbase); vm.arg_n.truncate(nbase); vm.arg_o.truncate(nbase);
+                if vm.flow == JS_F_THROW { return js_undef(); }
+            }
+            i += if id == 328 { 1 } else { -1 };
+        }
+        return acc;
+    }
+    // find / findIndex / findLast / findLastIndex / some / every
+    let reverse = id == 333 || id == 334;
+    let mut i = if reverse { len - 1 } else { 0 };
+    while i >= 0 && i < len {
+        let present = js_has_index(&mut *vm, obj, i);
+        if present || id == 331 || id == 332 || id == 333 || id == 334 {
+            let v = js_get_index(&mut *vm, obj, i);
+            let iv = js_num(i as f64);
+            let r = js_call3(&mut *vm, &cb, &this_arg, &v, &iv, &ov);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            let truthy = js_to_bool(&*vm, &r);
+            if id == 331 || id == 333 {
+                if truthy { return v; }
+            } else if id == 332 || id == 334 {
+                if truthy { return js_num(i as f64); }
+            } else if id == 335 {
+                if truthy { return js_bool(true); }
+            } else if id == 336 {
+                if !truthy { return js_bool(false); }
+            }
+        }
+        i += if reverse { -1 } else { 1 };
+    }
+    if id == 331 || id == 333 { return js_undef(); }
+    if id == 332 || id == 334 { return js_num(-1.0); }
+    if id == 335 { return js_bool(false); }
+    return js_bool(true);
+}
+pub fn js_nat_array_sort(vm: &mut JsVm, obj: i32, len: i32, base: i32, argc: i32, this_v: &JsVal) -> JsVal {
+    let cmp = js_arg_at(&mut *vm, base, 0, argc);
+    let has_cmp = js_is_callable(&*vm, &cmp);
+    if argc > 0 && cmp.k != 0 && !has_cmp {
+        js_throw_type(&mut *vm, "Sort comparator is not a function");
+        return js_undef();
+    }
+    // Collect defined values; undefined then holes at the end.
+    let holder = js_array_new(&mut *vm, 0);
+    let mut n = 0;
+    let mut undef_count = 0;
+    let mut i = 0;
+    while i < len {
+        if js_has_index(&mut *vm, obj, i) {
+            let v = js_get_index(&mut *vm, obj, i);
+            if v.k == 0 {
+                undef_count += 1;
+            } else {
+                js_set_index(&mut *vm, holder, n, &v);
+                n += 1;
+            }
+        }
+        i += 1;
+    }
+    vm.o_len[holder] = n;
+    js_merge_sort(&mut *vm, holder, 0, n, &cmp, has_cmp);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    i = 0;
+    while i < n {
+        let v = js_get_index(&mut *vm, holder, i);
+        js_set_index(&mut *vm, obj, i, &v);
+        i += 1;
+    }
+    let undef = js_undef();
+    while i < n + undef_count {
+        js_set_index(&mut *vm, obj, i, &undef);
+        i += 1;
+    }
+    while i < len {
+        js_delete_index(&mut *vm, obj, i);
+        i += 1;
+    }
+    return js_clone(this_v);
+}
+pub fn js_sort_compare(vm: &mut JsVm, a: &JsVal, b: &JsVal, cmp: &JsVal, has_cmp: bool) -> f64 {
+    if has_cmp {
+        let undef = js_undef();
+        let r = js_call2(&mut *vm, cmp, &undef, a, b);
+        if vm.flow == JS_F_THROW { return 0.0; }
+        let x = js_to_number(&mut *vm, &r);
+        if js_is_nan(x) { return 0.0; }
+        return x;
+    }
+    let sa = js_to_string(&mut *vm, a);
+    let sb = js_to_string(&mut *vm, b);
+    if sa < sb { return -1.0; }
+    if sb < sa { return 1.0; }
+    return 0.0;
+}
+pub fn js_merge_sort(vm: &mut JsVm, holder: i32, lo: i32, hi: i32, cmp: &JsVal, has_cmp: bool) {
+    if hi - lo < 2 || vm.flow == JS_F_THROW { return; }
+    let mid = lo + (hi - lo) / 2;
+    js_merge_sort(&mut *vm, holder, lo, mid, cmp, has_cmp);
+    js_merge_sort(&mut *vm, holder, mid, hi, cmp, has_cmp);
+    let tmp = js_array_new(&mut *vm, hi - lo);
+    let mut i = lo;
+    let mut j = mid;
+    let mut k = 0;
+    while i < mid && j < hi {
+        let a = js_get_index(&mut *vm, holder, i);
+        let b = js_get_index(&mut *vm, holder, j);
+        let c = js_sort_compare(&mut *vm, &a, &b, cmp, has_cmp);
+        if vm.flow == JS_F_THROW { return; }
+        if c <= 0.0 {
+            js_set_index(&mut *vm, tmp, k, &a);
+            i += 1;
+        } else {
+            js_set_index(&mut *vm, tmp, k, &b);
+            j += 1;
+        }
+        k += 1;
+    }
+    while i < mid {
+        let a = js_get_index(&mut *vm, holder, i);
+        js_set_index(&mut *vm, tmp, k, &a);
+        i += 1; k += 1;
+    }
+    while j < hi {
+        let b = js_get_index(&mut *vm, holder, j);
+        js_set_index(&mut *vm, tmp, k, &b);
+        j += 1; k += 1;
+    }
+    let mut t = 0;
+    while t < k {
+        let v = js_get_index(&mut *vm, tmp, t);
+        js_set_index(&mut *vm, holder, lo + t, &v);
+        t += 1;
+    }
+}
+
+// ---- String ----------------------------------------------------------
+pub fn js_str_slice_cp(s: &str, start: i32, end: i32) -> String {
+    let bs = js_str_byte_of(s, start);
+    let be = js_str_byte_of(s, end);
+    if be <= bs { return String::from(""); }
+    return byt_substr(s, bs, be);
+}
+pub fn js_str_index_of(s: &str, needle: &str, from_cp: i32) -> i32 {
+    if needle.len() == 0 {
+        let clen = js_str_cp_len(s);
+        if from_cp > clen { return clen; }
+        if from_cp < 0 { return 0; }
+        return from_cp;
+    }
+    let start_byte = js_str_byte_of(s, from_cp);
+    let mut i = start_byte;
+    while i + needle.len() <= s.len() {
+        if byt_substr(s, i, i + needle.len()) == needle {
+            return js_str_cp_len(&byt_substr(s, 0, i));
+        }
+        i += js_cp_len(s, i);
+    }
+    return -1;
+}
+pub fn js_nat_string(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32, fn_obj: i32) -> JsVal {
+    let _ = fn_obj;
+    if id == 400 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        let s = if argc == 0 {
+            String::from("")
+        } else if arg.k == 6 && new_target < 0 {
+            js_symbol_describe(&*vm, arg.o)
+        } else {
+            js_to_string(&mut *vm, &arg)
+        };
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        if new_target >= 0 {
+            let v = js_str_val(&mut *vm, s.clone());
+            return js_box_primitive(&mut *vm, &v);
+        }
+        return js_str_val(&mut *vm, s);
+    }
+    if id == 401 || id == 402 {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < argc {
+            let x = js_arg_num(&mut *vm, base, i, argc);
+            if id == 402 && (x < 0.0 || x > 1114111.0 || x != x.floor()) {
+                js_throw_range(&mut *vm, "Invalid code point");
+                return js_undef();
+            }
+            let cp = if id == 401 {
+                js_to_uint32(x) as i32 & 65535
+            } else {
+                x as i32
+            };
+            byt_push_cp(&mut buf, cp);
+            i += 1;
+        }
+        return js_str_val(&mut *vm, byt_to_string(&buf));
+    }
+    if id == 403 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        let ov = js_to_object(&mut *vm, &arg);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let raw = js_get_named(&mut *vm, ov.o, "raw");
+        let rov = js_to_object(&mut *vm, &raw);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let len = js_array_length(&mut *vm, rov.o);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < len {
+            let part = js_get_index(&mut *vm, rov.o, i);
+            let s = js_to_string(&mut *vm, &part);
+            byt_push_str(&mut buf, &s);
+            if i + 1 < len && i + 1 < argc {
+                let sub = js_arg_str(&mut *vm, base, i + 1, argc);
+                byt_push_str(&mut buf, &sub);
+            }
+            i += 1;
+        }
+        return js_str_val(&mut *vm, byt_to_string(&buf));
+    }
+    let s = js_this_string(&mut *vm, this_v);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    let clen = js_str_cp_len(&s);
+    if id == 411 || id == 412 || id == 413 || id == 414 {
+        let x = js_arg_integer(&mut *vm, base, 0, argc) as i32;
+        let idx = if id == 414 && x < 0 { clen + x } else { x };
+        if idx < 0 || idx >= clen {
+            if id == 411 { return js_str_val(&mut *vm, String::from("")); }
+            if id == 414 { return js_undef(); }
+            return js_num(js_nan());
+        }
+        let b = js_str_byte_of(&s, idx);
+        let cp = js_cp_at(&s, b);
+        if id == 411 || id == 414 {
+            return js_str_val(&mut *vm, js_cp_string(cp));
+        }
+        return js_num(cp as f64);
+    }
+    if id == 415 || id == 416 || id == 417 || id == 418 || id == 419 {
+        let needle_arg = js_arg_at(&mut *vm, base, 0, argc);
+        if needle_arg.k == 5 && vm.o_kind[needle_arg.o] == JS_O_REGEXP {
+            js_throw_type(&mut *vm, "First argument must not be a regular expression");
+            return js_undef();
+        }
+        let needle = js_to_string(&mut *vm, &needle_arg);
+        if id == 415 || id == 417 {
+            let from = if argc > 1 {
+                let f = js_arg_integer(&mut *vm, base, 1, argc) as i32;
+                if f < 0 { 0 } else if f > clen { clen } else { f }
+            } else { 0 };
+            let idx = js_str_index_of(&s, &needle, from);
+            if id == 417 { return js_bool(idx >= 0); }
+            return js_num(idx as f64);
+        }
+        if id == 416 {
+            let from = if argc > 1 {
+                let f = js_arg_integer(&mut *vm, base, 1, argc) as i32;
+                if f < 0 { 0 } else if f > clen { clen } else { f }
+            } else { clen };
+            let mut result = -1;
+            let mut pos = 0;
+            while true {
+                let idx = js_str_index_of(&s, &needle, pos);
+                if idx < 0 || idx > from { break; }
+                result = idx;
+                pos = idx + 1;
+                if needle.len() == 0 { break; }
+            }
+            return js_num(result as f64);
+        }
+        if id == 418 {
+            let from = if argc > 1 {
+                let f = js_arg_integer(&mut *vm, base, 1, argc) as i32;
+                if f < 0 { 0 } else if f > clen { clen } else { f }
+            } else { 0 };
+            let tail = js_str_slice_cp(&s, from, clen);
+            return js_bool(tail.len() >= needle.len()
+                && byt_substr(&tail, 0, needle.len()) == needle);
+        }
+        let end = if argc > 1 {
+            let f = js_arg_integer(&mut *vm, base, 1, argc) as i32;
+            if f < 0 { 0 } else if f > clen { clen } else { f }
+        } else { clen };
+        let head = js_str_slice_cp(&s, 0, end);
+        return js_bool(head.len() >= needle.len()
+            && byt_substr(&head, head.len() - needle.len(), head.len()) == needle);
+    }
+    if id == 420 {
+        let start = js_rel_index(&mut *vm, base, 0, argc, clen, 0);
+        let end = js_rel_index(&mut *vm, base, 1, argc, clen, clen);
+        return js_str_val(&mut *vm, js_str_slice_cp(&s, start, end));
+    }
+    if id == 421 {
+        let mut start = if argc > 0 {
+            let x = js_arg_integer(&mut *vm, base, 0, argc) as i32;
+            if x < 0 { 0 } else if x > clen { clen } else { x }
+        } else { 0 };
+        let mut end = if argc > 1 {
+            let x = js_arg_integer(&mut *vm, base, 1, argc) as i32;
+            if x < 0 { 0 } else if x > clen { clen } else { x }
+        } else { clen };
+        if start > end {
+            let t = start; start = end; end = t;
+        }
+        return js_str_val(&mut *vm, js_str_slice_cp(&s, start, end));
+    }
+    if id == 422 {
+        let start = js_rel_index(&mut *vm, base, 0, argc, clen, 0);
+        let count = if argc > 1 {
+            let x = js_arg_integer(&mut *vm, base, 1, argc) as i32;
+            if x < 0 { 0 } else { x }
+        } else { clen };
+        let end = if start + count > clen { clen } else { start + count };
+        return js_str_val(&mut *vm, js_str_slice_cp(&s, start, end));
+    }
+    if id == 423 {
+        return js_str_split(&mut *vm, &s, base, argc);
+    }
+    if id == 424 || id == 425 {
+        return js_str_replace(&mut *vm, &s, base, argc, id == 425);
+    }
+    if id == 426 || id == 427 || id == 428 {
+        return js_str_val(&mut *vm, js_trim_impl(&s, id != 428, id != 427));
+    }
+    if id == 429 || id == 430 {
+        let target = js_arg_integer(&mut *vm, base, 0, argc) as i32;
+        if target <= clen {
+            return js_str_val(&mut *vm, s.clone());
+        }
+        let pad_arg = js_arg_at(&mut *vm, base, 1, argc);
+        let pad = if pad_arg.k == 0 { String::from(" ") } else { js_to_string(&mut *vm, &pad_arg) };
+        if pad.len() == 0 {
+            return js_str_val(&mut *vm, s.clone());
+        }
+        let need = target - clen;
+        let mut filler: Vec<u8> = Vec::new();
+        while js_str_cp_len(&byt_to_string(&filler)) < need {
+            byt_push_str(&mut filler, &pad);
+        }
+        let filler_s = js_str_slice_cp(&byt_to_string(&filler), 0, need);
+        let mut buf: Vec<u8> = Vec::new();
+        if id == 429 {
+            byt_push_str(&mut buf, &filler_s);
+            byt_push_str(&mut buf, &s);
+        } else {
+            byt_push_str(&mut buf, &s);
+            byt_push_str(&mut buf, &filler_s);
+        }
+        return js_str_val(&mut *vm, byt_to_string(&buf));
+    }
+    if id == 431 {
+        let x = js_arg_integer(&mut *vm, base, 0, argc);
+        if x < 0.0 || js_is_inf(x) {
+            js_throw_range(&mut *vm, "Invalid count value");
+            return js_undef();
+        }
+        let count = x as i32;
+        if count > 0 && clen > 0 && count > 10000000 / clen {
+            js_throw_range(&mut *vm, "Invalid string length");
+            return js_undef();
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < count {
+            byt_push_str(&mut buf, &s);
+            i += 1;
+        }
+        return js_str_val(&mut *vm, byt_to_string(&buf));
+    }
+    if id == 432 || id == 433 {
+        return js_str_val(&mut *vm, js_case_impl(&s, id == 433));
+    }
+    if id == 434 {
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, &s);
+        let mut i = 0;
+        while i < argc {
+            let part = js_arg_str(&mut *vm, base, i, argc);
+            byt_push_str(&mut buf, &part);
+            i += 1;
+        }
+        return js_str_val(&mut *vm, byt_to_string(&buf));
+    }
+    if id == 435 || id == 436 || id == 437 {
+        return js_str_regex_op(&mut *vm, &s, base, argc, id);
+    }
+    if id == 438 {
+        return js_str_val(&mut *vm, s.clone());
+    }
+    if id == 439 {
+        let other = js_arg_str(&mut *vm, base, 0, argc);
+        if s < other { return js_num(-1.0); }
+        if other < s { return js_num(1.0); }
+        return js_num(0.0);
+    }
+    if id == 440 || id == 441 {
+        if this_v.k == 4 || (this_v.k == 5 && vm.o_kind[this_v.o] == JS_O_BOXED && vm.o_box_k[this_v.o] == 4) {
+            return js_str_val(&mut *vm, s.clone());
+        }
+        js_throw_type(&mut *vm, "String method called on incompatible receiver");
+        return js_undef();
+    }
+    if id == 442 {
+        return js_make_iterator(&mut *vm, this_v, 1, "string");
+    }
+    return js_undef();
+}
+pub fn js_trim_impl(s: &str, left: bool, right: bool) -> String {
+    let mut start = 0;
+    let mut end = s.len();
+    if left {
+        while start < end && js_is_space(s[start] as i32) { start += 1; }
+    }
+    if right {
+        while end > start && js_is_space(s[end - 1] as i32) { end -= 1; }
+    }
+    return byt_substr(s, start, end);
+}
+pub fn js_case_impl(s: &str, upper: bool) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let cp = js_cp_at(s, i);
+        let len = js_cp_len(s, i);
+        let mut out = cp;
+        if upper {
+            if cp >= 97 && cp <= 122 { out = cp - 32; }
+            else if cp >= 224 && cp <= 254 && cp != 247 { out = cp - 32; }
+        } else {
+            if cp >= 65 && cp <= 90 { out = cp + 32; }
+            else if cp >= 192 && cp <= 222 && cp != 215 { out = cp + 32; }
+        }
+        byt_push_cp(&mut buf, out);
+        i += len;
+    }
+    return byt_to_string(&buf);
+}

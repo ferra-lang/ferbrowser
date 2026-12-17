@@ -1,0 +1,230 @@
+// jstest — Stage 5a JS corpus gate. Each fixture runs in a
+// fresh VM; the completion value is described with
+// js_eval_describe and compared exactly. The runner prints
+// every failure plus the honest pass/total count, and the
+// test asserts all fixtures pass.
+
+pub fn jst_add(srcs: &mut Vec<String>, exps: &mut Vec<String>, src: &str, exp: &str) {
+    srcs.push(String::from(src));
+    exps.push(String::from(exp));
+}
+pub fn jst_run(srcs: &Vec<String>, exps: &Vec<String>) -> i32 {
+    let mut pass = 0;
+    let mut i = 0;
+    while i < srcs.len() {
+        let mut vm = js_new();
+        js_set_step_limit(&mut vm, 2000000 as i64);
+        println!("JS case {}: {}", i, srcs[i]);
+        let got = js_eval_describe(&mut vm, &srcs[i].clone());
+        if got == exps[i] {
+            pass += 1;
+        } else {
+            println!("JS FAIL: {} => got [{}] want [{}]", srcs[i], got, exps[i]);
+        }
+        i += 1;
+    }
+    println!("JS corpus: {}/{} passed", pass, srcs.len());
+    return pass;
+}
+
+#[test]
+fn jst_corpus_core() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    // Arithmetic / coercion / equality.
+    jst_add(&mut s, &mut e, "1 + 2 * 3", "7");
+    jst_add(&mut s, &mut e, "(1 + 2) * 3 ** 2", "27");
+    jst_add(&mut s, &mut e, "10 % 3 + -10 % 3", "0");
+    jst_add(&mut s, &mut e, "'5' + 3", "53");
+    jst_add(&mut s, &mut e, "'5' - 3", "2");
+    jst_add(&mut s, &mut e, "1 == '1' && 1 === '1' === false && null == undefined", "true");
+    jst_add(&mut s, &mut e, "0.1 + 0.2", "0.30000000000000004");
+    jst_add(&mut s, &mut e, "1e21 + ''", "1e+21");
+    jst_add(&mut s, &mut e, "123456789 * 1000 + ''", "123456789000");
+    jst_add(&mut s, &mut e, "typeof null + '/' + typeof undefined + '/' + typeof (()=>1)", "object/undefined/function");
+    jst_add(&mut s, &mut e, "5 & 3 | 8 ^ 1", "9");
+    jst_add(&mut s, &mut e, "-8 >> 2", "-2");
+    jst_add(&mut s, &mut e, "-8 >>> 2", "1073741822");
+    jst_add(&mut s, &mut e, "~5", "-6");
+    jst_add(&mut s, &mut e, "!'' === true && !'x' === false && !![] === true", "true");
+    jst_add(&mut s, &mut e, "null ?? 'd'", "d");
+    jst_add(&mut s, &mut e, "0 ?? 'd'", "0");
+    jst_add(&mut s, &mut e, "let a = {b: {c: 42}}; a?.b?.c", "42");
+    jst_add(&mut s, &mut e, "let a = null; a?.b?.c ?? 'none'", "none");
+    jst_add(&mut s, &mut e, "let x = 1; x += 2; x *= 3; x", "9");
+    jst_add(&mut s, &mut e, "let x = 0; x ||= 5; x &&= 7; x", "7");
+    jst_add(&mut s, &mut e, "let i = 5; i++ + ++i", "12");
+    jst_add(&mut s, &mut e, "'abc' < 'abd' && '10' < '9' && 10 > 9", "true");
+    jst_add(&mut s, &mut e, "NaN !== NaN && Object.is(NaN, NaN) && !Object.is(0, -0)", "true");
+    // Variables, scope, closures.
+    jst_add(&mut s, &mut e, "var x = 1; { var x = 2; } x", "2");
+    jst_add(&mut s, &mut e, "let x = 1; { let x = 2; } x", "1");
+    jst_add(&mut s, &mut e, "function counter() { let n = 0; return () => ++n; } let c = counter(); c(); c(); c()", "3");
+    jst_add(&mut s, &mut e, "let fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); fs.map(f => f()).join(',')", "0,1,2");
+    jst_add(&mut s, &mut e, "let fs = []; for (var i = 0; i < 3; i++) fs.push(() => i); fs.map(f => f()).join(',')", "3,3,3");
+    jst_add(&mut s, &mut e, "try { x; let x = 1; } catch (err) { err.name }", "ReferenceError");
+    jst_add(&mut s, &mut e, "try { const c = 1; c = 2; } catch (err) { err.name }", "TypeError");
+    jst_add(&mut s, &mut e, "hoisted(); function hoisted() { return 1; } 'ok'", "ok");
+    jst_add(&mut s, &mut e, "(function(a, b = a * 2, ...rest) { return a + b + rest.length; })(3, undefined, 1, 2)", "11");
+    jst_add(&mut s, &mut e, "function f() { return arguments.length + arguments[1]; } f(1, 2, 3)", "5");
+    jst_add(&mut s, &mut e, "let [a, , b = 9, ...r] = [1, 2, undefined, 4, 5]; a + b + r.length", "12");
+    jst_add(&mut s, &mut e, "let {x, y: z = 3, ...rest} = {x: 1, w: 2}; x + z + rest.w", "6");
+    jst_add(&mut s, &mut e, "let a = 1, b = 2; [a, b] = [b, a]; a * 10 + b", "21");
+    // Control flow.
+    jst_add(&mut s, &mut e, "let out = ''; for (let i = 0; i < 5; i++) { if (i === 2) continue; if (i === 4) break; out += i; } out", "013");
+    jst_add(&mut s, &mut e, "let out = ''; outer: for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) { if (j === 1) continue outer; out += i + '' + j + ';'; } out", "00;10;20;");
+    jst_add(&mut s, &mut e, "let n = 0; while (n < 3) n++; do n++; while (n < 5); n", "5");
+    jst_add(&mut s, &mut e, "function sw(x) { switch (x) { case 1: return 'one'; case 2: case 3: return 'few'; default: return 'many'; } } sw(3) + sw(9)", "fewmany");
+    jst_add(&mut s, &mut e, "let out = ''; for (const c of 'abc') out += c + '.'; out", "a.b.c.");
+    jst_add(&mut s, &mut e, "let out = ''; for (const k in {a: 1, b: 2}) out += k; out", "ab");
+    jst_add(&mut s, &mut e, "try { throw {code: 7}; } catch (err) { err.code } finally { }", "7");
+    jst_add(&mut s, &mut e, "let log = ''; try { try { throw new Error('x'); } finally { log += 'f'; } } catch (err) { log += err.message; } log", "fx");
+    jst_add(&mut s, &mut e, "function f() { try { return 1; } finally { } } f()", "1");
+    // Strings / templates.
+    jst_add(&mut s, &mut e, "`a${1 + 2}b${'x'}c`", "a3bxc");
+    jst_add(&mut s, &mut e, "function tag(parts, v) { return parts.join('|') + ':' + v; } tag`x${5}y`", "x|y:5");
+    jst_add(&mut s, &mut e, "'Hello'.toLowerCase() + 'hello'.toUpperCase()", "helloHELLO");
+    jst_add(&mut s, &mut e, "'  pad  '.trim().padStart(6, '*')", "***pad");
+    jst_add(&mut s, &mut e, "'abcabc'.indexOf('bc', 2) + '/' + 'abc'.repeat(2)", "4/abcabc");
+    jst_add(&mut s, &mut e, "'a,b,,c'.split(',').length", "4");
+    jst_add(&mut s, &mut e, "'hello world'.replace('o', '0') + '/' + 'aaa'.replaceAll('a', 'b')", "hell0 world/bbb");
+    jst_add(&mut s, &mut e, "'2026-12-16'.replace(/(\\d+)-(\\d+)-(\\d+)/, '$3/$2/$1')", "16/12/2026");
+    jst_add(&mut s, &mut e, "'abcdef'.slice(1, -1) + 'abcdef'.substring(4, 2)", "bcdecd");
+    jst_add(&mut s, &mut e, "'caf\\u00e9'.length + ':' + 'caf\\u00e9'.charCodeAt(3)", "4:233");
+    jst_add(&mut s, &mut e, "String.fromCharCode(72, 105) + String(42) + String(null)", "Hi42null");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
+
+#[test]
+fn jst_corpus_objects() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    // Arrays.
+    jst_add(&mut s, &mut e, "[1,2,3].map(x => x * 2).filter(x => x > 2).join('-')", "4-6");
+    jst_add(&mut s, &mut e, "[1,2,3,4].reduce((a, b) => a + b, 10)", "20");
+    jst_add(&mut s, &mut e, "[3,1,2].sort().join(',') + '/' + [10,9,80].sort((a,b) => a-b).join(',')", "1,2,3/9,10,80");
+    jst_add(&mut s, &mut e, "let a = [1,2,3]; a.push(4); a.pop() + a.length", "7");
+    jst_add(&mut s, &mut e, "let a = [1,2,3,4]; a.splice(1, 2, 9).join(',') + '|' + a.join(',')", "2,3|1,9,4");
+    jst_add(&mut s, &mut e, "[1,[2,[3]]].flat(2).join(',')", "1,2,3");
+    jst_add(&mut s, &mut e, "Array.from('abc').join('') + Array.of(1,2).length + Array.isArray([])", "abc2true");
+    jst_add(&mut s, &mut e, "[5,12,8].find(x => x > 10) + '/' + [5,12,8].findIndex(x => x > 10)", "12/1");
+    jst_add(&mut s, &mut e, "let a = [1,,3]; a.length + ':' + (1 in a) + ':' + a.map(x => x * 2).join(',')", "3:false:2,,6");
+    jst_add(&mut s, &mut e, "[...[1,2], ...'ab'].join(',')", "1,2,a,b");
+    jst_add(&mut s, &mut e, "[1,2,3].at(-1) + [1,2,3].includes(2) + [1,2].concat([3]).length", "7");
+    jst_add(&mut s, &mut e, "let a = [1,2,3]; a.length = 1; a.join(',') + a.length", "11");
+    // Objects / prototypes / descriptors.
+    jst_add(&mut s, &mut e, "let o = {a: 1, b: 2}; Object.keys(o).join(',') + Object.values(o).join('')", "a,b12");
+    jst_add(&mut s, &mut e, "let o = {a: 1}; let p = Object.create(o); p.b = 2; p.a + p.b + ('a' in p) + p.hasOwnProperty('a')", "4");
+    jst_add(&mut s, &mut e, "let o = {}; Object.defineProperty(o, 'x', {value: 5, enumerable: false}); o.x + ':' + Object.keys(o).length", "5:0");
+    jst_add(&mut s, &mut e, "let o = {get v() { return 42; }, set v(n) { this._v = n; }}; o.v = 1; o.v + o._v", "43");
+    jst_add(&mut s, &mut e, "let o = Object.freeze({a: 1}); o.a = 2; o.a + Object.isFrozen(o)", "2");
+    jst_add(&mut s, &mut e, "Object.assign({}, {a: 1}, {b: 2}).b + Object.entries({x: 9})[0].join('=')", "2x=9");
+    jst_add(&mut s, &mut e, "let o = {a: 1, ...{b: 2}}; o.a + o.b", "3");
+    jst_add(&mut s, &mut e, "let k = 'dyn'; let o = {[k]: 7, ['a' + 'b']: 8}; o.dyn + o.ab", "15");
+    jst_add(&mut s, &mut e, "({}).toString() + [1,2].toString()", "[object Object]1,2");
+    jst_add(&mut s, &mut e, "let o = {valueOf() { return 10; }, toString() { return 'S'; }}; (o + 1) + String(o)", "11S");
+    // Functions: this/call/apply/bind/new.
+    jst_add(&mut s, &mut e, "let o = {n: 5, m() { return this.n; }}; o.m()", "5");
+    jst_add(&mut s, &mut e, "function f(a, b) { return this.x + a + b; } f.call({x: 1}, 2, 3) + f.apply({x: 10}, [1, 1])", "18");
+    jst_add(&mut s, &mut e, "function f(a) { return this.x + a; } let g = f.bind({x: 7}, 1); g() + g.length + g.name", "8bound f");
+    jst_add(&mut s, &mut e, "function P(x) { this.x = x; } P.prototype.get = function() { return this.x; }; let p = new P(9); p.get() + (p instanceof P)", "10");
+    jst_add(&mut s, &mut e, "let o = {n: 3, m() { return [1].map(() => this.n)[0]; }}; o.m()", "3");
+    jst_add(&mut s, &mut e, "(function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); })(5)", "120");
+    // Classes.
+    jst_add(&mut s, &mut e, "class A { constructor(x) { this.x = x; } get double() { return this.x * 2; } static make() { return new A(21); } } A.make().double", "42");
+    jst_add(&mut s, &mut e, "class A { speak() { return 'A'; } } class B extends A { speak() { return super.speak() + 'B'; } } new B().speak()", "AB");
+    jst_add(&mut s, &mut e, "class A { constructor(x) { this.x = x; } } class B extends A { constructor(x) { super(x * 2); this.y = 1; } } let b = new B(10); b.x + b.y + (b instanceof A)", "22");
+    jst_add(&mut s, &mut e, "class C { #secret = 42; reveal() { return this.#secret; } } new C().reveal()", "42");
+    jst_add(&mut s, &mut e, "class C { static count = 0; field = 5; static inc() { C.count++; } } C.inc(); C.count + new C().field", "6");
+    jst_add(&mut s, &mut e, "try { class C {} C(); } catch (err) { err.name }", "TypeError");
+    jst_add(&mut s, &mut e, "class E extends Error {} let e = new E('boom'); e.message + (e instanceof Error)", "boomtrue");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
+
+#[test]
+fn jst_corpus_builtins() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    // Promises / microtasks / async (settled only in 5a).
+    jst_add(&mut s, &mut e, "let out = ''; Promise.resolve(1).then(v => { out += v; return 2; }).then(v => { out += v; }); out", "");
+    jst_add(&mut s, &mut e, "let out = []; queueMicrotask(() => out.push('m')); out.push('s'); out.join(',')", "s");
+    jst_add(&mut s, &mut e, "async function f() { return 7; } let r = 'pending'; f().then(v => r = v); r", "pending");
+    jst_add(&mut s, &mut e, "async function f() { let v = await Promise.resolve(3); return v + 1; } let r = 0; f().then(v => r = v); r", "0");
+    jst_add(&mut s, &mut e, "let r = ''; Promise.reject(new Error('no')).catch(err => r = err.message); r", "");
+    jst_add(&mut s, &mut e, "let r = 0; Promise.all([Promise.resolve(1), 2]).then(vs => r = vs[0] + vs[1]); r", "0");
+    // JSON / Math / Number.
+    jst_add(&mut s, &mut e, "JSON.stringify({a: [1, 'x', null, true]})", "{\"a\":[1,\"x\",null,true]}");
+    jst_add(&mut s, &mut e, "let o = JSON.parse('{\"a\": {\"b\": [1,2,3]}}'); o.a.b[2]", "3");
+    jst_add(&mut s, &mut e, "JSON.stringify({a: 1, b: 2}, null, 2).split('\\n').length", "4");
+    jst_add(&mut s, &mut e, "try { let o = {}; o.self = o; JSON.stringify(o); } catch (err) { err.name }", "TypeError");
+    jst_add(&mut s, &mut e, "Math.max(1, 9, 3) + Math.floor(2.7) + Math.ceil(2.1) + Math.abs(-5)", "19");
+    jst_add(&mut s, &mut e, "Math.sqrt(144) + Math.pow(2, 10) / 1024 + Math.round(2.5)", "16");
+    jst_add(&mut s, &mut e, "parseInt('42px') + parseFloat('2.5x') + parseInt('ff', 16)", "299.5");
+    jst_add(&mut s, &mut e, "Number('  12 ') + Number(true) + Number(null) + isNaN(Number('x'))", "14");
+    jst_add(&mut s, &mut e, "(255).toString(16) + (3.14159).toFixed(2) + Number.isInteger(4.0)", "ff3.14true");
+    jst_add(&mut s, &mut e, "Number.MAX_SAFE_INTEGER + ''", "9007199254740991");
+    // Map / Set / Symbol.
+    jst_add(&mut s, &mut e, "let m = new Map(); m.set('a', 1); m.set({}, 2); m.get('a') + m.size + m.has('a')", "4");
+    jst_add(&mut s, &mut e, "let m = new Map([['x', 1], ['y', 2]]); [...m.keys()].join(',') + [...m.values()].join('')", "x,y12");
+    jst_add(&mut s, &mut e, "let st = new Set([1, 2, 2, 3]); st.size + st.has(2) + [...st].join('')", "4123");
+    jst_add(&mut s, &mut e, "let wm = new WeakMap(); let k = {}; wm.set(k, 9); wm.get(k)", "9");
+    jst_add(&mut s, &mut e, "let sym = Symbol('id'); let o = {[sym]: 5}; o[sym] + typeof sym + String(sym)", "5symbolSymbol(id)");
+    jst_add(&mut s, &mut e, "Symbol.for('k') === Symbol.for('k') && Symbol.keyFor(Symbol.for('k')) === 'k'", "true");
+    jst_add(&mut s, &mut e, "let o = { [Symbol.iterator]() { let i = 0; return { next() { return i < 3 ? {value: i++, done: false} : {done: true}; } }; } }; [...o].join(',')", "0,1,2");
+    // Date (UTC).
+    jst_add(&mut s, &mut e, "new Date(0).toISOString()", "1970-01-01T00:00:00.000Z");
+    jst_add(&mut s, &mut e, "let d = new Date(Date.UTC(2026, 11, 16, 7, 30, 0)); d.getUTCFullYear() + '-' + (d.getUTCMonth() + 1) + '-' + d.getUTCDate()", "2026-12-16");
+    jst_add(&mut s, &mut e, "Date.parse('2026-12-16T00:00:00.000Z') === Date.UTC(2026, 11, 16)", "true");
+    // RegExp.
+    jst_add(&mut s, &mut e, "/^a+c$/.test('aaac') && !/^a+c$/.test('aaab')", "true");
+    jst_add(&mut s, &mut e, "let m = 'abc123def'.match(/([a-z]+)(\\d+)/); m[0] + '|' + m[1] + '|' + m[2] + '|' + m.index", "abc123|abc|123|0");
+    jst_add(&mut s, &mut e, "'a1 b2 c3'.match(/\\w\\d/g).join(',')", "a1,b2,c3");
+    jst_add(&mut s, &mut e, "'hello'.replace(/l+/g, m => m.length + '')", "he2o");
+    jst_add(&mut s, &mut e, "let r = /a/g; r.test('a a') + ':' + r.lastIndex + ':' + r.test('a a') + ':' + r.lastIndex", "true:1:true:3");
+    jst_add(&mut s, &mut e, "'one two'.split(/\\s+/).join('-') + /(?<y>\\d{4})-(?<m>\\d{2})/.exec('2026-12').groups.y", "one-two2026");
+    jst_add(&mut s, &mut e, "/(\\w)\\1/.test('book') && /x(?=y)/.test('xy') && !/x(?!y)/.test('xy')", "true");
+    jst_add(&mut s, &mut e, "new RegExp('a{2,3}').test('caaab') + /ABC/i.test('abc')", "2");
+    // eval / errors / misc globals.
+    jst_add(&mut s, &mut e, "eval('1 + 2')", "3");
+    jst_add(&mut s, &mut e, "let x = 10; eval('x + 5')", "15");
+    jst_add(&mut s, &mut e, "try { null.x; } catch (err) { err.name }", "TypeError");
+    jst_add(&mut s, &mut e, "try { notDefinedAnywhere; } catch (err) { err.name }", "ReferenceError");
+    jst_add(&mut s, &mut e, "encodeURIComponent('a b&c') + decodeURIComponent('%41')", "a%20b%26cA");
+    jst_add(&mut s, &mut e, "globalThis.Math === Math && typeof console.log === 'function'", "true");
+    jst_add(&mut s, &mut e, "'use strict'; try { undeclaredX = 1; } catch (err) { err.name }", "ReferenceError");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
+
+#[test]
+fn jst_host_console_gc() {
+    // Console capture + microtask drain order via host API.
+    let mut vm = js_new();
+    let r = js_run(&mut vm, "console.log('hi', 42); Promise.resolve().then(() => console.log('micro')); console.log('sync');");
+    assert!(r.ok);
+    let lines = js_console_drain(&mut vm);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0], "hi 42");
+    assert_eq!(lines[1], "sync");
+    assert_eq!(lines[2], "micro");
+    // VM stays usable after an uncaught exception.
+    let r2 = js_run(&mut vm, "throw new Error('boom');");
+    assert!(!r2.ok);
+    assert_eq!(js_eval_describe(&mut vm, "1 + 1"), "2");
+    // Globals persist across runs; host fn dispatch by id.
+    js_host_define_fn(&mut vm, "hostPing", 777, 0);
+    let r3 = js_run(&mut vm, "typeof hostPing;");
+    assert!(r3.ok);
+    assert_eq!(js_eval_describe(&mut vm, "typeof hostPing"), "function");
+    // GC: reachable graph survives, churn does not corrupt.
+    let src = "globalThis.keep = {n: 0}; for (let i = 0; i < 5000; i++) { let junk = {a: [i, {b: i}]}; keep.n += junk.a[1].b % 7; } keep.n;";
+    let got = js_eval_describe(&mut vm, src);
+    let mut expect = 0;
+    let mut i = 0;
+    while i < 5000 { expect += i % 7; i += 1; }
+    assert_eq!(got, format!("{}", expect));
+    js_collect(&mut vm);
+    assert_eq!(js_eval_describe(&mut vm, "keep.n"), format!("{}", expect));
+}

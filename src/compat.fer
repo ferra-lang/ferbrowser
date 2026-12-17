@@ -1,0 +1,463 @@
+// compat — Stage 7 compatibility-hardening policy basics:
+// origin / same-origin, mixed-content, CORS, and challenge
+// page detection. Pure policy over URLs, header lists and
+// response bodies, so every rule is unit-testable offline.
+//
+// Principle (PLAN.md): no registration, no disguise. The
+// browser declares itself honestly (net::NET_USER_AGENT),
+// implements the open standards, and shows challenge pages
+// to the human user exactly as served. Nothing here solves,
+// bypasses or evades a challenge, and nothing spoofs a
+// fingerprint: detection only labels a page so the shell can
+// tell the user "this site is asking you to verify yourself".
+
+// ---- origin / same-origin ------------------------------------
+
+// Serialized origin "scheme://host[:port]" for http/https
+// URLs, "null" (opaque origin) for anything else.
+pub fn cmp_origin(raw_url: &str) -> String {
+    let u = url_parse(raw_url);
+    if u.valid == 0 || u.host.len() == 0 ||
+       (u.scheme.clone() != "http" && u.scheme.clone() != "https") {
+        return String::from("null");
+    }
+    let mut out = u.scheme.clone();
+    out.push_str("://");
+    out.push_str(&url_host_header(&u));
+    return out;
+}
+
+// Same origin = same scheme, host and effective port.
+// Opaque origins (data:, about:, file:) are same-origin with
+// nothing, including themselves.
+pub fn cmp_same_origin(a: &str, b: &str) -> bool {
+    let oa = cmp_origin(a);
+    let ob = cmp_origin(b);
+    if oa == "null" || ob == "null" {
+        return false;
+    }
+    return oa == ob;
+}
+
+fn cmp_is_local_host(host: &str) -> bool {
+    // Potentially trustworthy hosts (Secure Contexts): mixed
+    // content rules exempt loopback so local development over
+    // http://localhost keeps working from an https page.
+    return host == "localhost" || host == "127.0.0.1" ||
+           host == "::1" || css_ends_with(host, ".localhost");
+}
+
+// Mixed content: an https page loading an http subresource
+// (script/style/image/fetch/XHR). Top-level navigation is
+// not mixed content and is never blocked by this check.
+// data:/blob: subresources are not network fetches.
+pub fn cmp_is_mixed_content(page_url: &str, sub_url: &str) -> bool {
+    let page = url_parse(page_url);
+    let sub = url_parse(sub_url);
+    if page.valid == 0 || sub.valid == 0 {
+        return false;
+    }
+    if page.scheme.clone() != "https" {
+        return false;
+    }
+    if sub.scheme.clone() != "http" {
+        return false;
+    }
+    return !cmp_is_local_host(&sub.host.clone());
+}
+
+// ---- CORS (Fetch standard, basics) ---------------------------
+//
+// Cross-origin fetch/XHR: simple requests go straight out and
+// the response is only exposed to the page when
+// Access-Control-Allow-Origin permits it; non-simple requests
+// need a successful OPTIONS preflight first. Credentialed
+// requests (fetch credentials:"include", XHR
+// withCredentials) additionally require an exact origin echo
+// (never "*") plus Access-Control-Allow-Credentials: true.
+
+pub fn cmp_cors_simple_method(method: &str) -> bool {
+    let m = String::from(method).to_uppercase();
+    return m == "GET" || m == "HEAD" || m == "POST";
+}
+
+// CORS-safelisted request headers (name only; the value
+// restrictions of the spec are approximated: a safelisted
+// name with a non-safelisted content-type still preflights).
+pub fn cmp_cors_safelisted_header(name: &str, value: &str) -> bool {
+    let n = css_lower(&css_trim(name));
+    if n == "accept" || n == "accept-language" ||
+       n == "content-language" || n == "range" {
+        return true;
+    }
+    if n == "content-type" {
+        let v = css_lower(&css_trim(value));
+        let semi = css_find(&v, ";", 0);
+        let essence = if semi >= 0 {
+            css_trim(&byt_substr(&v, 0, semi))
+        } else {
+            v.clone()
+        };
+        return essence == "application/x-www-form-urlencoded" ||
+               essence == "multipart/form-data" ||
+               essence == "text/plain";
+    }
+    return false;
+}
+
+// Names of request headers that are not CORS-safelisted,
+// lowercased, comma-joined ("" = none). These are what a
+// preflight must ask permission for.
+pub fn cmp_cors_unsafe_headers(hnames: &Vec<String>,
+                               hvalues: &Vec<String>) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < hnames.len() && i < hvalues.len() {
+        if !cmp_cors_safelisted_header(&hnames[i].clone(),
+                                       &hvalues[i].clone()) {
+            if out.len() > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&css_lower(&css_trim(&hnames[i].clone())));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn cmp_cors_preflight_needed(method: &str,
+                                 hnames: &Vec<String>,
+                                 hvalues: &Vec<String>) -> bool {
+    if !cmp_cors_simple_method(method) {
+        return true;
+    }
+    return cmp_cors_unsafe_headers(hnames, hvalues).len() > 0;
+}
+
+// Does an Access-Control-Allow-Origin value permit `origin`?
+// `credentialed` forbids "*".
+pub fn cmp_cors_origin_allows(acao: &str, origin: &str,
+                              credentialed: bool) -> bool {
+    let v = css_trim(acao);
+    if v.len() == 0 || origin.len() == 0 || origin == "null" {
+        return false;
+    }
+    if v == "*" {
+        return !credentialed;
+    }
+    return v == origin;
+}
+
+// Response check for the actual request. `acac` is the
+// Access-Control-Allow-Credentials value.
+pub fn cmp_cors_response_allows(acao: &str, acac: &str,
+                                origin: &str,
+                                credentialed: bool) -> bool {
+    if !cmp_cors_origin_allows(acao, origin, credentialed) {
+        return false;
+    }
+    if credentialed &&
+       css_lower(&css_trim(acac)) != "true" {
+        return false;
+    }
+    return true;
+}
+
+fn cmp_cors_list_contains(list: &str, item: &str) -> bool {
+    let want = css_lower(&css_trim(item));
+    if want.len() == 0 {
+        return true;
+    }
+    let parts = net_split_char(list, 44); // ','
+    let mut i = 0;
+    while i < parts.len() {
+        let p = css_lower(&css_trim(&parts[i].clone()));
+        if p == want || p == "*" {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Preflight response check: status 2xx, origin permitted,
+// requested method and every unsafe header allowed.
+pub fn cmp_cors_preflight_allows(status: i32, acao: &str,
+                                 acam: &str, acah: &str,
+                                 acac: &str, origin: &str,
+                                 method: &str,
+                                 unsafe_headers: &str,
+                                 credentialed: bool) -> bool {
+    if status < 200 || status >= 300 {
+        return false;
+    }
+    if !cmp_cors_response_allows(acao, acac, origin,
+                                 credentialed) {
+        return false;
+    }
+    if !cmp_cors_list_contains(acam, method) {
+        return false;
+    }
+    if unsafe_headers.len() > 0 {
+        let parts = net_split_char(unsafe_headers, 44);
+        let mut i = 0;
+        while i < parts.len() {
+            if !cmp_cors_list_contains(acah,
+                                       &css_trim(&parts[i].clone())) {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    return true;
+}
+
+// Response headers a cross-origin page may read: the
+// CORS-safelisted response headers plus whatever
+// Access-Control-Expose-Headers names.
+pub fn cmp_cors_exposed_header(name: &str, aceh: &str) -> bool {
+    let n = css_lower(&css_trim(name));
+    if n == "cache-control" || n == "content-language" ||
+       n == "content-length" || n == "content-type" ||
+       n == "expires" || n == "last-modified" || n == "pragma" {
+        return true;
+    }
+    if css_trim(aceh) == "*" {
+        return true;
+    }
+    return cmp_cors_list_contains(aceh, &n);
+}
+
+// ---- challenge detection -------------------------------------
+//
+// Interstitial challenge pages (the whole document is a
+// "verify you are human" gate) vs pages that merely embed a
+// widget. Only the interstitial counts as "challenged" in
+// the corpus; an embedded widget on a loaded page is normal
+// web content the user can solve in place. Detection is
+// labelling only: the page is rendered as served, scripts
+// run, and the user solves it. Never auto-solve.
+
+fn cmp_body_has(body_lower: &str, needle: &str) -> bool {
+    return css_find(body_lower, needle, 0) >= 0;
+}
+
+// Embedded challenge widget on an otherwise normal page:
+// "", "turnstile", "recaptcha" or "hcaptcha".
+pub fn cmp_challenge_widget(body: &str) -> String {
+    let b = css_lower(body);
+    if cmp_body_has(&b, "challenges.cloudflare.com/turnstile") ||
+       cmp_body_has(&b, "cf-turnstile") {
+        return String::from("turnstile");
+    }
+    if cmp_body_has(&b, "google.com/recaptcha") ||
+       cmp_body_has(&b, "g-recaptcha") ||
+       cmp_body_has(&b, "recaptcha/api.js") {
+        return String::from("recaptcha");
+    }
+    if cmp_body_has(&b, "hcaptcha.com/1/api.js") ||
+       cmp_body_has(&b, "h-captcha") {
+        return String::from("hcaptcha");
+    }
+    return String::from("");
+}
+
+// Interstitial challenge kind for a document response:
+// "", "cloudflare", "turnstile", "recaptcha", "hcaptcha"
+// or "generic". Header names must be lowercased (net does).
+pub fn cmp_challenge_kind(status: i32, hnames: &Vec<String>,
+                          hvalues: &Vec<String>,
+                          body: &str) -> String {
+    let mut cf_mitigated = String::from("");
+    let mut server = String::from("");
+    let mut i = 0;
+    while i < hnames.len() && i < hvalues.len() {
+        if hnames[i].clone() == "cf-mitigated" {
+            cf_mitigated = css_lower(&hvalues[i].clone());
+        }
+        if hnames[i].clone() == "server" {
+            server = css_lower(&hvalues[i].clone());
+        }
+        i += 1;
+    }
+    if css_find(&cf_mitigated, "challenge", 0) >= 0 {
+        return String::from("cloudflare");
+    }
+    let b = css_lower(body);
+    let gated_status = status == 403 || status == 429 ||
+                       status == 503;
+    // Cloudflare interstitial markers.
+    if cmp_body_has(&b, "_cf_chl") ||
+       cmp_body_has(&b, "cdn-cgi/challenge-platform") ||
+       cmp_body_has(&b, "just a moment...") ||
+       cmp_body_has(&b, "checking your browser before accessing") ||
+       cmp_body_has(&b, "attention required! | cloudflare") ||
+       cmp_body_has(&b, "verify you are human by completing") {
+        if gated_status || cmp_body_has(&b, "just a moment...") ||
+           cmp_body_has(&b, "_cf_chl") {
+            return String::from("cloudflare");
+        }
+    }
+    if gated_status && css_find(&server, "cloudflare", 0) >= 0 &&
+       (cmp_body_has(&b, "cloudflare") &&
+        (cmp_body_has(&b, "challenge") ||
+         cmp_body_has(&b, "verify you are human") ||
+         cmp_body_has(&b, "ray id"))) {
+        return String::from("cloudflare");
+    }
+    // A bare widget only gates the document when the status
+    // says the real content was withheld.
+    if gated_status {
+        let widget = cmp_challenge_widget(body);
+        if widget.len() > 0 {
+            return widget;
+        }
+        if cmp_body_has(&b, "are you a robot") ||
+           cmp_body_has(&b, "i'm not a robot") ||
+           cmp_body_has(&b, "verify you are human") ||
+           cmp_body_has(&b, "captcha") {
+            return String::from("generic");
+        }
+    }
+    return String::from("");
+}
+
+// Corpus classification for one document fetch:
+// "loads", "challenged" (interstitial shown for the user to
+// solve), "blocked" (refused without a solvable challenge),
+// or "error" (transport/TLS failure, status 0).
+pub fn cmp_classify(status: i32, challenge: &str) -> String {
+    if challenge.len() > 0 {
+        return String::from("challenged");
+    }
+    if status == 0 {
+        return String::from("error");
+    }
+    if status == 401 || status == 403 || status == 429 ||
+       status == 503 {
+        return String::from("blocked");
+    }
+    if status >= 200 && status < 400 {
+        return String::from("loads");
+    }
+    return String::from("blocked");
+}
+
+// Human-readable notice shown above a challenge page. The
+// page itself is rendered as served below the notice.
+pub fn cmp_challenge_notice(kind: &str) -> String {
+    let mut out = String::from(
+        "FerBrowser: this site is showing a verification challenge (");
+    out.push_str(kind);
+    out.push_str(
+        "). The page below is shown exactly as served so you can complete the check yourself. FerBrowser identifies itself honestly and never solves challenges automatically.");
+    return out;
+}
+
+#[test]
+fn cmp_origin_and_mixed_content() {
+    assert_eq!(cmp_origin("https://Example.COM:443/a?b#c"),
+               "https://example.com");
+    assert_eq!(cmp_origin("http://example.com:8080/a"),
+               "http://example.com:8080");
+    assert_eq!(cmp_origin("data:text/html,hi"), "null");
+    assert!(cmp_same_origin("https://a.example/x",
+                            "https://a.example:443/y"));
+    assert!(!cmp_same_origin("https://a.example/x",
+                             "http://a.example/x"));
+    assert!(!cmp_same_origin("https://a.example/x",
+                             "https://b.example/x"));
+    assert!(!cmp_same_origin("data:text/html,a",
+                             "data:text/html,a"));
+    assert!(cmp_is_mixed_content("https://a.example/",
+                                 "http://cdn.example/x.js"));
+    assert!(!cmp_is_mixed_content("https://a.example/",
+                                  "https://cdn.example/x.js"));
+    assert!(!cmp_is_mixed_content("http://a.example/",
+                                  "http://cdn.example/x.js"));
+    assert!(!cmp_is_mixed_content("https://a.example/",
+                                  "http://localhost:8080/x.js"));
+    assert!(!cmp_is_mixed_content("https://a.example/",
+                                  "data:text/plain,hi"));
+}
+
+#[test]
+fn cmp_cors_rules() {
+    let mut names: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    names.push(String::from("Accept"));
+    values.push(String::from("*/*"));
+    names.push(String::from("Content-Type"));
+    values.push(String::from("text/plain; charset=utf-8"));
+    assert!(!cmp_cors_preflight_needed("GET", &names, &values));
+    assert!(!cmp_cors_preflight_needed("POST", &names, &values));
+    values[1] = String::from("application/json");
+    assert!(cmp_cors_preflight_needed("POST", &names, &values));
+    assert_eq!(cmp_cors_unsafe_headers(&names, &values),
+               "content-type");
+    assert!(cmp_cors_preflight_needed("DELETE", &names, &values));
+    // Origin permission.
+    assert!(cmp_cors_response_allows("*", "",
+                                     "https://a.example", false));
+    assert!(!cmp_cors_response_allows("*", "true",
+                                      "https://a.example", true));
+    assert!(cmp_cors_response_allows("https://a.example", "true",
+                                     "https://a.example", true));
+    assert!(!cmp_cors_response_allows("https://a.example", "",
+                                      "https://a.example", true));
+    assert!(!cmp_cors_response_allows("https://b.example", "",
+                                      "https://a.example", false));
+    assert!(!cmp_cors_response_allows("", "",
+                                      "https://a.example", false));
+    // Preflight.
+    assert!(cmp_cors_preflight_allows(
+        204, "*", "GET, POST, DELETE", "Content-Type, X-Test",
+        "", "https://a.example", "DELETE", "content-type", false));
+    assert!(!cmp_cors_preflight_allows(
+        204, "*", "GET, POST", "Content-Type",
+        "", "https://a.example", "DELETE", "content-type", false));
+    assert!(!cmp_cors_preflight_allows(
+        403, "*", "DELETE", "Content-Type",
+        "", "https://a.example", "DELETE", "content-type", false));
+    // Exposed response headers.
+    assert!(cmp_cors_exposed_header("Content-Type", ""));
+    assert!(!cmp_cors_exposed_header("X-Secret", ""));
+    assert!(cmp_cors_exposed_header("X-Secret", "x-secret"));
+}
+
+#[test]
+fn cmp_challenge_detection() {
+    let mut names: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    names.push(String::from("server"));
+    values.push(String::from("cloudflare"));
+    names.push(String::from("cf-mitigated"));
+    values.push(String::from("challenge"));
+    assert_eq!(cmp_challenge_kind(403, &names, &values, "<html>"),
+               "cloudflare");
+    let empty_n: Vec<String> = Vec::new();
+    let empty_v: Vec<String> = Vec::new();
+    assert_eq!(cmp_challenge_kind(
+        503, &empty_n, &empty_v,
+        "<title>Just a moment...</title><script src='/cdn-cgi/challenge-platform/x'></script>"),
+        "cloudflare");
+    assert_eq!(cmp_challenge_kind(
+        403, &empty_n, &empty_v,
+        "<div class='g-recaptcha'></div>I'm not a robot"),
+        "recaptcha");
+    // A normal page embedding a widget loads; it is not an
+    // interstitial challenge.
+    assert_eq!(cmp_challenge_kind(
+        200, &empty_n, &empty_v,
+        "<form><div class='cf-turnstile'></div></form>"), "");
+    assert_eq!(cmp_challenge_widget(
+        "<div class='cf-turnstile'></div>"), "turnstile");
+    assert_eq!(cmp_challenge_kind(
+        200, &empty_n, &empty_v, "<h1>Example Domain</h1>"), "");
+    assert_eq!(cmp_classify(200, ""), "loads");
+    assert_eq!(cmp_classify(403, "cloudflare"), "challenged");
+    assert_eq!(cmp_classify(403, ""), "blocked");
+    assert_eq!(cmp_classify(0, ""), "error");
+    assert!(css_find(&cmp_challenge_notice("cloudflare"),
+                     "never solves", 0) >= 0);
+}

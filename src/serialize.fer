@@ -1,0 +1,193 @@
+// serialize — DOM -> HTML (WHATWG fragment serialization subset).
+//
+// Escaping follows the spec's serialization algorithm: text
+// escapes &, U+00A0 (as &nbsp;), <, >; attribute values escape
+// &, U+00A0, ". Raw-text elements (script, style, xmp, iframe,
+// noembed, noframes, plaintext) serialize their text unescaped.
+// Void elements get no end tag. Everything else gets an explicit
+// end tag, so parse -> serialize -> parse is a fixed point
+// (round-trip stable), which the tests assert on real pages.
+//
+// Iterative with an explicit stack: no recursion on deep DOMs.
+
+fn ser_escape_text(buf: &mut Vec<u8>, text: &str) {
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i] as i32;
+        if c == 38 {
+            byt_push_str(buf, "&amp;");
+            i += 1;
+        } else if c == 60 {
+            byt_push_str(buf, "&lt;");
+            i += 1;
+        } else if c == 62 {
+            byt_push_str(buf, "&gt;");
+            i += 1;
+        } else if c == 194 && i + 1 < text.len() && text[i + 1] as i32 == 160 {
+            byt_push_str(buf, "&nbsp;");
+            i += 2;
+        } else {
+            buf.push(c as u8);
+            i += 1;
+        }
+    }
+}
+
+fn ser_escape_attr(buf: &mut Vec<u8>, value: &str) {
+    let mut i = 0;
+    while i < value.len() {
+        let c = value[i] as i32;
+        if c == 38 {
+            byt_push_str(buf, "&amp;");
+            i += 1;
+        } else if c == 34 {
+            byt_push_str(buf, "&quot;");
+            i += 1;
+        } else if c == 194 && i + 1 < value.len() && value[i + 1] as i32 == 160 {
+            byt_push_str(buf, "&nbsp;");
+            i += 2;
+        } else {
+            buf.push(c as u8);
+            i += 1;
+        }
+    }
+}
+
+fn ser_is_raw(name: &str) -> bool {
+    return name == "script" || name == "style" || name == "xmp" || name == "iframe" || name == "noembed" || name == "noframes" || name == "plaintext";
+}
+
+// Serialize the subtree rooted at `id` (the node itself included;
+// for the document node, its children).
+pub fn ser_serialize_node(doc: &Document, id: i32) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    // Work stack of (node, closing?) pairs in parallel columns.
+    let mut stack: Vec<i32> = Vec::new();
+    let mut closing: Vec<i32> = Vec::new();
+    let mut top = 0;
+    stack.push(id);
+    closing.push(0);
+    top = 1;
+    while top > 0 {
+        top -= 1;
+        let node = stack[top];
+        let is_close = closing[top];
+        let kind = doc.kinds[node];
+        if is_close != 0 {
+            byt_push_str(&mut buf, "</");
+            byt_push_str(&mut buf, &doc.names[node].clone());
+            byt_push_str(&mut buf, ">");
+            continue;
+        }
+        if kind == 1 {
+            byt_push_str(&mut buf, "<!doctype ");
+            byt_push_str(&mut buf, &doc.names[node].clone());
+            byt_push_str(&mut buf, ">");
+            continue;
+        }
+        if kind == 3 {
+            let parent = doc.parents[node];
+            let raw = parent >= 0 && doc.kinds[parent] == 2 && ser_is_raw(
+                &doc.names[parent].clone(),
+            );
+            if raw {
+                byt_push_str(&mut buf, &doc.texts[node].clone());
+            } else {
+                ser_escape_text(&mut buf, &doc.texts[node].clone());
+            }
+            continue;
+        }
+        if kind == 4 {
+            byt_push_str(&mut buf, "<!--");
+            byt_push_str(&mut buf, &doc.texts[node].clone());
+            byt_push_str(&mut buf, "-->");
+            continue;
+        }
+        if kind == 2 {
+            let name = doc.names[node].clone();
+            byt_push_str(&mut buf, "<");
+            byt_push_str(&mut buf, &name);
+            let mut a = 0;
+            while a < doc.attr_count[node] {
+                byt_push_str(&mut buf, " ");
+                byt_push_str(&mut buf, &dom_attr_name(doc, node, a));
+                byt_push_str(&mut buf, "=\"");
+                ser_escape_attr(&mut buf, &dom_attr_value(doc, node, a));
+                byt_push_str(&mut buf, "\"");
+                a += 1;
+            }
+            byt_push_str(&mut buf, ">");
+            if html_is_void(&name) {
+                continue;
+            }
+            // Push close marker, then children in reverse.
+            if top < stack.len() {
+                stack[top] = node;
+                closing[top] = 1;
+            } else {
+                stack.push(node);
+                closing.push(1);
+            }
+            top += 1;
+        }
+        // Document (kind 0) and elements: push children reversed.
+        let mut kids: Vec<i32> = Vec::new();
+        let mut child = doc.first_child[node];
+        while child >= 0 {
+            kids.push(child);
+            child = doc.next_sibling[child];
+        }
+        let mut k = kids.len() - 1;
+        while k >= 0 {
+            if top < stack.len() {
+                stack[top] = kids[k];
+                closing[top] = 0;
+            } else {
+                stack.push(kids[k]);
+                closing.push(0);
+            }
+            top += 1;
+            k -= 1;
+        }
+    }
+    return byt_to_string(&buf);
+}
+
+// Serialize the whole document.
+pub fn ser_serialize(doc: &Document) -> String {
+    return ser_serialize_node(doc, doc.root);
+}
+
+#[test]
+fn ser_round_trip_basic() {
+    let doc = html_parse(
+        "<!doctype html><html lang=\"en\"><head><title>T &amp; C</title></head><body><p class=\"x\">a &lt; b<br>c</p><!-- hi --></body></html>",
+    );
+    let out = ser_serialize(&doc);
+    assert_eq!(
+        out,
+        "<!doctype html><html lang=\"en\"><head><title>T &amp; C</title></head><body><p class=\"x\">a &lt; b<br>c</p><!-- hi --></body></html>",
+    );
+    // Fixed point: reparse and reserialize identically.
+    let doc2 = html_parse(&out);
+    assert_eq!(ser_serialize(&doc2), out);
+}
+
+#[test]
+fn ser_escapes_and_raw() {
+    let doc = html_parse(
+        "<script>if (a<b && c>d) {}</script><p title=\"a &quot;b&quot; &amp; c\">x &gt; y</p>",
+    );
+    let out = ser_serialize(&doc);
+    assert!(out.contains("<script>if (a<b && c>d) {}</script>"));
+    assert!(out.contains("title=\"a &quot;b&quot; &amp; c\""));
+    assert!(out.contains("x &gt; y"));
+    let doc2 = html_parse(&out);
+    assert_eq!(ser_serialize(&doc2), out);
+}
+
+#[test]
+fn ser_implied_structure_serialized() {
+    let doc = html_parse("<p>hi");
+    assert_eq!(ser_serialize(&doc), "<html><head></head><body><p>hi</p></body></html>");
+}

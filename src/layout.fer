@@ -1,0 +1,3140 @@
+// layout — Stage 3: box tree + block/inline/flex/table layout.
+//
+// Input: DOM arena + ComputedStyles (Stage 2) + Font metrics.
+// Output: Layout, a box arena (parallel columns, like every
+// other FerBrowser arena) plus text-run and marker arenas.
+// Coordinates are CSS px (f64) in document space; a box's
+// x/y/w/h is its border box, cx/cy/cw/ch its content box,
+// mt/mr/mb/ml its used margins. Boxes link parent/children/
+// siblings; only boxes reachable from `root` are live (flex
+// grow/shrink may leave orphaned provisional boxes in the arena,
+// which paint never visits). Text runs belong to a box
+// (run_first/run_count, contiguous) and carry the DOM node whose
+// computed style paints them, so paint needs no other lookup.
+//
+// Supported subset (gaps in README): block layout with
+// margin collapsing (siblings + parent/first/last-child),
+// auto-margin centering, box-sizing, min/max clamping, %
+// against containing block; inline layout with greedy line
+// breaking, text-align incl. justify, white-space modes,
+// <br>, atomic inline-level boxes (inline-block, replaced
+// img/input/button/select/textarea/iframe/video/canvas/svg
+// placeholders), vertical-align basics; flex row/column with
+// wrap, gap, justify/align, grow/shrink/basis, order, reverse;
+// tables (rows/cells, colspan, column sizing, border-spacing
+// 2px, no border-collapse); floats with line-box intrusion and
+// clear; relative/absolute/fixed positioning (sticky as
+// relative); display none/contents, visibility, overflow
+// clipping (paint), list markers. Grid containers fall back to
+// block layout (documented gap).
+//
+// Recursion follows DOM depth with a hard cap (200): deeper
+// subtrees lay out as empty, so hostile nesting cannot overflow
+// the stack. Provisional layout + subtree shift is used only
+// for BFC boxes (floats, abs, flex items, cells, inline-blocks)
+// where outside floats must not intrude anyway.
+
+pub struct Layout {
+    // box columns
+    node: Vec<i32>,
+    kind: Vec<i32>, // 0 block, 1 anon, 2 flex, 3 table, 4 row, 5 cell, 6 atomic, 9 dead
+    x: Vec<f64>,
+    y: Vec<f64>,
+    w: Vec<f64>,
+    h: Vec<f64>,
+    cx: Vec<f64>,
+    cy: Vec<f64>,
+    cw: Vec<f64>,
+    ch: Vec<f64>,
+    mt: Vec<f64>,
+    mr: Vec<f64>,
+    mb: Vec<f64>,
+    ml: Vec<f64>,
+    eff_mt: Vec<f64>, // margin after collapsing with first child
+    eff_mb: Vec<f64>,
+    parent: Vec<i32>,
+    first_child: Vec<i32>,
+    last_child: Vec<i32>,
+    next_sibling: Vec<i32>,
+    run_first: Vec<i32>,
+    run_count: Vec<i32>,
+    sub_end: Vec<i32>, // last box id in this subtree (creation order)
+    flow_bottom: Vec<f64>, // border-box bottom before relative shift
+    run_lo: Vec<i32>, // run arena range created inside this subtree
+    run_hi: Vec<i32>,
+    mk_lo: Vec<i32>,
+    mk_hi: Vec<i32>,
+    // text runs
+    run_node: Vec<i32>,
+    run_box: Vec<i32>,
+    run_x: Vec<f64>,
+    run_y: Vec<f64>, // baseline
+    run_w: Vec<f64>,
+    run_text: Vec<String>,
+    run_bg: Vec<i64>, // inline-element background behind the run, 0 = none
+    run_deco: Vec<i32>, // accumulated text-decoration bitmask
+    run_alpha: Vec<f64>, // accumulated opacity
+    // list markers
+    mk_node: Vec<i32>,
+    mk_box: Vec<i32>,
+    mk_x: Vec<f64>,
+    mk_y: Vec<f64>, // baseline
+    mk_kind: Vec<i32>, // 0 disc, 1 circle, 2 square, 3 text
+    mk_text: Vec<String>,
+    // floats (margin boxes), cursor-managed for rollback
+    f_side: Vec<i32>, // 1 left, 2 right
+    f_x: Vec<f64>,
+    f_y: Vec<f64>,
+    f_w: Vec<f64>,
+    f_h: Vec<f64>,
+    f_box: Vec<i32>,
+    f_active: Vec<i32>,
+    f_len: i32,
+    // deferred absolutely-positioned boxes, cursor-managed
+    q_node: Vec<i32>,
+    q_sx: Vec<f64>, // static position (border box)
+    q_sy: Vec<f64>,
+    q_cb: Vec<i32>, // containing-block box, -1 = viewport
+    q_fixed: Vec<i32>,
+    q_owner: Vec<i32>, // box that queued it (for subtree shifts)
+    q_len: i32,
+    // preferred-width cache keyed by DOM node id, -1 = unknown
+    pref_cache: Vec<f64>,
+    // decoded-image intrinsic size per DOM node id, -1 = none
+    // (Stage 4; filled by lay_document_images)
+    img_intr_w: Vec<f64>,
+    img_intr_h: Vec<f64>,
+    root: i32,
+    viewport_w: f64,
+    viewport_h: f64,
+    page_height: f64,
+    line_count: i32,
+    float_count: i32,
+    abs_count: i32,
+}
+
+pub fn lay_new(node_count: i32, vw: f64, vh: f64) -> Layout {
+    let mut pref: Vec<f64> = Vec::new();
+    let mut img_w: Vec<f64> = Vec::new();
+    let mut img_h: Vec<f64> = Vec::new();
+    let mut i = 0;
+    while i < node_count {
+        pref.push(-1.0);
+        img_w.push(-1.0);
+        img_h.push(-1.0);
+        i += 1;
+    }
+    let node: Vec<i32> = Vec::new();
+    let kind: Vec<i32> = Vec::new();
+    let x: Vec<f64> = Vec::new();
+    let y: Vec<f64> = Vec::new();
+    let w: Vec<f64> = Vec::new();
+    let h: Vec<f64> = Vec::new();
+    let cx: Vec<f64> = Vec::new();
+    let cy: Vec<f64> = Vec::new();
+    let cw: Vec<f64> = Vec::new();
+    let ch: Vec<f64> = Vec::new();
+    let mt: Vec<f64> = Vec::new();
+    let mr: Vec<f64> = Vec::new();
+    let mb: Vec<f64> = Vec::new();
+    let ml: Vec<f64> = Vec::new();
+    let eff_mt: Vec<f64> = Vec::new();
+    let eff_mb: Vec<f64> = Vec::new();
+    let parent: Vec<i32> = Vec::new();
+    let first_child: Vec<i32> = Vec::new();
+    let last_child: Vec<i32> = Vec::new();
+    let next_sibling: Vec<i32> = Vec::new();
+    let run_first: Vec<i32> = Vec::new();
+    let run_count: Vec<i32> = Vec::new();
+    let sub_end: Vec<i32> = Vec::new();
+    let flow_bottom: Vec<f64> = Vec::new();
+    let run_lo: Vec<i32> = Vec::new();
+    let run_hi: Vec<i32> = Vec::new();
+    let mk_lo: Vec<i32> = Vec::new();
+    let mk_hi: Vec<i32> = Vec::new();
+    let run_node: Vec<i32> = Vec::new();
+    let run_box: Vec<i32> = Vec::new();
+    let run_x: Vec<f64> = Vec::new();
+    let run_y: Vec<f64> = Vec::new();
+    let run_w: Vec<f64> = Vec::new();
+    let run_text: Vec<String> = Vec::new();
+    let run_bg: Vec<i64> = Vec::new();
+    let run_deco: Vec<i32> = Vec::new();
+    let run_alpha: Vec<f64> = Vec::new();
+    let mk_node: Vec<i32> = Vec::new();
+    let mk_box: Vec<i32> = Vec::new();
+    let mk_x: Vec<f64> = Vec::new();
+    let mk_y: Vec<f64> = Vec::new();
+    let mk_kind: Vec<i32> = Vec::new();
+    let mk_text: Vec<String> = Vec::new();
+    let f_side: Vec<i32> = Vec::new();
+    let f_x: Vec<f64> = Vec::new();
+    let f_y: Vec<f64> = Vec::new();
+    let f_w: Vec<f64> = Vec::new();
+    let f_h: Vec<f64> = Vec::new();
+    let f_box: Vec<i32> = Vec::new();
+    let f_active: Vec<i32> = Vec::new();
+    let q_node: Vec<i32> = Vec::new();
+    let q_sx: Vec<f64> = Vec::new();
+    let q_sy: Vec<f64> = Vec::new();
+    let q_cb: Vec<i32> = Vec::new();
+    let q_fixed: Vec<i32> = Vec::new();
+    let q_owner: Vec<i32> = Vec::new();
+    return Layout {
+        node: node, kind: kind, x: x, y: y, w: w, h: h,
+        cx: cx, cy: cy, cw: cw, ch: ch,
+        mt: mt, mr: mr, mb: mb, ml: ml, eff_mt: eff_mt, eff_mb: eff_mb,
+        parent: parent, first_child: first_child, last_child: last_child,
+        next_sibling: next_sibling, run_first: run_first, run_count: run_count,
+        sub_end: sub_end, flow_bottom: flow_bottom,
+        run_lo: run_lo, run_hi: run_hi, mk_lo: mk_lo, mk_hi: mk_hi,
+        run_node: run_node, run_box: run_box, run_x: run_x, run_y: run_y,
+        run_w: run_w, run_text: run_text, run_bg: run_bg, run_deco: run_deco,
+        run_alpha: run_alpha,
+        mk_node: mk_node, mk_box: mk_box, mk_x: mk_x, mk_y: mk_y,
+        mk_kind: mk_kind, mk_text: mk_text,
+        f_side: f_side, f_x: f_x, f_y: f_y, f_w: f_w, f_h: f_h,
+        f_box: f_box, f_active: f_active, f_len: 0,
+        q_node: q_node, q_sx: q_sx, q_sy: q_sy, q_cb: q_cb,
+        q_fixed: q_fixed, q_owner: q_owner, q_len: 0,
+        pref_cache: pref, img_intr_w: img_w, img_intr_h: img_h, root: -1, viewport_w: vw, viewport_h: vh,
+        page_height: 0.0, line_count: 0, float_count: 0, abs_count: 0,
+    };
+}
+
+fn lay_new_box(lay: &mut Layout, node: i32, kind: i32, parent: i32) -> i32 {
+    let id = lay.node.len();
+    lay.node.push(node);
+    lay.kind.push(kind);
+    lay.x.push(0.0); lay.y.push(0.0); lay.w.push(0.0); lay.h.push(0.0);
+    lay.cx.push(0.0); lay.cy.push(0.0); lay.cw.push(0.0); lay.ch.push(0.0);
+    lay.mt.push(0.0); lay.mr.push(0.0); lay.mb.push(0.0); lay.ml.push(0.0);
+    lay.eff_mt.push(0.0); lay.eff_mb.push(0.0);
+    lay.parent.push(parent);
+    lay.first_child.push(-1); lay.last_child.push(-1); lay.next_sibling.push(-1);
+    lay.run_first.push(-1); lay.run_count.push(0);
+    lay.sub_end.push(id);
+    lay.flow_bottom.push(0.0);
+    lay.run_lo.push(lay.run_node.len());
+    lay.run_hi.push(lay.run_node.len());
+    lay.mk_lo.push(lay.mk_node.len());
+    lay.mk_hi.push(lay.mk_node.len());
+    if parent >= 0 {
+        let last = lay.last_child[parent];
+        if last >= 0 {
+            lay.next_sibling[last] = id;
+        } else {
+            lay.first_child[parent] = id;
+        }
+        lay.last_child[parent] = id;
+    }
+    return id;
+}
+
+fn lay_finish_box(lay: &mut Layout, box_id: i32) {
+    lay.sub_end[box_id] = lay.node.len() - 1;
+    lay.run_hi[box_id] = lay.run_node.len();
+    lay.mk_hi[box_id] = lay.mk_node.len();
+}
+
+// Shift boxes [first..last] and everything they own (runs,
+// markers, floats, queued abs static positions) by dx/dy.
+fn lay_shift_range(lay: &mut Layout, first: i32, last: i32, dx: f64, dy: f64) {
+    let r_hi = lay.run_node.len();
+    let m_hi = lay.mk_node.len();
+    lay_shift_range_r(lay, first, last, dx, dy, 0, r_hi, 0, m_hi);
+}
+
+fn lay_shift_range_r(lay: &mut Layout, first: i32, last: i32, dx: f64, dy: f64,
+                     r_lo: i32, r_hi: i32, m_lo: i32, m_hi: i32) {
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    let mut b = first;
+    while b <= last && b < lay.node.len() {
+        lay.x[b] = lay.x[b] + dx;
+        lay.y[b] = lay.y[b] + dy;
+        lay.cx[b] = lay.cx[b] + dx;
+        lay.cy[b] = lay.cy[b] + dy;
+        b += 1;
+    }
+    // Runs/markers created inside this subtree form a
+    // contiguous arena range (recorded at box creation/finish),
+    // so shifting a small subtree does not scan the whole page.
+    let mut r = r_lo;
+    let r_end = r_hi;
+    while r < r_end {
+        if lay.run_box[r] >= first && lay.run_box[r] <= last {
+            lay.run_x[r] = lay.run_x[r] + dx;
+            lay.run_y[r] = lay.run_y[r] + dy;
+        }
+        r += 1;
+    }
+    let mut m = m_lo;
+    let m_end = m_hi;
+    while m < m_end {
+        if lay.mk_box[m] >= first && lay.mk_box[m] <= last {
+            lay.mk_x[m] = lay.mk_x[m] + dx;
+            lay.mk_y[m] = lay.mk_y[m] + dy;
+        }
+        m += 1;
+    }
+    let mut f = 0;
+    while f < lay.f_len {
+        if lay.f_box[f] >= first && lay.f_box[f] <= last {
+            lay.f_x[f] = lay.f_x[f] + dx;
+            lay.f_y[f] = lay.f_y[f] + dy;
+        }
+        f += 1;
+    }
+    let mut q = 0;
+    while q < lay.q_len {
+        if lay.q_owner[q] >= first && lay.q_owner[q] <= last {
+            lay.q_sx[q] = lay.q_sx[q] + dx;
+            lay.q_sy[q] = lay.q_sy[q] + dy;
+        }
+        q += 1;
+    }
+}
+
+fn lay_shift_box(lay: &mut Layout, box_id: i32, dx: f64, dy: f64) {
+    let last = lay.sub_end[box_id];
+    // The box's own recorded run/marker range covers everything
+    // created inside it (a descendant's range may end before
+    // anonymous runs created after an atomic child finished).
+    let r_lo = lay.run_lo[box_id];
+    let r_hi = lay.run_hi[box_id];
+    let m_lo = lay.mk_lo[box_id];
+    let m_hi = lay.mk_hi[box_id];
+    lay_shift_range_r(&mut *lay, box_id, last, dx, dy, r_lo, r_hi, m_lo, m_hi);
+}
+
+// Checkpoint/rollback for provisional layouts that get discarded
+// (flex grow/shrink relayout): floats and queued abs entries
+// from the discarded attempt must not leak into the real one.
+fn lay_checkpoint(lay: &Layout) -> i64 {
+    return (lay.f_len as i64) * 100000000 + (lay.q_len as i64);
+}
+
+fn lay_rollback(lay: &mut Layout, cp: i64) {
+    lay.f_len = (cp / 100000000) as i32;
+    lay.q_len = (cp % 100000000) as i32;
+}
+
+fn lay_queue_abs(lay: &mut Layout, node: i32, sx: f64, sy: f64, cb: i32, fixed: i32, owner: i32) {
+    let i = lay.q_len;
+    if i < lay.q_node.len() {
+        lay.q_node[i] = node;
+        lay.q_sx[i] = sx;
+        lay.q_sy[i] = sy;
+        lay.q_cb[i] = cb;
+        lay.q_fixed[i] = fixed;
+        lay.q_owner[i] = owner;
+    } else {
+        lay.q_node.push(node);
+        lay.q_sx.push(sx);
+        lay.q_sy.push(sy);
+        lay.q_cb.push(cb);
+        lay.q_fixed.push(fixed);
+        lay.q_owner.push(owner);
+    }
+    lay.q_len += 1;
+}
+
+fn lay_add_float(lay: &mut Layout, side: i32, x: f64, y: f64, w: f64, h: f64, box_id: i32) {
+    let i = lay.f_len;
+    if i < lay.f_side.len() {
+        lay.f_side[i] = side;
+        lay.f_x[i] = x;
+        lay.f_y[i] = y;
+        lay.f_w[i] = w;
+        lay.f_h[i] = h;
+        lay.f_box[i] = box_id;
+        lay.f_active[i] = 1;
+    } else {
+        lay.f_side.push(side);
+        lay.f_x.push(x);
+        lay.f_y.push(y);
+        lay.f_w.push(w);
+        lay.f_h.push(h);
+        lay.f_box.push(box_id);
+        lay.f_active.push(1);
+    }
+    lay.f_len += 1;
+    lay.float_count += 1;
+}
+
+// ---- small helpers ----
+
+pub fn lay_max(a: f64, b: f64) -> f64 {
+    if a > b { return a; }
+    return b;
+}
+
+pub fn lay_min(a: f64, b: f64) -> f64 {
+    if a < b { return a; }
+    return b;
+}
+
+fn lay_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    return lay_min(lay_max(v, lo), hi);
+}
+
+// CSS margin collapsing of two adjoining margins.
+fn lay_collapse(a: f64, b: f64) -> f64 {
+    if a >= 0.0 && b >= 0.0 {
+        return lay_max(a, b);
+    }
+    if a <= 0.0 && b <= 0.0 {
+        return lay_min(a, b);
+    }
+    return a + b;
+}
+
+// Resolve a computed length: px + pct/100 * base. Caller handles
+// the -1 auto sentinel before calling.
+fn lay_res(px: f64, pct: f64, base: f64) -> f64 {
+    return px + pct * base / 100.0;
+}
+
+struct Edges {
+    mt: f64, mr: f64, mb: f64, ml: f64,
+    mt_auto: i32, mr_auto: i32, mb_auto: i32, ml_auto: i32,
+    pt: f64, pr: f64, pb: f64, pl: f64,
+    bt: f64, br: f64, bb: f64, bl: f64,
+}
+
+fn lay_edges(cs: &ComputedStyles, node: i32, cb_w: f64) -> Edges {
+    return Edges {
+        mt: if cs.margin_top_auto[node] == 1 { 0.0 } else { lay_res(cs.margin_top[node], cs.margin_top_pct[node], cb_w) },
+        mr: if cs.margin_right_auto[node] == 1 { 0.0 } else { lay_res(cs.margin_right[node], cs.margin_right_pct[node], cb_w) },
+        mb: if cs.margin_bottom_auto[node] == 1 { 0.0 } else { lay_res(cs.margin_bottom[node], cs.margin_bottom_pct[node], cb_w) },
+        ml: if cs.margin_left_auto[node] == 1 { 0.0 } else { lay_res(cs.margin_left[node], cs.margin_left_pct[node], cb_w) },
+        mt_auto: cs.margin_top_auto[node],
+        mr_auto: cs.margin_right_auto[node],
+        mb_auto: cs.margin_bottom_auto[node],
+        ml_auto: cs.margin_left_auto[node],
+        pt: lay_max(0.0, lay_res(cs.padding_top[node], cs.padding_top_pct[node], cb_w)),
+        pr: lay_max(0.0, lay_res(cs.padding_right[node], cs.padding_right_pct[node], cb_w)),
+        pb: lay_max(0.0, lay_res(cs.padding_bottom[node], cs.padding_bottom_pct[node], cb_w)),
+        pl: lay_max(0.0, lay_res(cs.padding_left[node], cs.padding_left_pct[node], cb_w)),
+        bt: cs.border_top_width[node],
+        br: cs.border_right_width[node],
+        bb: cs.border_bottom_width[node],
+        bl: cs.border_left_width[node],
+    };
+}
+
+// Specified width as a content-box width, or -1 for auto.
+// box-sizing is applied here so callers only see content widths.
+fn lay_spec_cw(cs: &ComputedStyles, node: i32, cb_w: f64, e: &Edges) -> f64 {
+    if cs.width[node] < 0.0 && cs.width_pct[node] == 0.0 {
+        return -1.0;
+    }
+    let mut w = lay_res(cs.width[node], cs.width_pct[node], cb_w);
+    if cs.box_sizing[node] == 1 {
+        w = w - e.pl - e.pr - e.bl - e.br;
+    }
+    return lay_max(0.0, w);
+}
+
+fn lay_spec_ch(cs: &ComputedStyles, node: i32, cb_h: f64, e: &Edges) -> f64 {
+    if cs.height[node] < 0.0 && cs.height_pct[node] == 0.0 {
+        return -1.0;
+    }
+    if cs.height_pct[node] != 0.0 && cb_h < 0.0 {
+        return -1.0; // % of indefinite height computes to auto
+    }
+    let mut h = lay_res(cs.height[node], cs.height_pct[node], lay_max(0.0, cb_h));
+    if cs.box_sizing[node] == 1 {
+        h = h - e.pt - e.pb - e.bt - e.bb;
+    }
+    return lay_max(0.0, h);
+}
+
+fn lay_clamp_cw(cs: &ComputedStyles, node: i32, cb_w: f64, e: &Edges, cw: f64) -> f64 {
+    let mut out = cw;
+    let extra = if cs.box_sizing[node] == 1 { e.pl + e.pr + e.bl + e.br } else { 0.0 };
+    if cs.max_width[node] >= 0.0 || cs.max_width_pct[node] != 0.0 {
+        let mx = lay_res(cs.max_width[node], cs.max_width_pct[node], cb_w) - extra;
+        out = lay_min(out, lay_max(0.0, mx));
+    }
+    let mn = lay_res(cs.min_width[node], cs.min_width_pct[node], cb_w) - extra;
+    out = lay_max(out, lay_max(0.0, mn));
+    return lay_max(0.0, out);
+}
+
+fn lay_clamp_ch(cs: &ComputedStyles, node: i32, cb_h: f64, e: &Edges, ch: f64) -> f64 {
+    let mut out = ch;
+    let extra = if cs.box_sizing[node] == 1 { e.pt + e.pb + e.bt + e.bb } else { 0.0 };
+    if (cs.max_height[node] >= 0.0 || cs.max_height_pct[node] != 0.0) && !(cs.max_height_pct[node] != 0.0 && cb_h < 0.0) {
+        let mx = lay_res(cs.max_height[node], cs.max_height_pct[node], lay_max(0.0, cb_h)) - extra;
+        out = lay_min(out, lay_max(0.0, mx));
+    }
+    if !(cs.min_height_pct[node] != 0.0 && cb_h < 0.0) {
+        let mn = lay_res(cs.min_height[node], cs.min_height_pct[node], lay_max(0.0, cb_h)) - extra;
+        out = lay_max(out, lay_max(0.0, mn));
+    }
+    return lay_max(0.0, out);
+}
+
+pub fn lay_is_replaced(doc: &Document, node: i32) -> bool {
+    if doc.kinds[node] != 2 {
+        return false;
+    }
+    let tag = doc.names[node].clone();
+    return tag == "img" || tag == "input" || tag == "button" || tag == "select" ||
+        tag == "textarea" || tag == "iframe" || tag == "video" || tag == "canvas" ||
+        tag == "svg" || tag == "embed" || tag == "object" || tag == "audio";
+}
+
+// Block-level for flow purposes (before float/abs adjustments).
+fn lay_block_level(cs: &ComputedStyles, node: i32) -> bool {
+    let d = cs.display[node];
+    return d == 1 || d == 4 || d == 5 || d == 8 || d == 9 || d == 13 || d == 14 ||
+        d == 15 || d == 17;
+}
+
+fn lay_is_bfc(doc: &Document, cs: &ComputedStyles, node: i32) -> bool {
+    if cs.overflow_x[node] != 0 || cs.overflow_y[node] != 0 {
+        return true;
+    }
+    if cs.float_kind[node] != 0 || cs.position[node] == 2 || cs.position[node] == 3 {
+        return true;
+    }
+    let d = cs.display[node];
+    return d == 3 || d == 5 || d == 7 || d == 8 || d == 9 || d == 10 || d == 11;
+}
+
+// Numeric attribute prefix ("300", "300px", "50%"): value or -1.
+fn lay_attr_num(doc: &Document, node: i32, name: &str) -> f64 {
+    if !dom_has_attr(doc, node, name) {
+        return -1.0;
+    }
+    let v = dom_get_attr(doc, node, name);
+    let n = css_parse_number(&css_trim(&v));
+    if n.ok == 1 {
+        return n.value;
+    }
+    return -1.0;
+}
+
+fn lay_attr_pct(doc: &Document, node: i32, name: &str) -> bool {
+    if !dom_has_attr(doc, node, name) {
+        return false;
+    }
+    let v = dom_get_attr(doc, node, name);
+    return css_ends_with(&css_trim(&v), "%");
+}
+
+// ---- inline items ----
+// Flattened inline content: words, atomic boxes, forced breaks.
+// kind: 0 word, 1 atomic, 2 break. space_w is the width of the
+// collapsed space before the item (0 = glued to previous item).
+struct Items {
+    kind: Vec<i32>,
+    node: Vec<i32>,
+    text: Vec<String>,
+    w: Vec<f64>, // word width, or atomic margin-box width
+    h: Vec<f64>, // atomic margin-box height (words: 0)
+    box_id: Vec<i32>, // atomic box, laid out provisionally
+    space_w: Vec<f64>,
+    breakable: Vec<i32>, // line may break before this item
+    bg: Vec<i64>,
+    deco: Vec<i32>,
+    alpha: Vec<f64>,
+    valign: Vec<i32>,
+}
+
+fn lay_items_new() -> Items {
+    let kind: Vec<i32> = Vec::new();
+    let node: Vec<i32> = Vec::new();
+    let text: Vec<String> = Vec::new();
+    let w: Vec<f64> = Vec::new();
+    let h: Vec<f64> = Vec::new();
+    let box_id: Vec<i32> = Vec::new();
+    let space_w: Vec<f64> = Vec::new();
+    let breakable: Vec<i32> = Vec::new();
+    let bg: Vec<i64> = Vec::new();
+    let deco: Vec<i32> = Vec::new();
+    let alpha: Vec<f64> = Vec::new();
+    let valign: Vec<i32> = Vec::new();
+    return Items {
+        kind: kind, node: node, text: text, w: w, h: h, box_id: box_id,
+        space_w: space_w, breakable: breakable, bg: bg, deco: deco,
+        alpha: alpha, valign: valign,
+    };
+}
+
+fn lay_items_push(it: &mut Items, kind: i32, node: i32, text: &str, w: f64, h: f64,
+                  box_id: i32, space_w: f64, breakable: i32, bg: i64, deco: i32,
+                  alpha: f64, valign: i32) {
+    it.kind.push(kind);
+    it.node.push(node);
+    it.text.push(String::from(text));
+    it.w.push(w);
+    it.h.push(h);
+    it.box_id.push(box_id);
+    it.space_w.push(space_w);
+    it.breakable.push(breakable);
+    it.bg.push(bg);
+    it.deco.push(deco);
+    it.alpha.push(alpha);
+    it.valign.push(valign);
+}
+
+struct FlatState {
+    space_w: f64, // pending collapsed space width, -1 = none
+    space_breakable: i32, // pending space is a break opportunity
+    bg: i64,
+    deco: i32,
+    alpha: f64,
+}
+
+// Intrinsic content size of a replaced element before CSS
+// width/height: attributes, form-control defaults, 300x150.
+fn lay_intrinsic_size(lay: &Layout, doc: &Document, cs: &ComputedStyles, font: &Font, node: i32) -> Edges {
+    // Reuse Edges as a size pair: mt = width, mr = height.
+    let tag = doc.names[node].clone();
+    let mut w = lay_attr_num(doc, node, "width");
+    let mut h = lay_attr_num(doc, node, "height");
+    if lay_attr_pct(doc, node, "width") { w = -1.0; }
+    if lay_attr_pct(doc, node, "height") { h = -1.0; }
+    if tag == "input" {
+        let ty = css_lower(&dom_get_attr(doc, node, "type"));
+        if ty == "checkbox" || ty == "radio" {
+            if w < 0.0 { w = 13.0; }
+            if h < 0.0 { h = 13.0; }
+        } else if ty == "submit" || ty == "button" || ty == "reset" {
+            let label = dom_get_attr(doc, node, "value");
+            let text = if label.len() > 0 { label.clone() } else { String::from("Submit") };
+            if w < 0.0 {
+                w = fnt_measure(font, &text, cs.font_size[node], cs.font_weight[node], 0) + 12.0;
+            }
+            if h < 0.0 { h = cs.line_height[node] + 2.0; }
+        } else if ty == "image" {
+            if w < 0.0 { w = 0.0; }
+            if h < 0.0 { h = 0.0; }
+        } else {
+            let size_attr = lay_attr_num(doc, node, "size");
+            let chars = if size_attr > 0.0 { size_attr } else { 20.0 };
+            if w < 0.0 { w = chars * cs.font_size[node] * 0.55; }
+            if h < 0.0 { h = cs.line_height[node] + 2.0; }
+        }
+    } else if tag == "button" {
+        let text = dom_text_content(doc, node);
+        if w < 0.0 {
+            w = fnt_measure(font, &css_trim(&text), cs.font_size[node], cs.font_weight[node], 0) + 12.0;
+        }
+        if h < 0.0 { h = cs.line_height[node] + 2.0; }
+    } else if tag == "select" {
+        if w < 0.0 { w = 120.0; }
+        if h < 0.0 { h = cs.line_height[node] + 4.0; }
+    } else if tag == "textarea" {
+        let cols = lay_attr_num(doc, node, "cols");
+        let rows = lay_attr_num(doc, node, "rows");
+        if w < 0.0 { w = (if cols > 0.0 { cols } else { 20.0 }) * cs.font_size[node] * 0.6; }
+        if h < 0.0 { h = (if rows > 0.0 { rows } else { 2.0 }) * cs.line_height[node]; }
+    } else if tag == "img" {
+        // Decoded intrinsic size (Stage 4) when available;
+        // attribute size wins, one missing dimension keeps the
+        // aspect ratio. No image: attribute size or 0, alt text
+        // paints inside the placeholder box.
+        let iw = if node < lay.img_intr_w.len() { lay.img_intr_w[node] } else { -1.0 };
+        let ih = if node < lay.img_intr_h.len() { lay.img_intr_h[node] } else { -1.0 };
+        if iw > 0.0 && ih > 0.0 {
+            if w < 0.0 && h < 0.0 {
+                w = iw;
+                h = ih;
+            } else if w >= 0.0 && h < 0.0 {
+                h = w * ih / iw;
+            } else if h >= 0.0 && w < 0.0 {
+                w = h * iw / ih;
+            }
+        }
+        if w < 0.0 { w = 0.0; }
+        if h < 0.0 { h = 0.0; }
+    } else {
+        if w < 0.0 { w = 300.0; }
+        if h < 0.0 { h = 150.0; }
+    }
+    return Edges {
+        mt: w, mr: h, mb: 0.0, ml: 0.0,
+        mt_auto: 0, mr_auto: 0, mb_auto: 0, ml_auto: 0,
+        pt: 0.0, pr: 0.0, pb: 0.0, pl: 0.0,
+        bt: 0.0, br: 0.0, bb: 0.0, bl: 0.0,
+    };
+}
+
+// Preferred (max-content) content-box width of an element.
+// Cached per node; %-widths are treated as auto here.
+fn lay_pref_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+                  node: i32, depth: i32) -> f64 {
+    if depth > 60 {
+        return 0.0;
+    }
+    if node >= 0 && node < lay.pref_cache.len() && lay.pref_cache[node] >= 0.0 {
+        return lay.pref_cache[node];
+    }
+    let e = lay_edges(cs, node, 0.0);
+    let mut result = 0.0;
+    let spec = lay_spec_cw(cs, node, 0.0, &e);
+    if spec >= 0.0 && cs.width_pct[node] == 0.0 {
+        result = spec;
+    } else if lay_is_replaced(doc, node) {
+        let intr = lay_intrinsic_size(&*lay, doc, cs, font, node);
+        result = intr.mt;
+    } else {
+        let d = cs.display[node];
+        if d == 8 || d == 10 {
+            // flex: row sums items, column takes the max
+            let row = cs.flex_direction[node] == 0 || cs.flex_direction[node] == 1;
+            let mut sum = 0.0;
+            let mut count = 0;
+            let mut child = doc.first_child[node];
+            while child >= 0 {
+                if doc.kinds[child] == 2 && cs.display[child] != 2 &&
+                   cs.position[child] != 2 && cs.position[child] != 3 {
+                    let ce = lay_edges(cs, child, 0.0);
+                    let item = lay_pref_width(&mut *lay, doc, cs, font, child, depth + 1)
+                        + ce.pl + ce.pr + ce.bl + ce.br + ce.ml + ce.mr;
+                    if row {
+                        sum += item;
+                    } else if item > sum {
+                        sum = item;
+                    }
+                    count += 1;
+                }
+                child = doc.next_sibling[child];
+            }
+            if row && count > 1 {
+                sum += cs.column_gap[node] * ((count - 1) as f64);
+            }
+            result = sum;
+        } else if d == 5 {
+            result = lay_pref_table_width(&mut *lay, doc, cs, font, node, depth);
+        } else {
+            // Block container: widest block child or inline group.
+            let mut best = 0.0;
+            let mut inline_w = 0.0;
+            let mut child = doc.first_child[node];
+            while child >= 0 {
+                let kind = doc.kinds[child];
+                if kind == 3 {
+                    inline_w += lay_pref_text_width(doc, cs, font, child);
+                } else if kind == 2 && cs.display[child] != 2 {
+                    if cs.position[child] == 2 || cs.position[child] == 3 {
+                        // out of flow: no contribution
+                    } else if lay_block_level(cs, child) && cs.float_kind[child] == 0 {
+                        if inline_w > best { best = inline_w; }
+                        inline_w = 0.0;
+                        let ce = lay_edges(cs, child, 0.0);
+                        let cw = lay_pref_width(&mut *lay, doc, cs, font, child, depth + 1)
+                            + ce.pl + ce.pr + ce.bl + ce.br + ce.ml + ce.mr;
+                        if cw > best { best = cw; }
+                    } else if lay_is_replaced(doc, child) || cs.display[child] == 3 ||
+                              cs.display[child] == 10 || cs.display[child] == 11 {
+                        let ce = lay_edges(cs, child, 0.0);
+                        inline_w += lay_pref_width(&mut *lay, doc, cs, font, child, depth + 1)
+                            + ce.pl + ce.pr + ce.bl + ce.br + ce.ml + ce.mr;
+                    } else {
+                        // inline element: descendants + own edges
+                        let ce = lay_edges(cs, child, 0.0);
+                        inline_w += lay_pref_inline_width(&mut *lay, doc, cs, font, child, depth + 1)
+                            + ce.pl + ce.pr + ce.bl + ce.br + ce.ml + ce.mr;
+                    }
+                }
+                child = doc.next_sibling[child];
+            }
+            if inline_w > best { best = inline_w; }
+            result = best;
+        }
+    }
+    result = lay_clamp_cw(cs, node, 0.0, &e, result);
+    if node >= 0 && node < lay.pref_cache.len() {
+        lay.pref_cache[node] = result;
+    }
+    return result;
+}
+
+fn lay_pref_text_width(doc: &Document, cs: &ComputedStyles, font: &Font, node: i32) -> f64 {
+    let text = doc.texts[node].clone();
+    let mono = fnt_is_mono(&cs.font_family[node].clone());
+    // Collapse whitespace runs to single spaces for the estimate.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut prev_ws = true;
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i] as i32;
+        if byt_is_ws(c) {
+            if !prev_ws {
+                buf.push(32 as u8);
+                prev_ws = true;
+            }
+        } else {
+            buf.push(c as u8);
+            prev_ws = false;
+        }
+        i += 1;
+    }
+    let collapsed = byt_to_string(&buf);
+    return fnt_measure(font, &collapsed, cs.font_size[node], cs.font_weight[node], mono);
+}
+
+fn lay_pref_inline_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+                         node: i32, depth: i32) -> f64 {
+    if depth > 60 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    let mut child = doc.first_child[node];
+    while child >= 0 {
+        if doc.kinds[child] == 3 {
+            sum += lay_pref_text_width(doc, cs, font, child);
+        } else if doc.kinds[child] == 2 && cs.display[child] != 2 {
+            if lay_is_replaced(doc, child) || cs.display[child] == 3 {
+                let ce = lay_edges(cs, child, 0.0);
+                sum += lay_pref_width(&mut *lay, doc, cs, font, child, depth + 1)
+                    + ce.pl + ce.pr + ce.bl + ce.br + ce.ml + ce.mr;
+            } else {
+                let ce = lay_edges(cs, child, 0.0);
+                sum += lay_pref_inline_width(&mut *lay, doc, cs, font, child, depth + 1)
+                    + ce.pl + ce.pr + ce.bl + ce.br + ce.ml + ce.mr;
+            }
+        }
+        child = doc.next_sibling[child];
+    }
+    return sum;
+}
+
+// Sum of column preferred widths + border-spacing.
+fn lay_pref_table_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+                        node: i32, depth: i32) -> f64 {
+    let rows = lay_table_rows(doc, cs, node);
+    let mut cols: Vec<f64> = Vec::new();
+    let mut r = 0;
+    while r < rows.len() {
+        let cells = lay_row_cells(doc, cs, rows[r]);
+        let mut c = 0;
+        let mut col = 0;
+        while c < cells.len() {
+            let cell = cells[c];
+            let span = lay_colspan(doc, cell);
+            let ce = lay_edges(cs, cell, 0.0);
+            let cw = lay_pref_width(&mut *lay, doc, cs, font, cell, depth + 1)
+                + ce.pl + ce.pr + ce.bl + ce.br;
+            if span == 1 {
+                while cols.len() <= col {
+                    cols.push(0.0);
+                }
+                if cw > cols[col] {
+                    cols[col] = cw;
+                }
+            }
+            col += span;
+            c += 1;
+        }
+        r += 1;
+    }
+    let mut sum = 2.0 * ((cols.len() + 1) as f64);
+    let mut i = 0;
+    while i < cols.len() {
+        sum += cols[i];
+        i += 1;
+    }
+    return sum;
+}
+
+fn lay_colspan(doc: &Document, cell: i32) -> i32 {
+    let v = lay_attr_num(doc, cell, "colspan");
+    if v >= 1.0 && v <= 100.0 {
+        return v as i32;
+    }
+    return 1;
+}
+
+fn lay_rowspan(doc: &Document, cell: i32) -> i32 {
+    let v = lay_attr_num(doc, cell, "rowspan");
+    if v >= 1.0 && v <= 100.0 {
+        return v as i32;
+    }
+    return 1;
+}
+
+// Row element ids of a table (row groups flattened, captions
+// excluded). Stray cells get no row here; lay_table handles them.
+fn lay_table_rows(doc: &Document, cs: &ComputedStyles, node: i32) -> Vec<i32> {
+    let mut rows: Vec<i32> = Vec::new();
+    let mut child = doc.first_child[node];
+    while child >= 0 {
+        if doc.kinds[child] == 2 && cs.display[child] != 2 {
+            let d = cs.display[child];
+            if d == 6 {
+                rows.push(child);
+            } else if d == 13 || d == 14 || d == 15 {
+                let mut gc = doc.first_child[child];
+                while gc >= 0 {
+                    if doc.kinds[gc] == 2 && cs.display[gc] == 6 {
+                        rows.push(gc);
+                    }
+                    gc = doc.next_sibling[gc];
+                }
+            }
+        }
+        child = doc.next_sibling[child];
+    }
+    return rows;
+}
+
+fn lay_row_cells(doc: &Document, cs: &ComputedStyles, row: i32) -> Vec<i32> {
+    let mut cells: Vec<i32> = Vec::new();
+    let mut child = doc.first_child[row];
+    while child >= 0 {
+        if doc.kinds[child] == 2 && cs.display[child] == 7 {
+            cells.push(child);
+        }
+        child = doc.next_sibling[child];
+    }
+    return cells;
+}
+
+fn lay_add_run(lay: &mut Layout, box_id: i32, node: i32, x: f64, baseline: f64, w: f64,
+               text: &str, bg: i64, deco: i32, alpha: f64) {
+    lay.run_node.push(node);
+    lay.run_box.push(box_id);
+    lay.run_x.push(x);
+    lay.run_y.push(baseline);
+    lay.run_w.push(w);
+    lay.run_text.push(String::from(text));
+    lay.run_bg.push(bg);
+    lay.run_deco.push(deco);
+    lay.run_alpha.push(alpha);
+}
+
+// Flatten inline-level content rooted at `node` (a child of the
+// containing block) into items. Atomic boxes are laid out
+// provisionally at (0,0) under parent_box and shifted into
+// their line later.
+fn lay_flatten(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+               node: i32, items: &mut Items, state: &mut FlatState, parent_box: i32,
+               cb_w: f64, cb_h: f64, float_floor: i32, cb_box: i32, depth: i32) {
+    if depth > 200 {
+        return;
+    }
+    let kind = doc.kinds[node];
+    if kind == 3 {
+        lay_flatten_text(doc, cs, font, node, &mut *items, &mut *state);
+        return;
+    }
+    if kind != 2 {
+        return;
+    }
+    if cs.display[node] == 2 {
+        return;
+    }
+    let tag = doc.names[node].clone();
+    if cs.position[node] == 2 || cs.position[node] == 3 {
+        let fixed = if cs.position[node] == 3 { 1 } else { 0 };
+        let sx = lay.cx[parent_box];
+        let sy = lay.cy[parent_box];
+        lay_queue_abs(&mut *lay, node, sx, sy, cb_box, fixed, parent_box);
+        return;
+    }
+    if tag == "br" {
+        lay_items_push(&mut *items, 2, node, "", 0.0, 0.0, -1, 0.0, 1,
+                       0, 0, 1.0, 0);
+        state.space_w = -1.0;
+        return;
+    }
+    if tag == "wbr" {
+        lay_items_push(&mut *items, 3, node, "", 0.0, 0.0, -1, 0.0, 1,
+                       0, 0, 1.0, 0);
+        return;
+    }
+    let d = cs.display[node];
+    let atomic = lay_is_replaced(doc, node) || d == 3 || d == 10 || d == 11 ||
+        (d == 5 && !lay_block_level(cs, node)) || cs.float_kind[node] != 0;
+    if atomic {
+        let box_id = lay_atomic_box(&mut *lay, doc, cs, font, node, cb_w, cb_h,
+                                    parent_box, float_floor, cb_box, depth + 1, -1.0);
+        let mw = lay.ml[box_id] + lay.w[box_id] + lay.mr[box_id];
+        let mh = lay.mt[box_id] + lay.h[box_id] + lay.mb[box_id];
+        let space_w = if state.space_w > 0.0 { state.space_w } else { 0.0 };
+        let breakable = if state.space_w >= 0.0 && state.space_breakable == 1 { 1 } else { 0 };
+        lay_items_push(&mut *items, 1, node, "", mw, mh, box_id, space_w,
+                       breakable, 0, 0, state.alpha, cs.vertical_align[node]);
+        state.space_w = -1.0;
+        return;
+    }
+    // Inline element (or block-in-inline approximation, or
+    // display:contents): recurse with accumulated paint state.
+    let saved_bg = state.bg;
+    let saved_deco = state.deco;
+    let saved_alpha = state.alpha;
+    if cs.background_color[node] != 0 {
+        state.bg = cs.background_color[node];
+    }
+    // text-decoration bitmask OR without bitwise ops on i32:
+    let td = cs.text_decoration[node];
+    if td % 2 == 1 && state.deco % 2 == 0 { state.deco += 1; }
+    if (td / 2) % 2 == 1 && (state.deco / 2) % 2 == 0 { state.deco += 2; }
+    if (td / 4) % 2 == 1 && (state.deco / 4) % 2 == 0 { state.deco += 4; }
+    state.alpha = state.alpha * cs.opacity[node];
+    // Inline horizontal margin/padding/border: glue before the
+    // first item inside, and after the last (not breakable).
+    let ie = lay_edges(cs, node, cb_w);
+    let glue_before = (if ie.ml_auto == 1 { 0.0 } else { ie.ml }) + ie.pl + ie.bl;
+    if glue_before != 0.0 {
+        if state.space_w < 0.0 {
+            state.space_w = glue_before;
+            state.space_breakable = 0;
+        } else {
+            state.space_w = state.space_w + glue_before;
+        }
+    }
+    let mut child = doc.first_child[node];
+    while child >= 0 {
+        lay_flatten(&mut *lay, doc, cs, font, child, &mut *items, &mut *state,
+                    parent_box, cb_w, cb_h, float_floor, cb_box, depth + 1);
+        child = doc.next_sibling[child];
+    }
+    state.bg = saved_bg;
+    state.deco = saved_deco;
+    state.alpha = saved_alpha;
+    let glue_after = (if ie.mr_auto == 1 { 0.0 } else { ie.mr }) + ie.pr + ie.br;
+    if glue_after != 0.0 {
+        if state.space_w < 0.0 {
+            state.space_w = glue_after;
+            state.space_breakable = 0;
+        } else {
+            state.space_w = state.space_w + glue_after;
+        }
+    }
+}
+
+// Split a text node into word items per its white-space mode.
+fn lay_flatten_text(doc: &Document, cs: &ComputedStyles, font: &Font, node: i32,
+                    items: &mut Items, state: &mut FlatState) {
+    let text = doc.texts[node].clone();
+    let ws = cs.white_space[node]; // 0 normal 1 pre 2 nowrap 3 pre-wrap 4 pre-line 5 break-spaces
+    let preserve = ws == 1 || ws == 3 || ws == 5;
+    let no_wrap = ws == 1 || ws == 2;
+    let fs = cs.font_size[node];
+    let weight = cs.font_weight[node];
+    let mono = fnt_is_mono(&cs.font_family[node].clone());
+    let space_adv = fnt_advance(font, 32, fs, weight, mono);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let packed = fnt_utf8_at(&text, i);
+        let cp = packed / 8;
+        let len = packed % 8;
+        let is_space = cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 12;
+        if cp == 10 && (preserve || ws == 4) {
+            // forced break
+            if buf.len() > 0 {
+                lay_flush_word(font, node, &buf, fs, weight, mono, &mut *items, &mut *state, no_wrap);
+                buf = Vec::new();
+            }
+            lay_items_push(&mut *items, 2, node, "", 0.0, 0.0, -1, 0.0, 1,
+                           0, 0, 1.0, 0);
+            state.space_w = -1.0;
+            i += len;
+            continue;
+        }
+        if is_space {
+            if buf.len() > 0 {
+                lay_flush_word(font, node, &buf, fs, weight, mono, &mut *items, &mut *state, no_wrap);
+                buf = Vec::new();
+            }
+            if preserve {
+                // Each preserved space/tab is glue before next word.
+                let w = if cp == 9 { space_adv * 4.0 } else { space_adv };
+                if state.space_w < 0.0 {
+                    state.space_w = w;
+                } else {
+                    state.space_w = state.space_w + w;
+                }
+            } else {
+                if state.space_w < 0.0 {
+                    state.space_w = space_adv;
+                    state.space_breakable = 1;
+                }
+            }
+            i += len;
+            continue;
+        }
+        if cp == 8203 || cp == 173 {
+            i += len; // zero-width space / soft hyphen: break opportunity only
+            if buf.len() > 0 {
+                lay_flush_word(font, node, &buf, fs, weight, mono, &mut *items, &mut *state, no_wrap);
+                buf = Vec::new();
+                state.space_w = 0.0;
+            }
+            continue;
+        }
+        // Regular character: append its UTF-8 bytes.
+        let mut j = 0;
+        while j < len {
+            buf.push(text[i + j] as u8);
+            j += 1;
+        }
+        i += len;
+        // Break opportunity after a hyphen, and around CJK chars.
+        if cp == 45 || cp >= 11904 {
+            lay_flush_word(font, node, &buf, fs, weight, mono, &mut *items, &mut *state, no_wrap);
+            buf = Vec::new();
+            state.space_w = 0.0;
+        }
+    }
+    if buf.len() > 0 {
+        lay_flush_word(font, node, &buf, fs, weight, mono, &mut *items, &mut *state, no_wrap);
+    }
+}
+
+fn lay_flush_word(font: &Font, node: i32, buf: &Vec<u8>, fs: f64, weight: i32, mono: i32,
+                  items: &mut Items, state: &mut FlatState, no_wrap: bool) {
+    let word = byt_to_string(buf);
+    if word.len() == 0 {
+        return;
+    }
+    let w = fnt_measure(font, &word, fs, weight, mono);
+    let space_w = if state.space_w > 0.0 { state.space_w } else { 0.0 };
+    let mut breakable = 0;
+    if state.space_w >= 0.0 && state.space_breakable == 1 && !no_wrap {
+        breakable = 1;
+    }
+    lay_items_push(&mut *items, 0, node, &word, w, 0.0, -1, space_w,
+                   breakable, state.bg, state.deco, state.alpha, 0);
+    state.space_w = -1.0;
+}
+
+// Left/right edges available to a line at y..y+h inside
+// cx..cx+cw, after float intrusion. Returns Edges mt=left edge,
+// mr=right edge.
+fn lay_float_edges(lay: &Layout, floor: i32, cx: f64, cw: f64, y: f64, h: f64) -> Edges {
+    let mut left = cx;
+    let mut right = cx + cw;
+    let mut f = floor;
+    while f < lay.f_len {
+        if lay.f_active[f] == 1 {
+            let fy = lay.f_y[f];
+            let fh = lay.f_h[f];
+            if fy < y + h && fy + fh > y {
+                if lay.f_side[f] == 1 {
+                    let edge = lay.f_x[f] + lay.f_w[f];
+                    if edge > left && edge < right {
+                        left = edge;
+                    }
+                } else {
+                    let edge = lay.f_x[f];
+                    if edge < right && edge > left {
+                        right = edge;
+                    }
+                }
+            }
+        }
+        f += 1;
+    }
+    return Edges {
+        mt: left, mr: right, mb: 0.0, ml: 0.0,
+        mt_auto: 0, mr_auto: 0, mb_auto: 0, ml_auto: 0,
+        pt: 0.0, pr: 0.0, pb: 0.0, pl: 0.0,
+        bt: 0.0, br: 0.0, bb: 0.0, bl: 0.0,
+    };
+}
+
+// Lay items into lines inside anon_box (already created at
+// cx,cy with width cw). Returns total height; sets run range.
+fn lay_inline_lines(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+                    anon_box: i32, container: i32, items: &mut Items,
+                    cx: f64, cy: f64, cw: f64, float_floor: i32) -> f64 {
+    lay.run_first[anon_box] = lay.run_node.len();
+    let run_start = lay.run_node.len();
+    let n = items.kind.len();
+    let mut y = cy;
+    let mut i = 0;
+    let mut first_line = true;
+    let strut_lh = cs.line_height[container];
+    let align = cs.text_align[container];
+    while i < n {
+        // Forced break at line start = empty line.
+        if items.kind[i] == 2 {
+            y += strut_lh;
+            lay.line_count += 1;
+            i += 1;
+            first_line = false;
+            continue;
+        }
+        if items.kind[i] == 3 {
+            i += 1;
+            continue;
+        }
+        let edges = lay_float_edges(&*lay, float_floor, cx, cw, y, strut_lh);
+        let mut line_left = edges.mt;
+        let line_right = edges.mr;
+        if first_line {
+            let indent = lay_res(cs.text_indent[container], cs.text_indent_pct[container], cw);
+            line_left += indent;
+        }
+        let avail = lay_max(0.0, line_right - line_left);
+        // Greedy fill.
+        let mut j = i;
+        let mut line_w = 0.0;
+        let mut ended_by_break = false;
+        while j < n {
+            if items.kind[j] == 2 {
+                ended_by_break = true;
+                break;
+            }
+            if items.kind[j] == 3 {
+                j += 1;
+                continue;
+            }
+            let add = (if j == i { 0.0 } else { items.space_w[j] }) + items.w[j];
+            if j > i && line_w + add > avail && items.breakable[j] == 1 {
+                break;
+            }
+            if j > i && line_w + add > avail && items.breakable[j] == 0 {
+                // Glued item that overflows: still place it
+                // (overflow) unless a later breakable exists on
+                // this line already placed... browsers overflow.
+            }
+            line_w += add;
+            j += 1;
+        }
+        if j == i {
+            // Single item wider than the line: split a long word.
+            if items.kind[i] == 0 && items.w[i] > avail && avail > 4.0 {
+                let node = items.node[i];
+                let fs = cs.font_size[node];
+                let mono = fnt_is_mono(&cs.font_family[node].clone());
+                let text = items.text[i].clone();
+                let mut cut = 0;
+                let mut w_acc = 0.0;
+                let mut k = 0;
+                while k < text.len() {
+                    let packed = fnt_utf8_at(&text, k);
+                    let adv = fnt_advance(font, packed / 8, fs, cs.font_weight[node], mono);
+                    if w_acc + adv > avail && cut > 0 {
+                        break;
+                    }
+                    w_acc += adv;
+                    k += packed % 8;
+                    cut = k;
+                }
+                if cut > 0 && cut < text.len() {
+                    let head = byt_substr(&text, 0, cut);
+                    let tail = byt_substr(&text, cut, text.len());
+                    let baseline = y + lay_max(strut_lh, cs.line_height[node]) * 0.8;
+                    lay_add_run(&mut *lay, anon_box, node, line_left, baseline, w_acc,
+                                &head, items.bg[i], items.deco[i], items.alpha[i]);
+                    items.text[i] = tail.clone();
+                    items.w[i] = fnt_measure(font, &tail, fs, cs.font_weight[node], mono);
+                    items.space_w[i] = 0.0;
+                    y += lay_max(strut_lh, cs.line_height[node]);
+                    lay.line_count += 1;
+                    first_line = false;
+                    continue;
+                }
+            }
+            j = i + 1;
+            line_w = items.w[i];
+        }
+        // Line metrics: ascent/descent around the baseline.
+        let mut ascent = (strut_lh - cs.font_size[container]) / 2.0 + fnt_ascent(cs.font_size[container]);
+        let mut descent = strut_lh - ascent;
+        let mut k = i;
+        while k < j {
+            if items.kind[k] == 0 {
+                let node = items.node[k];
+                let lh = cs.line_height[node];
+                let a = (lh - cs.font_size[node]) / 2.0 + fnt_ascent(cs.font_size[node]);
+                if a > ascent { ascent = a; }
+                if lh - a > descent { descent = lh - a; }
+            } else if items.kind[k] == 1 {
+                let va = items.valign[k];
+                if va == 0 || va == 4 || va == 5 {
+                    // baseline/sub/super: atomic sits on baseline
+                    if items.h[k] > ascent { ascent = items.h[k]; }
+                } else {
+                    if items.h[k] > ascent + descent {
+                        descent = items.h[k] - ascent;
+                    }
+                }
+            }
+            k += 1;
+        }
+        let line_h = ascent + descent;
+        let baseline = y + ascent;
+        // Alignment.
+        let mut x = line_left;
+        let mut extra_space = 0.0;
+        let slack = avail - line_w;
+        let is_last = j >= n || ended_by_break;
+        if slack > 0.0 {
+            if align == 1 {
+                x += slack;
+            } else if align == 2 {
+                x += slack / 2.0;
+            } else if align == 3 && !is_last {
+                let mut spaces = 0;
+                let mut k2 = i + 1;
+                while k2 < j {
+                    if items.space_w[k2] > 0.0 {
+                        spaces += 1;
+                    }
+                    k2 += 1;
+                }
+                if spaces > 0 {
+                    extra_space = slack / (spaces as f64);
+                }
+            }
+        }
+        // Place items.
+        let mut k3 = i;
+        while k3 < j {
+            if items.kind[k3] == 3 {
+                k3 += 1;
+                continue;
+            }
+            if k3 > i {
+                x += items.space_w[k3];
+                if items.space_w[k3] > 0.0 {
+                    x += extra_space;
+                }
+            }
+            if items.kind[k3] == 0 {
+                let node = items.node[k3];
+                let mut run_baseline = baseline;
+                let va = cs.vertical_align[node];
+                if va == 4 {
+                    run_baseline += cs.font_size[node] * 0.2;
+                } else if va == 5 {
+                    run_baseline -= cs.font_size[node] * 0.35;
+                }
+                lay_add_run(&mut *lay, anon_box, node, x, run_baseline, items.w[k3],
+                            &items.text[k3].clone(), items.bg[k3], items.deco[k3],
+                            items.alpha[k3]);
+            } else if items.kind[k3] == 1 {
+                let box_id = items.box_id[k3];
+                let va = items.valign[k3];
+                let mut top = baseline - items.h[k3];
+                if va == 1 {
+                    top = y;
+                } else if va == 3 {
+                    top = y + line_h - items.h[k3];
+                } else if va == 2 {
+                    top = y + (line_h - items.h[k3]) / 2.0;
+                } else if va == 4 {
+                    top += cs.font_size[items.node[k3]] * 0.2;
+                } else if va == 5 {
+                    top -= cs.font_size[items.node[k3]] * 0.35;
+                }
+                let target_x = x + lay.ml[box_id];
+                let target_y = top + lay.mt[box_id];
+                let dx = target_x - lay.x[box_id];
+                let dy = target_y - lay.y[box_id];
+                lay_shift_box(&mut *lay, box_id, dx, dy);
+            }
+            x += items.w[k3];
+            k3 += 1;
+        }
+        y += line_h;
+        lay.line_count += 1;
+        first_line = false;
+        i = j;
+        if ended_by_break {
+            i += 1; // consume the <br>
+        }
+    }
+    lay.run_count[anon_box] = lay.run_node.len() - run_start;
+    return y - cy;
+}
+
+// Expand display:contents children in place.
+fn lay_expand_children(doc: &Document, cs: &ComputedStyles, node: i32, depth: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    if depth > 50 {
+        let empty: Vec<i32> = Vec::new();
+        return empty;
+    }
+    let mut child = doc.first_child[node];
+    while child >= 0 {
+        if doc.kinds[child] == 2 && cs.display[child] == 12 {
+            let inner = lay_expand_children(doc, cs, child, depth + 1);
+            let mut i = 0;
+            while i < inner.len() {
+                out.push(inner[i]);
+                i += 1;
+            }
+        } else {
+            out.push(child);
+        }
+        child = doc.next_sibling[child];
+    }
+    return out;
+}
+
+// Solve content width + used horizontal margins.
+// mode: 0 fill containing block, 1 shrink-to-fit, 2 forced cw.
+// Returns Edges with mt=cw, mr=ml, mb=mr.
+fn lay_solve_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+                   node: i32, cb_w: f64, mode: i32, forced_cw: f64, e: &Edges,
+                   depth: i32) -> Edges {
+    let extras = e.pl + e.pr + e.bl + e.br;
+    let mut ml = e.ml;
+    let mut mr = e.mr;
+    let spec = lay_spec_cw(cs, node, cb_w, e);
+    let mut cw = 0.0;
+    if mode == 2 {
+        cw = lay_max(0.0, forced_cw);
+        ml = if e.ml_auto == 1 { 0.0 } else { e.ml };
+        mr = if e.mr_auto == 1 { 0.0 } else { e.mr };
+    } else if spec >= 0.0 {
+        cw = lay_clamp_cw(cs, node, cb_w, e, spec);
+        if mode == 1 {
+            ml = if e.ml_auto == 1 { 0.0 } else { e.ml };
+            mr = if e.mr_auto == 1 { 0.0 } else { e.mr };
+        } else {
+            let leftover = cb_w - extras - cw
+                - (if e.ml_auto == 1 { 0.0 } else { e.ml })
+                - (if e.mr_auto == 1 { 0.0 } else { e.mr });
+            if e.ml_auto == 1 && e.mr_auto == 1 {
+                ml = leftover / 2.0;
+                mr = leftover / 2.0;
+            } else if e.ml_auto == 1 {
+                ml = leftover;
+            } else if e.mr_auto == 1 {
+                mr = leftover;
+            } else {
+                mr = e.mr + leftover; // over-constrained: right absorbs (LTR)
+            }
+        }
+    } else if mode == 1 || cs.display[node] == 5 {
+        // shrink-to-fit (tables shrink even in normal flow)
+        let avail = lay_max(0.0, cb_w - extras
+            - (if e.ml_auto == 1 { 0.0 } else { e.ml })
+            - (if e.mr_auto == 1 { 0.0 } else { e.mr }));
+        let pref = lay_pref_width(&mut *lay, doc, cs, font, node, depth);
+        cw = lay_clamp_cw(cs, node, cb_w, e, lay_min(pref, avail));
+        ml = if e.ml_auto == 1 { 0.0 } else { e.ml };
+        mr = if e.mr_auto == 1 { 0.0 } else { e.mr };
+        if mode == 0 {
+            // Table with auto margins centres like a block.
+            let leftover = cb_w - extras - cw - ml - mr;
+            if e.ml_auto == 1 && e.mr_auto == 1 && leftover > 0.0 {
+                ml += leftover / 2.0;
+                mr += leftover / 2.0;
+            }
+        }
+    } else {
+        ml = if e.ml_auto == 1 { 0.0 } else { e.ml };
+        mr = if e.mr_auto == 1 { 0.0 } else { e.mr };
+        cw = lay_max(0.0, cb_w - extras - ml - mr);
+        let clamped = lay_clamp_cw(cs, node, cb_w, e, cw);
+        if clamped != cw {
+            // min/max-width bit: auto margins absorb the slack
+            // (this is example.com's centred column).
+            let leftover = cb_w - extras - clamped
+                - (if e.ml_auto == 1 { 0.0 } else { e.ml })
+                - (if e.mr_auto == 1 { 0.0 } else { e.mr });
+            if e.ml_auto == 1 && e.mr_auto == 1 {
+                ml = leftover / 2.0;
+                mr = leftover / 2.0;
+            } else if e.ml_auto == 1 {
+                ml = leftover;
+            } else if e.mr_auto == 1 {
+                mr = leftover;
+            }
+            cw = clamped;
+        }
+    }
+    return Edges {
+        mt: cw, mr: ml, mb: mr, ml: 0.0,
+        mt_auto: 0, mr_auto: 0, mb_auto: 0, ml_auto: 0,
+        pt: 0.0, pr: 0.0, pb: 0.0, pl: 0.0,
+        bt: 0.0, br: 0.0, bb: 0.0, bl: 0.0,
+    };
+}
+
+// Top margin after collapsing through first in-flow block
+// children, computed without layout so the parent can place
+// this box at its final y in one pass.
+fn lay_collapsed_mt(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+                    node: i32, cb_w: f64, depth: i32) -> f64 {
+    let e = lay_edges(cs, node, cb_w);
+    let mt = if e.mt_auto == 1 { 0.0 } else { e.mt };
+    if depth > 60 || lay_is_bfc(doc, cs, node) || e.bt > 0.0 || e.pt > 0.0 {
+        return mt;
+    }
+    let d = cs.display[node];
+    if d != 1 && d != 4 {
+        return mt;
+    }
+    let sol = lay_solve_width(&mut *lay, doc, cs, font, node, cb_w, 0, -1.0, &e, depth);
+    let kids = lay_expand_children(doc, cs, node, 0);
+    let mut i = 0;
+    while i < kids.len() {
+        let child = kids[i];
+        if doc.kinds[child] == 3 {
+            if !byt_all_ws(&doc.texts[child].clone()) {
+                return mt;
+            }
+        } else if doc.kinds[child] == 2 && cs.display[child] != 2 {
+            if cs.position[child] == 2 || cs.position[child] == 3 || cs.float_kind[child] != 0 {
+                i += 1;
+                continue;
+            }
+            if lay_block_level(cs, child) {
+                let child_mt = lay_collapsed_mt(&mut *lay, doc, cs, font, child, sol.mt, depth + 1);
+                return lay_collapse(mt, child_mt);
+            }
+            return mt;
+        }
+        i += 1;
+    }
+    return mt;
+}
+
+struct FlowRes {
+    height: f64,
+    first_mt: f64,
+    first_is_block: i32,
+    last_mb: f64,
+    last_is_block: i32,
+    has: i32,
+}
+
+// Atomic inline-level box at provisional (0,0): replaced
+// elements and inline-block/inline-flex/inline-table.
+fn lay_atomic_box(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+                  node: i32, cb_w: f64, cb_h: f64, parent_box: i32,
+                  float_floor: i32, cb_box: i32, depth: i32, forced_cw: f64) -> i32 {
+    if !lay_is_replaced(doc, node) {
+        return lay_block(&mut *lay, doc, cs, font, node, parent_box, 0.0, cb_w, cb_h,
+                         0.0, if forced_cw >= 0.0 { 2 } else { 1 }, forced_cw, -1.0,
+                         float_floor, cb_box, depth);
+    }
+    let e = lay_edges(cs, node, cb_w);
+    let intr = lay_intrinsic_size(&*lay, doc, cs, font, node);
+    let spec_w = lay_spec_cw(cs, node, cb_w, &e);
+    let spec_h = lay_spec_ch(cs, node, cb_h, &e);
+    let mut cw = intr.mt;
+    let mut ch = intr.mr;
+    // Attribute % sizes resolve against the containing block.
+    if lay_attr_pct(doc, node, "width") {
+        let p = lay_attr_num(doc, node, "width");
+        if p >= 0.0 {
+            cw = cb_w * p / 100.0;
+        }
+    }
+    if lay_attr_pct(doc, node, "height") && cb_h >= 0.0 {
+        let p = lay_attr_num(doc, node, "height");
+        if p >= 0.0 {
+            ch = cb_h * p / 100.0;
+        }
+    }
+    if forced_cw >= 0.0 {
+        cw = forced_cw;
+    } else if spec_w >= 0.0 {
+        cw = spec_w;
+    }
+    if spec_h >= 0.0 {
+        ch = spec_h;
+    } else if (spec_w >= 0.0 || forced_cw >= 0.0) && intr.mt > 0.0 && intr.mr > 0.0 {
+        ch = cw * intr.mr / intr.mt; // preserve aspect ratio
+    } else if spec_w < 0.0 && forced_cw < 0.0 && ch != intr.mr && intr.mr > 0.0 {
+        cw = ch * intr.mt / intr.mr;
+    }
+    cw = lay_clamp_cw(cs, node, cb_w, &e, lay_max(0.0, cw));
+    ch = lay_clamp_ch(cs, node, cb_h, &e, lay_max(0.0, ch));
+    let box_id = lay_new_box(&mut *lay, node, 6, parent_box);
+    lay.ml[box_id] = if e.ml_auto == 1 { 0.0 } else { e.ml };
+    lay.mr[box_id] = if e.mr_auto == 1 { 0.0 } else { e.mr };
+    lay.mt[box_id] = if e.mt_auto == 1 { 0.0 } else { e.mt };
+    lay.mb[box_id] = if e.mb_auto == 1 { 0.0 } else { e.mb };
+    lay.eff_mt[box_id] = lay.mt[box_id];
+    lay.eff_mb[box_id] = lay.mb[box_id];
+    lay.x[box_id] = 0.0;
+    lay.y[box_id] = 0.0;
+    lay.cw[box_id] = cw;
+    lay.ch[box_id] = ch;
+    lay.cx[box_id] = e.bl + e.pl;
+    lay.cy[box_id] = e.bt + e.pt;
+    lay.w[box_id] = cw + e.pl + e.pr + e.bl + e.br;
+    lay.h[box_id] = ch + e.pt + e.pb + e.bt + e.bb;
+    lay_finish_box(&mut *lay, box_id);
+    return box_id;
+}
+
+fn lay_group_meaningful(doc: &Document, cs: &ComputedStyles, kids: &Vec<i32>,
+                        start: i32, end: i32) -> bool {
+    let mut i = start;
+    while i < end {
+        let child = kids[i];
+        if doc.kinds[child] == 3 {
+            if !byt_all_ws(&doc.texts[child].clone()) {
+                return true;
+            }
+        } else if doc.kinds[child] == 2 && cs.display[child] != 2 {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Normal-flow children of a block container.
+fn lay_flow(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+            box_id: i32, node: i32, cx: f64, cy: f64, cw: f64, child_cb_h: f64,
+            float_floor: i32, cb_box: i32, depth: i32,
+            collapse_top: i32, collapse_bottom: i32) -> FlowRes {
+    let kids = lay_expand_children(doc, cs, node, 0);
+    let mut cursor = cy;
+    let mut prev_mb = 0.0;
+    let mut has = 0;
+    let mut first_mt = 0.0;
+    let mut first_is_block = 0;
+    let mut last_mb = 0.0;
+    let mut last_is_block = 0;
+    let mut i = 0;
+    while i < kids.len() {
+        let child = kids[i];
+        let kind = doc.kinds[child];
+        if kind == 4 || kind == 1 {
+            i += 1;
+            continue;
+        }
+        if kind == 2 && cs.display[child] == 2 {
+            i += 1;
+            continue;
+        }
+        if kind == 2 && (cs.position[child] == 2 || cs.position[child] == 3) {
+            let e = lay_edges(cs, child, cw);
+            let sx = cx + (if e.ml_auto == 1 { 0.0 } else { e.ml });
+            let sy = cursor + lay_max(0.0, prev_mb) + (if e.mt_auto == 1 { 0.0 } else { e.mt });
+            let fixed = if cs.position[child] == 3 { 1 } else { 0 };
+            lay_queue_abs(&mut *lay, child, sx, sy, cb_box, fixed, box_id);
+            i += 1;
+            continue;
+        }
+        if kind == 2 && cs.float_kind[child] != 0 {
+            lay_place_float(&mut *lay, doc, cs, font, child, box_id, cx, cy, cw,
+                            child_cb_h, cursor, prev_mb, float_floor, cb_box, depth);
+            i += 1;
+            continue;
+        }
+        if kind == 2 && lay_block_level(cs, child) {
+            // Clearance.
+            if cs.clear_kind[child] != 0 {
+                let clear_y = lay_clear_y(&*lay, float_floor, cs.clear_kind[child]);
+                if clear_y > cursor + prev_mb {
+                    cursor = clear_y;
+                    prev_mb = 0.0;
+                }
+            }
+            let eff_mt = lay_collapsed_mt(&mut *lay, doc, cs, font, child, cw, depth);
+            let mut border_y = 0.0;
+            if has == 0 {
+                if collapse_top == 1 {
+                    border_y = cy;
+                } else {
+                    border_y = cy + eff_mt;
+                }
+                first_mt = eff_mt;
+                first_is_block = 1;
+            } else {
+                border_y = cursor + lay_collapse(prev_mb, eff_mt);
+            }
+            let child_box = lay_block(&mut *lay, doc, cs, font, child, box_id, cx, cw,
+                                      child_cb_h, border_y, 0, -1.0, -1.0,
+                                      float_floor, cb_box, depth + 1);
+            cursor = lay.flow_bottom[child_box];
+            prev_mb = lay.eff_mb[child_box];
+            last_mb = prev_mb;
+            last_is_block = 1;
+            has = 1;
+            i += 1;
+            continue;
+        }
+        // Inline-level run: collect until next block/float/abs.
+        let start = i;
+        while i < kids.len() {
+            let c2 = kids[i];
+            if doc.kinds[c2] == 2 && (cs.display[c2] == 2 ||
+               cs.position[c2] == 2 || cs.position[c2] == 3 ||
+               cs.float_kind[c2] != 0 || lay_block_level(cs, c2)) {
+                break;
+            }
+            i += 1;
+        }
+        if lay_group_meaningful(doc, cs, &kids, start, i) {
+            let anon = lay_new_box(&mut *lay, node, 1, box_id);
+            lay.x[anon] = cx;
+            lay.cx[anon] = cx;
+            lay.cw[anon] = cw;
+            lay.w[anon] = cw;
+            let mut items = lay_items_new();
+            let mut state = FlatState { space_w: -1.0, space_breakable: 1, bg: 0, deco: 0, alpha: 1.0 };
+            state.space_w = -1.0;
+            let mut k = start;
+            while k < i {
+                lay_flatten(&mut *lay, doc, cs, font, kids[k], &mut items, &mut state,
+                            anon, cw, child_cb_h, float_floor, cb_box, depth + 1);
+                k += 1;
+            }
+            let top = if has == 0 { cy } else { cursor + lay_max(0.0, prev_mb) };
+            lay.y[anon] = top;
+            lay.cy[anon] = top;
+            let height = lay_inline_lines(&mut *lay, doc, cs, font, anon, node,
+                                          &mut items, cx, top, cw, float_floor);
+            lay.h[anon] = height;
+            lay.ch[anon] = height;
+            lay_finish_box(&mut *lay, anon);
+            if height > 0.0 {
+                if has == 0 {
+                    first_is_block = 0;
+                }
+                cursor = top + height;
+                prev_mb = 0.0;
+                last_mb = 0.0;
+                last_is_block = 0;
+                has = 1;
+            } else {
+                lay.kind[anon] = 9;
+            }
+        }
+    }
+    let mut height = cursor - cy;
+    if has == 1 && collapse_bottom == 0 {
+        height += prev_mb;
+    }
+    if height < 0.0 {
+        height = 0.0;
+    }
+    return FlowRes {
+        height: height, first_mt: first_mt, first_is_block: first_is_block,
+        last_mb: last_mb, last_is_block: last_is_block, has: has,
+    };
+}
+
+fn lay_clear_y(lay: &Layout, floor: i32, clear_kind: i32) -> f64 {
+    let mut y = 0.0;
+    let mut f = floor;
+    while f < lay.f_len {
+        if lay.f_active[f] == 1 &&
+           (clear_kind == 3 || lay.f_side[f] == clear_kind) {
+            let bottom = lay.f_y[f] + lay.f_h[f];
+            if bottom > y {
+                y = bottom;
+            }
+        }
+        f += 1;
+    }
+    return y;
+}
+
+fn lay_place_float(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+                   node: i32, parent_box: i32, cx: f64, cy: f64, cw: f64,
+                   cb_h: f64, cursor: f64, prev_mb: f64, float_floor: i32,
+                   cb_box: i32, depth: i32) {
+    let box_id = lay_block(&mut *lay, doc, cs, font, node, parent_box, 0.0, cw, cb_h,
+                           0.0, 1, -1.0, -1.0, float_floor, cb_box, depth + 1);
+    let mw = lay.ml[box_id] + lay.w[box_id] + lay.mr[box_id];
+    let mh = lay.mt[box_id] + lay.h[box_id] + lay.mb[box_id];
+    let side = cs.float_kind[node];
+    let mut y = lay_max(cy, cursor + lay_max(0.0, prev_mb));
+    // A float may not be higher than an earlier float's top.
+    let mut f = float_floor;
+    while f < lay.f_len {
+        if lay.f_active[f] == 1 && lay.f_y[f] > y {
+            y = lay.f_y[f];
+        }
+        f += 1;
+    }
+    let mut placed_x = cx;
+    let mut guard = 0;
+    while guard < 1000 {
+        let edges = lay_float_edges(&*lay, float_floor, cx, cw, y, lay_max(1.0, mh));
+        if mw <= edges.mr - edges.mt + 0.01 {
+            placed_x = if side == 1 { edges.mt } else { edges.mr - mw };
+            break;
+        }
+        // Drop below the shallowest overlapping float.
+        let mut next_y = -1.0;
+        let mut f2 = float_floor;
+        while f2 < lay.f_len {
+            if lay.f_active[f2] == 1 {
+                let bottom = lay.f_y[f2] + lay.f_h[f2];
+                if lay.f_y[f2] < y + mh && bottom > y {
+                    if next_y < 0.0 || bottom < next_y {
+                        next_y = bottom;
+                    }
+                }
+            }
+            f2 += 1;
+        }
+        if next_y < 0.0 {
+            placed_x = if side == 1 { cx } else { cx + cw - mw };
+            break;
+        }
+        y = next_y;
+        guard += 1;
+    }
+    let target_x = placed_x + lay.ml[box_id];
+    let target_y = y + lay.mt[box_id];
+    let dx = target_x - lay.x[box_id];
+    let dy = target_y - lay.y[box_id];
+    lay_shift_box(&mut *lay, box_id, dx, dy);
+    lay_add_float(&mut *lay, side, placed_x, y, mw, mh, box_id);
+}
+
+// Block-level box layout. mode: 0 fill, 1 shrink-to-fit,
+// 2 forced content width. forced_ch >= 0 forces content height
+// (flex stretch/grow, abs top+bottom). border_y is the final
+// border-box top (provisional 0 for BFC boxes the caller then
+// shifts into place).
+fn lay_block(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+             node: i32, parent_box: i32, cb_x: f64, cb_w: f64, cb_h: f64,
+             border_y: f64, mode: i32, forced_cw: f64, forced_ch: f64,
+             float_floor: i32, cb_box: i32, depth: i32) -> i32 {
+    let d = cs.display[node];
+    let mut kind = 0;
+    if d == 8 || d == 10 || d == 11 {
+        kind = 2;
+    } else if d == 5 {
+        kind = 3;
+    } else if d == 7 {
+        kind = 5;
+    } else if d == 3 {
+        kind = 6;
+    }
+    let box_id = lay_new_box(&mut *lay, node, kind, parent_box);
+    let e = lay_edges(cs, node, cb_w);
+    let sol = lay_solve_width(&mut *lay, doc, cs, font, node, cb_w, mode, forced_cw, &e, depth);
+    let cw = sol.mt;
+    let ml = sol.mr;
+    let mr = sol.mb;
+    let mt = if e.mt_auto == 1 { 0.0 } else { e.mt };
+    let mb = if e.mb_auto == 1 { 0.0 } else { e.mb };
+    let x = cb_x + ml;
+    let cx = x + e.bl + e.pl;
+    let cy = border_y + e.bt + e.pt;
+    lay.x[box_id] = x;
+    lay.y[box_id] = border_y;
+    lay.cx[box_id] = cx;
+    lay.cy[box_id] = cy;
+    lay.cw[box_id] = cw;
+    lay.w[box_id] = cw + e.pl + e.pr + e.bl + e.br;
+    lay.ml[box_id] = ml;
+    lay.mr[box_id] = mr;
+    lay.mt[box_id] = mt;
+    lay.mb[box_id] = mb;
+
+    let spec_ch = lay_spec_ch(cs, node, cb_h, &e);
+    let mut definite_ch = -1.0;
+    if forced_ch >= 0.0 {
+        definite_ch = forced_ch;
+    } else if spec_ch >= 0.0 {
+        definite_ch = lay_clamp_ch(cs, node, cb_h, &e, spec_ch);
+    }
+    let bfc = lay_is_bfc(doc, cs, node);
+    let child_floor = if bfc { lay.f_len } else { float_floor };
+    let child_cb = if cs.position[node] != 0 { box_id } else { cb_box };
+
+    let mut content_h = 0.0;
+    let mut flow_first_mt = 0.0;
+    let mut flow_first_block = 0;
+    let mut flow_last_mb = 0.0;
+    let mut flow_last_block = 0;
+    let mut flow_has = 0;
+    if depth > 200 {
+        content_h = 0.0;
+    } else if kind == 2 {
+        content_h = lay_flex(&mut *lay, doc, cs, font, box_id, node, cx, cy, cw,
+                             definite_ch, child_floor, child_cb, depth);
+        flow_has = 1;
+    } else if kind == 3 {
+        content_h = lay_table(&mut *lay, doc, cs, font, box_id, node, cx, cy, cw,
+                              definite_ch, child_floor, child_cb, depth);
+        flow_has = 1;
+    } else {
+        let collapse_top = if !bfc && e.bt == 0.0 && e.pt == 0.0 && (d == 1 || d == 4) { 1 } else { 0 };
+        let collapse_bottom = if !bfc && e.bb == 0.0 && e.pb == 0.0 && (d == 1 || d == 4) && definite_ch < 0.0 { 1 } else { 0 };
+        let res = lay_flow(&mut *lay, doc, cs, font, box_id, node, cx, cy, cw,
+                           definite_ch, child_floor, child_cb, depth,
+                           collapse_top, collapse_bottom);
+        content_h = res.height;
+        flow_first_mt = res.first_mt;
+        flow_first_block = res.first_is_block;
+        flow_last_mb = res.last_mb;
+        flow_last_block = res.last_is_block;
+        flow_has = res.has;
+        if collapse_top == 1 && flow_first_block == 1 {
+            lay.eff_mt[box_id] = lay_collapse(mt, flow_first_mt);
+        } else {
+            lay.eff_mt[box_id] = mt;
+        }
+        if collapse_bottom == 1 && flow_last_block == 1 {
+            lay.eff_mb[box_id] = lay_collapse(mb, flow_last_mb);
+        } else {
+            lay.eff_mb[box_id] = mb;
+        }
+    }
+    if kind == 2 || kind == 3 {
+        lay.eff_mt[box_id] = mt;
+        lay.eff_mb[box_id] = mb;
+    }
+    // BFCs contain their floats.
+    if bfc {
+        let mut f = child_floor;
+        while f < lay.f_len {
+            if lay.f_active[f] == 1 {
+                let bottom = lay.f_y[f] + lay.f_h[f] - cy;
+                if bottom > content_h {
+                    content_h = bottom;
+                }
+            }
+            f += 1;
+        }
+    }
+    let mut ch = content_h;
+    if definite_ch >= 0.0 {
+        ch = definite_ch;
+    } else {
+        ch = lay_clamp_ch(cs, node, cb_h, &e, ch);
+    }
+    lay.ch[box_id] = ch;
+    lay.h[box_id] = ch + e.pt + e.pb + e.bt + e.bb;
+    lay.flow_bottom[box_id] = border_y + lay.h[box_id];
+    // Empty block with auto height: its own margins collapse
+    // together (self-collapsing subset).
+    if flow_has == 0 && definite_ch < 0.0 && e.bt == 0.0 && e.bb == 0.0 &&
+       e.pt == 0.0 && e.pb == 0.0 && !bfc {
+        let collapsed = lay_collapse(mt, mb);
+        lay.eff_mt[box_id] = collapsed;
+        lay.eff_mb[box_id] = collapsed;
+    }
+    if d == 4 {
+        lay_add_marker(&mut *lay, doc, cs, font, box_id, node, cx, cy);
+    }
+    lay_finish_box(&mut *lay, box_id);
+    // Relative / sticky offset: visual only, flow unaffected.
+    if cs.position[node] == 1 || cs.position[node] == 4 {
+        let mut dx = 0.0;
+        let mut dy = 0.0;
+        if cs.offset_left_auto[node] == 0 {
+            dx = lay_res(cs.offset_left[node], cs.offset_left_pct[node], cb_w);
+        } else if cs.offset_right_auto[node] == 0 {
+            dx = -lay_res(cs.offset_right[node], cs.offset_right_pct[node], cb_w);
+        }
+        if cs.offset_top_auto[node] == 0 {
+            dy = lay_res(cs.offset_top[node], cs.offset_top_pct[node], lay_max(0.0, cb_h));
+        } else if cs.offset_bottom_auto[node] == 0 {
+            dy = -lay_res(cs.offset_bottom[node], cs.offset_bottom_pct[node], lay_max(0.0, cb_h));
+        }
+        lay_shift_box(&mut *lay, box_id, dx, dy);
+    }
+    // Floats inside a BFC do not intrude on outside line boxes.
+    if bfc {
+        let mut f = child_floor;
+        while f < lay.f_len {
+            lay.f_active[f] = 0;
+            f += 1;
+        }
+    }
+    return box_id;
+}
+
+fn lay_roman(n: i32, upper: bool) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut v = n;
+    if v < 1 || v > 3999 {
+        return css_int_string(n);
+    }
+    // Table-driven via parallel literals (no Vec<struct>).
+    let mut nums: Vec<i32> = Vec::new();
+    nums.push(1000); nums.push(900); nums.push(500); nums.push(400);
+    nums.push(100); nums.push(90); nums.push(50); nums.push(40);
+    nums.push(10); nums.push(9); nums.push(5); nums.push(4); nums.push(1);
+    let syms = css_split_tokens("m cm d cd c xc l xl x ix v iv i");
+    let mut i = 0;
+    while i < nums.len() {
+        while v >= nums[i] {
+            byt_push_str(&mut buf, &syms[i].clone());
+            v -= nums[i];
+        }
+        i += 1;
+    }
+    let lower = byt_to_string(&buf);
+    if !upper {
+        return lower.clone();
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut j = 0;
+    while j < lower.len() {
+        out.push((lower[j] as i32 - 32) as u8);
+        j += 1;
+    }
+    return byt_to_string(&out);
+}
+
+fn lay_alpha(n: i32, upper: bool) -> String {
+    if n < 1 {
+        return css_int_string(n);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut v = n;
+    // Build reversed, then flip.
+    let mut rev: Vec<u8> = Vec::new();
+    while v > 0 {
+        v -= 1;
+        let c = 97 + (v % 26);
+        rev.push(c as u8);
+        v = v / 26;
+    }
+    let mut i = rev.len() - 1;
+    while i >= 0 {
+        let mut c = rev[i] as i32;
+        if upper {
+            c -= 32;
+        }
+        buf.push(c as u8);
+        i -= 1;
+    }
+    return byt_to_string(&buf);
+}
+
+fn lay_add_marker(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+                  box_id: i32, node: i32, cx: f64, cy: f64) {
+    let style = cs.list_style_type[node];
+    if style == 0 {
+        return;
+    }
+    let fs = cs.font_size[node];
+    let baseline = cy + cs.line_height[node] * 0.8;
+    if style >= 1 && style <= 3 {
+        lay.mk_node.push(node);
+        lay.mk_box.push(box_id);
+        lay.mk_x.push(cx - 16.0);
+        lay.mk_y.push(baseline);
+        lay.mk_kind.push(style - 1); // 0 disc 1 circle 2 square
+        lay.mk_text.push(String::from(""));
+        return;
+    }
+    // Ordinal: count preceding li siblings (+ start / value).
+    let parent = doc.parents[node];
+    let mut ordinal = 1;
+    if parent >= 0 {
+        let start = lay_attr_num(doc, parent, "start");
+        if start >= 0.0 {
+            ordinal = start as i32;
+        }
+        let mut sib = doc.first_child[parent];
+        while sib >= 0 && sib != node {
+            if doc.kinds[sib] == 2 && doc.names[sib].clone() == "li" {
+                let v = lay_attr_num(doc, sib, "value");
+                if v >= 0.0 {
+                    ordinal = (v as i32) + 1;
+                } else {
+                    ordinal += 1;
+                }
+            }
+            sib = doc.next_sibling[sib];
+        }
+    }
+    let value = lay_attr_num(doc, node, "value");
+    if value >= 0.0 {
+        ordinal = value as i32;
+    }
+    let mut text = String::from("");
+    if style == 4 {
+        text = css_concat(&css_int_string(ordinal), ".");
+    } else if style == 5 {
+        let s = css_int_string(ordinal);
+        text = if ordinal < 10 { css_concat(&css_concat("0", &s), ".") } else { css_concat(&s, ".") };
+    } else if style == 6 {
+        text = css_concat(&lay_alpha(ordinal, false), ".");
+    } else if style == 7 {
+        text = css_concat(&lay_alpha(ordinal, true), ".");
+    } else if style == 8 {
+        text = css_concat(&lay_roman(ordinal, false), ".");
+    } else if style == 9 {
+        text = css_concat(&lay_roman(ordinal, true), ".");
+    } else {
+        text = css_concat(&css_int_string(ordinal), ".");
+    }
+    let w = fnt_measure(font, &text, fs, cs.font_weight[node], 0);
+    lay.mk_node.push(node);
+    lay.mk_box.push(box_id);
+    lay.mk_x.push(cx - 8.0 - w);
+    lay.mk_y.push(baseline);
+    lay.mk_kind.push(3);
+    lay.mk_text.push(text.clone());
+}
+
+// ---- flex ----
+// Row/column, wrap, gap, justify/align (incl. align-self),
+// grow/shrink/basis, order, reverse directions. Items are
+// blockified; text runs become anonymous items. Provisional
+// item layouts are rolled back and redone when grow/shrink
+// changes the main size.
+fn lay_flex(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+            box_id: i32, node: i32, cx: f64, cy: f64, cw: f64, definite_ch: f64,
+            float_floor: i32, cb_box: i32, depth: i32) -> f64 {
+    let dir = cs.flex_direction[node];
+    let row = dir == 0 || dir == 1;
+    let reverse = dir == 1 || dir == 3;
+    let wrap = cs.flex_wrap[node] != 0;
+    let row_gap = lay_max(0.0, lay_res(cs.row_gap[node], cs.row_gap_pct[node], cw));
+    let col_gap = lay_max(0.0, lay_res(cs.column_gap[node], cs.column_gap_pct[node], cw));
+    let main_gap = if row { col_gap } else { row_gap };
+    let cross_gap = if row { row_gap } else { col_gap };
+    let container_main = if row { cw } else { definite_ch };
+    let container_cross = if row { definite_ch } else { cw };
+
+    // Collect items: element nodes, or -2-text groups stored as
+    // (first kid index, count) into kids.
+    let kids = lay_expand_children(doc, cs, node, 0);
+    let mut item_node: Vec<i32> = Vec::new(); // element, or -1 anon
+    let mut item_kid_start: Vec<i32> = Vec::new();
+    let mut item_kid_count: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < kids.len() {
+        let child = kids[i];
+        if doc.kinds[child] == 2 && cs.display[child] == 2 {
+            i += 1;
+            continue;
+        }
+        if doc.kinds[child] == 2 && (cs.position[child] == 2 || cs.position[child] == 3) {
+            let fixed = if cs.position[child] == 3 { 1 } else { 0 };
+            lay_queue_abs(&mut *lay, child, cx, cy, cb_box, fixed, box_id);
+            i += 1;
+            continue;
+        }
+        if doc.kinds[child] == 2 {
+            item_node.push(child);
+            item_kid_start.push(i);
+            item_kid_count.push(1);
+            i += 1;
+            continue;
+        }
+        // text/comment run
+        let start = i;
+        while i < kids.len() && doc.kinds[kids[i]] != 2 {
+            i += 1;
+        }
+        if lay_group_meaningful(doc, cs, &kids, start, i) {
+            item_node.push(-1);
+            item_kid_start.push(start);
+            item_kid_count.push(i - start);
+        }
+    }
+    let n_items = item_node.len();
+    if n_items == 0 {
+        return if definite_ch >= 0.0 { definite_ch } else { 0.0 };
+    }
+    // Order: stable sort indices by (order, index).
+    let mut order_idx: Vec<i32> = Vec::new();
+    let mut oi = 0;
+    while oi < n_items {
+        order_idx.push(oi);
+        oi += 1;
+    }
+    let mut a = 1;
+    while a < n_items {
+        let mut b = a;
+        while b > 0 {
+            let prev = order_idx[b - 1];
+            let cur = order_idx[b];
+            let prev_ord = if item_node[prev] >= 0 { cs.order[item_node[prev]] } else { 0 };
+            let cur_ord = if item_node[cur] >= 0 { cs.order[item_node[cur]] } else { 0 };
+            if cur_ord < prev_ord {
+                order_idx[b - 1] = cur;
+                order_idx[b] = prev;
+                b -= 1;
+            } else {
+                break;
+            }
+        }
+        a += 1;
+    }
+    if reverse {
+        let mut rev: Vec<i32> = Vec::new();
+        let mut ri = n_items - 1;
+        while ri >= 0 {
+            rev.push(order_idx[ri]);
+            ri -= 1;
+        }
+        order_idx = rev;
+    }
+
+    // Base main sizes (content-box) + edges per item.
+    let mut base_main: Vec<f64> = Vec::new();
+    let mut extra_main: Vec<f64> = Vec::new(); // padding+border+margin, main axis
+    let mut extra_cross: Vec<f64> = Vec::new();
+    let mut ii = 0;
+    while ii < n_items {
+        let item = order_idx[ii];
+        let enode = item_node[item];
+        if enode < 0 {
+            // anonymous text item: unwrapped width
+            let mut w = 0.0;
+            let mut k = item_kid_start[item];
+            while k < item_kid_start[item] + item_kid_count[item] {
+                if doc.kinds[kids[k]] == 3 {
+                    w += lay_pref_text_width(doc, cs, font, kids[k]);
+                }
+                k += 1;
+            }
+            base_main.push(if row { w } else { 0.0 });
+            extra_main.push(0.0);
+            extra_cross.push(0.0);
+        } else {
+            let e = lay_edges(cs, enode, cw);
+            if row {
+                extra_main.push(e.pl + e.pr + e.bl + e.br
+                    + (if e.ml_auto == 1 { 0.0 } else { e.ml })
+                    + (if e.mr_auto == 1 { 0.0 } else { e.mr }));
+                extra_cross.push(e.pt + e.pb + e.bt + e.bb
+                    + (if e.mt_auto == 1 { 0.0 } else { e.mt })
+                    + (if e.mb_auto == 1 { 0.0 } else { e.mb }));
+                base_main.push(lay_flex_base_main(&mut *lay, doc, cs, font, enode, cw, &e, depth));
+            } else {
+                extra_main.push(e.pt + e.pb + e.bt + e.bb
+                    + (if e.mt_auto == 1 { 0.0 } else { e.mt })
+                    + (if e.mb_auto == 1 { 0.0 } else { e.mb }));
+                extra_cross.push(e.pl + e.pr + e.bl + e.br
+                    + (if e.ml_auto == 1 { 0.0 } else { e.ml })
+                    + (if e.mr_auto == 1 { 0.0 } else { e.mr }));
+                // column base: basis/height, else content (filled
+                // after provisional layout below)
+                let mut base = -1.0;
+                if cs.flex_basis[enode] >= 0.0 || cs.flex_basis_pct[enode] != 0.0 {
+                    if !(cs.flex_basis_pct[enode] != 0.0 && definite_ch < 0.0) {
+                        base = lay_res(cs.flex_basis[enode], cs.flex_basis_pct[enode],
+                                       lay_max(0.0, definite_ch));
+                        if cs.box_sizing[enode] == 1 {
+                            base -= e.pt + e.pb + e.bt + e.bb;
+                        }
+                    }
+                }
+                if base < 0.0 {
+                    base = lay_spec_ch(cs, enode, definite_ch, &e);
+                }
+                base_main.push(base);
+            }
+        }
+        ii += 1;
+    }
+
+    // Break into lines (row wrap) / columns (column wrap needs
+    // definite height).
+    let mut line_start: Vec<i32> = Vec::new();
+    let mut line_count: Vec<i32> = Vec::new();
+    let mut cur_start = 0;
+    let mut cur_w = 0.0;
+    let mut cur_n = 0;
+    let mut li = 0;
+    while li < n_items {
+        let item_main = lay_max(0.0, base_main[li]) + extra_main[li];
+        let add = item_main + (if cur_n > 0 { main_gap } else { 0.0 });
+        if wrap && container_main >= 0.0 && cur_n > 0 && cur_w + add > container_main + 0.01 {
+            line_start.push(cur_start);
+            line_count.push(cur_n);
+            cur_start = li;
+            cur_w = item_main;
+            cur_n = 1;
+        } else {
+            cur_w += add;
+            cur_n += 1;
+        }
+        li += 1;
+    }
+    line_start.push(cur_start);
+    line_count.push(cur_n);
+
+    let mut cross_cursor = if row { cy } else { cx };
+    let mut total_cross = 0.0;
+    let mut main_extent = 0.0;
+    let mut line = 0;
+    while line < line_start.len() {
+        let start = line_start[line];
+        let count = line_count[line];
+        let line_res = lay_flex_line(&mut *lay, doc, cs, font, box_id, node, &kids,
+                                     &item_node, &item_kid_start, &item_kid_count,
+                                     &order_idx, &base_main, &extra_main, &extra_cross,
+                                     start, count, row, reverse, main_gap,
+                                     container_main, container_cross, cx, cy, cw,
+                                     definite_ch, cross_cursor,
+                                     if line_start.len() == 1 { 1 } else { 0 },
+                                     float_floor, cb_box, depth);
+        let line_cross = line_res.mt;
+        if line_res.mr > main_extent {
+            main_extent = line_res.mr;
+        }
+        cross_cursor += line_cross + cross_gap;
+        total_cross += line_cross + cross_gap;
+        line += 1;
+    }
+    if total_cross > 0.0 {
+        total_cross -= cross_gap;
+    }
+    if row {
+        return if definite_ch >= 0.0 { definite_ch } else { total_cross };
+    }
+    // column: content height = main extent of the (single or
+    // tallest) column; recompute from item boxes is complex, so
+    // track via cross_cursor only for width. Height:
+    if definite_ch >= 0.0 {
+        return definite_ch;
+    }
+    return main_extent;
+}
+
+
+// One flex line (row) or column: grow/shrink, provisional item
+// layout, justify, align, place. Returns Edges mt=line cross
+// size, mr=main extent used.
+fn lay_flex_line(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+                 box_id: i32, node: i32, kids: &Vec<i32>, item_node: &Vec<i32>,
+                 item_kid_start: &Vec<i32>, item_kid_count: &Vec<i32>,
+                 order_idx: &Vec<i32>, base_main: &Vec<f64>, extra_main: &Vec<f64>,
+                 extra_cross: &Vec<f64>, start: i32, count: i32, row: bool,
+                 reverse: bool, main_gap: f64, container_main: f64,
+                 container_cross: f64, cx: f64, cy: f64, cw: f64,
+                 definite_ch: f64, cross_cursor: f64, single_line: i32,
+                 float_floor: i32, cb_box: i32, depth: i32) -> Edges {
+    // Grow/shrink within the line.
+    let mut line_used = main_gap * ((count - 1) as f64);
+    let mut total_grow = 0.0;
+    let mut total_shrink = 0.0;
+    let mut k = 0;
+    while k < count {
+        let idx = start + k;
+        line_used += lay_max(0.0, base_main[idx]) + extra_main[idx];
+        let enode = item_node[order_idx[idx]];
+        if enode >= 0 {
+            total_grow += cs.flex_grow[enode];
+            total_shrink += cs.flex_shrink[enode] * lay_max(0.0, base_main[idx]);
+        }
+        k += 1;
+    }
+    let mut final_main: Vec<f64> = Vec::new();
+    let mut k2 = 0;
+    while k2 < count {
+        final_main.push(base_main[start + k2]);
+        k2 += 1;
+    }
+    if container_main >= 0.0 {
+        let mut free_space = container_main;
+        free_space -= line_used;
+        if free_space > 0.0 && total_grow > 0.0 {
+            let mut k3 = 0;
+            while k3 < count {
+                let enode = item_node[order_idx[start + k3]];
+                if enode >= 0 && cs.flex_grow[enode] > 0.0 {
+                    final_main[k3] = lay_max(0.0, base_main[start + k3])
+                        + free_space * cs.flex_grow[enode] / total_grow;
+                }
+                k3 += 1;
+            }
+        } else if free_space < 0.0 && total_shrink > 0.0 {
+            let mut k3 = 0;
+            while k3 < count {
+                let enode = item_node[order_idx[start + k3]];
+                if enode >= 0 {
+                    let shrink = cs.flex_shrink[enode] * lay_max(0.0, base_main[start + k3]);
+                    final_main[k3] = lay_max(0.0, base_main[start + k3]
+                        + free_space * shrink / total_shrink);
+                }
+                k3 += 1;
+            }
+        }
+    }
+    // Lay out items provisionally, measure cross sizes.
+    let mut item_box: Vec<i32> = Vec::new();
+    let mut item_cross: Vec<f64> = Vec::new(); // margin-box cross size
+    let mut line_cross = 0.0;
+    let mut k4 = 0;
+    while k4 < count {
+        let idx = start + k4;
+        let item = order_idx[idx];
+        let enode = item_node[item];
+        let mut ibox = -1;
+        if enode < 0 {
+            ibox = lay_new_box(&mut *lay, node, 1, box_id);
+            let item_cw = if row {
+                lay_max(0.0, final_main[k4])
+            } else if container_cross >= 0.0 {
+                container_cross
+            } else {
+                cw
+            };
+            lay.x[ibox] = 0.0;
+            lay.y[ibox] = 0.0;
+            lay.cx[ibox] = 0.0;
+            lay.cy[ibox] = 0.0;
+            lay.cw[ibox] = item_cw;
+            lay.w[ibox] = item_cw;
+            let mut items = lay_items_new();
+            let mut state = FlatState { space_w: -1.0, space_breakable: 1, bg: 0, deco: 0, alpha: 1.0 };
+            state.space_w = -1.0;
+            let mut kk = item_kid_start[item];
+            while kk < item_kid_start[item] + item_kid_count[item] {
+                lay_flatten(&mut *lay, doc, cs, font, kids[kk], &mut items, &mut state,
+                            ibox, item_cw, definite_ch, float_floor, cb_box, depth + 1);
+                kk += 1;
+            }
+            let height = lay_inline_lines(&mut *lay, doc, cs, font, ibox, node,
+                                          &mut items, 0.0, 0.0, item_cw, float_floor);
+            lay.h[ibox] = height;
+            lay.ch[ibox] = height;
+            lay_finish_box(&mut *lay, ibox);
+        } else if row {
+            ibox = lay_block(&mut *lay, doc, cs, font, enode, box_id, 0.0, cw,
+                             definite_ch, 0.0, 2, lay_max(0.0, final_main[k4]), -1.0,
+                             float_floor, cb_box, depth + 1);
+        } else {
+            // column: cross width by align; main height forced
+            // when basis/height/grow resolved it.
+            let align = lay_flex_align(cs, node, enode);
+            let e = lay_edges(cs, enode, cw);
+            let spec_w = lay_spec_cw(cs, enode, cw, &e);
+            let mut forced_cw = -1.0;
+            let mut mode = 1;
+            if spec_w >= 0.0 {
+                forced_cw = spec_w;
+                mode = 2;
+            } else if align == 0 {
+                forced_cw = lay_max(0.0, cw - extra_cross[idx]);
+                mode = 2;
+            }
+            let forced_ch = if final_main[k4] >= 0.0 { final_main[k4] } else { -1.0 };
+            ibox = lay_block(&mut *lay, doc, cs, font, enode, box_id, 0.0, cw,
+                             definite_ch, 0.0, mode, forced_cw, forced_ch,
+                             float_floor, cb_box, depth + 1);
+            if base_main[idx] < 0.0 {
+                // content height becomes the base for justify
+                final_main[k4] = lay.ch[ibox];
+            }
+        }
+        item_box.push(ibox);
+        let cross = if row {
+            lay.mt[ibox] + lay.h[ibox] + lay.mb[ibox]
+        } else {
+            lay.ml[ibox] + lay.w[ibox] + lay.mr[ibox]
+        };
+        item_cross.push(cross);
+        if cross > line_cross {
+            line_cross = cross;
+        }
+        k4 += 1;
+    }
+    if single_line == 1 && container_cross >= 0.0 {
+        line_cross = lay_max(line_cross, container_cross);
+    }
+    // Justify along main axis.
+    let mut main_used = main_gap * ((count - 1) as f64);
+    let mut k5 = 0;
+    while k5 < count {
+        main_used += lay_max(0.0, final_main[k5]) + extra_main[start + k5];
+        k5 += 1;
+    }
+    let mut justify = cs.justify_content[node];
+    if reverse {
+        if justify == 0 { justify = 1; }
+        else if justify == 1 { justify = 0; }
+    }
+    let mut main_pos = if row { cx } else { cy };
+    let mut gap_extra = 0.0;
+    if container_main >= 0.0 {
+        let free = container_main - main_used;
+        if free > 0.0 {
+            if justify == 1 {
+                main_pos += free;
+            } else if justify == 2 {
+                main_pos += free / 2.0;
+            } else if justify == 3 && count > 1 {
+                gap_extra = free / ((count - 1) as f64);
+            } else if justify == 4 {
+                gap_extra = free / (count as f64);
+                main_pos += gap_extra / 2.0;
+            } else if justify == 5 {
+                gap_extra = free / ((count + 1) as f64);
+                main_pos += gap_extra;
+            }
+        }
+    }
+    // Place items.
+    let mut k6 = 0;
+    while k6 < count {
+        let idx = start + k6;
+        let item = order_idx[idx];
+        let enode = item_node[item];
+        let ibox = item_box[k6];
+        let align = if enode >= 0 { lay_flex_align(cs, node, enode) } else { 1 };
+        let mut cross_pos = cross_cursor;
+        if align == 2 {
+            cross_pos += line_cross - item_cross[k6];
+        } else if align == 3 || align == 4 {
+            cross_pos += (line_cross - item_cross[k6]) / 2.0;
+        }
+        if row {
+            // stretch: auto-height item fills line cross size
+            if align == 0 && enode >= 0 {
+                let e = lay_edges(cs, enode, cw);
+                if lay_spec_ch(cs, enode, definite_ch, &e) < 0.0 {
+                    let target_h = lay_max(0.0, line_cross - lay.mt[ibox] - lay.mb[ibox]);
+                    lay.ch[ibox] = lay_max(0.0, target_h - e.pt - e.pb - e.bt - e.bb);
+                    lay.h[ibox] = target_h;
+                }
+            }
+            let dx = (main_pos + lay.ml[ibox]) - lay.x[ibox];
+            let dy = (cross_pos + lay.mt[ibox]) - lay.y[ibox];
+            lay_shift_box(&mut *lay, ibox, dx, dy);
+        } else {
+            let dx = (cross_pos + lay.ml[ibox]) - lay.x[ibox];
+            let dy = (main_pos + lay.mt[ibox]) - lay.y[ibox];
+            lay_shift_box(&mut *lay, ibox, dx, dy);
+        }
+        main_pos += lay_max(0.0, final_main[k6]) + extra_main[idx] + main_gap + gap_extra;
+        k6 += 1;
+    }
+    return Edges {
+        mt: line_cross, mr: main_used, mb: 0.0, ml: 0.0,
+        mt_auto: 0, mr_auto: 0, mb_auto: 0, ml_auto: 0,
+        pt: 0.0, pr: 0.0, pb: 0.0, pl: 0.0,
+        bt: 0.0, br: 0.0, bb: 0.0, bl: 0.0,
+    };
+}
+
+// align-items/align-self resolved: 0 stretch 1 start 2 end
+// 3 center 4 baseline (treated as center for block items).
+fn lay_flex_align(cs: &ComputedStyles, container: i32, item: i32) -> i32 {
+    let self_align = cs.align_self[item];
+    if self_align != 0 {
+        return self_align - 1;
+    }
+    return cs.align_items[container];
+}
+
+fn lay_flex_base_main(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+                      node: i32, cw: f64, e: &Edges, depth: i32) -> f64 {
+    if cs.flex_basis[node] >= 0.0 || cs.flex_basis_pct[node] != 0.0 {
+        let mut base = lay_res(cs.flex_basis[node], cs.flex_basis_pct[node], cw);
+        if cs.box_sizing[node] == 1 {
+            base -= e.pl + e.pr + e.bl + e.br;
+        }
+        return lay_clamp_cw(cs, node, cw, e, lay_max(0.0, base));
+    }
+    let spec = lay_spec_cw(cs, node, cw, e);
+    if spec >= 0.0 {
+        return lay_clamp_cw(cs, node, cw, e, spec);
+    }
+    let pref = lay_pref_width(&mut *lay, doc, cs, font, node, depth);
+    return lay_clamp_cw(cs, node, cw, e, pref);
+}
+
+// ---- tables ----
+// Basic auto table layout: column widths from specified cell
+// widths else max preferred cell width, scaled to fit; rows
+// sized by tallest cell; colspan supported, rowspan cells are
+// laid out in their first row and may overflow (documented).
+// border-spacing is a fixed 2px; border-collapse is not
+// modelled (separate borders).
+fn lay_table(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
+             box_id: i32, node: i32, cx: f64, cy: f64, cw: f64, definite_ch: f64,
+             float_floor: i32, cb_box: i32, depth: i32) -> f64 {
+    let spacing = 2.0;
+    let mut y = cy;
+    // Captions first (block layout above the grid).
+    let kids = lay_expand_children(doc, cs, node, 0);
+    let mut ki = 0;
+    while ki < kids.len() {
+        let child = kids[ki];
+        if doc.kinds[child] == 2 && cs.display[child] == 17 {
+            let eff_mt = lay_collapsed_mt(&mut *lay, doc, cs, font, child, cw, depth);
+            let cbox = lay_block(&mut *lay, doc, cs, font, child, box_id, cx, cw,
+                                 definite_ch, y + eff_mt, 0, -1.0, -1.0,
+                                 float_floor, cb_box, depth + 1);
+            y = lay.flow_bottom[cbox] + lay.eff_mb[cbox];
+        }
+        ki += 1;
+    }
+    let rows = lay_table_rows(doc, cs, node);
+    if rows.len() == 0 {
+        // No rows: fall back to flow (stray content).
+        let res = lay_flow(&mut *lay, doc, cs, font, box_id, node, cx, y, cw,
+                           definite_ch, float_floor, cb_box, depth, 0, 0);
+        return (y - cy) + res.height;
+    }
+    // Column widths.
+    let mut col_w: Vec<f64> = Vec::new();
+    let mut col_spec: Vec<i32> = Vec::new();
+    let mut r = 0;
+    while r < rows.len() {
+        let cells = lay_row_cells(doc, cs, rows[r]);
+        let mut col = 0;
+        let mut c = 0;
+        while c < cells.len() {
+            let cell = cells[c];
+            let span = lay_colspan(doc, cell);
+            while col_w.len() < col + span {
+                col_w.push(0.0);
+                col_spec.push(0);
+            }
+            if span == 1 {
+                let e = lay_edges(cs, cell, cw);
+                let spec = lay_spec_cw(cs, cell, cw, &e);
+                let mut want = 0.0;
+                if spec >= 0.0 {
+                    want = spec + e.pl + e.pr + e.bl + e.br;
+                    col_spec[col] = 1;
+                } else {
+                    want = lay_pref_width(&mut *lay, doc, cs, font, cell, depth)
+                        + e.pl + e.pr + e.bl + e.br;
+                }
+                if want > col_w[col] {
+                    col_w[col] = want;
+                }
+            }
+            col += span;
+            c += 1;
+        }
+        r += 1;
+    }
+    let n_cols = col_w.len();
+    if n_cols == 0 {
+        return y - cy;
+    }
+    let mut total = spacing * ((n_cols + 1) as f64);
+    let mut i = 0;
+    while i < n_cols {
+        total += col_w[i];
+        i += 1;
+    }
+    // Scale to fit the table content width: grow unspecified
+    // columns proportionally, shrink all proportionally.
+    if total < cw {
+        let mut growable = 0.0;
+        let mut i2 = 0;
+        while i2 < n_cols {
+            if col_spec[i2] == 0 {
+                growable += col_w[i2];
+            }
+            i2 += 1;
+        }
+        let extra = cw - total;
+        let mut i3 = 0;
+        while i3 < n_cols {
+            if col_spec[i3] == 0 {
+                if growable > 0.0 {
+                    col_w[i3] += extra * col_w[i3] / growable;
+                } else {
+                    col_w[i3] += extra / (n_cols as f64);
+                }
+            }
+            i3 += 1;
+        }
+    } else if total > cw && total > spacing * ((n_cols + 1) as f64) {
+        let avail = cw - spacing * ((n_cols + 1) as f64);
+        let cols_total = total - spacing * ((n_cols + 1) as f64);
+        let mut i4 = 0;
+        while i4 < n_cols {
+            col_w[i4] = col_w[i4] * avail / cols_total;
+            i4 += 1;
+        }
+    }
+    // Rows.
+    y += spacing;
+    let mut r2 = 0;
+    while r2 < rows.len() {
+        let row_node = rows[r2];
+        let row_box = lay_new_box(&mut *lay, row_node, 4, box_id);
+        lay.x[row_box] = cx;
+        lay.y[row_box] = y;
+        lay.cx[row_box] = cx;
+        lay.cy[row_box] = y;
+        lay.cw[row_box] = cw;
+        lay.w[row_box] = cw;
+        let cells = lay_row_cells(doc, cs, row_node);
+        let mut cell_boxes: Vec<i32> = Vec::new();
+        let mut cell_cols: Vec<i32> = Vec::new();
+        let mut row_h = 0.0;
+        let mut col = 0;
+        let mut c = 0;
+        while c < cells.len() {
+            let cell = cells[c];
+            let span = lay_colspan(doc, cell);
+            let mut cell_w = spacing * ((span - 1) as f64);
+            let mut s = 0;
+            while s < span && col + s < n_cols {
+                cell_w += col_w[col + s];
+                s += 1;
+            }
+            let e = lay_edges(cs, cell, cw);
+            let forced_cw = lay_max(0.0, cell_w - e.pl - e.pr - e.bl - e.br);
+            let cbox = lay_block(&mut *lay, doc, cs, font, cell, row_box, 0.0, cw,
+                                 definite_ch, 0.0, 2, forced_cw, -1.0,
+                                 float_floor, cb_box, depth + 1);
+            cell_boxes.push(cbox);
+            cell_cols.push(col);
+            if lay.h[cbox] > row_h {
+                row_h = lay.h[cbox];
+            }
+            col += span;
+            c += 1;
+        }
+        // Place cells, stretch to row height, middle-align
+        // content (UA vertical-align for cells).
+        let mut c2 = 0;
+        while c2 < cell_boxes.len() {
+            let cbox = cell_boxes[c2];
+            let col2 = cell_cols[c2];
+            let mut cell_x = cx + spacing;
+            let mut cc = 0;
+            while cc < col2 {
+                cell_x += col_w[cc] + spacing;
+                cc += 1;
+            }
+            let content_h = lay.h[cbox];
+            let dy_content = (row_h - content_h) / 2.0;
+            let dx = cell_x - lay.x[cbox];
+            let dy = y - lay.y[cbox];
+            lay_shift_box(&mut *lay, cbox, dx, dy);
+            if dy_content > 0.5 {
+                // shift descendants + runs, not the cell box
+                let last = lay.sub_end[cbox];
+                lay_shift_range(&mut *lay, cbox + 1, last, 0.0, dy_content);
+                let mut rr = 0;
+                while rr < lay.run_node.len() {
+                    if lay.run_box[rr] == cbox {
+                        lay.run_y[rr] = lay.run_y[rr] + dy_content;
+                    }
+                    rr += 1;
+                }
+            }
+            lay.h[cbox] = row_h;
+            lay.ch[cbox] = lay_max(0.0, row_h - (lay.h[cbox] - lay.ch[cbox]));
+            c2 += 1;
+        }
+        lay.h[row_box] = row_h;
+        lay.ch[row_box] = row_h;
+        lay_finish_box(&mut *lay, row_box);
+        y += row_h + spacing;
+        r2 += 1;
+    }
+    return y - cy;
+}
+
+// ---- absolute / fixed positioning ----
+fn lay_process_abs(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font) {
+    let mut qi = 0;
+    while qi < lay.q_len {
+        let node = lay.q_node[qi];
+        let fixed = lay.q_fixed[qi];
+        let cb = lay.q_cb[qi];
+        let sx = lay.q_sx[qi];
+        let sy = lay.q_sy[qi];
+        qi += 1;
+        if cs.display[node] == 2 {
+            continue;
+        }
+        // Containing block: padding box of cb, or viewport.
+        let mut cb_x = 0.0;
+        let mut cb_y = 0.0;
+        let mut cb_w = lay.viewport_w;
+        let mut cb_h = lay.viewport_h;
+        let mut parent_box = lay.root;
+        if fixed == 0 && cb >= 0 {
+            let cb_node = lay.node[cb];
+            let bl = if cb_node >= 0 { cs.border_left_width[cb_node] } else { 0.0 };
+            let br = if cb_node >= 0 { cs.border_right_width[cb_node] } else { 0.0 };
+            let bt = if cb_node >= 0 { cs.border_top_width[cb_node] } else { 0.0 };
+            let bb = if cb_node >= 0 { cs.border_bottom_width[cb_node] } else { 0.0 };
+            cb_x = lay.x[cb] + bl;
+            cb_y = lay.y[cb] + bt;
+            cb_w = lay.w[cb] - bl - br;
+            cb_h = lay.h[cb] - bt - bb;
+            parent_box = cb;
+        }
+        let e = lay_edges(cs, node, cb_w);
+        let has_left = cs.offset_left_auto[node] == 0;
+        let has_right = cs.offset_right_auto[node] == 0;
+        let has_top = cs.offset_top_auto[node] == 0;
+        let has_bottom = cs.offset_bottom_auto[node] == 0;
+        let left = lay_res(cs.offset_left[node], cs.offset_left_pct[node], cb_w);
+        let right = lay_res(cs.offset_right[node], cs.offset_right_pct[node], cb_w);
+        let top = lay_res(cs.offset_top[node], cs.offset_top_pct[node], cb_h);
+        let bottom = lay_res(cs.offset_bottom[node], cs.offset_bottom_pct[node], cb_h);
+        let ml = if e.ml_auto == 1 { 0.0 } else { e.ml };
+        let mr = if e.mr_auto == 1 { 0.0 } else { e.mr };
+        let mt = if e.mt_auto == 1 { 0.0 } else { e.mt };
+        let mb = if e.mb_auto == 1 { 0.0 } else { e.mb };
+        let spec_w = lay_spec_cw(cs, node, cb_w, &e);
+        let spec_h = lay_spec_ch(cs, node, cb_h, &e);
+        let mut forced_cw = -1.0;
+        let mut mode = 1; // shrink-to-fit
+        if spec_w >= 0.0 {
+            forced_cw = lay_clamp_cw(cs, node, cb_w, &e, spec_w);
+            mode = 2;
+        } else if has_left && has_right {
+            forced_cw = lay_max(0.0, cb_w - left - right - ml - mr
+                - e.pl - e.pr - e.bl - e.br);
+            forced_cw = lay_clamp_cw(cs, node, cb_w, &e, forced_cw);
+            mode = 2;
+        }
+        let mut forced_ch = -1.0;
+        if spec_h >= 0.0 {
+            forced_ch = lay_clamp_ch(cs, node, cb_h, &e, spec_h);
+        } else if has_top && has_bottom {
+            forced_ch = lay_max(0.0, cb_h - top - bottom - mt - mb
+                - e.pt - e.pb - e.bt - e.bb);
+            forced_ch = lay_clamp_ch(cs, node, cb_h, &e, forced_ch);
+        }
+        let avail_w = lay_max(0.0, cb_w - (if has_left { left } else { 0.0 })
+            - (if has_right { right } else { 0.0 }));
+        let box_id = lay_block(&mut *lay, doc, cs, font, node, parent_box, 0.0,
+                               avail_w, cb_h, 0.0, mode, forced_cw, forced_ch,
+                               lay.f_len, parent_box, 1);
+        let mut bx = sx;
+        let mut by = sy;
+        if has_left {
+            bx = cb_x + left + ml;
+            if has_right && spec_w >= 0.0 && e.ml_auto == 1 && e.mr_auto == 1 {
+                // centred abs box
+                bx = cb_x + left + (cb_w - left - right - lay.w[box_id]) / 2.0;
+            }
+        } else if has_right {
+            bx = cb_x + cb_w - right - mr - lay.w[box_id];
+        }
+        if has_top {
+            by = cb_y + top + mt;
+            if has_bottom && spec_h >= 0.0 && e.mt_auto == 1 && e.mb_auto == 1 {
+                by = cb_y + top + (cb_h - top - bottom - lay.h[box_id]) / 2.0;
+            }
+        } else if has_bottom {
+            by = cb_y + cb_h - bottom - mb - lay.h[box_id];
+        }
+        let dx = bx - lay.x[box_id];
+        let dy = by - lay.y[box_id];
+        lay_shift_box(&mut *lay, box_id, dx, dy);
+        lay.abs_count += 1;
+    }
+}
+
+// ---- entry point ----
+pub fn lay_document(doc: &Document, cs: &ComputedStyles, font: &Font,
+                    vw: f64, vh: f64) -> Layout {
+    let images = img_arena_new();
+    return lay_document_images(doc, cs, font, vw, vh, &images);
+}
+
+// Layout with decoded images: <img> intrinsic size comes from
+// the image arena (keyed by DOM node id) when attributes do
+// not specify it.
+pub fn lay_document_images(doc: &Document, cs: &ComputedStyles, font: &Font,
+                           vw: f64, vh: f64, images: &Images) -> Layout {
+    let mut lay = lay_new(doc.kinds.len(), vw, vh);
+    let mut ii = 0;
+    while ii < images.node.len() {
+        let n = images.node[ii];
+        if n >= 0 && n < lay.img_intr_w.len() {
+            lay.img_intr_w[n] = images.w[ii] as f64;
+            lay.img_intr_h[n] = images.h[ii] as f64;
+        }
+        ii += 1;
+    }
+    let html = doc.html;
+    if html >= 0 {
+        let root = lay_block(&mut lay, doc, cs, font, html, -1, 0.0, vw, vh, 0.0,
+                             0, -1.0, -1.0, 0, -1, 0);
+        lay.root = root;
+        // Root margin collapsing: body's top margin collapses
+        // through <html> and offsets the whole canvas.
+        if lay.eff_mt[root] > 0.0 {
+            let dy = lay.eff_mt[root];
+            lay_shift_box(&mut lay, root, 0.0, dy);
+        }
+        lay_process_abs(&mut lay, doc, cs, font);
+        let mut page_h = lay.y[root] + lay.h[root] + lay_max(0.0, lay.eff_mb[root]);
+        if page_h < vh {
+            page_h = vh;
+        }
+        lay.page_height = page_h;
+    } else {
+        lay.page_height = vh;
+    }
+    return lay;
+}
+
+// First live box for a DOM node, or -1.
+pub fn lay_box_for_node(lay: &Layout, node: i32) -> i32 {
+    let mut b = 0;
+    while b < lay.node.len() {
+        if lay.node[b] == node && lay.kind[b] != 9 {
+            return b;
+        }
+        b += 1;
+    }
+    return -1;
+}
+
+pub fn lay_live_box_count(lay: &Layout) -> i32 {
+    if lay.root < 0 {
+        return 0;
+    }
+    let mut count = 0;
+    let mut stack: Vec<i32> = Vec::new();
+    let mut top = 0;
+    stack.push(lay.root);
+    top = 1;
+    while top > 0 {
+        top -= 1;
+        let b = stack[top];
+        if lay.kind[b] != 9 {
+            count += 1;
+        }
+        let mut child = lay.first_child[b];
+        while child >= 0 {
+            if top < stack.len() {
+                stack[top] = child;
+            } else {
+                stack.push(child);
+            }
+            top += 1;
+            child = lay.next_sibling[child];
+        }
+    }
+    return count;
+}
+
+#[test]
+fn lay_simple_page() {
+    let doc = html_parse("<html><body><p>hi</p></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    assert!(lay.root >= 0);
+    assert!(lay.run_node.len() >= 1);
+}
+
+// ---- tests ----
+
+fn lay_near(a: f64, b: f64) -> bool {
+    return css_abs_f64(a - b) < 0.6;
+}
+
+#[test]
+fn lay_block_centering_and_margin_collapse() {
+    let doc = html_parse("<html><head><style>body{margin:0} .c{width:200px;margin:0 auto;padding:10px;box-sizing:border-box} p{margin:20px 0}</style></head><body><div class=c><p>one</p><p>two</p></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let div = lay_box_for_node(&lay, dom_by_tag(&doc, "div")[0]);
+    assert!(lay_near(lay.x[div], 300.0)); // (800-200)/2 auto margins
+    assert!(lay_near(lay.w[div], 200.0));
+    assert!(lay_near(lay.cw[div], 180.0)); // border-box padding
+    let ps = dom_by_tag(&doc, "p");
+    let p1 = lay_box_for_node(&lay, ps[0]);
+    let p2 = lay_box_for_node(&lay, ps[1]);
+    // sibling margins collapse: gap 20, not 40
+    assert!(lay_near(lay.y[p2] - (lay.y[p1] + lay.h[p1]), 20.0));
+    // parent padding stops parent/child collapse: p1 margin inside
+    assert!(lay_near(lay.y[p1] - lay.cy[div], 20.0));
+}
+
+#[test]
+fn lay_parent_child_margin_collapse() {
+    let doc = html_parse("<html><head><style>body{margin:0} div{margin-top:10px} p{margin-top:30px}</style></head><body><div><p>x</p></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let div = lay_box_for_node(&lay, dom_by_tag(&doc, "div")[0]);
+    let p = lay_box_for_node(&lay, dom_by_tag(&doc, "p")[0]);
+    // collapsed margin max(10,30)=30 offsets both boxes together
+    assert!(lay_near(lay.y[div], 30.0));
+    assert!(lay_near(lay.y[p], 30.0));
+}
+
+#[test]
+fn lay_inline_wrap_and_align() {
+    let doc = html_parse("<html><head><style>body{margin:0} div{width:150px;text-align:center}</style></head><body><div>alpha beta gamma delta epsilon zeta eta theta</div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    assert!(lay.line_count >= 3);
+    assert!(lay.run_node.len() >= 8);
+    // first run is centred: its line does not start at x=0
+    assert!(lay.run_x[0] > 1.0);
+    // no run overflows the 150px box by more than a word
+    let mut r = 0;
+    while r < lay.run_node.len() {
+        assert!(lay.run_x[r] + lay.run_w[r] <= 151.0);
+        r += 1;
+    }
+}
+
+#[test]
+fn lay_flex_row_grow_gap_justify() {
+    let doc = html_parse("<html><head><style>body{margin:0} .f{display:flex;gap:10px;width:400px} .a{width:100px;height:20px} .b{flex:1;height:20px} .c{width:50px;height:20px}</style></head><body><div class=f><div class=a></div><div class=b></div><div class=c></div></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let divs = dom_by_tag(&doc, "div");
+    let a = lay_box_for_node(&lay, divs[1]);
+    let b = lay_box_for_node(&lay, divs[2]);
+    let c = lay_box_for_node(&lay, divs[3]);
+    assert!(lay_near(lay.x[a], 0.0));
+    assert!(lay_near(lay.x[b], 110.0)); // 100 + gap
+    assert!(lay_near(lay.w[b], 230.0)); // flex:1 absorbs 400-100-50-2*10
+    assert!(lay_near(lay.x[c], 350.0));
+    assert!(lay_near(lay.x[c] + lay.w[c], 400.0));
+}
+
+#[test]
+fn lay_flex_column_and_wrap() {
+    let doc = html_parse("<html><head><style>body{margin:0} .f{display:flex;flex-direction:column;gap:5px;width:200px} .i{height:30px} .w{display:flex;flex-wrap:wrap;width:150px} .j{width:100px;height:10px}</style></head><body><div class=f><div class=i></div><div class=i></div></div><div class=w><div class=j></div><div class=j></div></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let divs = dom_by_tag(&doc, "div");
+    let i1 = lay_box_for_node(&lay, divs[1]);
+    let i2 = lay_box_for_node(&lay, divs[2]);
+    assert!(lay_near(lay.w[i1], 200.0)); // align stretch
+    assert!(lay_near(lay.y[i2] - lay.y[i1], 35.0)); // 30 + gap
+    let j1 = lay_box_for_node(&lay, divs[4]);
+    let j2 = lay_box_for_node(&lay, divs[5]);
+    assert!(lay.y[j2] > lay.y[j1]); // wrapped to second line
+    assert!(lay_near(lay.x[j2], 0.0));
+}
+
+#[test]
+fn lay_float_clear_and_intrusion() {
+    let doc = html_parse("<html><head><style>body{margin:0} .fl{float:left;width:100px;height:60px} p{margin:0} .after{clear:both}</style></head><body><div class=fl></div><p>word word word word word word word word word word word word word word word word word word word word</p><div class=after>below</div></body></html>");
+    let cs = sty_compute(&doc, 400.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 400.0, 600.0);
+    assert_eq!(lay.float_count, 1);
+    // first text run is pushed right of the float
+    assert!(lay.run_x[0] >= 99.0);
+    let divs = dom_by_tag(&doc, "div");
+    let after = lay_box_for_node(&lay, divs[1]);
+    assert!(lay.y[after] >= 59.0); // cleared below the 60px float
+}
+
+#[test]
+fn lay_positioning() {
+    let doc = html_parse("<html><head><style>body{margin:0} .rel{position:relative;width:300px;height:200px} .abs{position:absolute;right:10px;bottom:20px;width:50px;height:40px} .fix{position:fixed;left:5px;top:7px;width:10px;height:10px} .shift{position:relative;left:15px;top:3px;height:10px}</style></head><body><div class=rel><div class=abs></div></div><div class=fix></div><div class=shift></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let divs = dom_by_tag(&doc, "div");
+    let abs_box = lay_box_for_node(&lay, divs[1]);
+    assert!(lay_near(lay.x[abs_box], 240.0)); // 300-10-50
+    assert!(lay_near(lay.y[abs_box], 140.0)); // 200-20-40
+    let fix_box = lay_box_for_node(&lay, divs[2]);
+    assert!(lay_near(lay.x[fix_box], 5.0));
+    assert!(lay_near(lay.y[fix_box], 7.0));
+    let shift_box = lay_box_for_node(&lay, divs[3]);
+    assert!(lay_near(lay.x[shift_box], 15.0));
+    assert!(lay_near(lay.y[shift_box], 203.0)); // flow y 200 + offset 3
+}
+
+#[test]
+fn lay_table_and_list() {
+    let doc = html_parse("<html><head><style>body{margin:0} table{width:400px} td{padding:5px}</style></head><body><table><tr><td>a</td><td>bb</td></tr><tr><td>ccc</td><td>d</td></tr></table><ol><li>one</li><li>two</li></ol></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let tds = dom_by_tag(&doc, "td");
+    let td0 = lay_box_for_node(&lay, tds[0]);
+    let td1 = lay_box_for_node(&lay, tds[1]);
+    let td2 = lay_box_for_node(&lay, tds[2]);
+    assert!(lay.x[td1] > lay.x[td0] + 50.0);
+    assert!(lay.y[td2] > lay.y[td0]);
+    assert!(lay_near(lay.x[td2], lay.x[td0]));
+    // ordered list markers "1." "2."
+    assert_eq!(lay.mk_text.len(), 2);
+    assert_eq!(lay.mk_text[0].clone(), "1.");
+    assert_eq!(lay.mk_text[1].clone(), "2.");
+}
+
+#[test]
+fn lay_replaced_and_inline_block() {
+    let doc = html_parse("<html><head><style>body{margin:0} .ib{display:inline-block;width:80px;height:30px}</style></head><body><p><img width=120 height=60 alt=x> <span class=ib></span> text</p></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let img = lay_box_for_node(&lay, dom_by_tag(&doc, "img")[0]);
+    assert!(lay_near(lay.w[img], 120.0));
+    assert!(lay_near(lay.h[img], 60.0));
+    let ib = lay_box_for_node(&lay, dom_by_tag(&doc, "span")[0]);
+    assert!(lay_near(lay.w[ib], 80.0));
+    assert!(lay.x[ib] > 115.0);
+}
+
+#[test]
+fn lay_display_none_and_contents() {
+    let doc = html_parse("<html><head><style>body{margin:0} .gone{display:none} .contents{display:contents}</style></head><body><div class=gone><p>hidden</p></div><div class=contents><p>shown</p></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    assert_eq!(lay.run_node.len(), 1);
+    assert_eq!(lay.run_text[0].clone(), "shown");
+}
+
+pub fn lay_read_fixture(path: &str) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(s) => {
+            return s.clone();
+        }
+        Err(e) => {
+            assert!(false);
+            return String::from("");
+        },
+    }
+}
+
+#[test]
+fn lay_fixture_example_com() {
+    let html = lay_read_fixture("tests/fixtures/example.html");
+    let doc = html_parse(&html);
+    let cs = sty_compute(&doc, 1280.0, 800.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 1280.0, 800.0);
+    let body = lay_box_for_node(&lay, doc.body);
+    // max-width 26em=416 content + 2em padding each side = 480,
+    // centred by auto margins in a 1280 viewport.
+    assert!(lay_near(lay.w[body], 480.0));
+    assert!(lay_near(lay.x[body], 400.0));
+    assert!(lay_near(lay.cw[body], 416.0));
+    assert!(lay_near(lay.cx[body], 432.0));
+    // padding-top 25vh = 200: text starts there (p margin
+    // collapses into the padding edge, so first line ~200).
+    assert!(lay.run_y[0] > 200.0 && lay.run_y[0] < 240.0);
+    assert!(lay.line_count >= 3 && lay.line_count <= 6);
+}
+
+#[test]
+fn lay_fixture_wikipedia() {
+    let html = lay_read_fixture("tests/fixtures/wikipedia-web-browser.html");
+    let doc = html_parse(&html);
+    let cs = sty_compute(&doc, 1280.0, 800.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 1280.0, 800.0);
+    assert!(lay_live_box_count(&lay) > 1000);
+    assert!(lay.run_node.len() > 3000);
+    assert!(lay.page_height > 5000.0);
+    let body = lay_box_for_node(&lay, doc.body);
+    assert!(lay_near(lay.x[body], 8.0));
+    assert!(lay_near(lay.y[body], 8.0));
+    assert!(lay_near(lay.w[body], 1264.0));
+    let h1 = lay_box_for_node(&lay, dom_by_tag(&doc, "h1")[0]);
+    assert!(h1 >= 0);
+    assert!(lay_near(lay.h[h1], 38.4)); // 32px font, 1.2 line-height
+    assert!(lay.y[h1] > 100.0);
+}
+

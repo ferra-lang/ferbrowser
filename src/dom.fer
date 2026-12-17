@@ -1,0 +1,667 @@
+// dom — the FerBrowser DOM: a flat arena of parallel columns.
+//
+// Nodes are i32 ids into parallel Vec columns (the proven Ferra
+// idiom from packages/json and packages/ui; Vec<struct> and
+// recursive types do not exist). Ids are stable for the life of
+// the document: nodes are never removed from the arena, so later
+// stages (CSS, layout, JS wrappers) can hold ids safely.
+// Children form a doubly-linked sibling list per parent
+// (first_child/last_child/next_sibling/prev_sibling), so append
+// is O(1) and traversal is iterative — never recursive, because
+// hostile pages nest thousands of elements deep.
+//
+// Node kinds: 0 document, 1 doctype, 2 element, 3 text, 4 comment,
+// 5 document fragment (Stage 5b; never produced by the parser,
+// and appending a fragment moves its children instead).
+// `names[id]` is the tag name (elements, lowercased) or doctype
+// name; `texts[id]` is the character data (text/comment nodes).
+// Attributes live in a second arena: for node id, its attributes
+// are attr_names/attr_values[attr_first[id] .. +attr_count[id]],
+// in source order, names lowercased, duplicates already dropped
+// (first wins, per spec).
+
+pub struct Document {
+    kinds: Vec<i32>,
+    names: Vec<String>,
+    texts: Vec<String>,
+    parents: Vec<i32>,
+    first_child: Vec<i32>,
+    last_child: Vec<i32>,
+    next_sibling: Vec<i32>,
+    prev_sibling: Vec<i32>,
+    attr_first: Vec<i32>,
+    attr_count: Vec<i32>,
+    attr_names: Vec<String>,
+    attr_values: Vec<String>,
+    root: i32, // the document node, always 0
+    html: i32, // <html> element id, or -1
+    head: i32, // <head> element id, or -1
+    body: i32, // <body> element id, or -1
+}
+
+pub fn dom_new() -> Document {
+    let kinds: Vec<i32> = Vec::new();
+    let names: Vec<String> = Vec::new();
+    let texts: Vec<String> = Vec::new();
+    let parents: Vec<i32> = Vec::new();
+    let first_child: Vec<i32> = Vec::new();
+    let last_child: Vec<i32> = Vec::new();
+    let next_sibling: Vec<i32> = Vec::new();
+    let prev_sibling: Vec<i32> = Vec::new();
+    let attr_first: Vec<i32> = Vec::new();
+    let attr_count: Vec<i32> = Vec::new();
+    let attr_names: Vec<String> = Vec::new();
+    let attr_values: Vec<String> = Vec::new();
+    let mut doc = Document {
+        kinds: kinds,
+        names: names,
+        texts: texts,
+        parents: parents,
+        first_child: first_child,
+        last_child: last_child,
+        next_sibling: next_sibling,
+        prev_sibling: prev_sibling,
+        attr_first: attr_first,
+        attr_count: attr_count,
+        attr_names: attr_names,
+        attr_values: attr_values,
+        root: 0,
+        html: -1,
+        head: -1,
+        body: -1,
+    };
+    dom_add_node(&mut doc, 0, "", "");
+    return doc;
+}
+
+// Allocate a node (not yet attached) and return its id.
+pub fn dom_add_node(doc: &mut Document, kind: i32, name: &str, text: &str) -> i32 {
+    let id = doc.kinds.len();
+    doc.kinds.push(kind);
+    doc.names.push(String::from(name));
+    doc.texts.push(String::from(text));
+    doc.parents.push(-1);
+    doc.first_child.push(-1);
+    doc.last_child.push(-1);
+    doc.next_sibling.push(-1);
+    doc.prev_sibling.push(-1);
+    doc.attr_first.push(doc.attr_names.len());
+    doc.attr_count.push(0);
+    return id;
+}
+
+// Append `child` as the last child of `parent`.
+pub fn dom_append_child(doc: &mut Document, parent: i32, child: i32) {
+    doc.parents[child] = parent;
+    let last = doc.last_child[parent];
+    doc.prev_sibling[child] = last;
+    doc.next_sibling[child] = -1;
+    if last >= 0 {
+        doc.next_sibling[last] = child;
+    } else {
+        doc.first_child[parent] = child;
+    }
+    doc.last_child[parent] = child;
+}
+
+// Record an attribute on a node (parser use; appends to the
+// attribute arena, so call before adding attributes to any other
+// node — the parser does, since it finishes a start tag first).
+pub fn dom_add_attr(doc: &mut Document, node: i32, name: &str, value: &str) {
+    if doc.attr_count[node] == 0 {
+        doc.attr_first[node] = doc.attr_names.len();
+    }
+    doc.attr_names.push(String::from(name));
+    doc.attr_values.push(String::from(value));
+    doc.attr_count[node] = doc.attr_count[node] + 1;
+}
+
+pub fn dom_node_count(doc: &Document) -> i32 {
+    return doc.kinds.len();
+}
+
+pub fn dom_kind(doc: &Document, id: i32) -> i32 {
+    return doc.kinds[id];
+}
+
+pub fn dom_name(doc: &Document, id: i32) -> String {
+    return doc.names[id].clone();
+}
+
+pub fn dom_text(doc: &Document, id: i32) -> String {
+    return doc.texts[id].clone();
+}
+
+pub fn dom_parent(doc: &Document, id: i32) -> i32 {
+    return doc.parents[id];
+}
+
+pub fn dom_first_child(doc: &Document, id: i32) -> i32 {
+    return doc.first_child[id];
+}
+
+pub fn dom_next_sibling(doc: &Document, id: i32) -> i32 {
+    return doc.next_sibling[id];
+}
+
+pub fn dom_is_element(doc: &Document, id: i32, tag: &str) -> bool {
+    return doc.kinds[id] == 2 && doc.names[id] == tag;
+}
+
+// Child ids of a node, in document order.
+pub fn dom_children(doc: &Document, id: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut child = doc.first_child[id];
+    while child >= 0 {
+        out.push(child);
+        child = doc.next_sibling[child];
+    }
+    return out;
+}
+
+// Attribute value, or "" if absent (use dom_has_attr to tell
+// "absent" from boolean/empty). Name match is exact; parser
+// lowercases attribute names, so query lowercase.
+pub fn dom_get_attr(doc: &Document, id: i32, name: &str) -> String {
+    let mut i = 0;
+    while i < doc.attr_count[id] {
+        let idx = doc.attr_first[id] + i;
+        if doc.attr_names[idx] == name {
+            return doc.attr_values[idx].clone();
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+pub fn dom_has_attr(doc: &Document, id: i32, name: &str) -> bool {
+    let mut i = 0;
+    while i < doc.attr_count[id] {
+        if doc.attr_names[doc.attr_first[id] + i] == name {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn dom_attr_count(doc: &Document, id: i32) -> i32 {
+    return doc.attr_count[id];
+}
+
+pub fn dom_attr_name(doc: &Document, id: i32, i: i32) -> String {
+    return doc.attr_names[doc.attr_first[id] + i].clone();
+}
+
+pub fn dom_attr_value(doc: &Document, id: i32, i: i32) -> String {
+    return doc.attr_values[doc.attr_first[id] + i].clone();
+}
+
+// All nodes in the subtree rooted at `root` (root included), in
+// document order. Iterative preorder walk over the sibling links,
+// so it stays correct after Stage 5b JS mutations move, insert or
+// detach nodes (arena order is only document order for a freshly
+// parsed, unmutated tree).
+pub fn dom_subtree(doc: &Document, root: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut stack: Vec<i32> = Vec::new();
+    if root >= 0 && root < doc.kinds.len() {
+        stack.push(root);
+    }
+    while stack.len() > 0 {
+        let node = stack[stack.len() - 1];
+        stack.truncate(stack.len() - 1);
+        out.push(node);
+        let mut kids: Vec<i32> = Vec::new();
+        let mut child = doc.first_child[node];
+        while child >= 0 {
+            kids.push(child);
+            child = doc.next_sibling[child];
+        }
+        let mut k = kids.len() - 1;
+        while k >= 0 {
+            stack.push(kids[k]);
+            k -= 1;
+        }
+    }
+    return out;
+}
+
+// All elements in document order (connected tree only).
+pub fn dom_elements(doc: &Document) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let all = dom_subtree(doc, doc.root);
+    let mut i = 0;
+    while i < all.len() {
+        if doc.kinds[all[i]] == 2 {
+            out.push(all[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// All elements with the given tag name, in document order.
+// Tag "*" matches every element.
+pub fn dom_by_tag(doc: &Document, tag: &str) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let els = dom_elements(doc);
+    let mut i = 0;
+    while i < els.len() {
+        if tag == "*" || doc.names[els[i]] == tag {
+            out.push(els[i]);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// First element with this id attribute, or -1.
+pub fn dom_by_id(doc: &Document, wanted: &str) -> i32 {
+    let els = dom_elements(doc);
+    let mut i = 0;
+    while i < els.len() {
+        if dom_has_attr(doc, els[i], "id") &&
+           dom_get_attr(doc, els[i], "id") == wanted {
+            return els[i];
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Concatenated character data of all descendant text nodes
+// (DOM textContent, minus its null/processing-instruction
+// corners). Iterative with an explicit stack.
+pub fn dom_text_content(doc: &Document, id: i32) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    // Stack of node ids to visit; children pushed in reverse so
+    // they pop in document order. Vec has no pop: manual cursor.
+    let mut stack: Vec<i32> = Vec::new();
+    let mut top = 0;
+    stack.push(id);
+    top = 1;
+    while top > 0 {
+        top -= 1;
+        let node = stack[top];
+        if doc.kinds[node] == 3 {
+            byt_push_str(&mut buf, &doc.texts[node].clone());
+        }
+        // Collect children, push reversed.
+        let mut kids: Vec<i32> = Vec::new();
+        let mut child = doc.first_child[node];
+        while child >= 0 {
+            kids.push(child);
+            child = doc.next_sibling[child];
+        }
+        let mut k = kids.len() - 1;
+        while k >= 0 {
+            if top < stack.len() {
+                stack[top] = kids[k];
+            } else {
+                stack.push(kids[k]);
+            }
+            top += 1;
+            k -= 1;
+        }
+    }
+    return byt_to_string(&buf);
+}
+
+// The document's <title> text, or "".
+pub fn dom_title(doc: &Document) -> String {
+    let titles = dom_by_tag(doc, "title");
+    if titles.len() == 0 {
+        return String::from("");
+    }
+    return dom_text_content(doc, titles[0]);
+}
+
+// Indented tree dump for examples and test failures. Text nodes
+// are shown quoted with whitespace collapsed to one line and
+// truncated; this is a debugging view, not serialization.
+pub fn dom_dump(doc: &Document) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    dom_dump_into(doc, doc.root, 0, &mut buf);
+    return byt_to_string(&buf);
+}
+
+fn dom_dump_into(doc: &Document, id: i32, depth: i32, buf: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < depth {
+        byt_push_str(&mut *buf, "  ");
+        i += 1;
+    }
+    let kind = doc.kinds[id];
+    if kind == 0 {
+        byt_push_str(&mut *buf, "#document\n");
+    } else if kind == 1 {
+        byt_push_str(&mut *buf, "<!doctype ");
+        byt_push_str(&mut *buf, &doc.names[id].clone());
+        byt_push_str(&mut *buf, ">\n");
+    } else if kind == 2 {
+        byt_push_str(&mut *buf, "<");
+        byt_push_str(&mut *buf, &doc.names[id].clone());
+        let mut a = 0;
+        while a < doc.attr_count[id] {
+            byt_push_str(&mut *buf, " ");
+            byt_push_str(&mut *buf, &dom_attr_name(doc, id, a));
+            byt_push_str(&mut *buf, "=\"");
+            byt_push_str(&mut *buf, &dom_attr_value(doc, id, a));
+            byt_push_str(&mut *buf, "\"");
+            a += 1;
+        }
+        byt_push_str(&mut *buf, ">\n");
+    } else if kind == 3 {
+        byt_push_str(&mut *buf, "\"");
+        let text = doc.texts[id].clone();
+        let mut j = 0;
+        while j < text.len() && j < 60 {
+            let c = text[j] as i32;
+            if c == 10 || c == 13 || c == 9 {
+                buf.push(32 as u8);
+            } else {
+                buf.push(c as u8);
+            }
+            j += 1;
+        }
+        if text.len() > 60 {
+            byt_push_str(&mut *buf, "...");
+        }
+        byt_push_str(&mut *buf, "\"\n");
+    } else {
+        byt_push_str(&mut *buf, "<!--");
+        byt_push_str(&mut *buf, &doc.texts[id].clone());
+        byt_push_str(&mut *buf, "-->\n");
+    }
+    let mut child = doc.first_child[id];
+    while child >= 0 {
+        dom_dump_into(doc, child, depth + 1, &mut *buf);
+        child = doc.next_sibling[child];
+    }
+}
+
+// ---- Stage 5b mutation API (JS DOM bindings) -----------------
+// Ids stay stable: detached nodes keep their arena row (and any
+// JS wrapper), they just leave the tree. Attribute ranges stay
+// contiguous per node; adding an attribute to a node that already
+// has some relocates its range to the end of the attribute arena
+// (the old range leaks, bounded by mutation count).
+
+// Unlink `node` from its parent/siblings (no-op if detached).
+pub fn dom_detach(doc: &mut Document, node: i32) {
+    let parent = doc.parents[node];
+    if parent < 0 {
+        return;
+    }
+    let prev = doc.prev_sibling[node];
+    let next = doc.next_sibling[node];
+    if prev >= 0 {
+        doc.next_sibling[prev] = next;
+    } else {
+        doc.first_child[parent] = next;
+    }
+    if next >= 0 {
+        doc.prev_sibling[next] = prev;
+    } else {
+        doc.last_child[parent] = prev;
+    }
+    doc.parents[node] = -1;
+    doc.prev_sibling[node] = -1;
+    doc.next_sibling[node] = -1;
+}
+
+// Insert `child` into `parent` before `ref` (ref -1 = append).
+// Detaches `child` first. Caller checks cycles / ref parentage.
+pub fn dom_insert_before(doc: &mut Document, parent: i32,
+                         child: i32, ref_node: i32) {
+    dom_detach(&mut *doc, child);
+    if ref_node < 0 {
+        dom_append_child(&mut *doc, parent, child);
+        return;
+    }
+    let prev = doc.prev_sibling[ref_node];
+    doc.parents[child] = parent;
+    doc.prev_sibling[child] = prev;
+    doc.next_sibling[child] = ref_node;
+    doc.prev_sibling[ref_node] = child;
+    if prev >= 0 {
+        doc.next_sibling[prev] = child;
+    } else {
+        doc.first_child[parent] = child;
+    }
+}
+
+// True if `node` is `ancestor` itself or inside its subtree.
+pub fn dom_contains(doc: &Document, ancestor: i32, node: i32) -> bool {
+    let mut cur = node;
+    let mut guard = 0;
+    while cur >= 0 && guard < 1000000 {
+        if cur == ancestor {
+            return true;
+        }
+        cur = doc.parents[cur];
+        guard += 1;
+    }
+    return false;
+}
+
+// True if walking parents reaches the document node.
+pub fn dom_is_connected(doc: &Document, node: i32) -> bool {
+    return dom_contains(doc, doc.root, node);
+}
+
+// Set/replace an attribute (name already lowercased by caller
+// for HTML elements).
+pub fn dom_set_attr(doc: &mut Document, node: i32,
+                    name: &str, value: &str) {
+    let mut i = 0;
+    while i < doc.attr_count[node] {
+        let idx = doc.attr_first[node] + i;
+        if doc.attr_names[idx] == name {
+            doc.attr_values[idx] = String::from(value);
+            return;
+        }
+        i += 1;
+    }
+    // New attribute: relocate the range so it stays contiguous.
+    let old_first = doc.attr_first[node];
+    let old_count = doc.attr_count[node];
+    let new_first = doc.attr_names.len();
+    let mut k = 0;
+    while k < old_count {
+        let n = doc.attr_names[old_first + k].clone();
+        let v = doc.attr_values[old_first + k].clone();
+        doc.attr_names.push(n);
+        doc.attr_values.push(v);
+        k += 1;
+    }
+    doc.attr_names.push(String::from(name));
+    doc.attr_values.push(String::from(value));
+    doc.attr_first[node] = new_first;
+    doc.attr_count[node] = old_count + 1;
+}
+
+pub fn dom_remove_attr(doc: &mut Document, node: i32, name: &str) {
+    let mut i = 0;
+    while i < doc.attr_count[node] {
+        let idx = doc.attr_first[node] + i;
+        if doc.attr_names[idx] == name {
+            let mut j = i;
+            while j + 1 < doc.attr_count[node] {
+                let a = doc.attr_first[node] + j;
+                let n = doc.attr_names[a + 1].clone();
+                let v = doc.attr_values[a + 1].clone();
+                doc.attr_names[a] = n;
+                doc.attr_values[a] = v;
+                j += 1;
+            }
+            doc.attr_count[node] = doc.attr_count[node] - 1;
+            return;
+        }
+        i += 1;
+    }
+}
+
+pub fn dom_set_text(doc: &mut Document, node: i32, text: &str) {
+    doc.texts[node] = String::from(text);
+}
+
+// Deep-clone the subtree at `src_node` (in `src`) into `doc`;
+// returns the new root id, detached. Iterative; used by
+// cloneNode and by innerHTML fragment parsing (clone out of a
+// throwaway parsed document into the live one).
+pub fn dom_clone_into(doc: &mut Document, src: &Document,
+                      src_node: i32, deep: bool) -> i32 {
+    let root = dom_add_node(&mut *doc, src.kinds[src_node],
+                            &src.names[src_node].clone(),
+                            &src.texts[src_node].clone());
+    let mut a = 0;
+    while a < src.attr_count[src_node] {
+        let idx = src.attr_first[src_node] + a;
+        let n = src.attr_names[idx].clone();
+        let v = src.attr_values[idx].clone();
+        dom_add_attr(&mut *doc, root, &n, &v);
+        a += 1;
+    }
+    if !deep {
+        return root;
+    }
+    // Stack of (src id, dst id) pairs still to expand.
+    let mut stack_src: Vec<i32> = Vec::new();
+    let mut stack_dst: Vec<i32> = Vec::new();
+    stack_src.push(src_node);
+    stack_dst.push(root);
+    while stack_src.len() > 0 {
+        let s = stack_src[stack_src.len() - 1];
+        let d = stack_dst[stack_dst.len() - 1];
+        stack_src.truncate(stack_src.len() - 1);
+        stack_dst.truncate(stack_dst.len() - 1);
+        let mut child = src.first_child[s];
+        while child >= 0 {
+            let copy = dom_add_node(&mut *doc, src.kinds[child],
+                                    &src.names[child].clone(),
+                                    &src.texts[child].clone());
+            let mut b = 0;
+            while b < src.attr_count[child] {
+                let idx = src.attr_first[child] + b;
+                let n = src.attr_names[idx].clone();
+                let v = src.attr_values[idx].clone();
+                dom_add_attr(&mut *doc, copy, &n, &v);
+                b += 1;
+            }
+            dom_append_child(&mut *doc, d, copy);
+            stack_src.push(child);
+            stack_dst.push(copy);
+            child = src.next_sibling[child];
+        }
+    }
+    return root;
+}
+
+// Deep-clone within one document (cloneNode). Separate from
+// dom_clone_into because Ferra will not lend &mut and & of the
+// same Document at once; arena indices stay valid while growing.
+pub fn dom_clone_node(doc: &mut Document, src_node: i32,
+                      deep: bool) -> i32 {
+    let kind = doc.kinds[src_node];
+    let name = doc.names[src_node].clone();
+    let text = doc.texts[src_node].clone();
+    let root = dom_add_node(&mut *doc, kind, &name, &text);
+    let count = doc.attr_count[src_node];
+    let first = doc.attr_first[src_node];
+    let mut a = 0;
+    while a < count {
+        let n = doc.attr_names[first + a].clone();
+        let v = doc.attr_values[first + a].clone();
+        dom_add_attr(&mut *doc, root, &n, &v);
+        a += 1;
+    }
+    if !deep {
+        return root;
+    }
+    let mut stack_src: Vec<i32> = Vec::new();
+    let mut stack_dst: Vec<i32> = Vec::new();
+    stack_src.push(src_node);
+    stack_dst.push(root);
+    while stack_src.len() > 0 {
+        let s = stack_src[stack_src.len() - 1];
+        let d = stack_dst[stack_dst.len() - 1];
+        stack_src.truncate(stack_src.len() - 1);
+        stack_dst.truncate(stack_dst.len() - 1);
+        let mut child = doc.first_child[s];
+        while child >= 0 {
+            let next = doc.next_sibling[child];
+            let ck = doc.kinds[child];
+            let cn = doc.names[child].clone();
+            let ct = doc.texts[child].clone();
+            let copy = dom_add_node(&mut *doc, ck, &cn, &ct);
+            let cc = doc.attr_count[child];
+            let cf = doc.attr_first[child];
+            let mut b = 0;
+            while b < cc {
+                let n = doc.attr_names[cf + b].clone();
+                let v = doc.attr_values[cf + b].clone();
+                dom_add_attr(&mut *doc, copy, &n, &v);
+                b += 1;
+            }
+            dom_append_child(&mut *doc, d, copy);
+            stack_src.push(child);
+            stack_dst.push(copy);
+            child = next;
+        }
+    }
+    return root;
+}
+
+#[test]
+fn dom_mutation_api() {
+    let mut doc = html_parse("<body><p id=a>one</p><p id=b>two</p></body>");
+    let a = dom_by_id(&doc, "a");
+    let b = dom_by_id(&doc, "b");
+    let body = doc.body;
+    // Move b before a: document order must follow the tree.
+    dom_insert_before(&mut doc, body, b, a);
+    let ps = dom_by_tag(&doc, "p");
+    assert_eq!(ps[0], b);
+    assert_eq!(ps[1], a);
+    // Attribute set/remove incl. relocation path.
+    dom_set_attr(&mut doc, a, "class", "x y");
+    dom_set_attr(&mut doc, a, "title", "hi");
+    dom_set_attr(&mut doc, a, "class", "z");
+    assert_eq!(dom_get_attr(&doc, a, "class"), "z");
+    assert_eq!(dom_get_attr(&doc, a, "id"), "a");
+    assert_eq!(dom_attr_count(&doc, a), 3);
+    dom_remove_attr(&mut doc, a, "title");
+    assert!(!dom_has_attr(&doc, a, "title"));
+    assert_eq!(dom_attr_count(&doc, a), 2);
+    // Clone + detach.
+    let copy = dom_clone_node(&mut doc, a, true);
+    assert_eq!(dom_text_content(&doc, copy), "one");
+    assert!(!dom_is_connected(&doc, copy));
+    dom_detach(&mut doc, b);
+    assert_eq!(dom_by_tag(&doc, "p").len(), 1);
+    assert!(dom_contains(&doc, body, a));
+    assert!(!dom_contains(&doc, a, body));
+}
+
+#[test]
+fn dom_arena_basics() {
+    let mut doc = dom_new();
+    let html = dom_add_node(&mut doc, 2, "html", "");
+    dom_append_child(&mut doc, 0, html);
+    let body = dom_add_node(&mut doc, 2, "body", "");
+    dom_append_child(&mut doc, html, body);
+    let p = dom_add_node(&mut doc, 2, "p", "");
+    dom_add_attr(&mut doc, p, "id", "intro");
+    dom_append_child(&mut doc, body, p);
+    let t = dom_add_node(&mut doc, 3, "", "hello");
+    dom_append_child(&mut doc, p, t);
+    assert_eq!(dom_node_count(&doc), 5);
+    assert_eq!(dom_by_id(&doc, "intro"), p);
+    assert_eq!(dom_by_tag(&doc, "p").len(), 1);
+    assert_eq!(dom_text_content(&doc, body), "hello");
+    assert_eq!(dom_children(&doc, html).len(), 1);
+    assert_eq!(dom_get_attr(&doc, p, "id"), "intro");
+    assert!(!dom_has_attr(&doc, p, "class"));
+}

@@ -1,0 +1,575 @@
+// tokenizer — HTML tokenizer (WHATWG subset) producing a token
+// arena. No closures in Ferra, so instead of emitting tokens via
+// callback the tokenizer materializes them; tree construction
+// (parser.fer) then consumes the arena. That also makes the
+// tokenizer independently testable.
+//
+// Token kinds: 0 doctype, 1 start tag, 2 end tag, 3 text,
+// 4 comment. `names` holds the lowercased tag/doctype name,
+// `texts` the character data (text/comment, references already
+// decoded except in raw-text elements), `self_closing` the `/>`
+// flag. Attributes use the same second-arena shape as the DOM.
+//
+// Input preprocessing per spec: CRLF/CR normalize to LF, NUL
+// becomes U+FFFD. Input is assumed UTF-8 (see bytes.fer).
+
+pub struct Tokens {
+    kinds: Vec<i32>,
+    names: Vec<String>,
+    texts: Vec<String>,
+    self_closing: Vec<i32>,
+    attr_first: Vec<i32>,
+    attr_count: Vec<i32>,
+    attr_names: Vec<String>,
+    attr_values: Vec<String>,
+}
+
+fn tok_new() -> Tokens {
+    let kinds: Vec<i32> = Vec::new();
+    let names: Vec<String> = Vec::new();
+    let texts: Vec<String> = Vec::new();
+    let self_closing: Vec<i32> = Vec::new();
+    let attr_first: Vec<i32> = Vec::new();
+    let attr_count: Vec<i32> = Vec::new();
+    let attr_names: Vec<String> = Vec::new();
+    let attr_values: Vec<String> = Vec::new();
+    return Tokens {
+        kinds: kinds,
+        names: names,
+        texts: texts,
+        self_closing: self_closing,
+        attr_first: attr_first,
+        attr_count: attr_count,
+        attr_names: attr_names,
+        attr_values: attr_values,
+    };
+}
+
+fn tok_push(toks: &mut Tokens, kind: i32, name: &str, text: &str, self_closing: i32) -> i32 {
+    let id = toks.kinds.len();
+    toks.kinds.push(kind);
+    toks.names.push(String::from(name));
+    toks.texts.push(String::from(text));
+    toks.self_closing.push(self_closing);
+    toks.attr_first.push(toks.attr_names.len());
+    toks.attr_count.push(0);
+    return id;
+}
+
+fn tok_add_attr(toks: &mut Tokens, tok: i32, name: &str, value: &str) {
+    // Duplicate attributes: first wins (spec).
+    let mut i = 0;
+    while i < toks.attr_count[tok] {
+        if toks.attr_names[toks.attr_first[tok] + i] == name {
+            return;
+        }
+        i += 1;
+    }
+    if toks.attr_count[tok] == 0 {
+        toks.attr_first[tok] = toks.attr_names.len();
+    }
+    toks.attr_names.push(String::from(name));
+    toks.attr_values.push(String::from(value));
+    toks.attr_count[tok] = toks.attr_count[tok] + 1;
+}
+
+fn tok_flush_text(toks: &mut Tokens, buf: &mut Vec<u8>) {
+    if buf.len() > 0 {
+        let text = byt_to_string(&*buf);
+        tok_push(&mut *toks, 3, "", &text, 0);
+        // Clear by replacing: Vec has no clear/truncate in 4.9.0.
+        let fresh: Vec<u8> = Vec::new();
+        *buf = fresh;
+    }
+}
+
+// Elements whose content is raw text (no reference decoding, no
+// markup recognition except the matching end tag).
+fn tok_is_raw(name: &str) -> bool {
+    return name == "script" || name == "style" || name == "xmp" || name == "iframe" || name == "noembed" || name == "noframes";
+}
+
+// Elements whose content is RCDATA (references decoded, only the
+// matching end tag is markup).
+fn tok_is_rcdata(name: &str) -> bool {
+    return name == "title" || name == "textarea";
+}
+
+// Scan raw/RCDATA content starting at `pos` for `</name` followed
+// by whitespace, '/', '>' or EOF. Emits the content as one text
+// token and returns the position of the end tag (or EOF).
+fn tok_scan_raw(toks: &mut Tokens, s: &str, pos: i32, name: &str, decode: bool) -> i32 {
+    let n = s.len();
+    let mut i = pos;
+    let mut end = n;
+    while i < n {
+        if s[i] as i32 == 60 && i + 1<n && s[i + 1] as i32 == 47 && byt_match_ci(s, i + 2, name) {
+            let after = i + 2 + name.len();
+            if after >= n || byt_is_ws(
+                s[after] as i32,
+            ) || s[after] as i32 == 47 || s[after] as i32 == 62 {
+                end = i;
+                break;
+            }
+        }
+        i += 1;
+    }
+    if end > pos {
+        let raw = byt_substr(s, pos, end);
+        if decode {
+            let text = ent_decode_all(&raw);
+            tok_push(&mut *toks, 3, "", &text, 0);
+        } else {
+            tok_push(&mut *toks, 3, "", &raw, 0);
+        }
+    }
+    return end;
+}
+
+// Parse attributes starting after a tag name. Returns the index
+// just past '>', or -1 on EOF inside the tag (token dropped).
+// Sets *self_closing_out via the returned pair's second element:
+// Ferra tuples work, so return (pos, self_closing).
+fn tok_parse_attrs(toks: &mut Tokens, tok: i32, s: &str, pos: i32) -> (i32, i32) {
+    let n = s.len();
+    let mut i = pos;
+    while true {
+        while i < n && byt_is_ws(s[i] as i32) {
+            i += 1;
+        }
+        if i >= n {
+            return (-1, 0);
+        }
+        let c = s[i] as i32;
+        if c == 62 {
+            return (i + 1, 0);
+        }
+        if c == 47 {
+            if i + 1 < n && s[i + 1] as i32 == 62 {
+                return (i + 2, 1);
+            }
+            i += 1; // stray slash: parse error, ignore
+            continue;
+        }
+        // Attribute name: until whitespace, '=', '/', '>'.
+        // A leading '=' is part of the name (spec quirk).
+        let name_start = i;
+        if c == 61 {
+            i += 1;
+        }
+        while i < n {
+            let ch = s[i] as i32;
+            if byt_is_ws(ch) || ch == 61 || ch == 47 || ch == 62 {
+                break;
+            }
+            i += 1;
+        }
+        let attr_name = byt_lower_substr(s, name_start, i);
+        while i < n && byt_is_ws(s[i] as i32) {
+            i += 1;
+        }
+        let mut value = String::from("");
+        if i < n && s[i] as i32 == 61 {
+            i += 1;
+            while i < n && byt_is_ws(s[i] as i32) {
+                i += 1;
+            }
+            if i >= n {
+                return (-1, 0);
+            }
+            let q = s[i] as i32;
+            if q == 34 || q == 39 {
+                i += 1;
+                let mut buf: Vec<u8> = Vec::new();
+                let mut closed = false;
+                while i < n {
+                    let ch = s[i] as i32;
+                    if ch == q {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    if ch == 38 {
+                        let next = ent_decode(s, i, true, &mut buf);
+                        if next >= 0 {
+                            i = next;
+                            continue;
+                        }
+                    }
+                    buf.push(ch as u8);
+                    i += 1;
+                }
+                if !closed {
+                    return (-1, 0);
+                }
+                value = byt_to_string(&buf);
+            } else if q == 62 {
+                // `<a href=>`: missing value, empty string.
+                tok_add_attr(&mut *toks, tok, &attr_name, "");
+                return (i + 1, 0);
+            } else {
+                // Unquoted: until whitespace or '>'. '/' is an
+                // ordinary character here (spec), so
+                // <a href=/x/> has value "/x/" and is not
+                // self-closing.
+                let mut buf: Vec<u8> = Vec::new();
+                while i < n {
+                    let ch = s[i] as i32;
+                    if byt_is_ws(ch) || ch == 62 {
+                        break;
+                    }
+                    if ch == 38 {
+                        let next = ent_decode(s, i, true, &mut buf);
+                        if next >= 0 {
+                            i = next;
+                            continue;
+                        }
+                    }
+                    buf.push(ch as u8);
+                    i += 1;
+                }
+                value = byt_to_string(&buf);
+            }
+        }
+        if attr_name.len() > 0 {
+            tok_add_attr(&mut *toks, tok, &attr_name, &value);
+        }
+    }
+    return (-1, 0);
+}
+
+pub fn tok_tokenize(input: &str) -> Tokens {
+    // Preprocess: CRLF/CR -> LF, NUL -> U+FFFD.
+    let mut norm: Vec<u8> = Vec::new();
+    let mut p = 0;
+    while p < input.len() {
+        let c = input[p] as i32;
+        if c == 13 {
+            norm.push(10 as u8);
+            if p + 1 < input.len() && input[p + 1] as i32 == 10 {
+                p += 1;
+            }
+        } else if c == 0 {
+            byt_push_cp(&mut norm, 65533);
+        } else {
+            norm.push(c as u8);
+        }
+        p += 1;
+    }
+    let s = byt_to_string(&norm);
+    let n = s.len();
+    let mut toks = tok_new();
+    let mut text: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let c = s[i] as i32;
+        if c == 38 {
+            let next = ent_decode(&s, i, false, &mut text);
+            if next >= 0 {
+                i = next;
+            } else {
+                text.push(38 as u8);
+                i += 1;
+            }
+            continue;
+        }
+        if c != 60 {
+            text.push(c as u8);
+            i += 1;
+            continue;
+        }
+        // '<': markup only if followed by letter, '!', '/', '?'.
+        if i + 1 >= n {
+            text.push(60 as u8);
+            i += 1;
+            continue;
+        }
+        let c1 = s[i + 1] as i32;
+        if byt_is_alpha(c1) {
+            // Start tag.
+            tok_flush_text(&mut toks, &mut text);
+            let name_start = i + 1;
+            let mut j = name_start;
+            while j < n {
+                let ch = s[j] as i32;
+                if byt_is_ws(ch) || ch == 47 || ch == 62 {
+                    break;
+                }
+                j += 1;
+            }
+            let name = byt_lower_substr(&s, name_start, j);
+            let tok = tok_push(&mut toks, 1, &name, "", 0);
+            let (after, self_closing) = tok_parse_attrs(&mut toks, tok, &s, j);
+            if after < 0 {
+                // EOF in tag: drop the token (and its attrs stay
+                // orphaned in the arena; counts are per-token).
+                toks.kinds[tok] = 3;
+                toks.texts[tok] = String::from("");
+                i = n;
+                continue;
+            }
+            toks.self_closing[tok] = self_closing;
+            i = after;
+            if name == "plaintext" {
+                if i < n {
+                    let rest = byt_substr(&s, i, n);
+                    tok_push(&mut toks, 3, "", &rest, 0);
+                }
+                i = n;
+            } else if tok_is_raw(&name) {
+                // Self-closing flag is ignored on raw-text
+                // elements (spec): content still follows.
+                i = tok_scan_raw(&mut toks, &s, i, &name, false);
+            } else if tok_is_rcdata(&name) {
+                i = tok_scan_raw(&mut toks, &s, i, &name, true);
+            }
+            continue;
+        }
+        if c1 == 47 {
+            // '</...'
+            if i + 2 < n && byt_is_alpha(s[i + 2] as i32) {
+                tok_flush_text(&mut toks, &mut text);
+                let name_start = i + 2;
+                let mut j = name_start;
+                while j < n {
+                    let ch = s[j] as i32;
+                    if byt_is_ws(ch) || ch == 47 || ch == 62 {
+                        break;
+                    }
+                    j += 1;
+                }
+                let name = byt_lower_substr(&s, name_start, j);
+                // Skip to '>', respecting quoted sections
+                // (attributes on end tags are parse errors and
+                // ignored, but a quoted '>' must not end it).
+                let mut quote = 0;
+                while j < n {
+                    let ch = s[j] as i32;
+                    if quote != 0 {
+                        if ch == quote {
+                            quote = 0;
+                        }
+                    } else if ch == 34 || ch == 39 {
+                        quote = ch;
+                    } else if ch == 62 {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j < n {
+                    tok_push(&mut toks, 2, &name, "", 0);
+                    i = j + 1;
+                } else {
+                    i = n; // EOF in tag: dropped
+                }
+                continue;
+            }
+            if i + 2 < n && s[i + 2] as i32 == 62 {
+                i += 3; // '</>' is dropped entirely
+                continue;
+            }
+            // '</' + other: bogus comment.
+            tok_flush_text(&mut toks, &mut text);
+            let mut j = i + 2;
+            while j < n && s[j] as i32 != 62 {
+                j += 1;
+            }
+            let data = byt_substr(&s, i + 2, j);
+            tok_push(&mut toks, 4, "", &data, 0);
+            i = j + 1;
+            if j >= n {
+                i = n;
+            }
+            continue;
+        }
+        if c1 == 33 {
+            // '<!...'
+            tok_flush_text(&mut toks, &mut text);
+            if byt_match_ci(&s, i + 2, "--") {
+                // Comment. Abrupt closings <!--> and <!---> are
+                // empty comments (spec).
+                let start = i + 4;
+                if start < n && s[start] as i32 == 62 {
+                    tok_push(&mut toks, 4, "", "", 0);
+                    i = start + 1;
+                    continue;
+                }
+                if start + 1 < n && s[start] as i32 == 45 && s[start + 1] as i32 == 62 {
+                    tok_push(&mut toks, 4, "", "", 0);
+                    i = start + 2;
+                    continue;
+                }
+                let mut j = start;
+                let mut found = -1;
+                while j + 2 < n {
+                    if s[j] as i32 == 45 && s[j + 1] as i32 == 45 && s[j + 2] as i32 == 62 {
+                        found = j;
+                        break;
+                    }
+                    // '--!>' also closes (incorrectly-closed-comment).
+                    if s[j] as i32 == 45 && s[j + 1] as i32 == 45 && s[j + 2] as i32 == 33 && j + 3<n && s[j + 3] as i32 == 62 {
+                        found = j;
+                        break;
+                    }
+                    j += 1;
+                }
+                if found >= 0 {
+                    let data = byt_substr(&s, start, found);
+                    tok_push(&mut toks, 4, "", &data, 0);
+                    if s[found + 2] as i32 == 33 {
+                        i = found + 4;
+                    } else {
+                        i = found + 3;
+                    }
+                } else {
+                    let data = byt_substr(&s, start, n);
+                    tok_push(&mut toks, 4, "", &data, 0);
+                    i = n;
+                }
+                continue;
+            }
+            if byt_match_ci(
+                &s,
+                i + 2,
+                "doctype",
+            ) && (i + 9 >= n || byt_is_ws(s[i + 9] as i32) || s[i + 9] as i32 == 62) {
+                let mut j = i + 9;
+                while j < n && byt_is_ws(s[j] as i32) {
+                    j += 1;
+                }
+                let name_start = j;
+                while j < n && !byt_is_ws(s[j] as i32) && s[j] as i32 != 62 {
+                    j += 1;
+                }
+                let name = byt_lower_substr(&s, name_start, j);
+                while j < n && s[j] as i32 != 62 {
+                    j += 1;
+                }
+                tok_push(&mut toks, 0, &name, "", 0);
+                i = j + 1;
+                if j >= n {
+                    i = n;
+                }
+                continue;
+            }
+            // '<!' + other (incl. CDATA in HTML content): bogus comment.
+            let mut j = i + 2;
+            while j < n && s[j] as i32 != 62 {
+                j += 1;
+            }
+            let data = byt_substr(&s, i + 2, j);
+            tok_push(&mut toks, 4, "", &data, 0);
+            i = j + 1;
+            if j >= n {
+                i = n;
+            }
+            continue;
+        }
+        if c1 == 63 {
+            // '<?': bogus comment, data includes the '?'.
+            tok_flush_text(&mut toks, &mut text);
+            let mut j = i + 1;
+            while j < n && s[j] as i32 != 62 {
+                j += 1;
+            }
+            let data = byt_substr(&s, i + 1, j);
+            tok_push(&mut toks, 4, "", &data, 0);
+            i = j + 1;
+            if j >= n {
+                i = n;
+            }
+            continue;
+        }
+        // '<' followed by anything else is literal text.
+        text.push(60 as u8);
+        i += 1;
+    }
+    tok_flush_text(&mut toks, &mut text);
+    return toks;
+}
+
+pub fn tok_count(toks: &Tokens) -> i32 {
+    return toks.kinds.len();
+}
+
+pub fn tok_kind(toks: &Tokens, i: i32) -> i32 {
+    return toks.kinds[i];
+}
+
+pub fn tok_name(toks: &Tokens, i: i32) -> String {
+    return toks.names[i].clone();
+}
+
+pub fn tok_text(toks: &Tokens, i: i32) -> String {
+    return toks.texts[i].clone();
+}
+
+#[test]
+fn tok_basic_tags_and_attrs() {
+    let toks = tok_tokenize("<DIV class=\"a\" id='b' data-x=1 disabled>Hi &amp; bye</DIV>");
+    assert_eq!(tok_count(&toks), 3);
+    assert_eq!(tok_kind(&toks, 0), 1);
+    assert_eq!(tok_name(&toks, 0), "div");
+    assert_eq!(toks.attr_count[0], 4);
+    assert_eq!(toks.attr_values[toks.attr_first[0] + 0].clone(), "a");
+    assert_eq!(toks.attr_values[toks.attr_first[0] + 2].clone(), "1");
+    assert_eq!(toks.attr_values[toks.attr_first[0] + 3].clone(), "");
+    assert_eq!(tok_text(&toks, 1), "Hi & bye");
+    assert_eq!(tok_kind(&toks, 2), 2);
+}
+
+#[test]
+fn tok_comment_doctype_bogus() {
+    let toks = tok_tokenize("<!DOCTYPE html><!-- hi --><?php echo 1; ?><p>x</p>");
+    assert_eq!(tok_kind(&toks, 0), 0);
+    assert_eq!(tok_name(&toks, 0), "html");
+    assert_eq!(tok_kind(&toks, 1), 4);
+    assert_eq!(tok_text(&toks, 1), " hi ");
+    assert_eq!(tok_kind(&toks, 2), 4);
+    assert_eq!(tok_text(&toks, 2), "?php echo 1; ?");
+}
+
+#[test]
+fn tok_raw_and_rcdata() {
+    let toks = tok_tokenize(
+        "<script>if (a<b) { s = \"</p>\"; }</script><title>a &amp; <b> c</title>",
+    );
+    assert_eq!(tok_name(&toks, 0), "script");
+    assert_eq!(tok_text(&toks, 1), "if (a<b) { s = \"</p>\"; }");
+    assert_eq!(tok_kind(&toks, 2), 2);
+    assert_eq!(tok_text(&toks, 4), "a & <b> c");
+}
+
+#[test]
+fn tok_literal_lt_and_dup_attr() {
+    let toks = tok_tokenize("a < b <3 <p id=\"x\" id=\"y\">");
+    assert_eq!(tok_text(&toks, 0), "a < b <3 ");
+    assert_eq!(toks.attr_count[1], 1);
+    assert_eq!(toks.attr_values[toks.attr_first[1]].clone(), "x");
+}
+
+#[test]
+fn tok_unquoted_slash_and_self_closing() {
+    let toks = tok_tokenize("<a href=/x/>t</a><br/><img src=\"i.png\">");
+    assert_eq!(toks.attr_values[toks.attr_first[0]].clone(), "/x/");
+    assert_eq!(toks.self_closing[0], 0);
+    assert_eq!(tok_name(&toks, 3), "br");
+    assert_eq!(toks.self_closing[3], 1);
+}
+
+#[test]
+fn tok_eof_in_tag_dropped() {
+    let toks = tok_tokenize("<p>hi<div class=\"unterminated");
+    assert_eq!(tok_name(&toks, 0), "p");
+    assert_eq!(tok_text(&toks, 1), "hi");
+    // The dropped div became an empty text token; no start tag.
+    let mut starts = 0;
+    let mut i = 0;
+    while i < tok_count(&toks) {
+        if tok_kind(&toks, i) == 1 {
+            starts += 1;
+        }
+        i += 1;
+    }
+    assert_eq!(starts, 1);
+}

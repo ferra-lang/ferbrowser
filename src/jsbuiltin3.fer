@@ -1,0 +1,2192 @@
+// jsbuiltin3 — Number/Boolean/Math/JSON/Error/Promise/Map/Set/
+// Date/WeakMap/WeakSet (ids 500-1399) and Symbol/console/
+// iterator/internal helpers (1500+).
+
+pub fn js_nat_misc(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32, fn_obj: i32) -> JsVal {
+    if id < 700 { return js_nat_number(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
+    if id < 800 { return js_nat_math(&mut *vm, id, this_v, base, argc); }
+    if id < 900 { return js_nat_json(&mut *vm, id, this_v, base, argc); }
+    if id < 1000 { return js_nat_error(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
+    if id < 1100 { return js_nat_promise(&mut *vm, id, this_v, base, argc, new_target); }
+    if id < 1300 { return js_nat_collection(&mut *vm, id, this_v, base, argc, new_target); }
+    return js_nat_date(&mut *vm, id, this_v, base, argc, new_target);
+}
+pub fn js_this_number(vm: &mut JsVm, this_v: &JsVal) -> f64 {
+    if this_v.k == 3 { return this_v.n; }
+    if this_v.k == 5 && vm.o_kind[this_v.o] == JS_O_BOXED && vm.o_box_k[this_v.o] == 3 {
+        return vm.o_num[this_v.o];
+    }
+    js_throw_type(&mut *vm, "Number method called on incompatible receiver");
+    return js_nan();
+}
+pub fn js_nat_number(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32, fn_obj: i32) -> JsVal {
+    let _ = fn_obj;
+    if id == 500 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        let x = if argc == 0 { 0.0 } else { js_to_number(&mut *vm, &arg) };
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        if new_target >= 0 {
+            let v = js_num(x);
+            return js_box_primitive(&mut *vm, &v);
+        }
+        return js_num(x);
+    }
+    if id == 501 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        return js_bool(arg.k == 3 && js_is_nan(arg.n));
+    }
+    if id == 502 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        return js_bool(arg.k == 3 && !js_is_nan(arg.n) && !js_is_inf(arg.n));
+    }
+    if id == 503 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        return js_bool(arg.k == 3 && !js_is_nan(arg.n) && !js_is_inf(arg.n)
+            && arg.n == arg.n.floor());
+    }
+    if id == 504 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        return js_bool(arg.k == 3 && !js_is_nan(arg.n) && !js_is_inf(arg.n)
+            && arg.n == arg.n.floor()
+            && arg.n <= 9007199254740991.0 && arg.n >= -9007199254740991.0);
+    }
+    if id == 505 {
+        let s = js_arg_str(&mut *vm, base, 0, argc);
+        let radix = if argc > 1 { js_to_int32(js_arg_num(&mut *vm, base, 1, argc)) } else { 0 };
+        return js_num(js_parse_int_impl(&mut *vm, &s, radix));
+    }
+    if id == 506 {
+        let s = js_arg_str(&mut *vm, base, 0, argc);
+        return js_num(js_parse_float_impl(&mut *vm, &s));
+    }
+    if id == 600 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        let b = js_to_bool(&*vm, &arg);
+        if new_target >= 0 {
+            let v = js_bool(b);
+            return js_box_primitive(&mut *vm, &v);
+        }
+        return js_bool(b);
+    }
+    if id == 601 || id == 602 {
+        if this_v.k == 2 {
+            if id == 601 {
+                return js_str_val(&mut *vm, String::from(if this_v.n != 0.0 { "true" } else { "false" }));
+            }
+            return js_clone(this_v);
+        }
+        if this_v.k == 5 && vm.o_kind[this_v.o] == JS_O_BOXED && vm.o_box_k[this_v.o] == 2 {
+            let b = vm.o_box_n[this_v.o] != 0.0;
+            if id == 601 {
+                return js_str_val(&mut *vm, String::from(if b { "true" } else { "false" }));
+            }
+            return js_bool(b);
+        }
+        js_throw_type(&mut *vm, "Boolean method called on incompatible receiver");
+        return js_undef();
+    }
+    let x = js_this_number(&mut *vm, this_v);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    if id == 511 || id == 516 {
+        let radix_arg = js_arg_at(&mut *vm, base, 0, argc);
+        let radix = if id == 516 || radix_arg.k == 0 {
+            10
+        } else {
+            js_to_int32(js_to_number(&mut *vm, &radix_arg))
+        };
+        if radix < 2 || radix > 36 {
+            js_throw_range(&mut *vm, "toString() radix must be between 2 and 36");
+            return js_undef();
+        }
+        if radix == 10 {
+            return js_str_val(&mut *vm, js_num_to_string(x));
+        }
+        return js_str_val(&mut *vm, js_num_radix(x, radix));
+    }
+    if id == 515 {
+        return js_num(x);
+    }
+    if id == 512 {
+        let digits = if argc > 0 {
+            js_arg_integer(&mut *vm, base, 0, argc) as i32
+        } else { 0 };
+        if digits < 0 || digits > 100 {
+            js_throw_range(&mut *vm, "toFixed() digits must be between 0 and 100");
+            return js_undef();
+        }
+        return js_str_val(&mut *vm, js_to_fixed(x, digits));
+    }
+    if id == 513 {
+        if argc == 0 || js_arg_at(&mut *vm, base, 0, argc).k == 0 {
+            return js_str_val(&mut *vm, js_num_to_string(x));
+        }
+        let prec = js_arg_integer(&mut *vm, base, 0, argc) as i32;
+        if prec < 1 || prec > 100 {
+            js_throw_range(&mut *vm, "toPrecision() argument must be between 1 and 100");
+            return js_undef();
+        }
+        return js_str_val(&mut *vm, js_to_precision(x, prec));
+    }
+    if id == 514 {
+        let digits = if argc > 0 && js_arg_at(&mut *vm, base, 0, argc).k != 0 {
+            js_arg_integer(&mut *vm, base, 0, argc) as i32
+        } else { -1 };
+        if digits < -1 || digits > 100 {
+            js_throw_range(&mut *vm, "toExponential() argument must be between 0 and 100");
+            return js_undef();
+        }
+        return js_str_val(&mut *vm, js_to_exponential(x, digits));
+    }
+    return js_undef();
+}
+pub fn js_num_radix(x: f64, radix: i32) -> String {
+    if js_is_nan(x) { return String::from("NaN"); }
+    if js_is_inf(x) {
+        return String::from(if x > 0.0 { "Infinity" } else { "-Infinity" });
+    }
+    if x == 0.0 { return String::from("0"); }
+    let neg = x < 0.0;
+    let mut ax = if neg { 0.0 - x } else { x };
+    let int_part = ax.floor();
+    let mut frac = ax - int_part;
+    ax = int_part;
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut rev: Vec<u8> = Vec::new();
+    if ax == 0.0 { rev.push(48); }
+    while ax >= 1.0 {
+        let d = ax - (ax / (radix as f64)).floor() * (radix as f64);
+        rev.push(digits[d as i32] as u8);
+        ax = (ax / (radix as f64)).floor();
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    if neg { buf.push(45); }
+    let mut i = rev.len() - 1;
+    while i >= 0 { buf.push(rev[i]); i -= 1; }
+    if frac > 0.0 {
+        buf.push(46);
+        let mut count = 0;
+        while frac > 0.0 && count < 64 {
+            frac = frac * (radix as f64);
+            let d = frac.floor();
+            buf.push(digits[d as i32] as u8);
+            frac = frac - d;
+            count += 1;
+        }
+    }
+    return byt_to_string(&buf);
+}
+// Round half away from zero at the given decimal position,
+// using the shortest-repr digits (approximation of the exact
+// binary value rounding; documented).
+pub fn js_to_fixed(x: f64, digits: i32) -> String {
+    if js_is_nan(x) { return String::from("NaN"); }
+    if js_is_inf(x) {
+        return String::from(if x > 0.0 { "Infinity" } else { "-Infinity" });
+    }
+    if x >= 100000000000000000000.0 || x <= -100000000000000000000.0 {
+        return js_num_to_string(x);
+    }
+    let scale = (10.0).pow(digits as f64);
+    let neg = x < 0.0;
+    let ax = if neg { 0.0 - x } else { x };
+    let rounded = (ax * scale + 0.5).floor();
+    let int_str = js_int_to_string(rounded);
+    let mut buf: Vec<u8> = Vec::new();
+    if neg { buf.push(45); }
+    if digits == 0 {
+        byt_push_str(&mut buf, &int_str);
+        return byt_to_string(&buf);
+    }
+    let mut padded = int_str.clone();
+    while padded.len() <= digits {
+        let mut b: Vec<u8> = Vec::new();
+        byt_push_str(&mut b, "0");
+        byt_push_str(&mut b, &padded);
+        padded = byt_to_string(&b);
+    }
+    byt_push_str(&mut buf, &byt_substr(&padded, 0, padded.len() - digits));
+    buf.push(46);
+    byt_push_str(&mut buf, &byt_substr(&padded, padded.len() - digits, padded.len()));
+    return byt_to_string(&buf);
+}
+pub fn js_to_exponential(x: f64, digits: i32) -> String {
+    if js_is_nan(x) { return String::from("NaN"); }
+    if js_is_inf(x) {
+        return String::from(if x > 0.0 { "Infinity" } else { "-Infinity" });
+    }
+    if x == 0.0 {
+        if digits <= 0 { return String::from("0e+0"); }
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "0.");
+        let mut i = 0;
+        while i < digits { buf.push(48); i += 1; }
+        byt_push_str(&mut buf, "e+0");
+        return byt_to_string(&buf);
+    }
+    let neg = x < 0.0;
+    let mut ax = if neg { 0.0 - x } else { x };
+    let mut exp = 0;
+    while ax >= 10.0 { ax = ax / 10.0; exp += 1; }
+    while ax < 1.0 { ax = ax * 10.0; exp -= 1; }
+    let prec = if digits < 0 { 16 } else { digits };
+    let mut mant = js_to_fixed(ax, prec);
+    if digits < 0 {
+        // Trim trailing zeros from shortest form.
+        while mant.len() > 0 && (mant[mant.len() - 1] as i32) == 48 {
+            mant = byt_substr(&mant, 0, mant.len() - 1);
+        }
+        if mant.len() > 0 && (mant[mant.len() - 1] as i32) == 46 {
+            mant = byt_substr(&mant, 0, mant.len() - 1);
+        }
+        if mant == "10" {
+            mant = String::from("1");
+            exp += 1;
+        }
+    } else if mant.len() >= 2 && byt_substr(&mant, 0, 2) == "10" {
+        // Rounded up to 10.00: renormalize.
+        mant = js_to_fixed(1.0, prec);
+        exp += 1;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    if neg { buf.push(45); }
+    byt_push_str(&mut buf, &mant);
+    buf.push(101);
+    if exp >= 0 { buf.push(43); }
+    byt_push_str(&mut buf, &format!("{}", exp));
+    return byt_to_string(&buf);
+}
+pub fn js_to_precision(x: f64, prec: i32) -> String {
+    if js_is_nan(x) { return String::from("NaN"); }
+    if js_is_inf(x) {
+        return String::from(if x > 0.0 { "Infinity" } else { "-Infinity" });
+    }
+    if x == 0.0 {
+        if prec == 1 { return String::from("0"); }
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "0.");
+        let mut i = 1;
+        while i < prec { buf.push(48); i += 1; }
+        return byt_to_string(&buf);
+    }
+    let ax = if x < 0.0 { 0.0 - x } else { x };
+    let mut exp = 0;
+    let mut t = ax;
+    while t >= 10.0 { t = t / 10.0; exp += 1; }
+    while t < 1.0 { t = t * 10.0; exp -= 1; }
+    if exp < -6 || exp >= prec {
+        return js_to_exponential(x, prec - 1);
+    }
+    let digits = prec - 1 - exp;
+    return js_to_fixed(x, if digits < 0 { 0 } else { digits });
+}
+
+// ---- Math --------------------------------------------------------------
+pub fn js_atan_impl(x: f64) -> f64 {
+    if js_is_nan(x) { return x; }
+    if js_is_inf(x) {
+        return if x > 0.0 { 1.5707963267948966 } else { -1.5707963267948966 };
+    }
+    let neg = x < 0.0;
+    let mut ax = if neg { 0.0 - x } else { x };
+    let mut add = 0.0;
+    if ax > 1.0 {
+        ax = 1.0 / ax;
+        add = 1.5707963267948966;
+        // atan(x) = pi/2 - atan(1/x)
+        let r = add - js_atan_series(ax);
+        return if neg { 0.0 - r } else { r };
+    }
+    let r = js_atan_series(ax) + add;
+    return if neg { 0.0 - r } else { r };
+}
+pub fn js_atan_series(x: f64) -> f64 {
+    // Argument reduction: atan(x) = 2*atan(x/(1+sqrt(1+x^2)))
+    let mut v = x;
+    let mut factor = 1.0;
+    let mut i = 0;
+    while i < 4 {
+        v = v / (1.0 + (1.0 + v * v).sqrt());
+        factor = factor * 2.0;
+        i += 1;
+    }
+    let v2 = v * v;
+    let mut term = v;
+    let mut sum = v;
+    let mut n = 1;
+    while n < 20 {
+        term = term * v2;
+        let denom = (2 * n + 1) as f64;
+        if n % 2 == 1 {
+            sum = sum - term / denom;
+        } else {
+            sum = sum + term / denom;
+        }
+        n += 1;
+    }
+    return sum * factor;
+}
+pub fn js_nat_math(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32) -> JsVal {
+    let _ = this_v;
+    let x = js_arg_num(&mut *vm, base, 0, argc);
+    let y = js_arg_num(&mut *vm, base, 1, argc);
+    if id == 701 { return js_num(x.abs()); }
+    if id == 702 { return js_num(x.floor()); }
+    if id == 703 { return js_num(x.ceil()); }
+    if id == 704 {
+        if js_is_nan(x) || js_is_inf(x) || x == 0.0 { return js_num(x); }
+        return js_num((x + 0.5).floor());
+    }
+    if id == 705 {
+        if x > 0.0 { return js_num(x.floor()); }
+        return js_num(x.ceil());
+    }
+    if id == 706 {
+        if js_is_nan(x) || x == 0.0 { return js_num(x); }
+        return js_num(if x > 0.0 { 1.0 } else { -1.0 });
+    }
+    if id == 707 { return js_num(x.sqrt()); }
+    if id == 708 {
+        if x < 0.0 { return js_num(0.0 - (0.0 - x).pow(1.0 / 3.0)); }
+        return js_num(x.pow(1.0 / 3.0));
+    }
+    if id == 709 {
+        if y == 0.0 { return js_num(1.0); }
+        if js_is_nan(x) || js_is_nan(y) { return js_num(js_nan()); }
+        if x < 0.0 && y != y.floor() { return js_num(js_nan()); }
+        return js_num(x.pow(y));
+    }
+    if id == 710 { return js_num(x.exp()); }
+    if id == 711 { return js_num(x.exp() - 1.0); }
+    if id == 712 { return js_num(x.log()); }
+    if id == 713 { return js_num(x.log() / 0.6931471805599453); }
+    if id == 714 { return js_num(x.log() / 2.302585092994046); }
+    if id == 715 { return js_num((1.0 + x).log()); }
+    if id == 716 { return js_num(x.sin()); }
+    if id == 717 { return js_num(x.cos()); }
+    if id == 718 { return js_num(x.tan()); }
+    if id == 719 {
+        if x < -1.0 || x > 1.0 { return js_num(js_nan()); }
+        return js_num(js_atan_impl(x / (1.0 - x * x).sqrt()));
+    }
+    if id == 720 {
+        if x < -1.0 || x > 1.0 { return js_num(js_nan()); }
+        return js_num(1.5707963267948966 - js_atan_impl(x / (1.0 - x * x).sqrt()));
+    }
+    if id == 721 { return js_num(js_atan_impl(x)); }
+    if id == 722 {
+        if y > 0.0 { return js_num(js_atan_impl(x / y)); }
+        if y < 0.0 && x >= 0.0 { return js_num(js_atan_impl(x / y) + 3.141592653589793); }
+        if y < 0.0 && x < 0.0 { return js_num(js_atan_impl(x / y) - 3.141592653589793); }
+        if y == 0.0 && x > 0.0 { return js_num(1.5707963267948966); }
+        if y == 0.0 && x < 0.0 { return js_num(-1.5707963267948966); }
+        return js_num(js_nan());
+    }
+    if id == 723 { return js_num((x.exp() - (0.0 - x).exp()) / 2.0); }
+    if id == 724 { return js_num((x.exp() + (0.0 - x).exp()) / 2.0); }
+    if id == 725 {
+        let e = (2.0 * x).exp();
+        return js_num((e - 1.0) / (e + 1.0));
+    }
+    if id == 726 { return js_num((x + (x * x + 1.0).sqrt()).log()); }
+    if id == 727 {
+        if x < 1.0 { return js_num(js_nan()); }
+        return js_num((x + (x * x - 1.0).sqrt()).log());
+    }
+    if id == 728 {
+        if x <= -1.0 || x >= 1.0 {
+            if x == 1.0 { return js_num(js_inf()); }
+            if x == -1.0 { return js_num(0.0 - js_inf()); }
+            return js_num(js_nan());
+        }
+        return js_num(0.5 * ((1.0 + x) / (1.0 - x)).log());
+    }
+    if id == 729 {
+        let mut sum = 0.0;
+        let mut i = 0;
+        while i < argc {
+            let v = js_arg_num(&mut *vm, base, i, argc);
+            if js_is_inf(v) { return js_num(js_inf()); }
+            sum = sum + v * v;
+            i += 1;
+        }
+        return js_num(sum.sqrt());
+    }
+    if id == 730 || id == 731 {
+        let mut result = if id == 730 { js_inf() } else { 0.0 - js_inf() };
+        let mut i = 0;
+        while i < argc {
+            let v = js_arg_num(&mut *vm, base, i, argc);
+            if js_is_nan(v) { return js_num(js_nan()); }
+            if id == 730 {
+                if v < result { result = v; }
+            } else {
+                if v > result { result = v; }
+            }
+            i += 1;
+        }
+        return js_num(result);
+    }
+    if id == 732 {
+        return js_num(js_random(&mut *vm));
+    }
+    if id == 733 {
+        let u = js_to_uint32(x);
+        if u == 0.0 { return js_num(32.0); }
+        let mut n = 0;
+        let mut bit = 2147483648.0;
+        while bit > u {
+            n += 1;
+            bit = bit / 2.0;
+        }
+        return js_num(n as f64);
+    }
+    if id == 734 {
+        let a = js_to_int32(x) as i64;
+        let b = js_to_int32(y) as i64;
+        let product = a * b;
+        return js_num(js_to_int32(product as f64) as f64);
+    }
+    if id == 735 {
+        return js_num((x as f32) as f64);
+    }
+    return js_undef();
+}
+pub fn js_random(vm: &mut JsVm) -> f64 {
+    // xorshift64 seeded once from monotonic time.
+    if vm.rng_state == 0 {
+        vm.rng_state = std::time::monotonic_nanos() ^ 88172645463325252;
+        if vm.rng_state == 0 { vm.rng_state = 88172645463325252; }
+    }
+    let mut s = vm.rng_state;
+    s = s ^ (s << 13);
+    s = s ^ (s >> 7);
+    s = s ^ (s << 17);
+    vm.rng_state = s;
+    let v = s % 9007199254740992;
+    if v < 0 { return ((-v) as f64) / 9007199254740992.0; }
+    return (v as f64) / 9007199254740992.0;
+}
+
+// ---- JSON --------------------------------------------------------------
+pub struct JsJsonParser {
+    src: String,
+    pos: i32,
+    error: String,
+}
+pub fn js_nat_json(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32) -> JsVal {
+    let _ = this_v;
+    if id == 801 {
+        let text = js_arg_str(&mut *vm, base, 0, argc);
+        let mut p = JsJsonParser { src: text, pos: 0, error: String::from("") };
+        let v = js_json_parse_value(&mut *vm, &mut p, 0);
+        js_json_skip_ws(&mut p);
+        if p.error.len() == 0 && p.pos < p.src.len() {
+            p.error = String::from("Unexpected trailing characters");
+        }
+        if p.error.len() > 0 {
+            let msg = p.error.clone();
+            js_throw_syntax(&mut *vm, &msg);
+            return js_undef();
+        }
+        let reviver = js_arg_at(&mut *vm, base, 1, argc);
+        if js_is_callable(&*vm, &reviver) {
+            let holder = js_plain(&mut *vm);
+            let empty = js_intern(&mut *vm, "");
+            js_prop_define(&mut *vm, holder, empty, &v, JS_P_DEF);
+            let hv = js_objv(holder);
+            return js_json_revive(&mut *vm, &hv, empty, &reviver);
+        }
+        return v;
+    }
+    if id == 802 {
+        let value = js_arg_at(&mut *vm, base, 0, argc);
+        let replacer = js_arg_at(&mut *vm, base, 1, argc);
+        let space_arg = js_arg_at(&mut *vm, base, 2, argc);
+        let mut gap = String::from("");
+        if space_arg.k == 3 {
+            let mut n = space_arg.n as i32;
+            if n > 10 { n = 10; }
+            let mut buf: Vec<u8> = Vec::new();
+            let mut i = 0;
+            while i < n { buf.push(32); i += 1; }
+            gap = byt_to_string(&buf);
+        } else if space_arg.k == 4 {
+            let s = vm.strings[space_arg.o].clone();
+            gap = js_str_slice_cp(&s, 0, if js_str_cp_len(&s) > 10 { 10 } else { js_str_cp_len(&s) });
+        }
+        let holder = js_plain(&mut *vm);
+        let empty = js_intern(&mut *vm, "");
+        js_prop_define(&mut *vm, holder, empty, &value, JS_P_DEF);
+        let hv = js_objv(holder);
+        let mut stack: Vec<i32> = Vec::new();
+        let r = js_json_stringify_value(&mut *vm, &hv, empty, &replacer, &gap, "", &mut stack);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        if r.len() == 0 && value.k != 4 {
+            // Distinguish undefined result from empty string via
+            // a sentinel check: stringify returns "" only for
+            // omitted values at top level.
+            let check = js_json_top_omitted(&mut *vm, &value);
+            if check { return js_undef(); }
+        }
+        return js_str_val(&mut *vm, r);
+    }
+    return js_undef();
+}
+pub fn js_json_top_omitted(vm: &mut JsVm, v: &JsVal) -> bool {
+    if v.k == 0 || v.k == 6 { return true; }
+    if v.k == 5 && js_is_callable(&*vm, v) { return true; }
+    return false;
+}
+pub fn js_json_skip_ws(p: &mut JsJsonParser) {
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos] as i32;
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            p.pos += 1;
+        } else {
+            break;
+        }
+    }
+}
+pub fn js_json_parse_value(vm: &mut JsVm, p: &mut JsJsonParser, depth: i32) -> JsVal {
+    if depth > 500 {
+        p.error = String::from("JSON nesting too deep");
+        return js_undef();
+    }
+    js_json_skip_ws(&mut *p);
+    if p.pos >= p.src.len() {
+        p.error = String::from("Unexpected end of JSON input");
+        return js_undef();
+    }
+    let c = p.src[p.pos] as i32;
+    if c == 123 {
+        p.pos += 1;
+        let obj = js_plain(&mut *vm);
+        js_json_skip_ws(&mut *p);
+        if p.pos < p.src.len() && (p.src[p.pos] as i32) == 125 {
+            p.pos += 1;
+            return js_objv(obj);
+        }
+        while true {
+            js_json_skip_ws(&mut *p);
+            if p.pos >= p.src.len() || (p.src[p.pos] as i32) != 34 {
+                p.error = String::from("Expected string key in JSON object");
+                return js_undef();
+            }
+            let key = js_json_parse_string(&mut *p);
+            if p.error.len() > 0 { return js_undef(); }
+            js_json_skip_ws(&mut *p);
+            if p.pos >= p.src.len() || (p.src[p.pos] as i32) != 58 {
+                p.error = String::from("Expected ':' in JSON object");
+                return js_undef();
+            }
+            p.pos += 1;
+            let v = js_json_parse_value(&mut *vm, &mut *p, depth + 1);
+            if p.error.len() > 0 { return js_undef(); }
+            let name = js_intern(&mut *vm, &key);
+            js_prop_define(&mut *vm, obj, name, &v, JS_P_DEF);
+            js_json_skip_ws(&mut *p);
+            if p.pos < p.src.len() && (p.src[p.pos] as i32) == 44 {
+                p.pos += 1;
+                continue;
+            }
+            if p.pos < p.src.len() && (p.src[p.pos] as i32) == 125 {
+                p.pos += 1;
+                break;
+            }
+            p.error = String::from("Expected ',' or '}' in JSON object");
+            return js_undef();
+        }
+        return js_objv(obj);
+    }
+    if c == 91 {
+        p.pos += 1;
+        let arr = js_array_new(&mut *vm, 0);
+        let mut n = 0;
+        js_json_skip_ws(&mut *p);
+        if p.pos < p.src.len() && (p.src[p.pos] as i32) == 93 {
+            p.pos += 1;
+            return js_objv(arr);
+        }
+        while true {
+            let v = js_json_parse_value(&mut *vm, &mut *p, depth + 1);
+            if p.error.len() > 0 { return js_undef(); }
+            js_set_index(&mut *vm, arr, n, &v);
+            n += 1;
+            vm.o_len[arr] = n;
+            js_json_skip_ws(&mut *p);
+            if p.pos < p.src.len() && (p.src[p.pos] as i32) == 44 {
+                p.pos += 1;
+                continue;
+            }
+            if p.pos < p.src.len() && (p.src[p.pos] as i32) == 93 {
+                p.pos += 1;
+                break;
+            }
+            p.error = String::from("Expected ',' or ']' in JSON array");
+            return js_undef();
+        }
+        return js_objv(arr);
+    }
+    if c == 34 {
+        let s = js_json_parse_string(&mut *p);
+        if p.error.len() > 0 { return js_undef(); }
+        return js_str_val(&mut *vm, s);
+    }
+    if byt_substr(&p.src.clone(), p.pos, p.pos + 4) == "true" {
+        p.pos += 4;
+        return js_bool(true);
+    }
+    if byt_substr(&p.src.clone(), p.pos, p.pos + 5) == "false" {
+        p.pos += 5;
+        return js_bool(false);
+    }
+    if byt_substr(&p.src.clone(), p.pos, p.pos + 4) == "null" {
+        p.pos += 4;
+        return js_null();
+    }
+    if c == 45 || js_is_digit(c) {
+        let start = p.pos;
+        if c == 45 { p.pos += 1; }
+        while p.pos < p.src.len() {
+            let ch = p.src[p.pos] as i32;
+            if js_is_digit(ch) || ch == 46 || ch == 101 || ch == 69
+                || ch == 43 || ch == 45 {
+                p.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let text = byt_substr(&p.src.clone(), start, p.pos);
+        let v = js_parse_number(&text);
+        if js_is_nan(v) {
+            p.error = String::from("Invalid JSON number");
+            return js_undef();
+        }
+        return js_num(v);
+    }
+    p.error = String::from("Unexpected token in JSON");
+    return js_undef();
+}
+pub fn js_json_parse_string(p: &mut JsJsonParser) -> String {
+    // p.pos at opening quote.
+    p.pos += 1;
+    let mut buf: Vec<u8> = Vec::new();
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos] as i32;
+        if c == 34 {
+            p.pos += 1;
+            return byt_to_string(&buf);
+        }
+        if c == 92 {
+            p.pos += 1;
+            if p.pos >= p.src.len() { break; }
+            let e = p.src[p.pos] as i32;
+            p.pos += 1;
+            if e == 34 { buf.push(34); }
+            else if e == 92 { buf.push(92); }
+            else if e == 47 { buf.push(47); }
+            else if e == 98 { buf.push(8); }
+            else if e == 102 { buf.push(12); }
+            else if e == 110 { buf.push(10); }
+            else if e == 114 { buf.push(13); }
+            else if e == 116 { buf.push(9); }
+            else if e == 117 {
+                let mut v = 0;
+                let mut i = 0;
+                while i < 4 && p.pos < p.src.len() {
+                    let d = js_digit_val(p.src[p.pos] as i32);
+                    if d < 0 || d > 15 { break; }
+                    v = v * 16 + d;
+                    p.pos += 1; i += 1;
+                }
+                if v >= 55296 && v <= 56319
+                    && p.pos + 1 < p.src.len()
+                    && (p.src[p.pos] as i32) == 92
+                    && (p.src[p.pos + 1] as i32) == 117 {
+                    let save = p.pos;
+                    p.pos += 2;
+                    let mut lo = 0;
+                    let mut i = 0;
+                    while i < 4 && p.pos < p.src.len() {
+                        let d = js_digit_val(p.src[p.pos] as i32);
+                        if d < 0 || d > 15 { break; }
+                        lo = lo * 16 + d;
+                        p.pos += 1; i += 1;
+                    }
+                    if lo >= 56320 && lo <= 57343 {
+                        v = 65536 + (v - 55296) * 1024 + (lo - 56320);
+                    } else {
+                        p.pos = save;
+                    }
+                }
+                byt_push_cp(&mut buf, v);
+            } else {
+                p.error = String::from("Invalid JSON escape");
+                return String::from("");
+            }
+            continue;
+        }
+        if c < 32 {
+            p.error = String::from("Control character in JSON string");
+            return String::from("");
+        }
+        buf.push(c as u8);
+        p.pos += 1;
+    }
+    p.error = String::from("Unterminated JSON string");
+    return String::from("");
+}
+pub fn js_json_revive(vm: &mut JsVm, holder: &JsVal, key: i32, reviver: &JsVal) -> JsVal {
+    let value = js_get(&mut *vm, holder.o, key);
+    if value.k == 5 {
+        if vm.o_kind[value.o] == JS_O_ARRAY {
+            let len = vm.o_len[value.o];
+            let mut i = 0;
+            while i < len {
+                let name = js_index_name(&mut *vm, i);
+                let r = js_json_revive(&mut *vm, &value, name, reviver);
+                if vm.flow == JS_F_THROW { return js_undef(); }
+                if r.k == 0 {
+                    js_delete_index(&mut *vm, value.o, i);
+                } else {
+                    js_set_index(&mut *vm, value.o, i, &r);
+                }
+                i += 1;
+            }
+        } else {
+            let keys = js_own_keys(&mut *vm, value.o, 0);
+            let mut i = 0;
+            while i < keys.len() {
+                let r = js_json_revive(&mut *vm, &value, keys[i], reviver);
+                if vm.flow == JS_F_THROW { return js_undef(); }
+                if r.k == 0 {
+                    js_delete(&mut *vm, value.o, keys[i], false);
+                } else {
+                    js_prop_define(&mut *vm, value.o, keys[i], &r, JS_P_DEF);
+                }
+                i += 1;
+            }
+        }
+    }
+    let key_v = js_strv(key);
+    return js_call2(&mut *vm, reviver, holder, &key_v, &value);
+}
+
+pub fn js_json_quote(s: &str) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.push(34);
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 34 { byt_push_str(&mut buf, "\\\""); }
+        else if c == 92 { byt_push_str(&mut buf, "\\\\"); }
+        else if c == 8 { byt_push_str(&mut buf, "\\b"); }
+        else if c == 12 { byt_push_str(&mut buf, "\\f"); }
+        else if c == 10 { byt_push_str(&mut buf, "\\n"); }
+        else if c == 13 { byt_push_str(&mut buf, "\\r"); }
+        else if c == 9 { byt_push_str(&mut buf, "\\t"); }
+        else if c < 32 {
+            byt_push_str(&mut buf, "\\u00");
+            let hex = "0123456789abcdef";
+            buf.push(hex[c / 16] as u8);
+            buf.push(hex[c % 16] as u8);
+        } else {
+            buf.push(c as u8);
+        }
+        i += 1;
+    }
+    buf.push(34);
+    return byt_to_string(&buf);
+}
+// Returns "" for omitted values (undefined/function/symbol).
+pub fn js_json_stringify_value(vm: &mut JsVm, holder: &JsVal, key: i32, replacer: &JsVal, gap: &str, indent: &str, stack: &mut Vec<i32>) -> String {
+    let mut value = js_get(&mut *vm, holder.o, key);
+    if vm.flow == JS_F_THROW { return String::from(""); }
+    if value.k == 5 {
+        let to_json = js_get_named(&mut *vm, value.o, "toJSON");
+        if js_is_callable(&*vm, &to_json) {
+            let key_v = js_strv(key);
+            value = js_call1(&mut *vm, &to_json, &value, &key_v);
+            if vm.flow == JS_F_THROW { return String::from(""); }
+        }
+    }
+    if js_is_callable(&*vm, replacer) {
+        let key_v = js_strv(key);
+        value = js_call2(&mut *vm, replacer, holder, &key_v, &value);
+        if vm.flow == JS_F_THROW { return String::from(""); }
+    }
+    if value.k == 5 && vm.o_kind[value.o] == JS_O_BOXED {
+        if vm.o_box_k[value.o] == 3 {
+            value = js_num(vm.o_num[value.o]);
+        } else if vm.o_box_k[value.o] == 4 {
+            value = js_strv(vm.o_str[value.o]);
+        } else if vm.o_box_k[value.o] == 2 {
+            value = js_bool(vm.o_box_n[value.o] != 0.0);
+        }
+    }
+    if value.k == 1 { return String::from("null"); }
+    if value.k == 2 {
+        return String::from(if value.n != 0.0 { "true" } else { "false" });
+    }
+    if value.k == 3 {
+        if js_is_nan(value.n) || js_is_inf(value.n) {
+            return String::from("null");
+        }
+        return js_num_to_string(value.n);
+    }
+    if value.k == 4 {
+        return js_json_quote(&vm.strings[value.o].clone());
+    }
+    if value.k != 5 {
+        return String::from("");
+    }
+    if js_is_callable(&*vm, &value) {
+        return String::from("");
+    }
+    let mut i = 0;
+    while i < stack.len() {
+        if stack[i] == value.o {
+            js_throw_type(&mut *vm, "Converting circular structure to JSON");
+            return String::from("");
+        }
+        i += 1;
+    }
+    stack.push(value.o);
+    let mut new_indent_buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut new_indent_buf, indent);
+    byt_push_str(&mut new_indent_buf, gap);
+    let new_indent = byt_to_string(&new_indent_buf);
+    let mut buf: Vec<u8> = Vec::new();
+    if vm.o_kind[value.o] == JS_O_ARRAY {
+        let len = js_array_length(&mut *vm, value.o);
+        buf.push(91);
+        let mut first = true;
+        let mut idx = 0;
+        while idx < len {
+            let name = js_index_name(&mut *vm, idx);
+            let item = js_json_stringify_value(&mut *vm, &value, name, replacer, gap, &new_indent, &mut *stack);
+            if vm.flow == JS_F_THROW {
+                stack.truncate(stack.len() - 1);
+                return String::from("");
+            }
+            if !first { buf.push(44); }
+            first = false;
+            if gap.len() > 0 {
+                buf.push(10);
+                byt_push_str(&mut buf, &new_indent);
+            }
+            if item.len() == 0 {
+                byt_push_str(&mut buf, "null");
+            } else {
+                byt_push_str(&mut buf, &item);
+            }
+            idx += 1;
+        }
+        if gap.len() > 0 && len > 0 {
+            buf.push(10);
+            byt_push_str(&mut buf, indent);
+        }
+        buf.push(93);
+    } else {
+        let mut keys = js_own_keys(&mut *vm, value.o, 0);
+        if replacer.k == 5 && vm.o_kind[replacer.o] == JS_O_ARRAY {
+            let mut filtered: Vec<i32> = Vec::new();
+            let rlen = js_array_length(&mut *vm, replacer.o);
+            let mut j = 0;
+            while j < rlen {
+                let rv = js_get_index(&mut *vm, replacer.o, j);
+                if rv.k == 4 {
+                    filtered.push(js_intern(&mut *vm, &vm.strings[rv.o].clone()));
+                } else if rv.k == 3 {
+                    filtered.push(js_intern(&mut *vm, &js_num_to_string(rv.n)));
+                }
+                j += 1;
+            }
+            keys = filtered;
+        }
+        buf.push(123);
+        let mut first = true;
+        let mut idx = 0;
+        while idx < keys.len() {
+            let item = js_json_stringify_value(&mut *vm, &value, keys[idx], replacer, gap, &new_indent, &mut *stack);
+            if vm.flow == JS_F_THROW {
+                stack.truncate(stack.len() - 1);
+                return String::from("");
+            }
+            if item.len() > 0 {
+                if !first { buf.push(44); }
+                first = false;
+                if gap.len() > 0 {
+                    buf.push(10);
+                    byt_push_str(&mut buf, &new_indent);
+                }
+                byt_push_str(&mut buf, &js_json_quote(&vm.strings[keys[idx]].clone()));
+                buf.push(58);
+                if gap.len() > 0 { buf.push(32); }
+                byt_push_str(&mut buf, &item);
+            }
+            idx += 1;
+        }
+        if gap.len() > 0 && !first {
+            buf.push(10);
+            byt_push_str(&mut buf, indent);
+        }
+        buf.push(125);
+    }
+    stack.truncate(stack.len() - 1);
+    return byt_to_string(&buf);
+}
+// ---- Error ---------------------------------------------------------------
+pub fn js_nat_error(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32, fn_obj: i32) -> JsVal {
+    if id == 901 {
+        if this_v.k != 5 {
+            js_throw_type(&mut *vm, "Error.prototype.toString called on non-object");
+            return js_undef();
+        }
+        let name_v = js_get_named(&mut *vm, this_v.o, "name");
+        let msg_v = js_get_named(&mut *vm, this_v.o, "message");
+        let name = if name_v.k == 0 { String::from("Error") } else { js_to_string(&mut *vm, &name_v) };
+        let msg = if msg_v.k == 0 { String::from("") } else { js_to_string(&mut *vm, &msg_v) };
+        if name.len() == 0 { return js_str_val(&mut *vm, msg.clone()); }
+        if msg.len() == 0 { return js_str_val(&mut *vm, name.clone()); }
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, &name);
+        byt_push_str(&mut buf, ": ");
+        byt_push_str(&mut buf, &msg);
+        return js_str_val(&mut *vm, byt_to_string(&buf));
+    }
+    // Error / subclasses / AggregateError constructors.
+    let proto = if new_target >= 0 {
+        let pn = vm.nm_prototype;
+        let p = js_get(&mut *vm, new_target, pn);
+        if p.k == 5 { p.o } else { vm.proto_error }
+    } else {
+        js_ctor_proto(&mut *vm, fn_obj)
+    };
+    let name = if vm.o_name[fn_obj] >= 0 {
+        js_str_of(&*vm, vm.o_name[fn_obj])
+    } else {
+        String::from("Error")
+    };
+    if id == 902 {
+        let errors_arg = js_arg_at(&mut *vm, base, 0, argc);
+        let msg_arg = js_arg_at(&mut *vm, base, 1, argc);
+        let msg = if msg_arg.k == 0 { String::from("") } else { js_to_string(&mut *vm, &msg_arg) };
+        let obj = js_error_new(&mut *vm, proto, "AggregateError", &msg);
+        let errors = js_iterate_to_array(&mut *vm, &errors_arg);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let ev = js_objv(errors);
+        let en = js_intern(&mut *vm, "errors");
+        js_prop_define(&mut *vm, obj, en, &ev, JS_P_W | JS_P_C);
+        return js_objv(obj);
+    }
+    let msg_arg = js_arg_at(&mut *vm, base, 0, argc);
+    let msg = if msg_arg.k == 0 { String::from("") } else { js_to_string(&mut *vm, &msg_arg) };
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    let obj = js_error_new(&mut *vm, proto, &name, &msg);
+    if argc > 1 {
+        let opts = js_arg_at(&mut *vm, base, 1, argc);
+        if opts.k == 5 && js_has_named(&mut *vm, opts.o, "cause") {
+            let cause = js_get_named(&mut *vm, opts.o, "cause");
+            let cn = js_intern(&mut *vm, "cause");
+            js_prop_define(&mut *vm, obj, cn, &cause, JS_P_W | JS_P_C);
+        }
+    }
+    return js_objv(obj);
+}
+
+// ---- Promise -------------------------------------------------------------
+pub fn js_nat_promise(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32) -> JsVal {
+    if id == 1000 {
+        if new_target < 0 {
+            js_throw_type(&mut *vm, "Promise constructor cannot be invoked without 'new'");
+            return js_undef();
+        }
+        let executor = js_arg_at(&mut *vm, base, 0, argc);
+        if !js_is_callable(&*vm, &executor) {
+            js_throw_type(&mut *vm, "Promise executor is not a function");
+            return js_undef();
+        }
+        let promise = js_promise_new(&mut *vm);
+        if new_target != vm.ctor_promise {
+            let pn = vm.nm_prototype;
+            let p = js_get(&mut *vm, new_target, pn);
+            if p.k == 5 { vm.o_proto[promise] = p.o; }
+        }
+        let resolve = js_make_native(&mut *vm, "", 1900, 1);
+        vm.o_env[resolve] = promise;
+        let reject = js_make_native(&mut *vm, "", 1901, 1);
+        vm.o_env[reject] = promise;
+        let undef = js_undef();
+        let rv = js_objv(resolve);
+        let jv = js_objv(reject);
+        js_call2(&mut *vm, &executor, &undef, &rv, &jv);
+        if vm.flow == JS_F_THROW {
+            let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
+            vm.flow = JS_F_NORMAL;
+            js_promise_reject(&mut *vm, promise, &ev);
+        }
+        return js_objv(promise);
+    }
+    if id == 1001 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        if arg.k == 5 && vm.o_kind[arg.o] == JS_O_PROMISE {
+            return js_clone(&arg);
+        }
+        let p = js_promise_new(&mut *vm);
+        js_promise_resolve(&mut *vm, p, &arg);
+        return js_objv(p);
+    }
+    if id == 1002 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        let p = js_promise_new(&mut *vm);
+        js_promise_reject(&mut *vm, p, &arg);
+        return js_objv(p);
+    }
+    if id == 1007 {
+        let p = js_promise_new(&mut *vm);
+        let resolve = js_make_native(&mut *vm, "", 1900, 1);
+        vm.o_env[resolve] = p;
+        let reject = js_make_native(&mut *vm, "", 1901, 1);
+        vm.o_env[reject] = p;
+        let obj = js_plain(&mut *vm);
+        let pv = js_objv(p);
+        let pn = js_intern(&mut *vm, "promise");
+        js_prop_define(&mut *vm, obj, pn, &pv, JS_P_DEF);
+        let rv = js_objv(resolve);
+        let rn = js_intern(&mut *vm, "resolve");
+        js_prop_define(&mut *vm, obj, rn, &rv, JS_P_DEF);
+        let jv = js_objv(reject);
+        let jn = js_intern(&mut *vm, "reject");
+        js_prop_define(&mut *vm, obj, jn, &jv, JS_P_DEF);
+        return js_objv(obj);
+    }
+    if id >= 1003 && id <= 1006 {
+        return js_promise_combinator(&mut *vm, id, base, argc);
+    }
+    // Prototype methods.
+    if this_v.k != 5 || vm.o_kind[this_v.o] != JS_O_PROMISE {
+        js_throw_type(&mut *vm, "Promise method called on incompatible receiver");
+        return js_undef();
+    }
+    if id == 1010 {
+        let on_f = js_arg_at(&mut *vm, base, 0, argc);
+        let on_r = js_arg_at(&mut *vm, base, 1, argc);
+        let result = js_promise_then(&mut *vm, this_v.o, &on_f, &on_r);
+        return js_objv(result);
+    }
+    if id == 1011 {
+        let on_r = js_arg_at(&mut *vm, base, 0, argc);
+        let undef = js_undef();
+        let result = js_promise_then(&mut *vm, this_v.o, &undef, &on_r);
+        return js_objv(result);
+    }
+    if id == 1012 {
+        let cb = js_arg_at(&mut *vm, base, 0, argc);
+        if !js_is_callable(&*vm, &cb) {
+            let undef = js_undef();
+            let result = js_promise_then(&mut *vm, this_v.o, &undef, &undef);
+            return js_objv(result);
+        }
+        let state = js_plain(&mut *vm);
+        let cbn = js_intern(&mut *vm, "cb");
+        js_prop_define(&mut *vm, state, cbn, &cb, 0);
+        let on_f = js_make_native(&mut *vm, "", 1910, 1);
+        vm.o_env[on_f] = state;
+        let on_r = js_make_native(&mut *vm, "", 1911, 1);
+        vm.o_env[on_r] = state;
+        let fv = js_objv(on_f);
+        let rv = js_objv(on_r);
+        let result = js_promise_then(&mut *vm, this_v.o, &fv, &rv);
+        return js_objv(result);
+    }
+    return js_undef();
+}
+pub fn js_promise_combinator(vm: &mut JsVm, id: i32, base: i32, argc: i32) -> JsVal {
+    let arg = js_arg_at(&mut *vm, base, 0, argc);
+    let result_promise = js_promise_new(&mut *vm);
+    let items = js_iterate_to_array(&mut *vm, &arg);
+    if vm.flow == JS_F_THROW {
+        let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
+        vm.flow = JS_F_NORMAL;
+        js_promise_reject(&mut *vm, result_promise, &ev);
+        return js_objv(result_promise);
+    }
+    let count = vm.o_len[items];
+    if count == 0 {
+        if id == 1006 {
+            let proto = js_ctor_proto(&mut *vm, vm.ctor_aggregate_error);
+            let e = js_error_new(&mut *vm, proto, "AggregateError", "All promises were rejected");
+            let empty = js_array_new(&mut *vm, 0);
+            let ev = js_objv(empty);
+            let en = js_intern(&mut *vm, "errors");
+            js_prop_define(&mut *vm, e, en, &ev, JS_P_W | JS_P_C);
+            let evv = js_objv(e);
+            js_promise_reject(&mut *vm, result_promise, &evv);
+        } else if id != 1004 {
+            let empty = js_array_new(&mut *vm, 0);
+            let ev = js_objv(empty);
+            js_promise_resolve(&mut *vm, result_promise, &ev);
+        }
+        return js_objv(result_promise);
+    }
+    // Shared state object: results array, remaining, errors.
+    let state = js_plain(&mut *vm);
+    let results = js_array_new(&mut *vm, count);
+    let rv = js_objv(results);
+    let rn = js_intern(&mut *vm, "results");
+    js_prop_define(&mut *vm, state, rn, &rv, 0);
+    let errors = js_array_new(&mut *vm, count);
+    let ev = js_objv(errors);
+    let en = js_intern(&mut *vm, "errors");
+    js_prop_define(&mut *vm, state, en, &ev, 0);
+    let rem = js_num(count as f64);
+    let remn = js_intern(&mut *vm, "remaining");
+    js_prop_define(&mut *vm, state, remn, &rem, JS_P_W);
+    let pv = js_objv(result_promise);
+    let pn = js_intern(&mut *vm, "promise");
+    js_prop_define(&mut *vm, state, pn, &pv, 0);
+    let kind_v = js_num(id as f64);
+    let kn = js_intern(&mut *vm, "kind");
+    js_prop_define(&mut *vm, state, kn, &kind_v, 0);
+    let mut i = 0;
+    while i < count {
+        let item = js_get_index(&mut *vm, items, i);
+        let p = js_promise_new(&mut *vm);
+        js_promise_resolve(&mut *vm, p, &item);
+        let on_f = js_make_native(&mut *vm, "", 1920, 1);
+        vm.o_env[on_f] = state;
+        let idx_name = js_intern(&mut *vm, "__idx");
+        let iv = js_num(i as f64);
+        js_prop_define(&mut *vm, on_f, idx_name, &iv, 0);
+        let on_r = js_make_native(&mut *vm, "", 1921, 1);
+        vm.o_env[on_r] = state;
+        js_prop_define(&mut *vm, on_r, idx_name, &iv, 0);
+        let fv = js_objv(on_f);
+        let rv2 = js_objv(on_r);
+        js_promise_then(&mut *vm, p, &fv, &rv2);
+        i += 1;
+    }
+    return js_objv(result_promise);
+}
+// ---- Map / Set / WeakMap / WeakSet ---------------------------------------
+pub fn js_collection_find(vm: &mut JsVm, obj: i32, key: &JsVal) -> i32 {
+    let mut e = vm.o_first_entry[obj];
+    while e >= 0 {
+        if vm.e_aux[e] != 0 {
+            let k = JsVal { k: vm.e_k1[e], n: vm.e_n1[e], o: vm.e_o1[e] };
+            if js_same_value_zero(&*vm, &k, key) {
+                return e;
+            }
+        }
+        e = vm.e_next[e];
+    }
+    return -1;
+}
+pub fn js_collection_set(vm: &mut JsVm, obj: i32, key: &JsVal, value: &JsVal) {
+    let e = js_collection_find(&mut *vm, obj, key);
+    if e >= 0 {
+        vm.e_k2[e] = value.k; vm.e_n2[e] = value.n; vm.e_o2[e] = value.o;
+        return;
+    }
+    let ne = js_entry_alloc(&mut *vm);
+    let mut k = js_clone(key);
+    if k.k == 3 && k.n == 0.0 { k = js_num(0.0); }
+    vm.e_k1[ne] = k.k; vm.e_n1[ne] = k.n; vm.e_o1[ne] = k.o;
+    vm.e_k2[ne] = value.k; vm.e_n2[ne] = value.n; vm.e_o2[ne] = value.o;
+    vm.e_aux[ne] = 1;
+    vm.e_next[ne] = -1;
+    if vm.o_first_entry[obj] < 0 {
+        vm.o_first_entry[obj] = ne;
+    } else {
+        let mut tail = vm.o_first_entry[obj];
+        while vm.e_next[tail] >= 0 { tail = vm.e_next[tail]; }
+        vm.e_next[tail] = ne;
+    }
+}
+pub fn js_collection_size(vm: &mut JsVm, obj: i32) -> i32 {
+    let mut n = 0;
+    let mut e = vm.o_first_entry[obj];
+    while e >= 0 {
+        if vm.e_aux[e] != 0 { n += 1; }
+        e = vm.e_next[e];
+    }
+    return n;
+}
+pub fn js_nat_collection(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32) -> JsVal {
+    // Constructors: 1100 Map, 1150 WeakMap, 1200 Set, 1250 WeakSet.
+    if id == 1100 || id == 1150 || id == 1200 || id == 1250 {
+        if new_target < 0 {
+            js_throw_type(&mut *vm, "Collection constructor cannot be invoked without 'new'");
+            return js_undef();
+        }
+        let kind = if id == 1100 { JS_O_MAP }
+            else if id == 1150 { JS_O_WEAKMAP }
+            else if id == 1200 { JS_O_SET }
+            else { JS_O_WEAKSET };
+        let proto = if id == 1100 { vm.proto_map }
+            else if id == 1150 { vm.proto_weakmap }
+            else if id == 1200 { vm.proto_set }
+            else { vm.proto_weakset };
+        let obj = js_obj_new(&mut *vm, kind, proto);
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        if arg.k != 0 && arg.k != 1 {
+            let items = js_iterate_to_array(&mut *vm, &arg);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            let mut i = 0;
+            while i < vm.o_len[items] {
+                let item = js_get_index(&mut *vm, items, i);
+                if kind == JS_O_MAP || kind == JS_O_WEAKMAP {
+                    if item.k != 5 {
+                        js_throw_type(&mut *vm, "Iterator value is not an entry object");
+                        return js_undef();
+                    }
+                    let k = js_get_index(&mut *vm, item.o, 0);
+                    let v = js_get_index(&mut *vm, item.o, 1);
+                    if kind == JS_O_WEAKMAP && k.k != 5 && k.k != 6 {
+                        js_throw_type(&mut *vm, "Invalid value used as weak map key");
+                        return js_undef();
+                    }
+                    js_collection_set(&mut *vm, obj, &k, &v);
+                } else {
+                    if kind == JS_O_WEAKSET && item.k != 5 && item.k != 6 {
+                        js_throw_type(&mut *vm, "Invalid value used in weak set");
+                        return js_undef();
+                    }
+                    js_collection_set(&mut *vm, obj, &item, &item);
+                }
+                i += 1;
+            }
+        }
+        return js_objv(obj);
+    }
+    // Prototype methods. Determine collection kind from this.
+    if this_v.k != 5 {
+        js_throw_type(&mut *vm, "Collection method called on incompatible receiver");
+        return js_undef();
+    }
+    let obj = this_v.o;
+    let ok = vm.o_kind[obj];
+    if ok != JS_O_MAP && ok != JS_O_SET && ok != JS_O_WEAKMAP && ok != JS_O_WEAKSET {
+        js_throw_type(&mut *vm, "Collection method called on incompatible receiver");
+        return js_undef();
+    }
+    let is_map = ok == JS_O_MAP || ok == JS_O_WEAKMAP;
+    let weak = ok == JS_O_WEAKMAP || ok == JS_O_WEAKSET;
+    let local = id % 50;
+    if local == 1 && is_map {
+        let key = js_arg_at(&mut *vm, base, 0, argc);
+        let e = js_collection_find(&mut *vm, obj, &key);
+        if e < 0 { return js_undef(); }
+        return JsVal { k: vm.e_k2[e], n: vm.e_n2[e], o: vm.e_o2[e] };
+    }
+    if local == 1 && !is_map {
+        let v = js_arg_at(&mut *vm, base, 0, argc);
+        if weak && v.k != 5 && v.k != 6 {
+            js_throw_type(&mut *vm, "Invalid value used in weak set");
+            return js_undef();
+        }
+        js_collection_set(&mut *vm, obj, &v, &v);
+        return js_clone(this_v);
+    }
+    if local == 2 && is_map {
+        let key = js_arg_at(&mut *vm, base, 0, argc);
+        let v = js_arg_at(&mut *vm, base, 1, argc);
+        if weak && key.k != 5 && key.k != 6 {
+            js_throw_type(&mut *vm, "Invalid value used as weak map key");
+            return js_undef();
+        }
+        js_collection_set(&mut *vm, obj, &key, &v);
+        return js_clone(this_v);
+    }
+    if local == 3 {
+        let key = js_arg_at(&mut *vm, base, 0, argc);
+        return js_bool(js_collection_find(&mut *vm, obj, &key) >= 0);
+    }
+    if local == 4 {
+        let key = js_arg_at(&mut *vm, base, 0, argc);
+        let e = js_collection_find(&mut *vm, obj, &key);
+        if e < 0 { return js_bool(false); }
+        vm.e_aux[e] = 0;
+        return js_bool(true);
+    }
+    if local == 5 {
+        let mut e = vm.o_first_entry[obj];
+        while e >= 0 {
+            vm.e_aux[e] = 0;
+            e = vm.e_next[e];
+        }
+        return js_undef();
+    }
+    if local == 6 {
+        let cb = js_arg_at(&mut *vm, base, 0, argc);
+        let this_arg = js_arg_at(&mut *vm, base, 1, argc);
+        // Snapshot entries first (mutation during forEach is
+        // approximated).
+        let snapshot = js_collection_snapshot(&mut *vm, obj);
+        let mut i = 0;
+        while i < vm.o_len[snapshot] {
+            let pair = js_get_index(&mut *vm, snapshot, i);
+            let k = js_get_index(&mut *vm, pair.o, 0);
+            let v = js_get_index(&mut *vm, pair.o, 1);
+            if is_map {
+                js_call3(&mut *vm, &cb, &this_arg, &v, &k, this_v);
+            } else {
+                js_call3(&mut *vm, &cb, &this_arg, &v, &v, this_v);
+            }
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            i += 1;
+        }
+        return js_undef();
+    }
+    if local == 7 || local == 8 || local == 9 {
+        let mode = if local == 7 { 0 } else if local == 8 { 1 } else { 2 };
+        let snapshot = js_collection_snapshot(&mut *vm, obj);
+        let sv = js_objv(snapshot);
+        return js_make_iterator(&mut *vm, &sv, mode, "collection");
+    }
+    if local == 10 {
+        return js_num(js_collection_size(&mut *vm, obj) as f64);
+    }
+    if id >= 1220 && id <= 1225 {
+        return js_set_operation(&mut *vm, id, obj, base, argc);
+    }
+    return js_undef();
+}
+pub fn js_collection_snapshot(vm: &mut JsVm, obj: i32) -> i32 {
+    let arr = js_array_new(&mut *vm, 0);
+    let mut n = 0;
+    let mut e = vm.o_first_entry[obj];
+    while e >= 0 {
+        if vm.e_aux[e] != 0 {
+            let pair = js_array_new(&mut *vm, 2);
+            let k = JsVal { k: vm.e_k1[e], n: vm.e_n1[e], o: vm.e_o1[e] };
+            let v = JsVal { k: vm.e_k2[e], n: vm.e_n2[e], o: vm.e_o2[e] };
+            js_set_index(&mut *vm, pair, 0, &k);
+            js_set_index(&mut *vm, pair, 1, &v);
+            let pv = js_objv(pair);
+            js_set_index(&mut *vm, arr, n, &pv);
+            n += 1;
+        }
+        e = vm.e_next[e];
+    }
+    vm.o_len[arr] = n;
+    return arr;
+}
+pub fn js_set_operation(vm: &mut JsVm, id: i32, obj: i32, base: i32, argc: i32) -> JsVal {
+    let other = js_arg_at(&mut *vm, base, 0, argc);
+    let other_items = js_iterate_to_array(&mut *vm, &other);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    if id == 1223 || id == 1224 || id == 1225 {
+        let snapshot = js_collection_snapshot(&mut *vm, obj);
+        if id == 1223 {
+            let mut i = 0;
+            while i < vm.o_len[snapshot] {
+                let pair = js_get_index(&mut *vm, snapshot, i);
+                let v = js_get_index(&mut *vm, pair.o, 1);
+                let mut in_other = js_collection_find(&mut *vm, other_items, &v) >= 0;
+                if !in_other { in_other = js_array_contains(&mut *vm, other_items, &v); }
+                if !in_other {
+                    return js_bool(false);
+                }
+                i += 1;
+            }
+            return js_bool(true);
+        }
+        if id == 1224 {
+            let mut i = 0;
+            while i < vm.o_len[other_items] {
+                let v = js_get_index(&mut *vm, other_items, i);
+                if js_collection_find(&mut *vm, obj, &v) < 0 {
+                    return js_bool(false);
+                }
+                i += 1;
+            }
+            return js_bool(true);
+        }
+        let mut i = 0;
+        while i < vm.o_len[snapshot] {
+            let pair = js_get_index(&mut *vm, snapshot, i);
+            let v = js_get_index(&mut *vm, pair.o, 1);
+            if js_array_contains(&mut *vm, other_items, &v) {
+                return js_bool(false);
+            }
+            i += 1;
+        }
+        return js_bool(true);
+    }
+    let result = js_obj_new(&mut *vm, JS_O_SET, vm.proto_set);
+    let snapshot = js_collection_snapshot(&mut *vm, obj);
+    let mut i = 0;
+    while i < vm.o_len[snapshot] {
+        let pair = js_get_index(&mut *vm, snapshot, i);
+        let v = js_get_index(&mut *vm, pair.o, 1);
+        let in_other = js_array_contains(&mut *vm, other_items, &v);
+        if id == 1220 || (id == 1221 && in_other) || (id == 1222 && !in_other) {
+            js_collection_set(&mut *vm, result, &v, &v);
+        }
+        i += 1;
+    }
+    if id == 1220 {
+        let mut j = 0;
+        while j < vm.o_len[other_items] {
+            let v = js_get_index(&mut *vm, other_items, j);
+            js_collection_set(&mut *vm, result, &v, &v);
+            j += 1;
+        }
+    }
+    return js_objv(result);
+}
+pub fn js_array_contains(vm: &mut JsVm, arr: i32, v: &JsVal) -> bool {
+    let mut i = 0;
+    while i < vm.o_len[arr] {
+        let item = js_get_index(&mut *vm, arr, i);
+        if js_same_value_zero(&*vm, &item, v) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// ---- Date (UTC internally; local time = UTC in Stage 5a) -----------------
+pub fn js_date_parts(millis: f64) -> Vec<i32> {
+    // [year, month0, date, day, hours, minutes, seconds, ms]
+    let mut out: Vec<i32> = Vec::new();
+    if js_is_nan(millis) {
+        let mut zeros: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < 8 { zeros.push(0); i += 1; }
+        return zeros;
+    }
+    let total_ms = millis.floor();
+    let days = (total_ms / 86400000.0).floor();
+    let mut rem = total_ms - days * 86400000.0;
+    let hours = (rem / 3600000.0).floor();
+    rem = rem - hours * 3600000.0;
+    let minutes = (rem / 60000.0).floor();
+    rem = rem - minutes * 60000.0;
+    let seconds = (rem / 1000.0).floor();
+    let ms = rem - seconds * 1000.0;
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days as i64 + (719468 as i64);
+    let era = if z >= 0 { z / (146097 as i64) } else { (z - (146096 as i64)) / (146097 as i64) };
+    let doe = z - era * (146097 as i64);
+    let yoe = (doe - doe / (1460 as i64) + doe / (36524 as i64) - doe / (146096 as i64)) / (365 as i64);
+    let y = yoe + era * (400 as i64);
+    let doy = doe - ((365 as i64) * yoe + yoe / (4 as i64) - yoe / (100 as i64));
+    let mp = ((5 as i64) * doy + (2 as i64)) / (153 as i64);
+    let d = doy - ((153 as i64) * mp + (2 as i64)) / (5 as i64) + (1 as i64);
+    let m = if mp < (10 as i64) { mp + (3 as i64) } else { mp - (9 as i64) };
+    let year = if m <= (2 as i64) { y + (1 as i64) } else { y };
+    let mut dow = ((days as i64) % (7 as i64) + (4 as i64)) % (7 as i64);
+    if dow < 0 { dow += 7 as i64; }
+    out.push(year as i32);
+    out.push((m - (1 as i64)) as i32);
+    out.push(d as i32);
+    out.push(dow as i32);
+    out.push(hours as i32);
+    out.push(minutes as i32);
+    out.push(seconds as i32);
+    out.push(ms as i32);
+    return out;
+}
+pub fn js_date_millis(year: i32, month: i32, date: i32, hours: i32, minutes: i32, seconds: i32, ms: i32) -> f64 {
+    let mut y = year as i64;
+    let mut m = month as i64;
+    y += m / (12 as i64);
+    m = m % (12 as i64);
+    if m < 0 { m += 12 as i64; y -= 1 as i64; }
+    let yy = if m <= (1 as i64) { y - (1 as i64) } else { y };
+    let era = if yy >= 0 { yy / (400 as i64) } else { (yy - (399 as i64)) / (400 as i64) };
+    let yoe = yy - era * (400 as i64);
+    let mp = if m > (1 as i64) { m - (2 as i64) } else { m + (10 as i64) };
+    let doy = ((153 as i64) * mp + (2 as i64)) / (5 as i64) + (date as i64) - (1 as i64);
+    let doe = yoe * (365 as i64) + yoe / (4 as i64) - yoe / (100 as i64) + doy;
+    let days = era * (146097 as i64) + doe - (719468 as i64);
+    return (days as f64) * 86400000.0
+        + (hours as f64) * 3600000.0
+        + (minutes as f64) * 60000.0
+        + (seconds as f64) * 1000.0
+        + (ms as f64);
+}
+pub fn js_date_parse(s: &str) -> f64 {
+    // ISO 8601 subset: YYYY-MM-DD[THH:mm[:ss[.sss]]][Z|±HH:mm]
+    let t = js_trim_impl(s, true, true);
+    if t.len() < 4 { return js_nan(); }
+    let year = js_parse_int_str(byt_substr(&t, 0, 4));
+    if t.len() == 4 {
+        return js_date_millis(year, 0, 1, 0, 0, 0, 0);
+    }
+    if (t[4] as i32) != 45 { return js_nan(); }
+    if t.len() < 7 { return js_nan(); }
+    let month = js_parse_int_str(byt_substr(&t, 5, 7)) - 1;
+    let mut date = 1;
+    let mut pos = 7;
+    if t.len() >= 10 && (t[7] as i32) == 45 {
+        date = js_parse_int_str(byt_substr(&t, 8, 10));
+        pos = 10;
+    }
+    let mut hours = 0;
+    let mut minutes = 0;
+    let mut seconds = 0;
+    let mut ms = 0;
+    if pos < t.len() && ((t[pos] as i32) == 84 || (t[pos] as i32) == 32) {
+        pos += 1;
+        if pos + 5 > t.len() { return js_nan(); }
+        hours = js_parse_int_str(byt_substr(&t, pos, pos + 2));
+        minutes = js_parse_int_str(byt_substr(&t, pos + 3, pos + 5));
+        pos += 5;
+        if pos + 3 <= t.len() && (t[pos] as i32) == 58 {
+            seconds = js_parse_int_str(byt_substr(&t, pos + 1, pos + 3));
+            pos += 3;
+            if pos < t.len() && (t[pos] as i32) == 46 {
+                let mut frac: Vec<u8> = Vec::new();
+                pos += 1;
+                while pos < t.len() && js_is_digit(t[pos] as i32) && frac.len() < 3 {
+                    frac.push(t[pos] as u8);
+                    pos += 1;
+                }
+                while frac.len() < 3 { frac.push(48); }
+                ms = js_parse_int_str(byt_to_string(&frac));
+                while pos < t.len() && js_is_digit(t[pos] as i32) { pos += 1; }
+            }
+        }
+    }
+    let mut result = js_date_millis(year, month, date, hours, minutes, seconds, ms);
+    if pos < t.len() {
+        let c = t[pos] as i32;
+        if c == 90 {
+            // Z: already UTC.
+        } else if c == 43 || c == 45 {
+            if pos + 3 <= t.len() {
+                let oh = js_parse_int_str(byt_substr(&t, pos + 1, pos + 3));
+                let mut om = 0;
+                if pos + 6 <= t.len() && (t[pos + 3] as i32) == 58 {
+                    om = js_parse_int_str(byt_substr(&t, pos + 4, pos + 6));
+                } else if pos + 5 <= t.len() {
+                    om = js_parse_int_str(byt_substr(&t, pos + 3, pos + 5));
+                }
+                let offset = ((oh * 60 + om) as f64) * 60000.0;
+                if c == 43 { result = result - offset; }
+                else { result = result + offset; }
+            }
+        }
+    }
+    return result;
+}
+pub fn js_date_iso(millis: f64) -> String {
+    let p = js_date_parts(millis);
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, &js_pad_num(p[0], 4));
+    buf.push(45);
+    byt_push_str(&mut buf, &js_pad_num(p[1] + 1, 2));
+    buf.push(45);
+    byt_push_str(&mut buf, &js_pad_num(p[2], 2));
+    buf.push(84);
+    byt_push_str(&mut buf, &js_pad_num(p[4], 2));
+    buf.push(58);
+    byt_push_str(&mut buf, &js_pad_num(p[5], 2));
+    buf.push(58);
+    byt_push_str(&mut buf, &js_pad_num(p[6], 2));
+    buf.push(46);
+    byt_push_str(&mut buf, &js_pad_num(p[7], 3));
+    buf.push(90);
+    return byt_to_string(&buf);
+}
+pub fn js_pad_num(x: i32, width: i32) -> String {
+    let neg = x < 0;
+    let mut s = format!("{}", if neg { 0 - x } else { x });
+    while s.len() < width {
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "0");
+        byt_push_str(&mut buf, &s);
+        s = byt_to_string(&buf);
+    }
+    if neg {
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "-");
+        byt_push_str(&mut buf, &s);
+        return byt_to_string(&buf);
+    }
+    return s;
+}
+pub fn js_nat_date(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32) -> JsVal {
+    if id == 1301 {
+        return js_num(std::time::unix_now_millis() as f64);
+    }
+    if id == 1302 {
+        let s = js_arg_str(&mut *vm, base, 0, argc);
+        return js_num(js_date_parse(&s));
+    }
+    if id == 1303 {
+        let year = js_arg_integer(&mut *vm, base, 0, argc) as i32;
+        let month = if argc > 1 { js_arg_integer(&mut *vm, base, 1, argc) as i32 } else { 0 };
+        let date = if argc > 2 { js_arg_integer(&mut *vm, base, 2, argc) as i32 } else { 1 };
+        let hours = if argc > 3 { js_arg_integer(&mut *vm, base, 3, argc) as i32 } else { 0 };
+        let minutes = if argc > 4 { js_arg_integer(&mut *vm, base, 4, argc) as i32 } else { 0 };
+        let seconds = if argc > 5 { js_arg_integer(&mut *vm, base, 5, argc) as i32 } else { 0 };
+        let ms = if argc > 6 { js_arg_integer(&mut *vm, base, 6, argc) as i32 } else { 0 };
+        let y = if year >= 0 && year <= 99 { year + 1900 } else { year };
+        return js_num(js_date_millis(y, month, date, hours, minutes, seconds, ms));
+    }
+    if id == 1300 {
+        if new_target < 0 {
+            let now = std::time::unix_now_millis() as f64;
+            return js_str_val(&mut *vm, js_date_string(now));
+        }
+        let mut millis = 0.0;
+        if argc == 0 {
+            millis = std::time::unix_now_millis() as f64;
+        } else if argc == 1 {
+            let arg = js_arg_at(&mut *vm, base, 0, argc);
+            if arg.k == 5 && vm.o_kind[arg.o] == JS_O_DATE {
+                millis = vm.o_num[arg.o];
+            } else {
+                let prim = js_to_primitive(&mut *vm, &arg, 0);
+                if prim.k == 4 {
+                    millis = js_date_parse(&vm.strings[prim.o].clone());
+                } else {
+                    millis = js_to_number(&mut *vm, &prim);
+                }
+            }
+        } else {
+            let year = js_arg_integer(&mut *vm, base, 0, argc) as i32;
+            let month = js_arg_integer(&mut *vm, base, 1, argc) as i32;
+            let date = if argc > 2 { js_arg_integer(&mut *vm, base, 2, argc) as i32 } else { 1 };
+            let hours = if argc > 3 { js_arg_integer(&mut *vm, base, 3, argc) as i32 } else { 0 };
+            let minutes = if argc > 4 { js_arg_integer(&mut *vm, base, 4, argc) as i32 } else { 0 };
+            let seconds = if argc > 5 { js_arg_integer(&mut *vm, base, 5, argc) as i32 } else { 0 };
+            let ms = if argc > 6 { js_arg_integer(&mut *vm, base, 6, argc) as i32 } else { 0 };
+            let y = if year >= 0 && year <= 99 { year + 1900 } else { year };
+            millis = js_date_millis(y, month, date, hours, minutes, seconds, ms);
+        }
+        let obj = js_obj_new(&mut *vm, JS_O_DATE, vm.proto_date);
+        vm.o_num[obj] = millis;
+        return js_objv(obj);
+    }
+    if this_v.k != 5 || vm.o_kind[this_v.o] != JS_O_DATE {
+        js_throw_type(&mut *vm, "Date method called on incompatible receiver");
+        return js_undef();
+    }
+    let millis = vm.o_num[this_v.o];
+    if id == 1311 { return js_num(millis); }
+    if id == 1332 {
+        let x = js_arg_num(&mut *vm, base, 0, argc);
+        vm.o_num[this_v.o] = x;
+        return js_num(x);
+    }
+    if id == 1334 { return js_num(0.0); }
+    if js_is_nan(millis) {
+        if id == 1312 {
+            js_throw_range(&mut *vm, "Invalid time value");
+            return js_undef();
+        }
+        if id == 1333 { return js_null(); }
+        if id >= 1316 && id <= 1323 { return js_num(js_nan()); }
+        return js_str_val(&mut *vm, String::from("Invalid Date"));
+    }
+    if id == 1312 || id == 1333 {
+        return js_str_val(&mut *vm, js_date_iso(millis));
+    }
+    if id == 1313 || id == 1335 {
+        return js_str_val(&mut *vm, js_date_string(millis));
+    }
+    if id == 1314 {
+        let p = js_date_parts(millis);
+        return js_str_val(&mut *vm, js_date_day_string(&p));
+    }
+    if id == 1315 {
+        let p = js_date_parts(millis);
+        return js_str_val(&mut *vm, js_date_time_string(&p));
+    }
+    if id >= 1316 && id <= 1323 {
+        let p = js_date_parts(millis);
+        let idx = if id == 1316 { 0 }
+            else if id == 1317 { 1 }
+            else if id == 1318 { 2 }
+            else if id == 1319 { 3 }
+            else if id == 1320 { 4 }
+            else if id == 1321 { 5 }
+            else if id == 1322 { 6 }
+            else { 7 };
+        return js_num(p[idx] as f64);
+    }
+    return js_undef();
+}
+pub fn js_day_name(d: i32) -> String {
+    if d == 0 { return String::from("Sun"); }
+    if d == 1 { return String::from("Mon"); }
+    if d == 2 { return String::from("Tue"); }
+    if d == 3 { return String::from("Wed"); }
+    if d == 4 { return String::from("Thu"); }
+    if d == 5 { return String::from("Fri"); }
+    return String::from("Sat");
+}
+pub fn js_month_name(m: i32) -> String {
+    if m == 0 { return String::from("Jan"); }
+    if m == 1 { return String::from("Feb"); }
+    if m == 2 { return String::from("Mar"); }
+    if m == 3 { return String::from("Apr"); }
+    if m == 4 { return String::from("May"); }
+    if m == 5 { return String::from("Jun"); }
+    if m == 6 { return String::from("Jul"); }
+    if m == 7 { return String::from("Aug"); }
+    if m == 8 { return String::from("Sep"); }
+    if m == 9 { return String::from("Oct"); }
+    if m == 10 { return String::from("Nov"); }
+    return String::from("Dec");
+}
+pub fn js_date_day_string(p: &Vec<i32>) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, &js_day_name(p[3]));
+    buf.push(32);
+    byt_push_str(&mut buf, &js_month_name(p[1]));
+    buf.push(32);
+    byt_push_str(&mut buf, &js_pad_num(p[2], 2));
+    buf.push(32);
+    byt_push_str(&mut buf, &js_pad_num(p[0], 4));
+    return byt_to_string(&buf);
+}
+pub fn js_date_time_string(p: &Vec<i32>) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, &js_pad_num(p[4], 2));
+    buf.push(58);
+    byt_push_str(&mut buf, &js_pad_num(p[5], 2));
+    buf.push(58);
+    byt_push_str(&mut buf, &js_pad_num(p[6], 2));
+    byt_push_str(&mut buf, " GMT+0000 (Coordinated Universal Time)");
+    return byt_to_string(&buf);
+}
+pub fn js_date_string(millis: f64) -> String {
+    if js_is_nan(millis) { return String::from("Invalid Date"); }
+    let p = js_date_parts(millis);
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, &js_date_day_string(&p));
+    buf.push(32);
+    byt_push_str(&mut buf, &js_date_time_string(&p));
+    return byt_to_string(&buf);
+}
+
+// ---- Symbol / console / iterators / internal -----------------------------
+pub fn js_nat_misc2(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32, fn_obj: i32) -> JsVal {
+    if id == 1500 {
+        if new_target >= 0 {
+            js_throw_type(&mut *vm, "Symbol is not a constructor");
+            return js_undef();
+        }
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        let desc = if arg.k == 0 {
+            -1
+        } else {
+            let s = js_to_string(&mut *vm, &arg);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            js_str_new(&mut *vm, s)
+        };
+        let sym = js_sym_new(&mut *vm, desc, -1);
+        return js_symv(sym);
+    }
+    if id == 1501 {
+        let key = js_arg_str(&mut *vm, base, 0, argc);
+        let mut i = 0;
+        while i < vm.sym_key.len() {
+            if vm.sym_key[i] >= 0 && vm.strings[vm.sym_key[i]] == key {
+                return js_symv(i);
+            }
+            i += 1;
+        }
+        let key_id = js_intern(&mut *vm, &key);
+        let sym = js_sym_new(&mut *vm, key_id, key_id);
+        return js_symv(sym);
+    }
+    if id == 1502 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        if arg.k != 6 {
+            js_throw_type(&mut *vm, "Symbol.keyFor called on non-symbol");
+            return js_undef();
+        }
+        if vm.sym_key[arg.o] < 0 { return js_undef(); }
+        return js_strv(vm.sym_key[arg.o]);
+    }
+    if id == 1503 || id == 1504 || id == 1505 {
+        let sym_id = if this_v.k == 6 {
+            this_v.o
+        } else if this_v.k == 5 && vm.o_kind[this_v.o] == JS_O_BOXED && vm.o_box_k[this_v.o] == 6 {
+            vm.o_box_o[this_v.o]
+        } else {
+            js_throw_type(&mut *vm, "Symbol method called on incompatible receiver");
+            return js_undef();
+        };
+        if id == 1503 {
+            let desc = js_symbol_describe(&*vm, sym_id);
+            return js_str_val(&mut *vm, desc);
+        }
+        if id == 1504 {
+            return js_symv(sym_id);
+        }
+        if vm.sym_desc[sym_id] < 0 { return js_undef(); }
+        return js_strv(vm.sym_desc[sym_id]);
+    }
+    if id == 1600 || id == 1604 {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut start = 0;
+        if id == 1604 {
+            let cond = js_arg_at(&mut *vm, base, 0, argc);
+            if js_to_bool(&*vm, &cond) { return js_undef(); }
+            byt_push_str(&mut buf, "Assertion failed");
+            if argc > 1 { byt_push_str(&mut buf, ":"); }
+            start = 1;
+        }
+        let mut i = start;
+        while i < argc {
+            if i > start || id == 1604 { buf.push(32); }
+            let v = js_arg_at(&mut *vm, base, i, argc);
+            byt_push_str(&mut buf, &js_inspect(&mut *vm, &v, 0));
+            i += 1;
+        }
+        let line = byt_to_string(&buf);
+        if vm.console_print {
+            println!("{}", line);
+        }
+        vm.console_buf.push(line);
+        return js_undef();
+    }
+    if id == 1601 || id == 1602 || id == 1603 || id == 1606 {
+        // time/timeEnd/count/clear: accepted, minimal output.
+        if id == 1602 {
+            let label = if argc > 0 { js_arg_str(&mut *vm, base, 0, argc) } else { String::from("default") };
+            let mut buf: Vec<u8> = Vec::new();
+            byt_push_str(&mut buf, &label);
+            byt_push_str(&mut buf, ": 0ms");
+            let line = byt_to_string(&buf);
+            if vm.console_print { println!("{}", line); }
+            vm.console_buf.push(line);
+        }
+        return js_undef();
+    }
+    if id == 1700 {
+        return js_iterator_next(&mut *vm, this_v);
+    }
+    if id == 1702 {
+        return js_clone(this_v);
+    }
+    if id == 1900 || id == 1901 {
+        let promise = vm.o_env[fn_obj];
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        if id == 1900 {
+            js_promise_resolve(&mut *vm, promise, &arg);
+        } else {
+            js_promise_reject(&mut *vm, promise, &arg);
+        }
+        return js_undef();
+    }
+    if id == 1910 || id == 1911 {
+        let state = vm.o_env[fn_obj];
+        let cb = js_get_named(&mut *vm, state, "cb");
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        let undef = js_undef();
+        let nbase = vm.arg_k.len();
+        let r = js_call(&mut *vm, &cb, &undef, nbase, 0, -1);
+        vm.arg_k.truncate(nbase); vm.arg_n.truncate(nbase); vm.arg_o.truncate(nbase);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        if r.k == 5 && vm.o_kind[r.o] == JS_O_PROMISE && vm.o_pstate[r.o] == 2 {
+            let ev = JsVal { k: vm.o_box_k[r.o], n: vm.o_box_n[r.o], o: vm.o_box_o[r.o] };
+            js_throw_val(&mut *vm, &ev);
+            return js_undef();
+        }
+        if id == 1911 {
+            js_throw_val(&mut *vm, &arg);
+            return js_undef();
+        }
+        return arg;
+    }
+    if id == 1920 || id == 1921 {
+        return js_combinator_handler(&mut *vm, id, base, argc, fn_obj);
+    }
+    if id == 1930 {
+        js_throw_type(&mut *vm, "Generators are not supported in Stage 5a (no stack suspension)");
+        return js_undef();
+    }
+    if id == 1960 {
+        if this_v.k == 0 || this_v.k == 1 {
+            js_throw_type(&mut *vm, "Cannot read __proto__ of null or undefined");
+            return js_undef();
+        }
+        let ov = js_to_object(&mut *vm, this_v);
+        let proto = vm.o_proto[ov.o];
+        if proto < 0 { return js_null(); }
+        return js_objv(proto);
+    }
+    if id == 1961 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        if this_v.k == 5 {
+            if arg.k == 5 {
+                vm.o_proto[this_v.o] = arg.o;
+            } else if arg.k == 1 {
+                vm.o_proto[this_v.o] = -1;
+            }
+        }
+        return js_undef();
+    }
+    return js_undef();
+}
+pub fn js_combinator_handler(vm: &mut JsVm, id: i32, base: i32, argc: i32, fn_obj: i32) -> JsVal {
+    let state = vm.o_env[fn_obj];
+    let idx_name = js_intern(&mut *vm, "__idx");
+    let idx_v = js_get(&mut *vm, fn_obj, idx_name);
+    let idx = idx_v.n as i32;
+    let arg = js_arg_at(&mut *vm, base, 0, argc);
+    let kind_v = js_get_named(&mut *vm, state, "kind");
+    let kind = kind_v.n as i32;
+    let promise_v = js_get_named(&mut *vm, state, "promise");
+    let results_v = js_get_named(&mut *vm, state, "results");
+    let errors_v = js_get_named(&mut *vm, state, "errors");
+    let remaining_v = js_get_named(&mut *vm, state, "remaining");
+    let remaining = (remaining_v.n as i32) - 1;
+    let rem_name = js_intern(&mut *vm, "remaining");
+    let rem_new = js_num(remaining as f64);
+    js_prop_define(&mut *vm, state, rem_name, &rem_new, JS_P_W);
+    if kind == 1004 {
+        // race: first settlement wins.
+        if id == 1920 {
+            js_promise_resolve(&mut *vm, promise_v.o, &arg);
+        } else {
+            js_promise_reject(&mut *vm, promise_v.o, &arg);
+        }
+        return js_undef();
+    }
+    if kind == 1003 {
+        if id == 1921 {
+            js_promise_reject(&mut *vm, promise_v.o, &arg);
+            return js_undef();
+        }
+        js_set_index(&mut *vm, results_v.o, idx, &arg);
+        if remaining == 0 {
+            js_promise_resolve(&mut *vm, promise_v.o, &results_v);
+        }
+        return js_undef();
+    }
+    if kind == 1005 {
+        let entry = js_plain(&mut *vm);
+        let status = js_str_val(&mut *vm, String::from(if id == 1920 { "fulfilled" } else { "rejected" }));
+        let sn = js_intern(&mut *vm, "status");
+        js_prop_define(&mut *vm, entry, sn, &status, JS_P_DEF);
+        let vn = if id == 1920 { js_intern(&mut *vm, "value") } else { js_intern(&mut *vm, "reason") };
+        js_prop_define(&mut *vm, entry, vn, &arg, JS_P_DEF);
+        let ev = js_objv(entry);
+        js_set_index(&mut *vm, results_v.o, idx, &ev);
+        if remaining == 0 {
+            js_promise_resolve(&mut *vm, promise_v.o, &results_v);
+        }
+        return js_undef();
+    }
+    if kind == 1006 {
+        if id == 1920 {
+            js_promise_resolve(&mut *vm, promise_v.o, &arg);
+            return js_undef();
+        }
+        js_set_index(&mut *vm, errors_v.o, idx, &arg);
+        if remaining == 0 {
+            let proto = js_ctor_proto(&mut *vm, vm.ctor_aggregate_error);
+            let e = js_error_new(&mut *vm, proto, "AggregateError", "All promises were rejected");
+            let en = js_intern(&mut *vm, "errors");
+            js_prop_define(&mut *vm, e, en, &errors_v, JS_P_W | JS_P_C);
+            let ev = js_objv(e);
+            js_promise_reject(&mut *vm, promise_v.o, &ev);
+        }
+        return js_undef();
+    }
+    return js_undef();
+}
+pub fn js_iterator_next(vm: &mut JsVm, this_v: &JsVal) -> JsVal {
+    if this_v.k != 5 {
+        js_throw_type(&mut *vm, "Iterator next called on non-object");
+        return js_undef();
+    }
+    let obj = this_v.o;
+    let src = js_get_named(&mut *vm, obj, "__src");
+    let idx_v = js_get_named(&mut *vm, obj, "__idx");
+    let mode_v = js_get_named(&mut *vm, obj, "__mode");
+    let kind_v = js_get_named(&mut *vm, obj, "__kind");
+    let idx = idx_v.n as i32;
+    let mode = mode_v.n as i32;
+    let kind = if kind_v.k == 4 { vm.strings[kind_v.o].clone() } else { String::from("") };
+    let undef = js_undef();
+    if kind == "string" {
+        let s = js_this_string(&mut *vm, &src);
+        let clen = js_str_cp_len(&s);
+        if idx >= clen {
+            return js_iter_result(&mut *vm, &undef, true);
+        }
+        let b = js_str_byte_of(&s, idx);
+        let cp = js_cp_at(&s, b);
+        let v = js_str_val(&mut *vm, js_cp_string(cp));
+        let idx_name = js_intern(&mut *vm, "__idx");
+        let nv = js_num((idx + 1) as f64);
+        js_prop_define(&mut *vm, obj, idx_name, &nv, JS_P_W);
+        return js_iter_result(&mut *vm, &v, false);
+    }
+    if kind == "collection" {
+        // src is snapshot array of [key, value] pairs.
+        if src.k != 5 || idx >= vm.o_len[src.o] {
+            return js_iter_result(&mut *vm, &undef, true);
+        }
+        let pair = js_get_index(&mut *vm, src.o, idx);
+        let idx_name = js_intern(&mut *vm, "__idx");
+        let nv = js_num((idx + 1) as f64);
+        js_prop_define(&mut *vm, obj, idx_name, &nv, JS_P_W);
+        if mode == 0 {
+            let k = js_get_index(&mut *vm, pair.o, 0);
+            return js_iter_result(&mut *vm, &k, false);
+        }
+        if mode == 1 {
+            let v = js_get_index(&mut *vm, pair.o, 1);
+            return js_iter_result(&mut *vm, &v, false);
+        }
+        return js_iter_result(&mut *vm, &pair, false);
+    }
+    // Array iterator (live).
+    if src.k != 5 {
+        return js_iter_result(&mut *vm, &undef, true);
+    }
+    let len = js_array_length(&mut *vm, src.o);
+    if idx >= len {
+        return js_iter_result(&mut *vm, &undef, true);
+    }
+    let idx_name = js_intern(&mut *vm, "__idx");
+    let nv = js_num((idx + 1) as f64);
+    js_prop_define(&mut *vm, obj, idx_name, &nv, JS_P_W);
+    if mode == 0 {
+        let v = js_num(idx as f64);
+        return js_iter_result(&mut *vm, &v, false);
+    }
+    let v = js_get_index(&mut *vm, src.o, idx);
+    if mode == 1 {
+        return js_iter_result(&mut *vm, &v, false);
+    }
+    let pair = js_array_new(&mut *vm, 2);
+    let iv = js_num(idx as f64);
+    js_set_index(&mut *vm, pair, 0, &iv);
+    js_set_index(&mut *vm, pair, 1, &v);
+    let pv = js_objv(pair);
+    return js_iter_result(&mut *vm, &pv, false);
+}
+// console / host inspection formatting.
+pub fn js_inspect(vm: &mut JsVm, v: &JsVal, depth: i32) -> String {
+    if v.k == 0 { return String::from("undefined"); }
+    if v.k == 1 { return String::from("null"); }
+    if v.k == 2 {
+        return String::from(if v.n != 0.0 { "true" } else { "false" });
+    }
+    if v.k == 3 { return js_num_to_string(v.n); }
+    if v.k == 4 {
+        if depth == 0 {
+            return vm.strings[v.o].clone();
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        buf.push(39);
+        byt_push_str(&mut buf, &vm.strings[v.o]);
+        buf.push(39);
+        return byt_to_string(&buf);
+    }
+    if v.k == 6 { return js_symbol_describe(&*vm, v.o); }
+    let ok = vm.o_kind[v.o];
+    if ok == JS_O_FUNC || ok == JS_O_NATIVE || ok == JS_O_BOUND {
+        let name = if vm.o_name[v.o] >= 0 {
+            js_str_of(&*vm, vm.o_name[v.o])
+        } else {
+            String::from("")
+        };
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "[Function: ");
+        byt_push_str(&mut buf, &name);
+        byt_push_str(&mut buf, "]");
+        return byt_to_string(&buf);
+    }
+    if ok == JS_O_DATE {
+        return js_date_string(vm.o_num[v.o]);
+    }
+    if ok == JS_O_REGEXP {
+        let mut buf: Vec<u8> = Vec::new();
+        buf.push(47);
+        byt_push_str(&mut buf, &vm.strings[vm.o_str[v.o]]);
+        buf.push(47);
+        byt_push_str(&mut buf, &vm.strings[vm.o_str2[v.o]]);
+        return byt_to_string(&buf);
+    }
+    if ok == JS_O_PROMISE {
+        if vm.o_pstate[v.o] == 0 { return String::from("Promise { <pending> }"); }
+        let inner = JsVal { k: vm.o_box_k[v.o], n: vm.o_box_n[v.o], o: vm.o_box_o[v.o] };
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "Promise { ");
+        if vm.o_pstate[v.o] == 2 { byt_push_str(&mut buf, "<rejected> "); }
+        byt_push_str(&mut buf, &js_inspect(&mut *vm, &inner, depth + 1));
+        byt_push_str(&mut buf, " }");
+        return byt_to_string(&buf);
+    }
+    if depth > 3 {
+        if ok == JS_O_ARRAY { return String::from("[Array]"); }
+        return String::from("[Object]");
+    }
+    if ok == JS_O_ARRAY {
+        let len = vm.o_len[v.o];
+        if len == 0 { return String::from("[]"); }
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "[ ");
+        let mut i = 0;
+        let show = if len > 20 { 20 } else { len };
+        while i < show {
+            if i > 0 { byt_push_str(&mut buf, ", "); }
+            if js_has_index(&mut *vm, v.o, i) {
+                let item = js_get_index(&mut *vm, v.o, i);
+                byt_push_str(&mut buf, &js_inspect(&mut *vm, &item, depth + 1));
+            } else {
+                byt_push_str(&mut buf, "<empty>");
+            }
+            i += 1;
+        }
+        if len > show {
+            byt_push_str(&mut buf, ", ... ");
+            byt_push_str(&mut buf, &format!("{}", len - show));
+            byt_push_str(&mut buf, " more items");
+        }
+        byt_push_str(&mut buf, " ]");
+        return byt_to_string(&buf);
+    }
+    // Error objects: name: message.
+    let name_v = js_get_named(&mut *vm, v.o, "name");
+    let msg_v = js_get_named(&mut *vm, v.o, "message");
+    if name_v.k == 4 && msg_v.k == 4 {
+        let mut cur = vm.o_proto[v.o];
+        let mut is_error = false;
+        let mut d = 0;
+        while cur >= 0 && d < 100 {
+            if cur == vm.proto_error { is_error = true; }
+            cur = vm.o_proto[cur];
+            d += 1;
+        }
+        if is_error {
+            let mut buf: Vec<u8> = Vec::new();
+            byt_push_str(&mut buf, &vm.strings[name_v.o]);
+            byt_push_str(&mut buf, ": ");
+            byt_push_str(&mut buf, &vm.strings[msg_v.o]);
+            return byt_to_string(&buf);
+        }
+    }
+    let keys = js_own_keys(&mut *vm, v.o, 0);
+    if keys.len() == 0 { return String::from("{}"); }
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, "{ ");
+    let mut i = 0;
+    let show = if keys.len() > 20 { 20 } else { keys.len() };
+    while i < show {
+        if i > 0 { byt_push_str(&mut buf, ", "); }
+        byt_push_str(&mut buf, &vm.strings[keys[i]]);
+        byt_push_str(&mut buf, ": ");
+        let item = js_get(&mut *vm, v.o, keys[i]);
+        byt_push_str(&mut buf, &js_inspect(&mut *vm, &item, depth + 1));
+        i += 1;
+    }
+    byt_push_str(&mut buf, " }");
+    return byt_to_string(&buf);
+}

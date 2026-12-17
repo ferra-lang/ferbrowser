@@ -1,0 +1,17 @@
+[package]
+name = "ferbrowser"
+version = "0.6.0"
+edition = "1"
+
+# Stage 4 networking dependencies. tls/gzip are sibling path
+# deps until the tls ALPN commit is pushed; then switch all
+# three to git deps like the other ecosystem repos
+# (https://github.com/ferra-lang/<name>.git, branch main).
+# dns must stay a git dep: tls already depends on git dns and
+# Ferra rejects the same package from two different paths.
+[dependencies]
+tls = { path = "../tls" }
+gzip = { path = "../gzip" }
+dns = { git = "https://github.com/ferra-lang/dns.git", branch = "main" }
+
+[lib]

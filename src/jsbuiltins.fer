@@ -1,0 +1,1590 @@
+// jsbuiltins — the ECMAScript library surface, as native
+// functions dispatched by integer id (see js_call). Id ranges:
+// 1 global, 100 Object, 200 Function, 300 Array, 400 String,
+// 500 Number, 600 Boolean, 700 Math, 800 JSON, 900 Error,
+// 1000 Promise, 1100 Map, 1200 Set, 1300 Date, 1400 RegExp
+// (jsregexp.fer), 1500 Symbol, 1600 console, 1700 iterators,
+// 1900 internal helpers, 100000+ host (jshost.fer).
+// Array/String methods live in jsbuiltin2.fer, the rest in
+// jsbuiltin3.fer. No DOM/Web APIs here: those are host bindings.
+
+pub fn js_native_dispatch(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32, fn_obj: i32) -> JsVal {
+    if id < 100 { return js_nat_global(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
+    if id < 200 { return js_nat_object(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
+    if id < 300 { return js_nat_function(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
+    if id < 400 { return js_nat_array(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
+    if id < 500 { return js_nat_string(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
+    if id < 1400 { return js_nat_misc(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
+    if id < 1500 { return js_nat_regexp(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
+    return js_nat_misc2(&mut *vm, id, this_v, base, argc, new_target, fn_obj);
+}
+// ---- native helpers --------------------------------------------------
+
+pub fn js_arg_integer(vm: &mut JsVm, base: i32, i: i32, argc: i32) -> f64 {
+    let v = js_arg_at(&mut *vm, base, i, argc);
+    return js_to_integer(&mut *vm, &v);
+}
+pub fn js_arg_num(vm: &mut JsVm, base: i32, i: i32, argc: i32) -> f64 {
+    let v = js_arg_at(&mut *vm, base, i, argc);
+    return js_to_number(&mut *vm, &v);
+}
+pub fn js_arg_str(vm: &mut JsVm, base: i32, i: i32, argc: i32) -> String {
+    let v = js_arg_at(&mut *vm, base, i, argc);
+    return js_to_string(&mut *vm, &v);
+}
+pub fn js_call1(vm: &mut JsVm, cb: &JsVal, this_v: &JsVal, a: &JsVal) -> JsVal {
+    let base = vm.arg_k.len();
+    js_arg_push(&mut *vm, a);
+    let r = js_call(&mut *vm, cb, this_v, base, 1, -1);
+    vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
+    return r;
+}
+pub fn js_call2(vm: &mut JsVm, cb: &JsVal, this_v: &JsVal, a: &JsVal, b: &JsVal) -> JsVal {
+    let base = vm.arg_k.len();
+    js_arg_push(&mut *vm, a);
+    js_arg_push(&mut *vm, b);
+    let r = js_call(&mut *vm, cb, this_v, base, 2, -1);
+    vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
+    return r;
+}
+pub fn js_call3(vm: &mut JsVm, cb: &JsVal, this_v: &JsVal, a: &JsVal, b: &JsVal, c: &JsVal) -> JsVal {
+    let base = vm.arg_k.len();
+    js_arg_push(&mut *vm, a);
+    js_arg_push(&mut *vm, b);
+    js_arg_push(&mut *vm, c);
+    let r = js_call(&mut *vm, cb, this_v, base, 3, -1);
+    vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
+    return r;
+}
+pub fn js_array_length(vm: &mut JsVm, obj: i32) -> i32 {
+    let nm = vm.nm_length;
+    let v = js_get(&mut *vm, obj, nm);
+    if vm.flow == JS_F_THROW { return 0; }
+    return js_to_length(&mut *vm, &v);
+}
+pub fn js_get_index(vm: &mut JsVm, obj: i32, idx: i32) -> JsVal {
+    let name = js_index_name(&mut *vm, idx);
+    return js_get(&mut *vm, obj, name);
+}
+pub fn js_set_index(vm: &mut JsVm, obj: i32, idx: i32, v: &JsVal) {
+    let name = js_index_name(&mut *vm, idx);
+    js_set(&mut *vm, obj, name, v, false);
+}
+pub fn js_has_index(vm: &mut JsVm, obj: i32, idx: i32) -> bool {
+    let name = js_index_name(&mut *vm, idx);
+    return js_has(&mut *vm, obj, name);
+}
+pub fn js_delete_index(vm: &mut JsVm, obj: i32, idx: i32) {
+    let name = js_index_name(&mut *vm, idx);
+    js_delete(&mut *vm, obj, name, false);
+}
+pub fn js_this_string(vm: &mut JsVm, this_v: &JsVal) -> String {
+    if this_v.k == 4 { return vm.strings[this_v.o].clone(); }
+    if this_v.k == 5 && vm.o_kind[this_v.o] == JS_O_BOXED && vm.o_box_k[this_v.o] == 4 {
+        return vm.strings[vm.o_str[this_v.o]].clone();
+    }
+    if this_v.k == 0 || this_v.k == 1 {
+        js_throw_type(&mut *vm, "String method called on null or undefined");
+        return String::from("");
+    }
+    return js_to_string(&mut *vm, this_v);
+}
+pub fn js_require_this_obj(vm: &mut JsVm, this_v: &JsVal, what: &str) -> i32 {
+    if this_v.k == 5 { return this_v.o; }
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, what);
+    byt_push_str(&mut buf, " called on incompatible receiver");
+    let msg = byt_to_string(&buf);
+    js_throw_type(&mut *vm, &msg);
+    return -1;
+}
+// Create constructor + prototype pair; returns ctor id and
+// stores prototype in the given slot via return of both packed
+// as (ctor, proto) through two calls pattern: caller reads
+// prototype prop.
+pub fn js_make_ctor(vm: &mut JsVm, name: &str, id: i32, len: i32, proto_parent: i32, ctor_parent: i32) -> i32 {
+    let ctor = js_make_native(&mut *vm, name, id, len);
+    vm.o_proto[ctor] = ctor_parent;
+    let proto = js_obj_new(&mut *vm, JS_O_PLAIN, proto_parent);
+    let cv = js_objv(ctor);
+    let cn = vm.nm_constructor;
+    js_prop_define(&mut *vm, proto, cn, &cv, JS_P_W | JS_P_C);
+    let pv = js_objv(proto);
+    let pn = vm.nm_prototype;
+    js_prop_define(&mut *vm, ctor, pn, &pv, JS_P_W);
+    return ctor;
+}
+pub fn js_ctor_proto(vm: &mut JsVm, ctor: i32) -> i32 {
+    let pn = vm.nm_prototype;
+    let p = js_get(&mut *vm, ctor, pn);
+    if p.k == 5 { return p.o; }
+    return vm.proto_object;
+}
+pub fn js_global_define(vm: &mut JsVm, name: &str, v: &JsVal, flags: i32) {
+    let name_id = js_intern(&mut *vm, name);
+    let g = vm.global_obj;
+    js_prop_define(&mut *vm, g, name_id, v, flags);
+}
+
+pub fn js_install_builtins(vm: &mut JsVm) {
+    // Interned names first.
+    vm.nm_length = js_intern(&mut *vm, "length");
+    vm.nm_name = js_intern(&mut *vm, "name");
+    vm.nm_prototype = js_intern(&mut *vm, "prototype");
+    vm.nm_constructor = js_intern(&mut *vm, "constructor");
+    vm.nm_message = js_intern(&mut *vm, "message");
+    vm.nm_stack = js_intern(&mut *vm, "stack");
+    vm.nm_then = js_intern(&mut *vm, "then");
+    vm.nm_value = js_intern(&mut *vm, "value");
+    vm.nm_done = js_intern(&mut *vm, "done");
+    vm.nm_next = js_intern(&mut *vm, "next");
+    vm.nm_to_string = js_intern(&mut *vm, "toString");
+    vm.nm_value_of = js_intern(&mut *vm, "valueOf");
+    vm.nm_to_json = js_intern(&mut *vm, "toJSON");
+    vm.nm_undefined = js_intern(&mut *vm, "undefined");
+    vm.nm_global_this = js_intern(&mut *vm, "globalThis");
+    // Well-known symbols.
+    let sym_desc_id = js_intern(&mut *vm, "Symbol.iterator");
+
+    vm.sym_iterator = js_sym_new(&mut *vm, sym_desc_id, -1);
+    let sym_desc_id = js_intern(&mut *vm, "Symbol.asyncIterator");
+
+    vm.sym_async_iterator = js_sym_new(&mut *vm, sym_desc_id, -1);
+    let sym_desc_id = js_intern(&mut *vm, "Symbol.toPrimitive");
+
+    vm.sym_to_primitive = js_sym_new(&mut *vm, sym_desc_id, -1);
+    let sym_desc_id = js_intern(&mut *vm, "Symbol.toStringTag");
+
+    vm.sym_to_string_tag = js_sym_new(&mut *vm, sym_desc_id, -1);
+    let sym_desc_id = js_intern(&mut *vm, "Symbol.hasInstance");
+
+    vm.sym_has_instance = js_sym_new(&mut *vm, sym_desc_id, -1);
+    let sym_desc_id = js_intern(&mut *vm, "Symbol.species");
+
+    vm.sym_species = js_sym_new(&mut *vm, sym_desc_id, -1);
+    let sym_desc_id = js_intern(&mut *vm, "Symbol.unscopables");
+
+    vm.sym_unscopables = js_sym_new(&mut *vm, sym_desc_id, -1);
+    let sym_desc_id = js_intern(&mut *vm, "Symbol.match");
+
+    vm.sym_match = js_sym_new(&mut *vm, sym_desc_id, -1);
+    let sym_desc_id = js_intern(&mut *vm, "Symbol.replace");
+
+    vm.sym_replace = js_sym_new(&mut *vm, sym_desc_id, -1);
+    let sym_desc_id = js_intern(&mut *vm, "Symbol.search");
+
+    vm.sym_search = js_sym_new(&mut *vm, sym_desc_id, -1);
+    let sym_desc_id = js_intern(&mut *vm, "Symbol.split");
+
+    vm.sym_split = js_sym_new(&mut *vm, sym_desc_id, -1);
+    let sym_desc_id = js_intern(&mut *vm, "Symbol.isConcatSpreadable");
+
+    vm.sym_is_concat_spreadable = js_sym_new(&mut *vm, sym_desc_id, -1);
+    // Object.prototype / Function.prototype bootstrap.
+    vm.proto_object = js_obj_new(&mut *vm, JS_O_PLAIN, -1);
+    vm.proto_function = js_make_native(&mut *vm, "", 205, 0);
+    vm.o_proto[vm.proto_function] = vm.proto_object;
+    vm.ctor_object = js_make_ctor(&mut *vm, "Object", 100, 1, -1, vm.proto_function);
+    // Object.prototype is ctor_object.prototype; replace the
+    // placeholder created by js_make_ctor.
+    let op = js_ctor_proto(&mut *vm, vm.ctor_object);
+    vm.o_proto[op] = -1;
+    vm.proto_object = op;
+    vm.o_proto[vm.proto_function] = vm.proto_object;
+    vm.ctor_function = js_make_ctor(&mut *vm, "Function", 200, 1, vm.proto_object, vm.proto_function);
+    // Function.prototype is proto_function itself.
+    let fpv = js_objv(vm.proto_function);
+    let pn = vm.nm_prototype;
+    js_prop_define(&mut *vm, vm.ctor_function, pn, &fpv, JS_P_W);
+    let fcv = js_objv(vm.ctor_function);
+    let cn = vm.nm_constructor;
+    js_prop_define(&mut *vm, vm.proto_function, cn, &fcv, JS_P_W | JS_P_C);
+    vm.o_proto[vm.ctor_object] = vm.proto_function;
+    // Constructors.
+    vm.ctor_array = js_make_ctor(&mut *vm, "Array", 300, 1, vm.proto_object, vm.proto_function);
+    vm.proto_array = js_ctor_proto(&mut *vm, vm.ctor_array);
+    vm.o_kind[vm.proto_array] = JS_O_ARRAY;
+    vm.o_len[vm.proto_array] = 0;
+    vm.ctor_string = js_make_ctor(&mut *vm, "String", 400, 1, vm.proto_object, vm.proto_function);
+    vm.proto_string = js_ctor_proto(&mut *vm, vm.ctor_string);
+    vm.o_kind[vm.proto_string] = JS_O_BOXED;
+    vm.o_box_k[vm.proto_string] = 4;
+    vm.o_str[vm.proto_string] = js_str_new(&mut *vm, String::from(""));
+    vm.ctor_number = js_make_ctor(&mut *vm, "Number", 500, 1, vm.proto_object, vm.proto_function);
+    vm.proto_number = js_ctor_proto(&mut *vm, vm.ctor_number);
+    vm.o_kind[vm.proto_number] = JS_O_BOXED;
+    vm.o_box_k[vm.proto_number] = 3;
+    vm.ctor_boolean = js_make_ctor(&mut *vm, "Boolean", 600, 1, vm.proto_object, vm.proto_function);
+    vm.proto_boolean = js_ctor_proto(&mut *vm, vm.ctor_boolean);
+    vm.o_kind[vm.proto_boolean] = JS_O_BOXED;
+    vm.o_box_k[vm.proto_boolean] = 2;
+    vm.ctor_symbol = js_make_ctor(&mut *vm, "Symbol", 1500, 0, vm.proto_object, vm.proto_function);
+    vm.proto_symbol = js_ctor_proto(&mut *vm, vm.ctor_symbol);
+    vm.o_kind[vm.proto_symbol] = JS_O_BOXED;
+    vm.o_box_k[vm.proto_symbol] = 6;
+    vm.ctor_error = js_make_ctor(&mut *vm, "Error", 900, 1, vm.proto_object, vm.proto_function);
+    vm.proto_error = js_ctor_proto(&mut *vm, vm.ctor_error);
+    vm.ctor_promise = js_make_ctor(&mut *vm, "Promise", 1000, 1, vm.proto_object, vm.proto_function);
+    vm.proto_promise = js_ctor_proto(&mut *vm, vm.ctor_promise);
+    vm.ctor_map = js_make_ctor(&mut *vm, "Map", 1100, 0, vm.proto_object, vm.proto_function);
+    vm.proto_map = js_ctor_proto(&mut *vm, vm.ctor_map);
+    vm.ctor_set = js_make_ctor(&mut *vm, "Set", 1200, 0, vm.proto_object, vm.proto_function);
+    vm.proto_set = js_ctor_proto(&mut *vm, vm.ctor_set);
+    vm.ctor_date = js_make_ctor(&mut *vm, "Date", 1300, 7, vm.proto_object, vm.proto_function);
+    vm.proto_date = js_ctor_proto(&mut *vm, vm.ctor_date);
+    vm.ctor_regexp = js_make_ctor(&mut *vm, "RegExp", 1400, 2, vm.proto_object, vm.proto_function);
+    vm.proto_regexp = js_ctor_proto(&mut *vm, vm.ctor_regexp);
+    vm.o_kind[vm.proto_regexp] = JS_O_REGEXP;
+    vm.o_str[vm.proto_regexp] = js_str_new(&mut *vm, String::from("(?:)"));
+    vm.o_str2[vm.proto_regexp] = js_str_new(&mut *vm, String::from(""));
+    vm.ctor_weakmap = js_make_ctor(&mut *vm, "WeakMap", 1150, 0, vm.proto_object, vm.proto_function);
+    vm.proto_weakmap = js_ctor_proto(&mut *vm, vm.ctor_weakmap);
+    vm.ctor_weakset = js_make_ctor(&mut *vm, "WeakSet", 1250, 0, vm.proto_object, vm.proto_function);
+    vm.proto_weakset = js_ctor_proto(&mut *vm, vm.ctor_weakset);
+    // Error subclasses.
+    vm.ctor_type_error = js_make_error_ctor(&mut *vm, "TypeError");
+    vm.ctor_range_error = js_make_error_ctor(&mut *vm, "RangeError");
+    vm.ctor_ref_error = js_make_error_ctor(&mut *vm, "ReferenceError");
+    vm.ctor_syntax_error = js_make_error_ctor(&mut *vm, "SyntaxError");
+    vm.ctor_uri_error = js_make_error_ctor(&mut *vm, "URIError");
+    vm.ctor_eval_error = js_make_error_ctor(&mut *vm, "EvalError");
+    vm.ctor_aggregate_error = js_make_ctor(&mut *vm, "AggregateError", 902, 2, vm.proto_error, vm.ctor_error);
+    // Global object + envs.
+    vm.global_obj = js_obj_new(&mut *vm, JS_O_PLAIN, vm.proto_object);
+    vm.global_env = js_env_new(&mut *vm, -1, vm.global_obj, 2);
+    let decl_obj = js_plain(&mut *vm);
+    vm.decl_env = js_env_new(&mut *vm, vm.global_env, decl_obj, 0);
+    js_install_members(&mut *vm);
+    js_install_globals(&mut *vm);
+}
+pub fn js_make_error_ctor(vm: &mut JsVm, name: &str) -> i32 {
+    let ctor = js_make_ctor(&mut *vm, name, 900, 1, vm.proto_error, vm.ctor_error);
+    let proto = js_ctor_proto(&mut *vm, ctor);
+    let name_id = js_intern(&mut *vm, "name");
+    let nv = js_str_val(&mut *vm, String::from(name));
+    js_prop_define(&mut *vm, proto, name_id, &nv, JS_P_W | JS_P_C);
+    let mv = js_str_val(&mut *vm, String::from(""));
+    let mn = vm.nm_message;
+    js_prop_define(&mut *vm, proto, mn, &mv, JS_P_W | JS_P_C);
+    return ctor;
+}
+
+pub fn js_install_members(vm: &mut JsVm) {
+    // Object constructor statics.
+    let co = vm.ctor_object;
+    js_define_native(&mut *vm, co, "assign", 101, 2);
+    js_define_native(&mut *vm, co, "keys", 102, 1);
+    js_define_native(&mut *vm, co, "values", 103, 1);
+    js_define_native(&mut *vm, co, "entries", 104, 1);
+    js_define_native(&mut *vm, co, "fromEntries", 105, 1);
+    js_define_native(&mut *vm, co, "create", 106, 2);
+    js_define_native(&mut *vm, co, "defineProperty", 107, 3);
+    js_define_native(&mut *vm, co, "defineProperties", 108, 2);
+    js_define_native(&mut *vm, co, "getOwnPropertyDescriptor", 109, 2);
+    js_define_native(&mut *vm, co, "getOwnPropertyDescriptors", 110, 1);
+    js_define_native(&mut *vm, co, "getOwnPropertyNames", 111, 1);
+    js_define_native(&mut *vm, co, "getOwnPropertySymbols", 112, 1);
+    js_define_native(&mut *vm, co, "getPrototypeOf", 113, 1);
+    js_define_native(&mut *vm, co, "setPrototypeOf", 114, 2);
+    js_define_native(&mut *vm, co, "freeze", 115, 1);
+    js_define_native(&mut *vm, co, "seal", 116, 1);
+    js_define_native(&mut *vm, co, "preventExtensions", 117, 1);
+    js_define_native(&mut *vm, co, "isFrozen", 118, 1);
+    js_define_native(&mut *vm, co, "isSealed", 119, 1);
+    js_define_native(&mut *vm, co, "isExtensible", 120, 1);
+    js_define_native(&mut *vm, co, "is", 121, 2);
+    js_define_native(&mut *vm, co, "hasOwn", 122, 2);
+    js_define_native(&mut *vm, co, "groupBy", 123, 2);
+    // Object.prototype.
+    let po = vm.proto_object;
+    js_define_native(&mut *vm, po, "toString", 130, 0);
+    js_define_native(&mut *vm, po, "valueOf", 131, 0);
+    js_define_native(&mut *vm, po, "hasOwnProperty", 132, 1);
+    js_define_native(&mut *vm, po, "isPrototypeOf", 133, 1);
+    js_define_native(&mut *vm, po, "propertyIsEnumerable", 134, 1);
+    js_define_native(&mut *vm, po, "toLocaleString", 136, 0);
+    js_define_native(&mut *vm, po, "__defineGetter__", 137, 2);
+    js_define_native(&mut *vm, po, "__defineSetter__", 138, 2);
+    js_define_native(&mut *vm, po, "__lookupGetter__", 139, 1);
+    js_define_native(&mut *vm, po, "__lookupSetter__", 140, 1);
+    let proto_get = js_make_native(&mut *vm, "get __proto__", 1960, 0);
+    let proto_set = js_make_native(&mut *vm, "set __proto__", 1961, 1);
+    let proto_name = js_intern(&mut *vm, "__proto__");
+    js_prop_define_accessor(&mut *vm, po, proto_name, proto_get, proto_set, JS_P_C);
+    // Function.prototype.
+    let pf = vm.proto_function;
+    js_define_native(&mut *vm, pf, "call", 201, 1);
+    js_define_native(&mut *vm, pf, "apply", 202, 2);
+    js_define_native(&mut *vm, pf, "bind", 203, 1);
+    js_define_native(&mut *vm, pf, "toString", 204, 0);
+    let hi = js_make_native(&mut *vm, "[Symbol.hasInstance]", 210, 1);
+    let hi_name = js_sym_prop_name(&mut *vm, vm.sym_has_instance);
+    let hiv = js_objv(hi);
+    js_prop_define(&mut *vm, pf, hi_name, &hiv, JS_P_W | JS_P_C);
+    // Array.
+    let ca = vm.ctor_array;
+    js_define_native(&mut *vm, ca, "isArray", 301, 1);
+    js_define_native(&mut *vm, ca, "from", 302, 1);
+    js_define_native(&mut *vm, ca, "of", 303, 0);
+    let pa = vm.proto_array;
+    js_define_native(&mut *vm, pa, "push", 311, 1);
+    js_define_native(&mut *vm, pa, "pop", 312, 0);
+    js_define_native(&mut *vm, pa, "shift", 313, 0);
+    js_define_native(&mut *vm, pa, "unshift", 314, 1);
+    js_define_native(&mut *vm, pa, "slice", 315, 2);
+    js_define_native(&mut *vm, pa, "splice", 316, 2);
+    js_define_native(&mut *vm, pa, "concat", 317, 1);
+    js_define_native(&mut *vm, pa, "join", 318, 1);
+    js_define_native(&mut *vm, pa, "indexOf", 319, 1);
+    js_define_native(&mut *vm, pa, "includes", 320, 1);
+    js_define_native(&mut *vm, pa, "lastIndexOf", 321, 1);
+    js_define_native(&mut *vm, pa, "fill", 322, 1);
+    js_define_native(&mut *vm, pa, "copyWithin", 323, 2);
+    js_define_native(&mut *vm, pa, "flat", 324, 0);
+    js_define_native(&mut *vm, pa, "flatMap", 325, 1);
+    js_define_native(&mut *vm, pa, "map", 326, 1);
+    js_define_native(&mut *vm, pa, "filter", 327, 1);
+    js_define_native(&mut *vm, pa, "reduce", 328, 1);
+    js_define_native(&mut *vm, pa, "reduceRight", 329, 1);
+    js_define_native(&mut *vm, pa, "forEach", 330, 1);
+    js_define_native(&mut *vm, pa, "find", 331, 1);
+    js_define_native(&mut *vm, pa, "findIndex", 332, 1);
+    js_define_native(&mut *vm, pa, "findLast", 333, 1);
+    js_define_native(&mut *vm, pa, "findLastIndex", 334, 1);
+    js_define_native(&mut *vm, pa, "some", 335, 1);
+    js_define_native(&mut *vm, pa, "every", 336, 1);
+    js_define_native(&mut *vm, pa, "sort", 337, 1);
+    js_define_native(&mut *vm, pa, "reverse", 338, 0);
+    js_define_native(&mut *vm, pa, "at", 339, 1);
+    js_define_native(&mut *vm, pa, "keys", 340, 0);
+    js_define_native(&mut *vm, pa, "values", 341, 0);
+    js_define_native(&mut *vm, pa, "entries", 342, 0);
+    js_define_native(&mut *vm, pa, "toString", 343, 0);
+    js_define_native(&mut *vm, pa, "toLocaleString", 344, 0);
+    js_define_native(&mut *vm, pa, "with", 345, 2);
+    js_define_native(&mut *vm, pa, "toReversed", 346, 0);
+    js_define_native(&mut *vm, pa, "toSorted", 347, 1);
+    js_define_native(&mut *vm, pa, "toSpliced", 348, 2);
+    let values_name = js_intern(&mut *vm, "values");
+    let values_fn = js_get(&mut *vm, pa, values_name);
+    let iter_name = js_sym_prop_name(&mut *vm, vm.sym_iterator);
+    js_prop_define(&mut *vm, pa, iter_name, &values_fn, JS_P_W | JS_P_C);
+    // String.
+    let cs = vm.ctor_string;
+    js_define_native(&mut *vm, cs, "fromCharCode", 401, 1);
+    js_define_native(&mut *vm, cs, "fromCodePoint", 402, 1);
+    js_define_native(&mut *vm, cs, "raw", 403, 1);
+    let ps = vm.proto_string;
+    js_define_native(&mut *vm, ps, "charAt", 411, 1);
+    js_define_native(&mut *vm, ps, "charCodeAt", 412, 1);
+    js_define_native(&mut *vm, ps, "codePointAt", 413, 1);
+    js_define_native(&mut *vm, ps, "at", 414, 1);
+    js_define_native(&mut *vm, ps, "indexOf", 415, 1);
+    js_define_native(&mut *vm, ps, "lastIndexOf", 416, 1);
+    js_define_native(&mut *vm, ps, "includes", 417, 1);
+    js_define_native(&mut *vm, ps, "startsWith", 418, 1);
+    js_define_native(&mut *vm, ps, "endsWith", 419, 1);
+    js_define_native(&mut *vm, ps, "slice", 420, 2);
+    js_define_native(&mut *vm, ps, "substring", 421, 2);
+    js_define_native(&mut *vm, ps, "substr", 422, 2);
+    js_define_native(&mut *vm, ps, "split", 423, 2);
+    js_define_native(&mut *vm, ps, "replace", 424, 2);
+    js_define_native(&mut *vm, ps, "replaceAll", 425, 2);
+    js_define_native(&mut *vm, ps, "trim", 426, 0);
+    js_define_native(&mut *vm, ps, "trimStart", 427, 0);
+    js_define_native(&mut *vm, ps, "trimEnd", 428, 0);
+    js_define_native(&mut *vm, ps, "padStart", 429, 1);
+    js_define_native(&mut *vm, ps, "padEnd", 430, 1);
+    js_define_native(&mut *vm, ps, "repeat", 431, 1);
+    js_define_native(&mut *vm, ps, "toLowerCase", 432, 0);
+    js_define_native(&mut *vm, ps, "toUpperCase", 433, 0);
+    js_define_native(&mut *vm, ps, "concat", 434, 1);
+    js_define_native(&mut *vm, ps, "match", 435, 1);
+    js_define_native(&mut *vm, ps, "matchAll", 436, 1);
+    js_define_native(&mut *vm, ps, "search", 437, 1);
+    js_define_native(&mut *vm, ps, "normalize", 438, 0);
+    js_define_native(&mut *vm, ps, "localeCompare", 439, 1);
+    js_define_native(&mut *vm, ps, "toString", 440, 0);
+    js_define_native(&mut *vm, ps, "valueOf", 441, 0);
+    let siter = js_make_native(&mut *vm, "[Symbol.iterator]", 442, 0);
+    let siv = js_objv(siter);
+    js_prop_define(&mut *vm, ps, iter_name, &siv, JS_P_W | JS_P_C);
+    js_install_members2(&mut *vm);
+}
+
+pub fn js_install_members2(vm: &mut JsVm) {
+    // Number.
+    let cn = vm.ctor_number;
+    js_define_native(&mut *vm, cn, "isNaN", 501, 1);
+    js_define_native(&mut *vm, cn, "isFinite", 502, 1);
+    js_define_native(&mut *vm, cn, "isInteger", 503, 1);
+    js_define_native(&mut *vm, cn, "isSafeInteger", 504, 1);
+    js_define_native(&mut *vm, cn, "parseInt", 505, 2);
+    js_define_native(&mut *vm, cn, "parseFloat", 506, 1);
+    js_num_const(&mut *vm, cn, "MAX_VALUE", 17976931348623157.0 * (10.0).pow(292.0));
+    js_num_const(&mut *vm, cn, "MIN_VALUE", 5.0 * (10.0).pow(-324.0));
+    js_num_const(&mut *vm, cn, "MAX_SAFE_INTEGER", 9007199254740991.0);
+    js_num_const(&mut *vm, cn, "MIN_SAFE_INTEGER", -9007199254740991.0);
+    js_num_const(&mut *vm, cn, "EPSILON", 2220446049250313.0 * (10.0).pow(-31.0));
+    js_num_const(&mut *vm, cn, "POSITIVE_INFINITY", js_inf());
+    js_num_const(&mut *vm, cn, "NEGATIVE_INFINITY", 0.0 - js_inf());
+    js_num_const(&mut *vm, cn, "NaN", js_nan());
+    let pn = vm.proto_number;
+    js_define_native(&mut *vm, pn, "toString", 511, 1);
+    js_define_native(&mut *vm, pn, "toFixed", 512, 1);
+    js_define_native(&mut *vm, pn, "toPrecision", 513, 1);
+    js_define_native(&mut *vm, pn, "toExponential", 514, 1);
+    js_define_native(&mut *vm, pn, "valueOf", 515, 0);
+    js_define_native(&mut *vm, pn, "toLocaleString", 516, 0);
+    // Boolean.
+    let pb = vm.proto_boolean;
+    js_define_native(&mut *vm, pb, "toString", 601, 0);
+    js_define_native(&mut *vm, pb, "valueOf", 602, 0);
+    // Error.
+    let pe = vm.proto_error;
+    js_define_native(&mut *vm, pe, "toString", 901, 0);
+    let env_name = js_str_val(&mut *vm, String::from("Error"));
+    let nm = js_intern(&mut *vm, "name");
+    js_prop_define(&mut *vm, pe, nm, &env_name, JS_P_W | JS_P_C);
+    let emv = js_str_val(&mut *vm, String::from(""));
+    let mn = vm.nm_message;
+    js_prop_define(&mut *vm, pe, mn, &emv, JS_P_W | JS_P_C);
+    // Promise.
+    let cp = vm.ctor_promise;
+    js_define_native(&mut *vm, cp, "resolve", 1001, 1);
+    js_define_native(&mut *vm, cp, "reject", 1002, 1);
+    js_define_native(&mut *vm, cp, "all", 1003, 1);
+    js_define_native(&mut *vm, cp, "race", 1004, 1);
+    js_define_native(&mut *vm, cp, "allSettled", 1005, 1);
+    js_define_native(&mut *vm, cp, "any", 1006, 1);
+    js_define_native(&mut *vm, cp, "withResolvers", 1007, 0);
+    let pp = vm.proto_promise;
+    js_define_native(&mut *vm, pp, "then", 1010, 2);
+    js_define_native(&mut *vm, pp, "catch", 1011, 1);
+    js_define_native(&mut *vm, pp, "finally", 1012, 1);
+    js_set_tag(&mut *vm, pp, "Promise");
+    // Map / Set / WeakMap / WeakSet.
+    js_install_collection(&mut *vm, vm.proto_map, 1100, true);
+    js_install_collection(&mut *vm, vm.proto_set, 1200, false);
+    js_install_collection(&mut *vm, vm.proto_weakmap, 1150, true);
+    js_install_collection(&mut *vm, vm.proto_weakset, 1250, false);
+    js_set_tag(&mut *vm, vm.proto_map, "Map");
+    js_set_tag(&mut *vm, vm.proto_set, "Set");
+    js_set_tag(&mut *vm, vm.proto_weakmap, "WeakMap");
+    js_set_tag(&mut *vm, vm.proto_weakset, "WeakSet");
+    // Date.
+    let cd = vm.ctor_date;
+    js_define_native(&mut *vm, cd, "now", 1301, 0);
+    js_define_native(&mut *vm, cd, "parse", 1302, 1);
+    js_define_native(&mut *vm, cd, "UTC", 1303, 7);
+    let pd = vm.proto_date;
+    js_define_native(&mut *vm, pd, "getTime", 1311, 0);
+    js_define_native(&mut *vm, pd, "valueOf", 1311, 0);
+    js_define_native(&mut *vm, pd, "toISOString", 1312, 0);
+    js_define_native(&mut *vm, pd, "toString", 1313, 0);
+    js_define_native(&mut *vm, pd, "toDateString", 1314, 0);
+    js_define_native(&mut *vm, pd, "toTimeString", 1315, 0);
+    js_define_native(&mut *vm, pd, "toJSON", 1333, 0);
+    js_define_native(&mut *vm, pd, "getTimezoneOffset", 1334, 0);
+    js_define_native(&mut *vm, pd, "toLocaleString", 1335, 0);
+    js_define_native(&mut *vm, pd, "toLocaleDateString", 1335, 0);
+    js_define_native(&mut *vm, pd, "toLocaleTimeString", 1335, 0);
+    js_define_native(&mut *vm, pd, "setTime", 1332, 1);
+    js_define_native(&mut *vm, pd, "getFullYear", 1316, 0);
+    js_define_native(&mut *vm, pd, "getMonth", 1317, 0);
+    js_define_native(&mut *vm, pd, "getDate", 1318, 0);
+    js_define_native(&mut *vm, pd, "getDay", 1319, 0);
+    js_define_native(&mut *vm, pd, "getHours", 1320, 0);
+    js_define_native(&mut *vm, pd, "getMinutes", 1321, 0);
+    js_define_native(&mut *vm, pd, "getSeconds", 1322, 0);
+    js_define_native(&mut *vm, pd, "getMilliseconds", 1323, 0);
+    js_define_native(&mut *vm, pd, "getUTCFullYear", 1316, 0);
+    js_define_native(&mut *vm, pd, "getUTCMonth", 1317, 0);
+    js_define_native(&mut *vm, pd, "getUTCDate", 1318, 0);
+    js_define_native(&mut *vm, pd, "getUTCDay", 1319, 0);
+    js_define_native(&mut *vm, pd, "getUTCHours", 1320, 0);
+    js_define_native(&mut *vm, pd, "getUTCMinutes", 1321, 0);
+    js_define_native(&mut *vm, pd, "getUTCSeconds", 1322, 0);
+    js_define_native(&mut *vm, pd, "getUTCMilliseconds", 1323, 0);
+    // RegExp.
+    let pr = vm.proto_regexp;
+    js_define_native(&mut *vm, pr, "test", 1401, 1);
+    js_define_native(&mut *vm, pr, "exec", 1402, 1);
+    js_define_native(&mut *vm, pr, "toString", 1403, 0);
+    js_set_tag(&mut *vm, pr, "RegExp");
+    let li = js_num(0.0);
+    let li_name = js_intern(&mut *vm, "lastIndex");
+    js_prop_define(&mut *vm, pr, li_name, &li, JS_P_W);
+    // Symbol.
+    let csy = vm.ctor_symbol;
+    js_define_native(&mut *vm, csy, "for", 1501, 1);
+    js_define_native(&mut *vm, csy, "keyFor", 1502, 1);
+    let psy = vm.proto_symbol;
+    js_define_native(&mut *vm, psy, "toString", 1503, 0);
+    js_define_native(&mut *vm, psy, "valueOf", 1504, 0);
+    let desc_get = js_make_native(&mut *vm, "get description", 1505, 0);
+    let desc_name = js_intern(&mut *vm, "description");
+    js_prop_define_accessor(&mut *vm, psy, desc_name, desc_get, -1, JS_P_C);
+    js_set_tag(&mut *vm, psy, "Symbol");
+    // Well-known symbol props on Symbol ctor.
+    js_sym_const(&mut *vm, csy, "iterator", vm.sym_iterator);
+    js_sym_const(&mut *vm, csy, "asyncIterator", vm.sym_async_iterator);
+    js_sym_const(&mut *vm, csy, "toPrimitive", vm.sym_to_primitive);
+    js_sym_const(&mut *vm, csy, "toStringTag", vm.sym_to_string_tag);
+    js_sym_const(&mut *vm, csy, "hasInstance", vm.sym_has_instance);
+    js_sym_const(&mut *vm, csy, "species", vm.sym_species);
+    js_sym_const(&mut *vm, csy, "unscopables", vm.sym_unscopables);
+    js_sym_const(&mut *vm, csy, "match", vm.sym_match);
+    js_sym_const(&mut *vm, csy, "replace", vm.sym_replace);
+    js_sym_const(&mut *vm, csy, "search", vm.sym_search);
+    js_sym_const(&mut *vm, csy, "split", vm.sym_split);
+    js_sym_const(&mut *vm, csy, "isConcatSpreadable", vm.sym_is_concat_spreadable);
+}
+pub fn js_num_const(vm: &mut JsVm, obj: i32, name: &str, x: f64) {
+    let v = js_num(x);
+    let name_id = js_intern(&mut *vm, name);
+    js_prop_define(&mut *vm, obj, name_id, &v, 0);
+}
+pub fn js_sym_const(vm: &mut JsVm, obj: i32, name: &str, sym: i32) {
+    let v = js_symv(sym);
+    let name_id = js_intern(&mut *vm, name);
+    js_prop_define(&mut *vm, obj, name_id, &v, 0);
+}
+pub fn js_set_tag(vm: &mut JsVm, obj: i32, tag: &str) {
+    let v = js_str_val(&mut *vm, String::from(tag));
+    let name = js_sym_prop_name(&mut *vm, vm.sym_to_string_tag);
+    js_prop_define(&mut *vm, obj, name, &v, JS_P_C);
+}
+pub fn js_install_collection(vm: &mut JsVm, proto: i32, base_id: i32, is_map: bool) {
+    let off = if base_id >= 1150 && base_id < 1200 { 50 } else if base_id >= 1250 { 50 } else { 0 };
+    let _ = off;
+    if is_map {
+        js_define_native(&mut *vm, proto, "get", base_id + 1, 1);
+        js_define_native(&mut *vm, proto, "set", base_id + 2, 2);
+    } else {
+        js_define_native(&mut *vm, proto, "add", base_id + 1, 1);
+    }
+    js_define_native(&mut *vm, proto, "has", base_id + 3, 1);
+    js_define_native(&mut *vm, proto, "delete", base_id + 4, 1);
+    if base_id == 1100 || base_id == 1200 {
+        js_define_native(&mut *vm, proto, "clear", base_id + 5, 0);
+        js_define_native(&mut *vm, proto, "forEach", base_id + 6, 1);
+        js_define_native(&mut *vm, proto, "keys", base_id + 7, 0);
+        js_define_native(&mut *vm, proto, "values", base_id + 8, 0);
+        js_define_native(&mut *vm, proto, "entries", base_id + 9, 0);
+        let size_get = js_make_native(&mut *vm, "get size", base_id + 10, 0);
+        let size_name = js_intern(&mut *vm, "size");
+        js_prop_define_accessor(&mut *vm, proto, size_name, size_get, -1, JS_P_C);
+        let iter_name = js_sym_prop_name(&mut *vm, vm.sym_iterator);
+        let iter_fn_name = if is_map { "entries" } else { "values" };
+        let iter_id = js_intern(&mut *vm, iter_fn_name);
+        let f = js_get(&mut *vm, proto, iter_id);
+        js_prop_define(&mut *vm, proto, iter_name, &f, JS_P_W | JS_P_C);
+    }
+    if base_id == 1200 {
+        js_define_native(&mut *vm, proto, "union", 1220, 1);
+        js_define_native(&mut *vm, proto, "intersection", 1221, 1);
+        js_define_native(&mut *vm, proto, "difference", 1222, 1);
+        js_define_native(&mut *vm, proto, "isSubsetOf", 1223, 1);
+        js_define_native(&mut *vm, proto, "isSupersetOf", 1224, 1);
+        js_define_native(&mut *vm, proto, "isDisjointOf", 1225, 1);
+    }
+}
+
+pub fn js_install_globals(vm: &mut JsVm) {
+    let undef = js_undef();
+    js_global_define(&mut *vm, "undefined", &undef, 0);
+    let nan = js_num(js_nan());
+    js_global_define(&mut *vm, "NaN", &nan, 0);
+    let inf = js_num(js_inf());
+    js_global_define(&mut *vm, "Infinity", &inf, 0);
+    let gt = js_objv(vm.global_obj);
+    js_global_define(&mut *vm, "globalThis", &gt, JS_P_W | JS_P_C);
+    let ctors: Vec<i32> = js_gc_registry(&*vm);
+    let _ = ctors;
+    js_global_ctor(&mut *vm, "Object", vm.ctor_object);
+    js_global_ctor(&mut *vm, "Function", vm.ctor_function);
+    js_global_ctor(&mut *vm, "Array", vm.ctor_array);
+    js_global_ctor(&mut *vm, "String", vm.ctor_string);
+    js_global_ctor(&mut *vm, "Number", vm.ctor_number);
+    js_global_ctor(&mut *vm, "Boolean", vm.ctor_boolean);
+    js_global_ctor(&mut *vm, "Symbol", vm.ctor_symbol);
+    js_global_ctor(&mut *vm, "Error", vm.ctor_error);
+    js_global_ctor(&mut *vm, "TypeError", vm.ctor_type_error);
+    js_global_ctor(&mut *vm, "RangeError", vm.ctor_range_error);
+    js_global_ctor(&mut *vm, "ReferenceError", vm.ctor_ref_error);
+    js_global_ctor(&mut *vm, "SyntaxError", vm.ctor_syntax_error);
+    js_global_ctor(&mut *vm, "URIError", vm.ctor_uri_error);
+    js_global_ctor(&mut *vm, "EvalError", vm.ctor_eval_error);
+    js_global_ctor(&mut *vm, "AggregateError", vm.ctor_aggregate_error);
+    js_global_ctor(&mut *vm, "Promise", vm.ctor_promise);
+    js_global_ctor(&mut *vm, "Map", vm.ctor_map);
+    js_global_ctor(&mut *vm, "Set", vm.ctor_set);
+    js_global_ctor(&mut *vm, "WeakMap", vm.ctor_weakmap);
+    js_global_ctor(&mut *vm, "WeakSet", vm.ctor_weakset);
+    js_global_ctor(&mut *vm, "Date", vm.ctor_date);
+    js_global_ctor(&mut *vm, "RegExp", vm.ctor_regexp);
+    // Math / JSON / console namespace objects.
+    let math = js_plain(&mut *vm);
+    js_set_tag(&mut *vm, math, "Math");
+    js_install_math(&mut *vm, math);
+    let mv = js_objv(math);
+    js_global_define(&mut *vm, "Math", &mv, JS_P_W | JS_P_C);
+    let json = js_plain(&mut *vm);
+    js_set_tag(&mut *vm, json, "JSON");
+    js_define_native(&mut *vm, json, "parse", 801, 2);
+    js_define_native(&mut *vm, json, "stringify", 802, 3);
+    let jv = js_objv(json);
+    js_global_define(&mut *vm, "JSON", &jv, JS_P_W | JS_P_C);
+    let console = js_plain(&mut *vm);
+    js_define_native(&mut *vm, console, "log", 1600, 0);
+    js_define_native(&mut *vm, console, "info", 1600, 0);
+    js_define_native(&mut *vm, console, "warn", 1600, 0);
+    js_define_native(&mut *vm, console, "error", 1600, 0);
+    js_define_native(&mut *vm, console, "debug", 1600, 0);
+    js_define_native(&mut *vm, console, "dir", 1600, 0);
+    js_define_native(&mut *vm, console, "trace", 1600, 0);
+    js_define_native(&mut *vm, console, "table", 1600, 0);
+    js_define_native(&mut *vm, console, "group", 1600, 0);
+    js_define_native(&mut *vm, console, "groupEnd", 1606, 0);
+    js_define_native(&mut *vm, console, "time", 1601, 0);
+    js_define_native(&mut *vm, console, "timeEnd", 1602, 0);
+    js_define_native(&mut *vm, console, "count", 1603, 0);
+    js_define_native(&mut *vm, console, "assert", 1604, 0);
+    js_define_native(&mut *vm, console, "clear", 1606, 0);
+    let cv = js_objv(console);
+    js_global_define(&mut *vm, "console", &cv, JS_P_W | JS_P_C);
+    // Global functions.
+    let g = vm.global_obj;
+    js_define_native(&mut *vm, g, "parseInt", 1, 2);
+    js_define_native(&mut *vm, g, "parseFloat", 2, 1);
+    js_define_native(&mut *vm, g, "isNaN", 3, 1);
+    js_define_native(&mut *vm, g, "isFinite", 4, 1);
+    js_define_native(&mut *vm, g, "encodeURI", 5, 1);
+    js_define_native(&mut *vm, g, "encodeURIComponent", 6, 1);
+    js_define_native(&mut *vm, g, "decodeURI", 7, 1);
+    js_define_native(&mut *vm, g, "decodeURIComponent", 8, 1);
+    js_define_native(&mut *vm, g, "eval", 9, 1);
+    js_define_native(&mut *vm, g, "queueMicrotask", 10, 1);
+}
+pub fn js_global_ctor(vm: &mut JsVm, name: &str, ctor: i32) {
+    let v = js_objv(ctor);
+    js_global_define(&mut *vm, name, &v, JS_P_W | JS_P_C);
+}
+pub fn js_install_math(vm: &mut JsVm, math: i32) {
+    js_num_const(&mut *vm, math, "PI", 3.141592653589793);
+    js_num_const(&mut *vm, math, "E", 2.718281828459045);
+    js_num_const(&mut *vm, math, "LN2", 0.6931471805599453);
+    js_num_const(&mut *vm, math, "LN10", 2.302585092994046);
+    js_num_const(&mut *vm, math, "LOG2E", 1.4426950408889634);
+    js_num_const(&mut *vm, math, "LOG10E", 0.4342944819032518);
+    js_num_const(&mut *vm, math, "SQRT2", 1.4142135623730951);
+    js_num_const(&mut *vm, math, "SQRT1_2", 0.7071067811865476);
+    js_define_native(&mut *vm, math, "abs", 701, 1);
+    js_define_native(&mut *vm, math, "floor", 702, 1);
+    js_define_native(&mut *vm, math, "ceil", 703, 1);
+    js_define_native(&mut *vm, math, "round", 704, 1);
+    js_define_native(&mut *vm, math, "trunc", 705, 1);
+    js_define_native(&mut *vm, math, "sign", 706, 1);
+    js_define_native(&mut *vm, math, "sqrt", 707, 1);
+    js_define_native(&mut *vm, math, "cbrt", 708, 1);
+    js_define_native(&mut *vm, math, "pow", 709, 2);
+    js_define_native(&mut *vm, math, "exp", 710, 1);
+    js_define_native(&mut *vm, math, "expm1", 711, 1);
+    js_define_native(&mut *vm, math, "log", 712, 1);
+    js_define_native(&mut *vm, math, "log2", 713, 1);
+    js_define_native(&mut *vm, math, "log10", 714, 1);
+    js_define_native(&mut *vm, math, "log1p", 715, 1);
+    js_define_native(&mut *vm, math, "sin", 716, 1);
+    js_define_native(&mut *vm, math, "cos", 717, 1);
+    js_define_native(&mut *vm, math, "tan", 718, 1);
+    js_define_native(&mut *vm, math, "asin", 719, 1);
+    js_define_native(&mut *vm, math, "acos", 720, 1);
+    js_define_native(&mut *vm, math, "atan", 721, 1);
+    js_define_native(&mut *vm, math, "atan2", 722, 2);
+    js_define_native(&mut *vm, math, "sinh", 723, 1);
+    js_define_native(&mut *vm, math, "cosh", 724, 1);
+    js_define_native(&mut *vm, math, "tanh", 725, 1);
+    js_define_native(&mut *vm, math, "asinh", 726, 1);
+    js_define_native(&mut *vm, math, "acosh", 727, 1);
+    js_define_native(&mut *vm, math, "atanh", 728, 1);
+    js_define_native(&mut *vm, math, "hypot", 729, 2);
+    js_define_native(&mut *vm, math, "min", 730, 2);
+    js_define_native(&mut *vm, math, "max", 731, 2);
+    js_define_native(&mut *vm, math, "random", 732, 0);
+    js_define_native(&mut *vm, math, "clz32", 733, 1);
+    js_define_native(&mut *vm, math, "imul", 734, 2);
+    js_define_native(&mut *vm, math, "fround", 735, 1);
+}
+
+// ---- global functions ------------------------------------------------
+pub fn js_parse_int_impl(vm: &mut JsVm, s: &str, radix_in: i32) -> f64 {
+    let n = s.len();
+    let mut i = 0;
+    while i < n && js_is_space(s[i] as i32) { i += 1; }
+    let mut sign = 1.0;
+    if i < n && (s[i] as i32) == 43 { i += 1; }
+    else if i < n && (s[i] as i32) == 45 { sign = -1.0; i += 1; }
+    let mut radix = radix_in;
+    if radix == 0 {
+        radix = 10;
+        if i + 1 < n && (s[i] as i32) == 48
+            && ((s[i + 1] as i32) == 120 || (s[i + 1] as i32) == 88) {
+            radix = 16;
+            i += 2;
+        }
+    } else if radix == 16 {
+        if i + 1 < n && (s[i] as i32) == 48
+            && ((s[i + 1] as i32) == 120 || (s[i + 1] as i32) == 88) {
+            i += 2;
+        }
+    }
+    if radix < 2 || radix > 36 { return js_nan(); }
+    let mut v = 0.0;
+    let mut any = false;
+    while i < n {
+        let d = js_digit_val(s[i] as i32);
+        // js_digit_val only covers hex; extend for radix > 16.
+        let mut dv = d;
+        if dv < 0 {
+            let c = s[i] as i32;
+            if c >= 97 && c <= 122 { dv = c - 87; }
+            else if c >= 65 && c <= 90 { dv = c - 55; }
+        }
+        if dv < 0 || dv >= radix { break; }
+        v = v * (radix as f64) + (dv as f64);
+        any = true;
+        i += 1;
+    }
+    if !any { return js_nan(); }
+    return sign * v;
+}
+pub fn js_parse_float_impl(vm: &mut JsVm, s: &str) -> f64 {
+    let _ = vm;
+    let n = s.len();
+    let mut i = 0;
+    while i < n && js_is_space(s[i] as i32) { i += 1; }
+    let start = i;
+    if i < n && ((s[i] as i32) == 43 || (s[i] as i32) == 45) { i += 1; }
+    if i + 8 <= n && byt_substr(s, i, i + 8) == "Infinity" {
+        let text = byt_substr(s, start, i + 8);
+        return js_parse_number(&text);
+    }
+    let mut digits = false;
+    while i < n && js_is_digit(s[i] as i32) { i += 1; digits = true; }
+    if i < n && (s[i] as i32) == 46 {
+        i += 1;
+        while i < n && js_is_digit(s[i] as i32) { i += 1; digits = true; }
+    }
+    if !digits { return js_nan(); }
+    if i < n && ((s[i] as i32) == 101 || (s[i] as i32) == 69) {
+        let mut j = i + 1;
+        if j < n && ((s[j] as i32) == 43 || (s[j] as i32) == 45) { j += 1; }
+        let mut any = false;
+        while j < n && js_is_digit(s[j] as i32) { j += 1; any = true; }
+        if any { i = j; }
+    }
+    let text = byt_substr(s, start, i);
+    return js_parse_number(&text);
+}
+pub fn js_uri_encode(s: &str, component: bool) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let hex = "0123456789ABCDEF";
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        let unreserved = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            || js_is_digit(c) || c == 45 || c == 95 || c == 46 || c == 126
+            || c == 33 || c == 39 || c == 40 || c == 41 || c == 42;
+        let reserved = c == 59 || c == 47 || c == 63 || c == 58 || c == 64
+            || c == 38 || c == 61 || c == 43 || c == 36 || c == 44 || c == 35;
+        if unreserved || (!component && reserved) {
+            buf.push(c as u8);
+        } else {
+            buf.push(37);
+            buf.push(hex[c / 16] as u8);
+            buf.push(hex[c % 16] as u8);
+        }
+        i += 1;
+    }
+    return byt_to_string(&buf);
+}
+pub fn js_uri_decode(vm: &mut JsVm, s: &str) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 37 && i + 2 < s.len() {
+            let d1 = js_digit_val(s[i + 1] as i32);
+            let d2 = js_digit_val(s[i + 2] as i32);
+            if d1 >= 0 && d1 <= 15 && d2 >= 0 && d2 <= 15 {
+                buf.push((d1 * 16 + d2) as u8);
+                i += 3;
+                continue;
+            }
+            js_throw_uri(&mut *vm, "URI malformed");
+            return String::from("");
+        }
+        buf.push(c as u8);
+        i += 1;
+    }
+    return byt_to_string(&buf);
+}
+pub fn js_throw_uri(vm: &mut JsVm, msg: &str) {
+    if vm.flow == JS_F_THROW { return; }
+    let p = js_get(&mut *vm, vm.ctor_uri_error, vm.nm_prototype);
+    let proto = if p.k == 5 { p.o } else { vm.proto_error };
+    let e = js_error_new(&mut *vm, proto, "URIError", msg);
+    let v = js_objv(e);
+    js_throw_val(&mut *vm, &v);
+}
+pub fn js_nat_global(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32, fn_obj: i32) -> JsVal {
+    let _ = this_v; let _ = new_target; let _ = fn_obj;
+    if id == 1 {
+        let s = js_arg_str(&mut *vm, base, 0, argc);
+        let radix = if argc > 1 { js_to_int32(js_arg_num(&mut *vm, base, 1, argc)) } else { 0 };
+        return js_num(js_parse_int_impl(&mut *vm, &s, radix));
+    }
+    if id == 2 {
+        let s = js_arg_str(&mut *vm, base, 0, argc);
+        return js_num(js_parse_float_impl(&mut *vm, &s));
+    }
+    if id == 3 {
+        let x = js_arg_num(&mut *vm, base, 0, argc);
+        return js_bool(js_is_nan(x));
+    }
+    if id == 4 {
+        let x = js_arg_num(&mut *vm, base, 0, argc);
+        return js_bool(!js_is_nan(x) && !js_is_inf(x));
+    }
+    if id == 5 || id == 6 {
+        let s = js_arg_str(&mut *vm, base, 0, argc);
+        return js_str_val(&mut *vm, js_uri_encode(&s, id == 6));
+    }
+    if id == 7 || id == 8 {
+        let s = js_arg_str(&mut *vm, base, 0, argc);
+        let r = js_uri_decode(&mut *vm, &s);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        return js_str_val(&mut *vm, r);
+    }
+    if id == 9 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        if arg.k != 4 { return js_clone(&arg); }
+        let src = vm.strings[arg.o].clone();
+        return js_eval_code(&mut *vm, &src, vm.decl_env, false);
+    }
+    if id == 10 {
+        let cb = js_arg_at(&mut *vm, base, 0, argc);
+        if !js_is_callable(&*vm, &cb) {
+            js_throw_type(&mut *vm, "queueMicrotask callback is not a function");
+            return js_undef();
+        }
+        let e = js_entry_alloc(&mut *vm);
+        vm.e_k1[e] = cb.k; vm.e_n1[e] = cb.n; vm.e_o1[e] = cb.o;
+        vm.e_aux2[e] = 3;
+        js_enqueue_job(&mut *vm, e);
+        return js_undef();
+    }
+    return js_undef();
+}
+
+// ---- Object ----------------------------------------------------------
+pub fn js_descriptor_object(vm: &mut JsVm, obj: i32, name: i32) -> JsVal {
+    let p = js_prop_find(&*vm, obj, name);
+    if p < 0 {
+        if vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length {
+            let d = js_plain(&mut *vm);
+            let v = js_num(vm.o_len[obj] as f64);
+            js_desc_set(&mut *vm, d, "value", &v);
+            js_desc_set_bool(&mut *vm, d, "writable", true);
+            js_desc_set_bool(&mut *vm, d, "enumerable", false);
+            js_desc_set_bool(&mut *vm, d, "configurable", false);
+            return js_objv(d);
+        }
+        return js_undef();
+    }
+    let d = js_plain(&mut *vm);
+    if (vm.p_flags[p] & (JS_P_GET | JS_P_SET)) != 0 {
+        let gv = if vm.p_get[p] >= 0 { js_objv(vm.p_get[p]) } else { js_undef() };
+        js_desc_set(&mut *vm, d, "get", &gv);
+        let sv = if vm.p_set[p] >= 0 { js_objv(vm.p_set[p]) } else { js_undef() };
+        js_desc_set(&mut *vm, d, "set", &sv);
+    } else {
+        let v = JsVal { k: vm.p_k[p], n: vm.p_n[p], o: vm.p_o[p] };
+        js_desc_set(&mut *vm, d, "value", &v);
+        js_desc_set_bool(&mut *vm, d, "writable", (vm.p_flags[p] & JS_P_W) != 0);
+    }
+    js_desc_set_bool(&mut *vm, d, "enumerable", (vm.p_flags[p] & JS_P_E) != 0);
+    js_desc_set_bool(&mut *vm, d, "configurable", (vm.p_flags[p] & JS_P_C) != 0);
+    return js_objv(d);
+}
+pub fn js_desc_set(vm: &mut JsVm, d: i32, name: &str, v: &JsVal) {
+    let name_id = js_intern(&mut *vm, name);
+    js_prop_define(&mut *vm, d, name_id, v, JS_P_DEF);
+}
+pub fn js_desc_set_bool(vm: &mut JsVm, d: i32, name: &str, b: bool) {
+    let v = js_bool(b);
+    js_desc_set(&mut *vm, d, name, &v);
+}
+pub fn js_define_property_impl(vm: &mut JsVm, obj: i32, name: i32, desc: &JsVal) -> bool {
+    if desc.k != 5 {
+        js_throw_type(&mut *vm, "Property description must be an object");
+        return false;
+    }
+    let get_v = js_get_named(&mut *vm, desc.o, "get");
+    let set_v = js_get_named(&mut *vm, desc.o, "set");
+    let has_get = js_has_named(&mut *vm, desc.o, "get");
+    let has_set = js_has_named(&mut *vm, desc.o, "set");
+    let has_value = js_has_named(&mut *vm, desc.o, "value");
+    let has_writable = js_has_named(&mut *vm, desc.o, "writable");
+    let enum_v = js_get_named(&mut *vm, desc.o, "enumerable");
+    let conf_v = js_get_named(&mut *vm, desc.o, "configurable");
+    let existing = js_prop_find(&*vm, obj, name);
+    let mut flags = 0;
+    if existing >= 0 {
+        flags = vm.p_flags[existing];
+    }
+    if js_has_named(&mut *vm, desc.o, "enumerable") {
+        if js_to_bool(&*vm, &enum_v) { flags = flags | JS_P_E; }
+        else { flags = flags & (0 - 1 - JS_P_E); }
+    }
+    if js_has_named(&mut *vm, desc.o, "configurable") {
+        if js_to_bool(&*vm, &conf_v) { flags = flags | JS_P_C; }
+        else { flags = flags & (0 - 1 - JS_P_C); }
+    }
+    if has_get || has_set {
+        if has_value || has_writable {
+            js_throw_type(&mut *vm, "Invalid property descriptor");
+            return false;
+        }
+        let get_id = if has_get {
+            if get_v.k == 0 { -1 }
+            else if js_is_callable(&*vm, &get_v) { get_v.o }
+            else {
+                js_throw_type(&mut *vm, "Getter must be a function");
+                return false;
+            }
+        } else if existing >= 0 { vm.p_get[existing] } else { -1 };
+        let set_id = if has_set {
+            if set_v.k == 0 { -1 }
+            else if js_is_callable(&*vm, &set_v) { set_v.o }
+            else {
+                js_throw_type(&mut *vm, "Setter must be a function");
+                return false;
+            }
+        } else if existing >= 0 { vm.p_set[existing] } else { -1 };
+        flags = flags & (0 - 1 - JS_P_W);
+        if get_id >= 0 { flags = flags | JS_P_GET; }
+        if set_id >= 0 { flags = flags | JS_P_SET; }
+        js_prop_define_accessor(&mut *vm, obj, name, get_id, set_id, flags);
+        return true;
+    }
+    if has_writable {
+        let wv = js_get_named(&mut *vm, desc.o, "writable");
+        if js_to_bool(&*vm, &wv) { flags = flags | JS_P_W; }
+        else { flags = flags & (0 - 1 - JS_P_W); }
+    } else if existing < 0 {
+        flags = flags & (0 - 1 - JS_P_W);
+    }
+    flags = flags & (0 - 1 - JS_P_GET - JS_P_SET);
+    let value = if has_value {
+        js_get_named(&mut *vm, desc.o, "value")
+    } else if existing >= 0 {
+        JsVal { k: vm.p_k[existing], n: vm.p_n[existing], o: vm.p_o[existing] }
+    } else {
+        js_undef()
+    };
+    if vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length {
+        let num = js_to_number(&mut *vm, &value);
+        vm.o_len[obj] = js_to_uint32(num) as i32;
+        return true;
+    }
+    js_prop_define(&mut *vm, obj, name, &value, flags);
+    if vm.o_kind[obj] == JS_O_ARRAY {
+        let idx = js_array_index(&vm.strings[name].clone());
+        if idx >= vm.o_len[obj] && idx >= 0 { vm.o_len[obj] = idx + 1; }
+    }
+    return true;
+}
+pub fn js_get_named(vm: &mut JsVm, obj: i32, name: &str) -> JsVal {
+    let name_id = js_intern(&mut *vm, name);
+    return js_get(&mut *vm, obj, name_id);
+}
+pub fn js_has_named(vm: &mut JsVm, obj: i32, name: &str) -> bool {
+    let name_id = js_intern(&mut *vm, name);
+    return js_has(&mut *vm, obj, name_id);
+}
+pub fn js_keys_array(vm: &mut JsVm, obj: i32, mode: i32) -> JsVal {
+    let keys = js_own_keys(&mut *vm, obj, mode);
+    let arr = js_array_new(&mut *vm, keys.len());
+    let mut i = 0;
+    while i < keys.len() {
+        let v = if js_is_sym_name(&*vm, keys[i]) {
+            js_symv(js_sym_of_name(&*vm, keys[i]))
+        } else {
+            js_strv(keys[i])
+        };
+        js_set_index(&mut *vm, arr, i, &v);
+        i += 1;
+    }
+    return js_objv(arr);
+}
+pub fn js_nat_object(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32, fn_obj: i32) -> JsVal {
+    let _ = fn_obj;
+    if id == 100 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        if arg.k == 5 { return js_clone(&arg); }
+        if arg.k == 0 || arg.k == 1 {
+            if new_target >= 0 {
+                let pn = vm.nm_prototype;
+                let proto = js_get(&mut *vm, new_target, pn);
+                let parent = if proto.k == 5 { proto.o } else { vm.proto_object };
+                return js_objv(js_obj_new(&mut *vm, JS_O_PLAIN, parent));
+            }
+            return js_objv(js_plain(&mut *vm));
+        }
+        return js_box_primitive(&mut *vm, &arg);
+    }
+    if id == 101 {
+        let target = js_arg_at(&mut *vm, base, 0, argc);
+        if target.k == 0 || target.k == 1 {
+            js_throw_type(&mut *vm, "Cannot convert undefined or null to object");
+            return js_undef();
+        }
+        let to = js_to_object(&mut *vm, &target);
+        let mut i = 1;
+        while i < argc {
+            let src = js_arg_at(&mut *vm, base, i, argc);
+            if src.k != 0 && src.k != 1 {
+                let so = js_to_object(&mut *vm, &src);
+                let keys = js_own_keys(&mut *vm, so.o, 3);
+                let mut j = 0;
+                while j < keys.len() {
+                    let v = js_get(&mut *vm, so.o, keys[j]);
+                    if vm.flow == JS_F_THROW { return js_undef(); }
+                    js_set(&mut *vm, to.o, keys[j], &v, true);
+                    if vm.flow == JS_F_THROW { return js_undef(); }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        return to;
+    }
+    if id == 102 || id == 103 || id == 104 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        let ov = js_to_object(&mut *vm, &arg);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        if id == 102 {
+            return js_keys_array(&mut *vm, ov.o, 0);
+        }
+        let keys = js_own_keys(&mut *vm, ov.o, 0);
+        let arr = js_array_new(&mut *vm, keys.len());
+        let mut i = 0;
+        while i < keys.len() {
+            let v = js_get(&mut *vm, ov.o, keys[i]);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            if id == 103 {
+                js_set_index(&mut *vm, arr, i, &v);
+            } else {
+                let pair = js_array_new(&mut *vm, 2);
+                let kv = js_strv(keys[i]);
+                js_set_index(&mut *vm, pair, 0, &kv);
+                js_set_index(&mut *vm, pair, 1, &v);
+                let pv = js_objv(pair);
+                js_set_index(&mut *vm, arr, i, &pv);
+            }
+            i += 1;
+        }
+        return js_objv(arr);
+    }
+    if id == 105 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        let obj = js_plain(&mut *vm);
+        let entries = js_iterate_to_array(&mut *vm, &arg);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let mut i = 0;
+        while i < vm.o_len[entries] {
+            let entry = js_get_index(&mut *vm, entries, i);
+            if entry.k != 5 {
+                js_throw_type(&mut *vm, "Iterator value is not an entry object");
+                return js_undef();
+            }
+            let k = js_get_index(&mut *vm, entry.o, 0);
+            let v = js_get_index(&mut *vm, entry.o, 1);
+            let name = js_to_prop_key(&mut *vm, &k);
+            js_prop_define(&mut *vm, obj, name, &v, JS_P_DEF);
+            i += 1;
+        }
+        return js_objv(obj);
+    }
+    if id == 106 {
+        let proto_arg = js_arg_at(&mut *vm, base, 0, argc);
+        let parent = if proto_arg.k == 5 { proto_arg.o }
+            else if proto_arg.k == 1 { -1 }
+            else {
+                js_throw_type(&mut *vm, "Object prototype may only be an Object or null");
+                return js_undef();
+            };
+        let obj = js_obj_new(&mut *vm, JS_O_PLAIN, parent);
+        if argc > 1 {
+            let props = js_arg_at(&mut *vm, base, 1, argc);
+            if props.k == 5 {
+                let keys = js_own_keys(&mut *vm, props.o, 3);
+                let mut i = 0;
+                while i < keys.len() {
+                    let desc = js_get(&mut *vm, props.o, keys[i]);
+                    js_define_property_impl(&mut *vm, obj, keys[i], &desc);
+                    if vm.flow == JS_F_THROW { return js_undef(); }
+                    i += 1;
+                }
+            }
+        }
+        return js_objv(obj);
+    }
+    if id == 107 {
+        let target = js_arg_at(&mut *vm, base, 0, argc);
+        if target.k != 5 {
+            js_throw_type(&mut *vm, "Object.defineProperty called on non-object");
+            return js_undef();
+        }
+        let key = js_arg_at(&mut *vm, base, 1, argc);
+        let name = js_to_prop_key(&mut *vm, &key);
+        let desc = js_arg_at(&mut *vm, base, 2, argc);
+        js_define_property_impl(&mut *vm, target.o, name, &desc);
+        return target;
+    }
+    if id == 108 {
+        let target = js_arg_at(&mut *vm, base, 0, argc);
+        if target.k != 5 {
+            js_throw_type(&mut *vm, "Object.defineProperties called on non-object");
+            return js_undef();
+        }
+        let props = js_arg_at(&mut *vm, base, 1, argc);
+        if props.k == 5 {
+            let keys = js_own_keys(&mut *vm, props.o, 3);
+            let mut i = 0;
+            while i < keys.len() {
+                let desc = js_get(&mut *vm, props.o, keys[i]);
+                js_define_property_impl(&mut *vm, target.o, keys[i], &desc);
+                if vm.flow == JS_F_THROW { return js_undef(); }
+                i += 1;
+            }
+        }
+        return target;
+    }
+    if id == 109 {
+        let target = js_arg_at(&mut *vm, base, 0, argc);
+        let ov = js_to_object(&mut *vm, &target);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let key = js_arg_at(&mut *vm, base, 1, argc);
+        let name = js_to_prop_key(&mut *vm, &key);
+        return js_descriptor_object(&mut *vm, ov.o, name);
+    }
+    if id == 110 {
+        let target = js_arg_at(&mut *vm, base, 0, argc);
+        let ov = js_to_object(&mut *vm, &target);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let out = js_plain(&mut *vm);
+        let keys = js_own_keys(&mut *vm, ov.o, 2);
+        let mut i = 0;
+        while i < keys.len() {
+            let d = js_descriptor_object(&mut *vm, ov.o, keys[i]);
+            js_prop_define(&mut *vm, out, keys[i], &d, JS_P_DEF);
+            i += 1;
+        }
+        return js_objv(out);
+    }
+    if id == 111 || id == 112 {
+        let target = js_arg_at(&mut *vm, base, 0, argc);
+        let ov = js_to_object(&mut *vm, &target);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        if id == 111 {
+            return js_keys_array(&mut *vm, ov.o, 1);
+        }
+        let keys = js_own_keys(&mut *vm, ov.o, 2);
+        let arr = js_array_new(&mut *vm, 0);
+        let mut n = 0;
+        let mut i = 0;
+        while i < keys.len() {
+            if js_is_sym_name(&*vm, keys[i]) {
+                let v = js_symv(js_sym_of_name(&*vm, keys[i]));
+                js_set_index(&mut *vm, arr, n, &v);
+                n += 1;
+            }
+            i += 1;
+        }
+        vm.o_len[arr] = n;
+        return js_objv(arr);
+    }
+    if id == 113 {
+        let target = js_arg_at(&mut *vm, base, 0, argc);
+        let ov = js_to_object(&mut *vm, &target);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let proto = vm.o_proto[ov.o];
+        if proto < 0 { return js_null(); }
+        return js_objv(proto);
+    }
+    if id == 114 {
+        let target = js_arg_at(&mut *vm, base, 0, argc);
+        let proto_arg = js_arg_at(&mut *vm, base, 1, argc);
+        if target.k == 5 {
+            if proto_arg.k == 5 {
+                vm.o_proto[target.o] = proto_arg.o;
+            } else if proto_arg.k == 1 {
+                vm.o_proto[target.o] = -1;
+            } else {
+                js_throw_type(&mut *vm, "Object prototype may only be an Object or null");
+                return js_undef();
+            }
+        }
+        return target;
+    }
+    if id == 115 || id == 116 || id == 117 {
+        let target = js_arg_at(&mut *vm, base, 0, argc);
+        if target.k == 5 {
+            vm.o_flags[target.o] = vm.o_flags[target.o] & (0 - 1 - 1);
+            if id == 115 {
+                vm.o_flags[target.o] = vm.o_flags[target.o] | 2;
+                let mut p = vm.o_first_prop[target.o];
+                while p >= 0 {
+                    vm.p_flags[p] = vm.p_flags[p] & (0 - 1 - JS_P_C - JS_P_W);
+                    p = vm.p_next[p];
+                }
+            } else if id == 116 {
+                vm.o_flags[target.o] = vm.o_flags[target.o] | 4;
+                let mut p = vm.o_first_prop[target.o];
+                while p >= 0 {
+                    vm.p_flags[p] = vm.p_flags[p] & (0 - 1 - JS_P_C);
+                    p = vm.p_next[p];
+                }
+            }
+        }
+        return target;
+    }
+    if id == 118 || id == 119 || id == 120 {
+        let target = js_arg_at(&mut *vm, base, 0, argc);
+        if target.k != 5 {
+            return js_bool(id != 120);
+        }
+        if id == 120 {
+            return js_bool((vm.o_flags[target.o] & 1) != 0);
+        }
+        if (vm.o_flags[target.o] & 1) != 0 {
+            return js_bool(false);
+        }
+        let mut p = vm.o_first_prop[target.o];
+        while p >= 0 {
+            if (vm.p_flags[p] & JS_P_C) != 0 {
+                return js_bool(false);
+            }
+            if id == 118 && (vm.p_flags[p] & (JS_P_GET | JS_P_SET)) == 0
+                && (vm.p_flags[p] & JS_P_W) != 0 {
+                return js_bool(false);
+            }
+            p = vm.p_next[p];
+        }
+        return js_bool(true);
+    }
+    if id == 121 {
+        let a = js_arg_at(&mut *vm, base, 0, argc);
+        let b = js_arg_at(&mut *vm, base, 1, argc);
+        return js_bool(js_same_value(&*vm, &a, &b));
+    }
+    if id == 122 {
+        let target = js_arg_at(&mut *vm, base, 0, argc);
+        let ov = js_to_object(&mut *vm, &target);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let key = js_arg_at(&mut *vm, base, 1, argc);
+        let name = js_to_prop_key(&mut *vm, &key);
+        return js_bool(js_has_own(&mut *vm, ov.o, name));
+    }
+    if id == 123 {
+        let items = js_arg_at(&mut *vm, base, 0, argc);
+        let cb = js_arg_at(&mut *vm, base, 1, argc);
+        let arr = js_iterate_to_array(&mut *vm, &items);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let out = js_obj_new(&mut *vm, JS_O_PLAIN, -1);
+        let mut i = 0;
+        while i < vm.o_len[arr] {
+            let v = js_get_index(&mut *vm, arr, i);
+            let iv = js_num(i as f64);
+            let undef = js_undef();
+            let key_v = js_call2(&mut *vm, &cb, &undef, &v, &iv);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            let name = js_to_prop_key(&mut *vm, &key_v);
+            let mut group = js_get(&mut *vm, out, name);
+            if group.k != 5 {
+                group = js_objv(js_array_new(&mut *vm, 0));
+                js_prop_define(&mut *vm, out, name, &group, JS_P_DEF);
+            }
+            let glen = vm.o_len[group.o];
+            js_set_index(&mut *vm, group.o, glen, &v);
+            vm.o_len[group.o] = glen + 1;
+            i += 1;
+        }
+        return js_objv(out);
+    }
+    // Object.prototype methods.
+    if id == 130 {
+        if this_v.k == 0 { return js_str_val(&mut *vm, String::from("[object Undefined]")); }
+        if this_v.k == 1 { return js_str_val(&mut *vm, String::from("[object Null]")); }
+        let ov = js_to_object(&mut *vm, this_v);
+        let tag_name = js_sym_prop_name(&mut *vm, vm.sym_to_string_tag);
+        let tag = js_get(&mut *vm, ov.o, tag_name);
+        let mut tag_s = String::from("");
+        if tag.k == 4 {
+            tag_s = vm.strings[tag.o].clone();
+        } else {
+            let ok = vm.o_kind[ov.o];
+            if ok == JS_O_ARRAY { tag_s = String::from("Array"); }
+            else if ok == JS_O_FUNC || ok == JS_O_NATIVE || ok == JS_O_BOUND { tag_s = String::from("Function"); }
+            else if ok == JS_O_DATE { tag_s = String::from("Date"); }
+            else if ok == JS_O_REGEXP { tag_s = String::from("RegExp"); }
+            else if ok == JS_O_BOXED {
+                if vm.o_box_k[ov.o] == 4 { tag_s = String::from("String"); }
+                else if vm.o_box_k[ov.o] == 3 { tag_s = String::from("Number"); }
+                else if vm.o_box_k[ov.o] == 2 { tag_s = String::from("Boolean"); }
+                else if vm.o_box_k[ov.o] == 6 { tag_s = String::from("Symbol"); }
+                else { tag_s = String::from("Object"); }
+            }
+            else if ov.o == vm.global_obj { tag_s = String::from("global"); }
+            else { tag_s = String::from("Object"); }
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "[object ");
+        byt_push_str(&mut buf, &tag_s);
+        byt_push_str(&mut buf, "]");
+        return js_str_val(&mut *vm, byt_to_string(&buf));
+    }
+    if id == 131 {
+        let ov = js_to_object(&mut *vm, this_v);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        return ov;
+    }
+    if id == 132 {
+        let ov = js_to_object(&mut *vm, this_v);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let key = js_arg_at(&mut *vm, base, 0, argc);
+        let name = js_to_prop_key(&mut *vm, &key);
+        return js_bool(js_has_own(&mut *vm, ov.o, name));
+    }
+    if id == 133 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        if arg.k != 5 || this_v.k != 5 { return js_bool(false); }
+        let mut cur = vm.o_proto[arg.o];
+        let mut depth = 0;
+        while cur >= 0 && depth < 1000 {
+            if cur == this_v.o { return js_bool(true); }
+            cur = vm.o_proto[cur];
+            depth += 1;
+        }
+        return js_bool(false);
+    }
+    if id == 134 {
+        let ov = js_to_object(&mut *vm, this_v);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let key = js_arg_at(&mut *vm, base, 0, argc);
+        let name = js_to_prop_key(&mut *vm, &key);
+        let p = js_prop_find(&*vm, ov.o, name);
+        if p < 0 { return js_bool(false); }
+        return js_bool((vm.p_flags[p] & JS_P_E) != 0);
+    }
+    if id == 136 {
+        let ov = js_to_object(&mut *vm, this_v);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let ts = js_get_named(&mut *vm, ov.o, "toString");
+        if js_is_callable(&*vm, &ts) {
+            let nbase = vm.arg_k.len();
+            let r = js_call(&mut *vm, &ts, this_v, nbase, 0, -1);
+            vm.arg_k.truncate(nbase); vm.arg_n.truncate(nbase); vm.arg_o.truncate(nbase);
+            return r;
+        }
+        return js_str_val(&mut *vm, String::from("[object Object]"));
+    }
+    if id == 137 || id == 138 {
+        let ov = js_to_object(&mut *vm, this_v);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let key = js_arg_at(&mut *vm, base, 0, argc);
+        let name = js_to_prop_key(&mut *vm, &key);
+        let f = js_arg_at(&mut *vm, base, 1, argc);
+        if !js_is_callable(&*vm, &f) {
+            js_throw_type(&mut *vm, "Accessor must be a function");
+            return js_undef();
+        }
+        let existing = js_prop_find(&*vm, ov.o, name);
+        if id == 137 {
+            let set_id = if existing >= 0 { vm.p_set[existing] } else { -1 };
+            js_prop_define_accessor(&mut *vm, ov.o, name, f.o, set_id, JS_P_C | JS_P_E);
+        } else {
+            let get_id = if existing >= 0 { vm.p_get[existing] } else { -1 };
+            js_prop_define_accessor(&mut *vm, ov.o, name, get_id, f.o, JS_P_C | JS_P_E);
+        }
+        return js_undef();
+    }
+    if id == 139 || id == 140 {
+        if this_v.k != 5 { return js_undef(); }
+        let key = js_arg_at(&mut *vm, base, 0, argc);
+        let name = js_to_prop_key(&mut *vm, &key);
+        let mut cur = this_v.o;
+        while cur >= 0 {
+            let p = js_prop_find(&*vm, cur, name);
+            if p >= 0 {
+                let fid = if id == 139 { vm.p_get[p] } else { vm.p_set[p] };
+                if fid >= 0 { return js_objv(fid); }
+                return js_undef();
+            }
+            cur = vm.o_proto[cur];
+        }
+        return js_undef();
+    }
+    return js_undef();
+}
+
+// ---- Function ----------------------------------------------------------
+pub fn js_nat_function(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32, new_target: i32, fn_obj: i32) -> JsVal {
+    let _ = new_target; let _ = fn_obj;
+    if id == 200 {
+        // Function(p1, ..., body)
+        let mut params_src = String::from("");
+        let mut body_src = String::from("");
+        let mut i = 0;
+        while i < argc {
+            let s = js_arg_str(&mut *vm, base, i, argc);
+            if i + 1 == argc {
+                body_src = s;
+            } else {
+                if params_src.len() > 0 {
+                    let mut buf: Vec<u8> = Vec::new();
+                    byt_push_str(&mut buf, &params_src);
+                    byt_push_str(&mut buf, ",");
+                    params_src = byt_to_string(&buf);
+                }
+                let mut buf: Vec<u8> = Vec::new();
+                byt_push_str(&mut buf, &params_src);
+                byt_push_str(&mut buf, &s);
+                params_src = byt_to_string(&buf);
+            }
+            i += 1;
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "(function anonymous(");
+        byt_push_str(&mut buf, &params_src);
+        byt_push_str(&mut buf, ") {\n");
+        byt_push_str(&mut buf, &body_src);
+        byt_push_str(&mut buf, "\n})");
+        let src = byt_to_string(&buf);
+        return js_eval_code(&mut *vm, &src, vm.decl_env, false);
+    }
+    if id == 201 {
+        if !js_is_callable(&*vm, this_v) {
+            js_throw_type(&mut *vm, "Function.prototype.call called on non-function");
+            return js_undef();
+        }
+        let this_arg = js_arg_at(&mut *vm, base, 0, argc);
+        let nbase = vm.arg_k.len();
+        let mut i = 1;
+        while i < argc {
+            let v = js_arg_at(&mut *vm, base, i, argc);
+            js_arg_push(&mut *vm, &v);
+            i += 1;
+        }
+        let nargc = vm.arg_k.len() - nbase;
+        let r = js_call(&mut *vm, this_v, &this_arg, nbase, nargc, -1);
+        vm.arg_k.truncate(nbase); vm.arg_n.truncate(nbase); vm.arg_o.truncate(nbase);
+        return r;
+    }
+    if id == 202 {
+        if !js_is_callable(&*vm, this_v) {
+            js_throw_type(&mut *vm, "Function.prototype.apply called on non-function");
+            return js_undef();
+        }
+        let this_arg = js_arg_at(&mut *vm, base, 0, argc);
+        let arr = js_arg_at(&mut *vm, base, 1, argc);
+        let nbase = vm.arg_k.len();
+        if arr.k == 5 {
+            let len = js_array_length(&mut *vm, arr.o);
+            let mut i = 0;
+            while i < len {
+                let v = js_get_index(&mut *vm, arr.o, i);
+                js_arg_push(&mut *vm, &v);
+                i += 1;
+            }
+        } else if arr.k != 0 && arr.k != 1 {
+            js_throw_type(&mut *vm, "CreateListFromArrayLike called on non-object");
+            return js_undef();
+        }
+        let nargc = vm.arg_k.len() - nbase;
+        let r = js_call(&mut *vm, this_v, &this_arg, nbase, nargc, -1);
+        vm.arg_k.truncate(nbase); vm.arg_n.truncate(nbase); vm.arg_o.truncate(nbase);
+        return r;
+    }
+    if id == 203 {
+        if !js_is_callable(&*vm, this_v) {
+            js_throw_type(&mut *vm, "Function.prototype.bind called on non-function");
+            return js_undef();
+        }
+        let this_arg = js_arg_at(&mut *vm, base, 0, argc);
+        let bound_args = js_array_new(&mut *vm, 0);
+        let mut n = 0;
+        let mut i = 1;
+        while i < argc {
+            let v = js_arg_at(&mut *vm, base, i, argc);
+            js_set_index(&mut *vm, bound_args, n, &v);
+            n += 1;
+            i += 1;
+        }
+        vm.o_len[bound_args] = n;
+        let bound = js_obj_new(&mut *vm, JS_O_BOUND, vm.proto_function);
+        vm.o_fn[bound] = this_v.o;
+        vm.o_env[bound] = bound_args;
+        vm.o_box_k[bound] = this_arg.k;
+        vm.o_box_n[bound] = this_arg.n;
+        vm.o_box_o[bound] = this_arg.o;
+        let target_len = js_get_named(&mut *vm, this_v.o, "length");
+        let tl = if target_len.k == 3 { target_len.n } else { 0.0 };
+        let mut blen = tl - (n as f64);
+        if blen < 0.0 { blen = 0.0; }
+        let len_v = js_num(blen);
+        let nm_len = vm.nm_length;
+        js_prop_define(&mut *vm, bound, nm_len, &len_v, JS_P_C);
+        let target_name = if vm.o_name[this_v.o] >= 0 {
+            js_str_of(&*vm, vm.o_name[this_v.o])
+        } else {
+            String::from("")
+        };
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "bound ");
+        byt_push_str(&mut buf, &target_name);
+        let name_id = js_intern(&mut *vm, &byt_to_string(&buf));
+        vm.o_name[bound] = name_id;
+        let nv = js_strv(name_id);
+        let nm = vm.nm_name;
+        js_prop_define(&mut *vm, bound, nm, &nv, JS_P_C);
+        return js_objv(bound);
+    }
+    if id == 204 {
+        if !js_is_callable(&*vm, this_v) {
+            js_throw_type(&mut *vm, "Function.prototype.toString called on non-function");
+            return js_undef();
+        }
+        let name = if vm.o_name[this_v.o] >= 0 {
+            js_str_of(&*vm, vm.o_name[this_v.o])
+        } else {
+            String::from("")
+        };
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "function ");
+        byt_push_str(&mut buf, &name);
+        byt_push_str(&mut buf, "() { [native code] }");
+        return js_str_val(&mut *vm, byt_to_string(&buf));
+    }
+    if id == 205 {
+        return js_undef();
+    }
+    if id == 210 {
+        let arg = js_arg_at(&mut *vm, base, 0, argc);
+        return js_bool(js_instanceof(&mut *vm, &arg, this_v));
+    }
+    return js_undef();
+}

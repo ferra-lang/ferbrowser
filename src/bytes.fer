@@ -1,0 +1,214 @@
+// bytes — byte-buffer helpers shared by every FerBrowser module.
+//
+// Why bytes everywhere: measured on Ferra 4.9.0, building a String
+// with 200k `push` calls takes ~15 s (every push reallocates and
+// copies: O(n^2)), while the same bytes through a `Vec<u8>` plus
+// `String::from_utf8` take ~5 ms. So parsers and the serializer
+// accumulate into `Vec<u8>` and convert once at the end. (Each
+// Vec element still costs an 8-byte slot; see PLAN.md.)
+//
+// Strings in Ferra are byte strings: `s[i]` is the i-th byte as a
+// `char`. All HTML scanning here is byte-oriented, which matches
+// the WHATWG tokenizer (it is defined over code points, but every
+// delimiter it cares about is ASCII, so UTF-8 payload bytes pass
+// through untouched).
+
+pub fn byt_push_str(buf: &mut Vec<u8>, s: &str) {
+    let mut i = 0;
+    while i < s.len() {
+        buf.push(s[i] as u8);
+        i += 1;
+    }
+}
+
+// Append the UTF-8 encoding of code point `cp` (assumed valid:
+// callers map invalid values to U+FFFD first).
+pub fn byt_push_cp(buf: &mut Vec<u8>, cp: i32) {
+    if cp < 128 {
+        buf.push(cp as u8);
+    } else if cp < 2048 {
+        buf.push((192 + cp / 64) as u8);
+        buf.push((128 + cp % 64) as u8);
+    } else if cp < 65536 {
+        buf.push((224 + cp / 4096) as u8);
+        buf.push((128 + (cp / 64) % 64) as u8);
+        buf.push((128 + cp % 64) as u8);
+    } else {
+        buf.push((240 + cp / 262144) as u8);
+        buf.push((128 + (cp / 4096) % 64) as u8);
+        buf.push((128 + (cp / 64) % 64) as u8);
+        buf.push((128 + cp % 64) as u8);
+    }
+}
+
+// Convert a byte buffer to a String, replacing invalid UTF-8
+// sequences with U+FFFD (the WHATWG encoding standard's error
+// handling, simplified: one replacement per invalid byte run
+// start). Input documents are assumed UTF-8 in Stage 1; other
+// encodings are a documented gap.
+pub fn byt_to_string(buf: &Vec<u8>) -> String {
+    let mut clean: Vec<u8> = Vec::new();
+    let n = buf.len();
+    let mut i = 0;
+    while i < n {
+        let b = buf[i] as i32;
+        if b < 128 {
+            clean.push(buf[i]);
+            i += 1;
+        } else {
+            // Sequence length from the lead byte.
+            let mut need = 0;
+            if b >= 194 && b <= 223 {
+                need = 1;
+            } else if b >= 224 && b <= 239 {
+                need = 2;
+            } else if b >= 240 && b <= 244 {
+                need = 3;
+            }
+            let mut ok = need > 0 && i + need < n;
+            if ok {
+                let mut j = 1;
+                while j <= need {
+                    let cb = buf[i + j] as i32;
+                    if cb < 128 || cb > 191 {
+                        ok = false;
+                    }
+                    j += 1;
+                }
+            }
+            if ok {
+                // Reject overlong forms and surrogates cheaply:
+                // decode and range-check the code point.
+                let mut cp = 0;
+                if need == 1 {
+                    cp = (b - 192) * 64 + (buf[i + 1] as i32 - 128);
+                } else if need == 2 {
+                    cp = (b - 224) * 4096 + (buf[i + 1] as i32 - 128) * 64 + (buf[i + 2] as i32 - 128);
+                } else {
+                    cp = (b - 240) * 262144 + (buf[i + 1] as i32 - 128) * 4096 + (buf[i + 2] as i32 - 128) * 64 + (buf[i + 3] as i32 - 128);
+                }
+                if (need == 1 && cp < 128) || (need == 2 && cp < 2048) || (need == 3 && cp < 65536) || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+                    ok = false;
+                }
+            }
+            if ok {
+                let mut j = 0;
+                while j <= need {
+                    clean.push(buf[i + j]);
+                    j += 1;
+                }
+                i += need + 1;
+            } else {
+                byt_push_cp(&mut clean, 65533);
+                i += 1;
+            }
+        }
+    }
+    match String::from_utf8(clean) {
+        Ok(s) => {
+            return s;
+        }
+        Err(e) => {
+            return String::from("");
+        },
+    }
+}
+
+// Copy s[start..end] into a fresh String (no string slicing in
+// Ferra 4.9.0, so this is the substring primitive).
+pub fn byt_substr(s: &str, start: i32, end: i32) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = start;
+    while i < end && i < s.len() {
+        buf.push(s[i] as u8);
+        i += 1;
+    }
+    return byt_to_string(&buf);
+}
+
+// ASCII-lowercased copy of s[start..end] (tag/attribute names).
+pub fn byt_lower_substr(s: &str, start: i32, end: i32) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = start;
+    while i < end && i < s.len() {
+        let mut c = s[i] as i32;
+        if c >= 65 && c <= 90 {
+            c += 32;
+        }
+        buf.push(c as u8);
+        i += 1;
+    }
+    return byt_to_string(&buf);
+}
+
+pub fn byt_is_ws(c: i32) -> bool {
+    // WHATWG ASCII whitespace: TAB LF FF CR SPACE.
+    return c == 9 || c == 10 || c == 12 || c == 13 || c == 32;
+}
+
+pub fn byt_is_alpha(c: i32) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+pub fn byt_is_alnum(c: i32) -> bool {
+    return byt_is_alpha(c) || (c >= 48 && c <= 57);
+}
+
+// Case-insensitive ASCII compare of s[pos..pos+word.len()] to word
+// (word must already be lowercase). Used for raw-text end tags and
+// doctype detection.
+pub fn byt_match_ci(s: &str, pos: i32, word: &str) -> bool {
+    if pos + word.len() > s.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < word.len() {
+        let mut c = s[pos + i] as i32;
+        if c >= 65 && c <= 90 {
+            c += 32;
+        }
+        if c != word[i] as i32 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// True if every byte is ASCII whitespace (or the string is empty).
+pub fn byt_all_ws(s: &str) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        if !byt_is_ws(s[i] as i32) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+#[test]
+fn byt_utf8_round_trip() {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_cp(&mut buf, 8364); // euro sign
+    byt_push_cp(&mut buf, 128512); // emoji
+    byt_push_str(&mut buf, "ok");
+    assert_eq!(byt_to_string(&buf), "€😀ok");
+}
+
+#[test]
+fn byt_invalid_utf8_replaced() {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.push(97 as u8);
+    buf.push(255 as u8);
+    buf.push(98 as u8);
+    assert_eq!(byt_to_string(&buf), "a�b");
+}
+
+#[test]
+fn byt_substr_and_lower() {
+    assert_eq!(byt_substr("hello", 1, 4), "ell");
+    assert_eq!(byt_lower_substr("DiV", 0, 3), "div");
+    assert!(byt_match_ci("</SCRIPT>", 2, "script"));
+    assert!(!byt_match_ci("</style>", 2, "script"));
+}
