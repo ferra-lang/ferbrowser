@@ -356,7 +356,8 @@ pub fn win_own_code_addr() -> i64 {
     };
     let p = (pf as usize) as *mut i64;
     unsafe {
-        return p.read_volatile();
+        // ponytail: ferra 4.11.0 boxes fn values (slot -> heap cell -> code); unwrap one level.
+        return win_peek_u64(p.read_volatile());
     }
 }
 
