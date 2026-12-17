@@ -496,7 +496,8 @@ pub fn jsp_advance(p: &mut JsParser) {
         return;
     }
     // Regex or divide.
-    if c == 47 && jsp_regex_allowed(p.prev_tok) && jsp_peek(&*p, 1) != 61 {
+    // Regex context wins over `/=`: `x.replace(/=/g, "")`.
+    if c == 47 && jsp_regex_allowed(p.prev_tok) {
         jsp_scan_regex(&mut *p);
         return;
     }
@@ -700,6 +701,16 @@ pub fn jsp_link(vm: &mut JsVm, nodes: &Vec<i32>) -> i32 {
     }
     return nodes[0];
 }
+// `)` closing an if/while/for/with head: a statement follows, so
+// a `/` there starts a regex (`for(;;)/\s/.test(x)`), not a divide.
+pub fn jsp_expect_head_rparen(p: &mut JsParser) {
+    if p.tok == TK_RPAREN {
+        p.tok = TK_SEMI; // prev_tok for the next scan
+        jsp_advance(&mut *p);
+        return;
+    }
+    jsp_expect(&mut *p, TK_RPAREN, "')'");
+}
 pub fn jsp_expect(p: &mut JsParser, tok: i32, what: &str) -> bool {
     if p.tok == tok {
         jsp_advance(&mut *p);
@@ -791,7 +802,7 @@ pub fn jsp_stmt_inner(vm: &mut JsVm, p: &mut JsParser) -> i32 {
         jsp_advance(&mut *p);
         jsp_expect(&mut *p, TK_LPAREN, "'('");
         let test = jsp_expr(&mut *vm, &mut *p);
-        jsp_expect(&mut *p, TK_RPAREN, "')'");
+        jsp_expect_head_rparen(&mut *p);
         let then = jsp_stmt(&mut *vm, &mut *p);
         let mut els = -1;
         if p.tok == TK_ELSE {
@@ -804,7 +815,7 @@ pub fn jsp_stmt_inner(vm: &mut JsVm, p: &mut JsParser) -> i32 {
         jsp_advance(&mut *p);
         jsp_expect(&mut *p, TK_LPAREN, "'('");
         let test = jsp_expr(&mut *vm, &mut *p);
-        jsp_expect(&mut *p, TK_RPAREN, "')'");
+        jsp_expect_head_rparen(&mut *p);
         let body = jsp_stmt(&mut *vm, &mut *p);
         return js_ast(&mut *vm, JS_A_WHILE, test, body, -1, -1, -1, 0.0, 0);
     }
@@ -861,7 +872,7 @@ pub fn jsp_stmt_inner(vm: &mut JsVm, p: &mut JsParser) -> i32 {
         jsp_advance(&mut *p);
         jsp_expect(&mut *p, TK_LPAREN, "'('");
         let obj = jsp_expr(&mut *vm, &mut *p);
-        jsp_expect(&mut *p, TK_RPAREN, "')'");
+        jsp_expect_head_rparen(&mut *p);
         let body = jsp_stmt(&mut *vm, &mut *p);
         return js_ast(&mut *vm, JS_A_WITH, obj, body, -1, -1, -1, 0.0, 0);
     }
@@ -1268,7 +1279,7 @@ pub fn jsp_for(vm: &mut JsVm, p: &mut JsParser) -> i32 {
                 let is_of = jsp_is_ident_like(&*p, "of");
                 jsp_advance(&mut *p);
                 let obj = if is_of { jsp_assign_expr(&mut *vm, &mut *p) } else { jsp_expr(&mut *vm, &mut *p) };
-                jsp_expect(&mut *p, TK_RPAREN, "')'");
+                jsp_expect_head_rparen(&mut *p);
                 let body = jsp_stmt(&mut *vm, &mut *p);
                 let decl = js_ast(&mut *vm, JS_A_DECLARATOR, pat, -1, -1, -1, -1, 0.0, 0);
                 let vd = js_ast(&mut *vm, JS_A_VARDECL, decl, -1, decl_kind, -1, -1, 0.0, 0);
@@ -1306,7 +1317,7 @@ pub fn jsp_for(vm: &mut JsVm, p: &mut JsParser) -> i32 {
                 let is_of = jsp_is_ident_like(&*p, "of");
                 jsp_advance(&mut *p);
                 let obj = if is_of { jsp_assign_expr(&mut *vm, &mut *p) } else { jsp_expr(&mut *vm, &mut *p) };
-                jsp_expect(&mut *p, TK_RPAREN, "')'");
+                jsp_expect_head_rparen(&mut *p);
                 let body = jsp_stmt(&mut *vm, &mut *p);
                 let flags = (if is_of { 1 } else { 0 }) + (if await_of { 2 } else { 0 });
                 return js_ast(&mut *vm, JS_A_FORIN, init, obj, body, -1, -1, 0.0, flags);
@@ -1320,7 +1331,7 @@ pub fn jsp_for(vm: &mut JsVm, p: &mut JsParser) -> i32 {
     jsp_expect(&mut *p, TK_SEMI, "';'");
     let mut update = -1;
     if p.tok != TK_RPAREN { update = jsp_expr(&mut *vm, &mut *p); }
-    jsp_expect(&mut *p, TK_RPAREN, "')'");
+    jsp_expect_head_rparen(&mut *p);
     let body = jsp_stmt(&mut *vm, &mut *p);
     return js_ast(&mut *vm, JS_A_FOR, init, test, update, body, -1, 0.0, 0);
 }

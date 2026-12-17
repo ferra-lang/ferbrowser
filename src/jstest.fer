@@ -183,6 +183,7 @@ fn jst_corpus_builtins() {
     jst_add(&mut s, &mut e, "'a1 b2 c3'.match(/\\w\\d/g).join(',')", "a1,b2,c3");
     jst_add(&mut s, &mut e, "'hello'.replace(/l+/g, m => m.length + '')", "he2o");
     jst_add(&mut s, &mut e, "let r = /a/g; r.test('a a') + ':' + r.lastIndex + ':' + r.test('a a') + ':' + r.lastIndex", "true:1:true:3");
+    jst_add(&mut s, &mut e, "let n = 0, x = 6; for (let i = 0; i < 3; i++) /\\s/.test('a b') && n++; if (n) /x/.test('x') && n++; x /= 2; n + ':' + (x)/3/1 + ':' + 'a=b'.replace(/=/g, '-')", "4:1:a-b");
     jst_add(&mut s, &mut e, "'one two'.split(/\\s+/).join('-') + /(?<y>\\d{4})-(?<m>\\d{2})/.exec('2026-12').groups.y", "one-two2026");
     jst_add(&mut s, &mut e, "/(\\w)\\1/.test('book') && /x(?=y)/.test('xy') && !/x(?!y)/.test('xy')", "true");
     jst_add(&mut s, &mut e, "new RegExp('a{2,3}').test('caaab') + /ABC/i.test('abc')", "2");
