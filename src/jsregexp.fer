@@ -133,12 +133,12 @@ pub fn js_re_root(re: &JsRe) -> i32 {
 }
 pub fn js_re_peek(re: &JsRe) -> i32 {
     if re.pos >= re.src.len() { return -1; }
-    return js_cp_at(&re.src.clone(), re.pos);
+    return js_cp_at(&re.src, re.pos);
 }
 pub fn js_re_advance(re: &mut JsRe) -> i32 {
     let cp = js_re_peek(&*re);
     if cp >= 0 {
-        re.pos += js_cp_len(&re.src.clone(), re.pos);
+        re.pos += js_cp_len(&re.src, re.pos);
     }
     return cp;
 }

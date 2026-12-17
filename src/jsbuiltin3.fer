@@ -632,15 +632,15 @@ pub fn js_json_parse_value(vm: &mut JsVm, p: &mut JsJsonParser, depth: i32) -> J
         if p.error.len() > 0 { return js_undef(); }
         return js_str_val(&mut *vm, s);
     }
-    if byt_substr(&p.src.clone(), p.pos, p.pos + 4) == "true" {
+    if byt_substr(&p.src, p.pos, p.pos + 4) == "true" {
         p.pos += 4;
         return js_bool(true);
     }
-    if byt_substr(&p.src.clone(), p.pos, p.pos + 5) == "false" {
+    if byt_substr(&p.src, p.pos, p.pos + 5) == "false" {
         p.pos += 5;
         return js_bool(false);
     }
-    if byt_substr(&p.src.clone(), p.pos, p.pos + 4) == "null" {
+    if byt_substr(&p.src, p.pos, p.pos + 4) == "null" {
         p.pos += 4;
         return js_null();
     }
@@ -656,7 +656,7 @@ pub fn js_json_parse_value(vm: &mut JsVm, p: &mut JsJsonParser, depth: i32) -> J
                 break;
             }
         }
-        let text = byt_substr(&p.src.clone(), start, p.pos);
+        let text = byt_substr(&p.src, start, p.pos);
         let v = js_parse_number(&text);
         if js_is_nan(v) {
             p.error = String::from("Invalid JSON number");

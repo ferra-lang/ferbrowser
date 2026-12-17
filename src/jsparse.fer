@@ -422,7 +422,7 @@ pub fn jsp_advance(p: &mut JsParser) {
         }
         // Identifier with escapes: re-scan if backslash present
         // (rare; handled by raw text compare failing keywords).
-        p.tok_text = byt_substr(&p.src.clone(), start, p.pos);
+        p.tok_text = byt_substr(&p.src, start, p.pos);
         p.tok = jsp_keyword(&p.tok_text.clone());
         return;
     }
@@ -451,7 +451,7 @@ pub fn jsp_advance(p: &mut JsParser) {
         while p.pos < p.src.len() && jsp_is_id_char(p.src[p.pos] as i32) {
             p.pos += 1;
         }
-        p.tok_text = byt_substr(&p.src.clone(), start, p.pos);
+        p.tok_text = byt_substr(&p.src, start, p.pos);
         p.tok = TK_PRIVATE;
         return;
     }
