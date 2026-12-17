@@ -54,6 +54,11 @@ pub struct WebHost {
     // getComputedStyle; invalidated by mutation_count.
     lay_valid: i32,          // mutation_count at compute, -1 none
     lay_cs: ComputedStyles,
+    // Append-only log of style-dirty subtree roots (-1 = restyle
+    // everything). Each ComputedStyles remembers how far into it
+    // (sync_pos/sync_epoch) it is current; a reset bumps the epoch.
+    dirty_log: Vec<i32>,
+    dirty_epoch: i32,
     // Parsed stylesheets + rule index, reused by every cascade of
     // this page (render, getComputedStyle, layout queries).
     style_cache: StyleCache,
@@ -320,6 +325,7 @@ pub fn web_host_new() -> WebHost {
         scripts_failed: 0, scripts_skipped: 0,
         fetch_count: 0, mutation_count: 0, lay_valid: -1,
         lay_cs: sty_compute(&dom_new(), 1280.0, 800.0),
+        dirty_log: Vec::new(), dirty_epoch: 0,
         style_cache: sty_cache_new(),
         lay: lay_new(1, 1280.0, 800.0),
         font: fnt_blank(), font_loaded: 0,
@@ -659,7 +665,7 @@ pub fn web_host_push_f64(host: &mut WebHost, field: i32, value: f64) {
 // web_host_push_string field codes: 1=errors, 2=sheet_css, 3=val_text, 4=ev_type, 5=ev_src, 6=tm_src, 7=ls_keys, 8=ls_vals, 9=ss_keys, 10=ss_vals, 11=xhr_method, 12=xhr_url, 13=xhr_status_text, 14=xhr_body, 15=xhr_final_url, 16=xhr_hnames, 17=xhr_hvalues, 18=xhr_rhnames, 19=xhr_rhvalues, 20=hd_names, 21=hd_values, 22=rs_status_text, 23=rs_url, 24=rs_body, 25=url_href, 26=fd_names, 27=fd_values, 28=blob_body, 29=blob_type, 30=mo_rec_type, 31=mo_rec_attr, 32=mo_rec_old, 33=ce_names, 34=wk_url, 35=wk_name, 36=bu_url
 pub fn web_host_push_string(host: &mut WebHost, field: i32, value: String) {
     if field == 1 { host.errors.push(value);
-    } else if field == 2 { host.sheet_css.push(value);
+    } else if field == 2 { host.sheet_css.push(value); web_host_dirty(host, -1);
     } else if field == 3 { host.val_text.push(value);
     } else if field == 4 { host.ev_type.push(value);
     } else if field == 5 { host.ev_src.push(value);
@@ -700,7 +706,7 @@ pub fn web_host_push_string(host: &mut WebHost, field: i32, value: String) {
 pub fn web_host_remove_string(host: &mut WebHost, field: i32,
                               index: i32) {
     if field == 1 { host.errors.remove(index);
-    } else if field == 2 { host.sheet_css.remove(index);
+    } else if field == 2 { host.sheet_css.remove(index); web_host_dirty(host, -1);
     } else if field == 3 { host.val_text.remove(index);
     } else if field == 4 { host.ev_type.remove(index);
     } else if field == 5 { host.ev_src.remove(index);
@@ -738,7 +744,7 @@ pub fn web_host_remove_string(host: &mut WebHost, field: i32,
 pub fn web_host_truncate_string(host: &mut WebHost, field: i32,
                                 len: i32) {
     if field == 1 { host.errors.truncate(len);
-    } else if field == 2 { host.sheet_css.truncate(len);
+    } else if field == 2 { host.sheet_css.truncate(len); web_host_dirty(host, -1);
     } else if field == 3 { host.val_text.truncate(len);
     } else if field == 4 { host.ev_type.truncate(len);
     } else if field == 5 { host.ev_src.truncate(len);
@@ -1080,8 +1086,176 @@ pub fn web_resolve(vm: &JsVm, raw: &str) -> String {
     return trimmed.clone();
 }
 
+// An unclassified mutation: restyle everything on next sync.
 pub fn web_bump_mutation(vm: &mut JsVm) {
     web_host_inc_i32(&mut vm.host, 9);
+    web_host_dirty(&mut vm.host, -1);
+}
+
+// ---- incremental style: dirty log (3a) ------------------------
+// Mutations record which subtrees need restyling; getComputedStyle,
+// layout queries and the embedder's render sync only those.
+
+pub fn web_host_dirty(host: &mut WebHost, node: i32) {
+    let n = host.dirty_log.len();
+    if n > 0 && host.dirty_log[n - 1] == node {
+        return;
+    }
+    if n >= 4096 {
+        host.dirty_log = Vec::new();
+        host.dirty_epoch += 1;
+    }
+    host.dirty_log.push(node);
+}
+
+fn web_host_sib(host: &mut WebHost) -> bool {
+    return sty_sibling_sensitive(&mut host.style_cache);
+}
+
+fn web_subtree_has_sheet(doc: &Document, node: i32) -> bool {
+    let nodes = dom_subtree(doc, node);
+    let mut i = 0;
+    while i < nodes.len() {
+        let x = nodes[i];
+        if doc.kinds[x] == 2 {
+            let nm = doc.names[x].clone();
+            if nm == "style" || nm == "link" {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Classify one recorded mutation into dirty roots.
+// ponytail: whole-subtree restyle of each root, parent subtree when
+// a selector looks at siblings; unchanged-result pruning is the
+// upgrade when a profile asks for it.
+pub fn web_mark_dirty(vm: &mut JsVm, rec_type: &str, target: i32,
+                      added: &Vec<i32>, removed: &Vec<i32>) {
+    let n = vm.host.doc.kinds.len();
+    let sib = web_host_sib(&mut vm.host);
+    let mut full = false;
+    let mut roots: Vec<i32> = Vec::new();
+    if target < 0 || target >= n {
+        full = true;
+    } else if rec_type == "childList" {
+        let tn = vm.host.doc.names[target].clone();
+        if vm.host.doc.kinds[target] == 2 && tn == "style" {
+            full = true;
+        }
+        let mut i = 0;
+        while i < added.len() {
+            if web_subtree_has_sheet(&vm.host.doc, added[i]) { full = true; }
+            i += 1;
+        }
+        i = 0;
+        while i < removed.len() {
+            if web_subtree_has_sheet(&vm.host.doc, removed[i]) { full = true; }
+            i += 1;
+        }
+        if sib {
+            roots.push(target);
+        } else {
+            i = 0;
+            while i < added.len() {
+                roots.push(added[i]);
+                i += 1;
+            }
+        }
+    } else if rec_type == "attributes" {
+        let tn = vm.host.doc.names[target].clone();
+        if vm.host.doc.kinds[target] == 2 && (tn == "style" || tn == "link") {
+            full = true;
+        }
+        let p = vm.host.doc.parents[target];
+        if sib && p >= 0 {
+            roots.push(p);
+        } else {
+            roots.push(target);
+        }
+    } else {
+        // characterData: only <style> text or :empty-style selectors care.
+        let p = vm.host.doc.parents[target];
+        if p >= 0 {
+            if vm.host.doc.kinds[p] == 2 && vm.host.doc.names[p].clone() == "style" {
+                full = true;
+            } else if sib {
+                roots.push(p);
+            }
+        }
+    }
+    if full {
+        web_host_dirty(&mut vm.host, -1);
+        return;
+    }
+    let mut r = 0;
+    while r < roots.len() {
+        web_host_dirty(&mut vm.host, roots[r]);
+        r += 1;
+    }
+}
+
+// Mutation of one attribute outside web_record_mutation.
+pub fn web_mark_attr_mutation(vm: &mut JsVm, node: i32) {
+    web_host_inc_i32(&mut vm.host, 9);
+    let none: Vec<i32> = Vec::new();
+    web_mark_dirty(&mut *vm, "attributes", node, &none, &none);
+}
+
+// Bring `cs` current with the host's dirty log: full pass when it
+// predates the log, the sheet set or viewport changed, else
+// restyle just the logged subtrees. Returns nodes visited.
+fn web_sync_style_into(doc: &Document, sheet_nodes: &Vec<i32>, sheet_css: &Vec<String>,
+                       cache: &mut StyleCache, log: &Vec<i32>, epoch: i32,
+                       cs: &mut ComputedStyles, vw: f64, vh: f64) -> i32 {
+    let mut full = cache.p_valid == 0 || cs.sync_epoch != epoch ||
+        cs.display.len() == 0 || cs.viewport_w != vw || cs.viewport_h != vh ||
+        cs.sync_pos > log.len();
+    let mut roots: Vec<i32> = Vec::new();
+    if !full {
+        let mut i = cs.sync_pos;
+        while i < log.len() {
+            if log[i] < 0 { full = true; }
+            roots.push(log[i]);
+            i += 1;
+        }
+    }
+    let mut visited = 0;
+    if !full {
+        if roots.len() > 0 || cs.display.len() < doc.kinds.len() {
+            visited = sty_restyle(doc, &mut *cs, &roots, vw, vh, &mut *cache);
+            if visited < 0 { full = true; }
+        }
+    }
+    if full {
+        let fresh = sty_compute_cached(doc, sheet_nodes, sheet_css, "", vw, vh, &mut *cache);
+        *cs = fresh;
+        visited = cs.last_restyle;
+    }
+    cs.sync_pos = log.len();
+    cs.sync_epoch = epoch;
+    return visited;
+}
+
+// getComputedStyle / layout queries: keep the host's own table fresh.
+pub fn web_host_sync_lay_style(host: &mut WebHost) -> i32 {
+    let vw = host.vw;
+    let vh = host.vh;
+    let epoch = host.dirty_epoch;
+    return web_sync_style_into(&host.doc, &host.sheet_nodes, &host.sheet_css,
+        &mut host.style_cache, &host.dirty_log, epoch,
+        &mut host.lay_cs, vw, vh);
+}
+
+// Embedder render: sync the embedder's own table in place.
+pub fn web_page_sync_style(vm: &mut JsVm, cs: &mut ComputedStyles,
+                           vw: f64, vh: f64) -> i32 {
+    let epoch = vm.host.dirty_epoch;
+    return web_sync_style_into(&vm.host.doc, &vm.host.sheet_nodes, &vm.host.sheet_css,
+        &mut vm.host.style_cache, &vm.host.dirty_log, epoch,
+        &mut *cs, vw, vh);
 }
 
 // ---- install -------------------------------------------------
@@ -5683,7 +5857,7 @@ pub fn web_page_render_parts(page: &mut WebPage, font: &Font,
                              cs: &mut ComputedStyles,
                              lay: &mut Layout,
                              dl: &mut DisplayList) -> (i64, i32) {
-    *cs = web_page_style(&mut page.vm, vw, vh);
+    let _restyled = web_page_sync_style(&mut page.vm, &mut *cs, vw, vh);
     *lay = lay_document_images(&page.vm.host.doc, &*cs, font,
                                vw, vh, &page.images);
     *dl = pai_build(&page.vm.host.doc, &*cs, &*lay);
@@ -6962,4 +7136,37 @@ fn web_structured_clone_proxy_blob_url() {
     let proxy = web_test_eval(&mut page,
         "const out = document.getElementById('out'); const state = new Proxy({ count: 0 }, { set(t, k, v, r) { const ok = Reflect.set(t, k, v, r); out.textContent = 'count:' + t.count; return ok; } }); state.count = 42; out.textContent + ':' + state.count");
     assert_eq!(proxy, "count:42:42");
+}
+
+// 3a: a class change restyles only that subtree; the incrementally
+// maintained table equals a full recompute.
+#[test]
+fn web_incremental_restyle_subtree_only() {
+    let mut page = web_test_page(
+        "<html><head><style>.on{color:#0a0b0c;font-size:30px} .box{width:50px} .on p{font-weight:700}</style></head><body><div id=a class=box><p>x</p><p>y</p></div><div id=b class=box><p>z</p><p>w</p></div></body></html>");
+    // First query is a full pass and syncs the table.
+    let c0 = web_test_eval(&mut page, "getComputedStyle(document.getElementById('b')).fontSize");
+    assert_eq!(c0, "16px");
+    let all = page.vm.host.lay_cs.last_restyle;
+    assert!(all >= page.vm.host.doc.kinds.len() - 1);
+    // class change on #a: div + 2 p + 2 text nodes
+    let fs = web_test_eval(&mut page, "const a = document.getElementById('a'); a.className = 'box on'; getComputedStyle(a.firstElementChild).fontSize + '|' + getComputedStyle(a.lastElementChild).fontWeight");
+    assert_eq!(fs, "30px|700");
+    assert_eq!(page.vm.host.lay_cs.last_restyle, 5);
+    // appended element: only itself
+    let np = web_test_eval(&mut page, "const p = document.createElement('p'); document.getElementById('a').appendChild(p); getComputedStyle(p).fontSize");
+    assert_eq!(np, "30px");
+    assert_eq!(page.vm.host.lay_cs.last_restyle, 1);
+    // untouched sibling subtree kept its values
+    let b = web_test_eval(&mut page, "getComputedStyle(document.getElementById('b').firstElementChild).fontSize");
+    assert_eq!(b, "16px");
+    // no mutation since: no new sync (counter unchanged)
+    assert_eq!(page.vm.host.lay_cs.last_restyle, 1);
+    // equals a from-scratch pass
+    let full = web_host_compute_style(&mut page.vm.host, 1280.0, 800.0);
+    sty_test_same(&page.vm.host.doc, &page.vm.host.lay_cs, &full);
+    // a <style> edit forces the full pass
+    let t = web_test_eval(&mut page, "document.querySelector('style').textContent = '.box{font-size:40px}'; getComputedStyle(document.getElementById('b')).fontSize");
+    assert_eq!(t, "40px");
+    assert!(page.vm.host.lay_cs.last_restyle >= page.vm.host.doc.kinds.len() - 2);
 }
