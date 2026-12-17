@@ -503,6 +503,7 @@ pub fn js_module_load_graph(vm: &mut JsVm, realm: i32, url: &str,
         return js_module_fail(&mut *vm, mod_idx);
     }
     let mut p = js_parser_new(src.clone());
+    if src.len() > 8192 { p.lazy = 1; }
     p.module = 1;
     p.strict = 1;
     p.in_async = 1; // top-level await (settled promises only)

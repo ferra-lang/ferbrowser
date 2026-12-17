@@ -344,6 +344,7 @@ pub struct JsVm {
     impbind_name: Vec<i32>,
     modsrc_url: Vec<String>,
     modsrc_text: Vec<String>,
+    lazy_src: Vec<String>,   // source texts of lazily parsed function bodies (jsparse)
     imap_key: Vec<String>,
     imap_val: Vec<String>,
     dyn_spec: Vec<String>,
@@ -453,6 +454,7 @@ pub fn js_vm_new() -> JsVm {
     let impbind_name: Vec<i32> = Vec::new();
     let modsrc_url: Vec<String> = Vec::new();
     let modsrc_text: Vec<String> = Vec::new();
+    let lazy_src: Vec<String> = Vec::new();
     let imap_key: Vec<String> = Vec::new();
     let imap_val: Vec<String> = Vec::new();
     let dyn_spec: Vec<String> = Vec::new();
@@ -626,7 +628,7 @@ pub fn js_vm_new() -> JsVm {
         exp_mod: exp_mod, exp_name: exp_name, exp_kind: exp_kind,
         exp_src_mod: exp_src_mod, exp_src_name: exp_src_name,
         impbind_mod: impbind_mod, impbind_name: impbind_name,
-        modsrc_url: modsrc_url, modsrc_text: modsrc_text,
+        modsrc_url: modsrc_url, modsrc_text: modsrc_text, lazy_src: lazy_src,
         imap_key: imap_key, imap_val: imap_val,
         dyn_spec: dyn_spec, dyn_ref: dyn_ref,
         dyn_realm: dyn_realm, dyn_json: dyn_json,

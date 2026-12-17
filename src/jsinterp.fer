@@ -1007,9 +1007,12 @@ pub fn js_call_user(vm: &mut JsVm, fn_obj: i32, this_v: &JsVal, base: i32, argc:
         js_bind_params(&mut *vm, vm.a_a[node], env, base, argc, is_arrow);
         if vm.flow != JS_F_THROW {
             let body = vm.a_b[node];
-            js_hoist_vars(&mut *vm, vm.a_a[body], env);
-            js_block_predeclare(&mut *vm, vm.a_a[body], env);
-            js_exec_list(&mut *vm, vm.a_a[body], env);
+            jsp_lazy_force(&mut *vm, body);
+            if vm.flow != JS_F_THROW {
+                js_hoist_vars(&mut *vm, vm.a_a[body], env);
+                js_block_predeclare(&mut *vm, vm.a_a[body], env);
+                js_exec_list(&mut *vm, vm.a_a[body], env);
+            }
         }
         if vm.flow == JS_F_RETURN {
             result = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
@@ -1126,6 +1129,8 @@ pub fn js_construct_class(vm: &mut JsVm, ctor: i32, node: i32, env: i32, base: i
         js_bind_params(&mut *vm, vm.a_a[fnode], env, base, argc, false);
         if vm.flow == JS_F_THROW { return js_undef(); }
         let body = vm.a_b[fnode];
+        jsp_lazy_force(&mut *vm, body);
+        if vm.flow == JS_F_THROW { return js_undef(); }
         js_hoist_vars(&mut *vm, vm.a_a[body], env);
         js_block_predeclare(&mut *vm, vm.a_a[body], env);
         js_exec_list(&mut *vm, vm.a_a[body], env);
@@ -2672,6 +2677,7 @@ pub fn js_apply_binary_values(vm: &mut JsVm, op: i32, a: &JsVal, b: &JsVal) -> J
 // Parse + run code in env (script, eval, Function constructor).
 pub fn js_eval_code(vm: &mut JsVm, src: &str, env: i32, direct: bool) -> JsVal {
     let mut p = js_parser_new(src.clone());
+    if !direct && env == vm.global_env && src.len() > 8192 { p.lazy = 1; }
     if js_env_strict(&mut *vm, env) {
         p.strict = 1;
     }

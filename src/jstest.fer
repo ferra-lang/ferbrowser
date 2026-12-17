@@ -511,3 +511,38 @@ fn jst_modules_errors_dynamic_importmap() {
     js_global_set(&mut vm3, "__s", &rs.value);
     assert_eq!(js_eval_describe(&mut vm3, "__s.out"), "48");
 }
+
+// Lazy function-body parsing (sources > 8192 bytes). Bodies are
+// skipped at load and parsed on first call, so a syntax error
+// inside a body is thrown as SyntaxError when the function is
+// called (not at load); "use strict" bodies stay eager.
+#[test]
+fn jst_lazy_parse() {
+    let mut pad = String::from("/*");
+    let mut i = 0;
+    while i < 9000 { pad.push_str("x"); i += 1; }
+    pad.push_str("*/\n");
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    // nested functions, arrows, class methods, object methods
+    jst_add(&mut s, &mut e, &format!("{}function a(x){{ function b(y){{ return (z)=>{{ return x+y+z; }}; }} return b(2)(3); }} a(1)", pad), "6");
+    jst_add(&mut s, &mut e, &format!("{}class K {{ m(v){{ if (v) {{ return v*2; }} return 0; }} static s(){{ return 'S'; }} get g(){{ return 7; }} }} new K().m(4) + K.s() + new K().g", pad), "8S7");
+    jst_add(&mut s, &mut e, &format!("{}const o = {{ f(a){{ return a+1; }}, g: function(){{ return {{p:1}}.p; }} }}; o.f(1) + o.g()", pad), "3");
+    // braces inside regex, strings, templates, comments
+    jst_add(&mut s, &mut e, &format!("{}function f(s){{ return /\\}}+/.test(s) + '{{' + `a${{ '}}' }}}}` + \"}}\"; // }}\n}} f('}}}}')", pad), "true{a}}}");
+    // `)` of a for/if head followed by a regex literal
+    jst_add(&mut s, &mut e, &format!("{}function f(a){{ let n=0; for(let i=0;i<a.length;i++)/\\s/.test(a[i])||n++; if(n)/x/.test('x'); return n; }} f('a b c')", pad), "3");
+    // async / generator contexts survive deferred parsing
+    jst_add(&mut s, &mut e, &format!("{}function* g(){{ yield 1; yield 2; }} typeof g", pad), "function");
+    jst_add(&mut s, &mut e, &format!("{}async function h(){{ return await 5; }} typeof h().then", pad), "function");
+    // syntax error in a body: load succeeds, the call throws SyntaxError
+    jst_add(&mut s, &mut e, &format!("{}function bad(){{ let = = 1; }} let r = 'loaded'; try {{ bad(); }} catch (e) {{ r += ' ' + e.name; }} r", pad), "loaded SyntaxError");
+    // a function that is never called never reports its error
+    jst_add(&mut s, &mut e, &format!("{}function never(){{ ) ( }} 'ok'", pad), "ok");
+    // each body is parsed once and keeps working on later calls
+    jst_add(&mut s, &mut e, &format!("{}function c(){{ return 1; }} c()+c()+c()", pad), "3");
+    // small sources stay fully eager: the error is a load error
+    jst_add(&mut s, &mut e, "function bad(){ ) ( } 'ok'", "Error: SyntaxError: Unexpected token (line 1)");
+    let pass = jst_run(&s, &e);
+    assert!(pass == s.len());
+}

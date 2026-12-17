@@ -144,6 +144,8 @@ pub struct JsParser {
     depth: i32,
     module: i32,           // parsing an ES module
     allow_module_decl: i32, // at module top level
+    lazy: i32,             // 1: skip function bodies, parse on first call (big sources)
+    lazy_idx: i32,         // index of this parser's source in vm.lazy_src (-1 = not stored yet)
 }
 
 pub fn js_parser_new(src: String) -> JsParser {
@@ -155,7 +157,7 @@ pub fn js_parser_new(src: String) -> JsParser {
         brace_stack: brace_stack, error: String::from(""),
         strict: 0, in_async: 0, in_generator: 0, in_function: 0,
         allow_in: 1, depth: 0,
-        module: 0, allow_module_decl: 0,
+        module: 0, allow_module_decl: 0, lazy: 0, lazy_idx: -1,
     };
 }
 pub fn js_ast(vm: &mut JsVm, kind: i32, a: i32, b: i32, c: i32, d: i32, s: i32, num: f64, flags: i32) -> i32 {
@@ -788,6 +790,106 @@ pub fn jsp_block(vm: &mut JsVm, p: &mut JsParser) -> i32 {
     p.allow_module_decl = saved_mod_decl;
     let first = jsp_link(&mut *vm, &stmts);
     return js_ast(&mut *vm, JS_A_BLOCK, first, -1, -1, -1, -1, 0.0, 0);
+}
+// ---- lazy function bodies --------------------------------------
+// ponytail: with p.lazy set, a function body `{ ... }` is skipped
+// with the real lexer (same tokenisation as a full parse, so
+// braces/regex/template always match) and parsed on its first
+// call. Syntax errors inside the body therefore surface as a
+// SyntaxError when the function is first called, not at load.
+// Body node: BLOCK flags 128, b=start (after `{`), c=end (at
+// `}`), d=src index*16 + ctx (1 strict, 2 async, 4 generator,
+// 8 module), num=start line. Ceiling: nested bodies are re-lexed
+// once per nesting level that is actually called.
+pub fn jsp_func_block(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    if p.lazy == 0 || p.tok != TK_LBRACE || p.error.len() > 0 {
+        return jsp_block(&mut *vm, &mut *p);
+    }
+    // A leading string (directive prologue) stays eager so
+    // "use strict" is seen at parse time.
+    let mut q = p.pos;
+    while q < p.src.len() {
+        let c = p.src[q] as i32;
+        if c == 32 || c == 10 || c == 13 || c == 9 { q += 1; } else { break; }
+    }
+    if q < p.src.len() {
+        let c = p.src[q] as i32;
+        if c == 34 || c == 39 { return jsp_block(&mut *vm, &mut *p); }
+    }
+    let start = p.pos;
+    let line0 = p.line;
+    let mut depth = 1;
+    // `)` closing an if/while/for/with head must rescan like
+    // jsp_expect_head_rparen (`for(;;)/re/.test(x)`): track `(` heads.
+    let mut heads: Vec<i32> = Vec::new();
+    let mut last = TK_EOF;
+    let mut last2 = TK_EOF;
+    jsp_advance(&mut *p);
+    while p.error.len() == 0 && p.tok != TK_EOF {
+        let t = p.tok;
+        if t == TK_LBRACE {
+            depth += 1;
+        } else if t == TK_RBRACE {
+            depth -= 1;
+            if depth == 0 { break; }
+        } else if t == TK_LPAREN {
+            heads.push(if last == TK_IF || last == TK_WHILE || last == TK_FOR || last == TK_WITH || last2 == TK_FOR { 1 } else { 0 });
+        } else if t == TK_RPAREN && heads.len() > 0 {
+            let h = heads[heads.len() - 1]; heads.truncate(heads.len() - 1);
+            if h == 1 { p.tok = TK_SEMI; }
+        }
+        last2 = last;
+        last = t;
+        jsp_advance(&mut *p);
+    }
+    if p.tok != TK_RBRACE {
+        jsp_expect(&mut *p, TK_RBRACE, "'}'");
+        return js_ast(&mut *vm, JS_A_BLOCK, -1, -1, -1, -1, -1, 0.0, 0);
+    }
+    let end = p.pos - 1;
+    jsp_advance(&mut *p); // consume `}`
+    if p.lazy_idx < 0 {
+        vm.lazy_src.push(p.src.clone());
+        p.lazy_idx = vm.lazy_src.len() - 1;
+    }
+    let mut ctx = 0;
+    if p.strict > 0 { ctx += 1; }
+    if p.in_async > 0 { ctx += 2; }
+    if p.in_generator > 0 { ctx += 4; }
+    if p.module > 0 { ctx += 8; }
+    return js_ast(&mut *vm, JS_A_BLOCK, -1, start, end, p.lazy_idx * 16 + ctx, -1, line0 as f64, 128);
+}
+// Parse a lazily skipped body (no-op for ordinary blocks). On a
+// syntax error the SyntaxError is thrown into the VM (vm.flow).
+pub fn jsp_lazy_force(vm: &mut JsVm, block: i32) {
+    if block < 0 || (vm.a_flags[block] & 128) == 0 { return; }
+    vm.a_flags[block] = vm.a_flags[block] - 128;
+    let start = vm.a_b[block];
+    let end = vm.a_c[block];
+    let d = vm.a_d[block];
+    let idx = d / 16;
+    let ctx = d % 16;
+    let text = byt_substr(&vm.lazy_src[idx], start - 1, end + 1);
+    let mut p = js_parser_new(text);
+    p.lazy = 1;
+    p.line = vm.a_num[block] as i32;
+    p.strict = ctx % 2;
+    p.in_async = (ctx / 2) % 2;
+    p.in_generator = (ctx / 4) % 2;
+    p.module = (ctx / 8) % 2;
+    p.in_function = 1;
+    jsp_advance(&mut p);
+    let b = jsp_block(&mut *vm, &mut p);
+    if p.error.len() == 0 && p.tok != TK_EOF {
+        jsp_err(&mut p, "Unexpected token after function body");
+    }
+    if p.error.len() > 0 {
+        let msg = p.error.clone();
+        let body = if msg.len() > 13 { byt_substr(&msg, 13, msg.len()) } else { msg };
+        js_throw_syntax(&mut *vm, &body);
+        return;
+    }
+    vm.a_a[block] = vm.a_a[b];
 }
 pub fn jsp_stmt(vm: &mut JsVm, p: &mut JsParser) -> i32 {
     p.depth += 1;
@@ -1620,7 +1722,7 @@ pub fn jsp_function(vm: &mut JsVm, p: &mut JsParser, is_decl: bool, is_async: bo
     p.in_generator = if (flags & 4) != 0 { 1 } else { 0 };
     let params = jsp_params(&mut *vm, &mut *p);
     p.in_function += 1;
-    let body = jsp_block(&mut *vm, &mut *p);
+    let body = jsp_func_block(&mut *vm, &mut *p);
     p.in_function -= 1;
     p.in_async = saved_async;
     p.in_generator = saved_gen;
@@ -1757,7 +1859,7 @@ pub fn jsp_class_member(vm: &mut JsVm, p: &mut JsParser, class_name: i32) -> i32
         p.in_generator = if is_gen { 1 } else { 0 };
         let params = jsp_params(&mut *vm, &mut *p);
         p.in_function += 1;
-        let body = jsp_block(&mut *vm, &mut *p);
+        let body = jsp_func_block(&mut *vm, &mut *p);
         p.in_function -= 1;
         p.in_async = saved_async;
         p.in_generator = saved_gen;
@@ -1925,7 +2027,7 @@ pub fn jsp_arrow_body(vm: &mut JsVm, p: &mut JsParser, params: i32, is_async: bo
     if p.strict > 0 { flags += 64; }
     let body = if p.tok == TK_LBRACE {
         p.in_function += 1;
-        let b = jsp_block(&mut *vm, &mut *p);
+        let b = jsp_func_block(&mut *vm, &mut *p);
         p.in_function -= 1;
         if jsp_body_is_strict(&mut *vm, b) { flags += 64; }
         b
@@ -2447,7 +2549,7 @@ pub fn jsp_object_prop(vm: &mut JsVm, p: &mut JsParser) -> i32 {
         p.in_generator = if is_gen { 1 } else { 0 };
         let params = jsp_params(&mut *vm, &mut *p);
         p.in_function += 1;
-        let body = jsp_block(&mut *vm, &mut *p);
+        let body = jsp_func_block(&mut *vm, &mut *p);
         p.in_function -= 1;
         p.in_async = saved_async;
         p.in_generator = saved_gen;
