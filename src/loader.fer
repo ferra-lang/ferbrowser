@@ -314,6 +314,7 @@ pub fn lod_load(client: &mut HttpClient, raw_url: &str,
     } else {
         let html = lod_document_text(&resp);
         let mut doc = html_parse(&html);
+        net_trace("html-parsed");
         page.title = dom_title(&doc);
         page.challenge = cmp_challenge_kind(
             resp.status, &resp.header_names, &resp.header_values,
@@ -401,7 +402,9 @@ pub fn lod_load(client: &mut HttpClient, raw_url: &str,
         page.css_bytes = stats[2];
         page.mixed_blocked = stats[3];
         let mut style_cache = sty_cache_new();
+        net_trace("css-fetch-done");
         let cs = sty_compute_cached(&doc, &sheet_nodes, &sheet_css, "", vw, vh, &mut style_cache);
+        net_trace("style-compute-done");
         // Images.
         let mut images = img_arena_new();
         let imgs = dom_by_tag(&doc, "img");
@@ -462,6 +465,7 @@ pub fn lod_load(client: &mut HttpClient, raw_url: &str,
             }
             ii += 1;
         }
+        net_trace("images-done");
         page.sheet_nodes = sheet_nodes;
         page.sheet_css = sheet_css;
         page.style_cache = style_cache;

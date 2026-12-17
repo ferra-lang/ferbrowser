@@ -1224,6 +1224,13 @@ pub fn net_base64(s: &str) -> String {
 // Resolve host to "ip:port" strings. Connecting itself is
 // inlined in net_fetch_addrs: TcpStream cannot be a Result
 // payload in Ferra codegen (same shape as ecosystem pg/tls).
+// FB_NETTRACE=1: per-phase timing lines on stderr.
+pub fn net_trace(msg: &str) {
+    if net_env("FB_NETTRACE").len() > 0 {
+        eprintln!("NETTRACE t={} {}", std::time::unix_now_millis(), msg);
+    }
+}
+
 fn net_resolve_addrs(host: &str, port: i32) -> Result<Vec<String>, String> {
     let ips = match dns::lookup_host(host) {
         Ok(v) => v,
@@ -1928,6 +1935,7 @@ fn net_fetch_fresh(client: &mut HttpClient, url: &Url, etag: &str,
     } else {
         (url.host.clone(), url_effective_port(url))
     };
+    net_trace(&format!("dns-start {}", conn_host.clone()));
     let addrs = match net_resolve_addrs(&conn_host, conn_port) {
         Ok(v) => v,
         Err(e) => {
@@ -1935,6 +1943,7 @@ fn net_fetch_fresh(client: &mut HttpClient, url: &Url, etag: &str,
             return net_clone_response(&resp);
         },
     };
+    net_trace(&format!("dns-done {}", conn_host.clone()));
     return net_fetch_addrs(&mut *client, url, &addrs, 0, &proxy,
                            is_https, use_proxy, etag, last_modified);
 }
@@ -1955,6 +1964,7 @@ fn net_fetch_addrs(client: &mut HttpClient, url: &Url,
     let addr = addrs[idx].clone();
     match std::net::TcpStream::connect(&addr) {
         Ok(stream) => {
+            net_trace(&format!("tcp-connected {}", addr.clone()));
             let mut stream = stream;
             let _ = stream.set_read_timeout(client.timeout_ms);
             let _ = stream.set_write_timeout(client.timeout_ms);
@@ -2125,6 +2135,7 @@ fn net_fetch_on_stream(client: &mut HttpClient, url: &Url,
             },
         }
         resp.alpn = ts.alpn();
+        net_trace(&format!("tls-done alpn={}", resp.alpn.clone()));
         // HTTP/2 on this fresh connection when the server
         // selected h2 (never an HTTP/1.1 request on an h2
         // connection); pooled afterwards if still usable.
@@ -2251,7 +2262,9 @@ pub fn net_fetch_url(client: &mut HttpClient, start: &Url) -> HttpResponse {
                 last_modified = client.cache.last_modified[cache_idx].clone();
             }
         }
+        net_trace(&format!("fetch-start {}", url_str.clone()));
         let mut resp = net_fetch_once(&mut *client, &url, &etag, &last_modified);
+        net_trace(&format!("fetch-done {} status={} bytes={}", url_str.clone(), resp.status, resp.body.len()));
         resp.redirects = redirects;
         if resp.status == 0 {
             if is_get && retried == 0 &&
@@ -2332,6 +2345,7 @@ pub fn net_fetch_url(client: &mut HttpClient, start: &Url) -> HttpResponse {
             match gzip::decompress(&resp.body) {
                 Ok(decoded) => {
                     resp.body = decoded;
+                    net_trace(&format!("gzip-done {} bytes={}", url_str.clone(), resp.body.len()));
                 }
                 Err(e) => {
                     if is_get && retried == 0 {

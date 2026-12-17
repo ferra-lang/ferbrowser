@@ -5492,6 +5492,7 @@ pub fn web_page_load_client(client_in: HttpClient, raw_url: &str,
     let mixed_blocked = loaded.mixed_blocked;
     let alpn = loaded.alpn.clone();
     let redirects = loaded.redirects;
+    net_trace("loader-done");
     let mut vm = js_new();
     // The clone renumbers nodes (parser creation order is
     // not clone DFS order), so loader sheet/image node ids

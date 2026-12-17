@@ -160,8 +160,8 @@ fn png_length_base(sym: i32) -> i32 {
         return 258;
     }
     let group = (sym - 265) / 4;
-    let starts = png_table("11 19 35 67 131");
-    return starts[group] + (sym - (265 + group * 4)) * png_pow2i(group + 1);
+    let start = 3 + 8 * png_pow2i(group); // 11 19 35 67 131
+    return start + (sym - (265 + group * 4)) * png_pow2i(group + 1);
 }
 
 fn png_pow2i(n: i32) -> i32 {
@@ -457,3 +457,18 @@ fn png_encode_pattern_image() {
     assert!(png.len() > 0);
 }
 
+
+#[test]
+fn png_length_base_matches_rfc1951() {
+    // RFC 1951 3.2.5: base lengths of symbols 257..285.
+    assert!(png_length_base(257) == 3);
+    assert!(png_length_base(264) == 10);
+    assert!(png_length_base(265) == 11);
+    assert!(png_length_base(268) == 17);
+    assert!(png_length_base(269) == 19);
+    assert!(png_length_base(273) == 35);
+    assert!(png_length_base(277) == 67);
+    assert!(png_length_base(281) == 131);
+    assert!(png_length_base(284) == 227);
+    assert!(png_length_base(285) == 258);
+}

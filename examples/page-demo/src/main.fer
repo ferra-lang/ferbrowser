@@ -71,6 +71,7 @@ fn main() {
     }
 
     let started = std::time::unix_now();
+    eprintln!("NETTRACE t={} main-start", std::time::unix_now_millis());
     let mut page = if is_url(&target) {
         ferbrowser::webhost::web_page_load(
             &target, vw as f64, vh as f64, 3000)
@@ -88,6 +89,7 @@ fn main() {
             &html, &page_url, vw as f64, vh as f64, 3000)
     };
 
+    eprintln!("NETTRACE t={} load-done", std::time::unix_now_millis());
     let mut clicked = 0;
     if click_sel.len() > 0 {
         let mut i = 0;
@@ -102,6 +104,7 @@ fn main() {
 
     let png = ferbrowser::webhost::web_page_render_png(
         &mut page, vw, vh, 0.0);
+    eprintln!("NETTRACE t={} render-png-done", std::time::unix_now_millis());
     match std::fs::write_bytes(&out, &png) {
         Ok(v) => v,
         Err(e) => {
