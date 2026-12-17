@@ -414,7 +414,10 @@ pub fn dom_detach(doc: &mut Document, node: i32) {
 // Insert `child` into `parent` before `ref` (ref -1 = append).
 // Detaches `child` first. Caller checks cycles / ref parentage.
 pub fn dom_insert_before(doc: &mut Document, parent: i32,
-                         child: i32, ref_node: i32) {
+                         child: i32, ref_in: i32) {
+    // DOM spec: inserting a node before itself means before its next sibling
+    // (else prepend(firstChild) links the node to itself and every walk loops).
+    let ref_node = if ref_in == child { doc.next_sibling[child] } else { ref_in };
     dom_detach(&mut *doc, child);
     if ref_node < 0 {
         dom_append_child(&mut *doc, parent, child);
@@ -625,6 +628,9 @@ fn dom_mutation_api() {
     let ps = dom_by_tag(&doc, "p");
     assert_eq!(ps[0], b);
     assert_eq!(ps[1], a);
+    // Insert before itself is a no-op (example.com's prepend(firstChild) used to loop).
+    dom_insert_before(&mut doc, body, b, b);
+    assert_eq!(dom_by_tag(&doc, "p").len(), 2);
     // Attribute set/remove incl. relocation path.
     dom_set_attr(&mut doc, a, "class", "x y");
     dom_set_attr(&mut doc, a, "title", "hi");
