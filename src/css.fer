@@ -876,6 +876,12 @@ fn css_peek_at(p: &CssParser, off: i32) -> i32 {
     return p.src[p.pos + off] as i32;
 }
 
+// Copy src[start..end] without cloning the whole source (a clone per
+// block/string made parsing O(rules x source size) on big sheets).
+fn css_slice(p: &CssParser, start: i32, end: i32) -> String {
+    return byt_substr(&p.src, start, end);
+}
+
 // Skip whitespace and /* */ comments. Returns true if anything
 // was skipped (selector parsing cares: ws = descendant combinator).
 fn css_skip_ws(p: &mut CssParser) -> bool {
@@ -1038,8 +1044,7 @@ fn css_read_block(p: &mut CssParser) -> String {
         } else if c == 125 {
             depth -= 1;
             if depth == 0 {
-                let src_clone = p.src.clone();
-                let inner = byt_substr(&src_clone, start, p.pos);
+                let inner = css_slice(&*p, start, p.pos);
                 p.pos += 1;
                 return inner;
             }
@@ -1048,8 +1053,7 @@ fn css_read_block(p: &mut CssParser) -> String {
             p.pos += 1;
         }
     }
-    let src_clone = p.src.clone();
-    return byt_substr(&src_clone, start, p.pos);
+    return css_slice(&*p, start, p.pos);
 }
 
 // Skip an at-rule prelude: to ';' (consumed) or a block (consumed
@@ -1101,8 +1105,7 @@ fn css_read_prelude(p: &mut CssParser) -> CssPrelude {
         if c == 34 || c == 39 {
             let start = p.pos;
             let _s = css_read_string(&mut *p);
-            let src_clone = p.src.clone();
-            let piece = byt_substr(&src_clone, start, p.pos);
+            let piece = css_slice(&*p, start, p.pos);
             byt_push_str(&mut buf, &piece);
         } else if c == 47 && p.pos + 1 < p.src.len() && p.src[p.pos + 1] as i32 == 42 {
             let _w = css_skip_ws(&mut *p);
@@ -1619,8 +1622,7 @@ fn css_parse_decl_block(sheet: &mut Stylesheet, p: &mut CssParser, in_block: i32
             if ch == 34 || ch == 39 {
                 let start = p.pos;
                 let _s = css_read_string(&mut *p);
-                let src_clone = p.src.clone();
-            let piece = byt_substr(&src_clone, start, p.pos);
+            let piece = css_slice(&*p, start, p.pos);
             byt_push_str(&mut buf, &piece);
             } else if ch == 47 && p.pos + 1 < p.src.len() && p.src[p.pos + 1] as i32 == 42 {
                 let _w3 = css_skip_ws(&mut *p);
@@ -1956,8 +1958,7 @@ fn css_parse_compound(sheet: &mut Stylesheet, p: &mut CssParser) -> i32 {
                 if depth != 0 {
                     return -1;
                 }
-                let src_clone = p.src.clone();
-                let arg = byt_substr(&src_clone, arg_start, p.pos);
+                let arg = css_slice(&*p, arg_start, p.pos);
                 p.pos += 1;
                 let mut temp = css_new_sheet();
                 let mut tp = CssParser { src: arg.clone(), pos: 0 };
@@ -2019,8 +2020,7 @@ fn css_parse_compound(sheet: &mut Stylesheet, p: &mut CssParser) -> i32 {
                     }
                     p.pos += 1;
                 }
-                let src_clone = p.src.clone();
-                let arg = byt_substr(&src_clone, arg_start, p.pos);
+                let arg = css_slice(&*p, arg_start, p.pos);
                 if css_peek(&*p) == 41 {
                     p.pos += 1;
                 } else {
