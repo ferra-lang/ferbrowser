@@ -282,6 +282,21 @@ fn pai_borders(cs: &ComputedStyles, lay: &Layout, dl: &mut DisplayList,
     let y = lay.y[box_id];
     let w = lay.w[box_id];
     let h = lay.h[box_id];
+    // Rounded box with one uniform solid border (google's search pill): one ring item,
+    // extra = 1000 + width. Mixed widths/colors/styles keep the square per-side bars.
+    let bw = cs.border_top_width[node];
+    if cs.border_radius[node] > 0.5 && bw > 0.0 &&
+       cs.border_bottom_width[node] == bw && cs.border_left_width[node] == bw &&
+       cs.border_right_width[node] == bw &&
+       cs.border_top_style[node] == 2 && cs.border_bottom_style[node] == 2 &&
+       cs.border_left_style[node] == 2 && cs.border_right_style[node] == 2 &&
+       cs.border_top_color[node] == cs.border_bottom_color[node] &&
+       cs.border_top_color[node] == cs.border_left_color[node] &&
+       cs.border_top_color[node] == cs.border_right_color[node] {
+        pai_push(&mut *dl, 0, x, y, w, h, cs.border_top_color[node], node, "", clip,
+                 alpha, cs.border_radius[node], 1000 + (bw as i32));
+        return;
+    }
     if cs.border_top_width[node] > 0.0 {
         pai_push(&mut *dl, 0, x, y, w, cs.border_top_width[node],
                  cs.border_top_color[node], node, "", clip, alpha, 0.0,
@@ -368,6 +383,32 @@ fn pai_blend(fb: &mut Framebuffer, x: i32, y: i32, r: i32, g: i32, b: i32, a: i3
     fb.px[idx] = ((nr << 16) | (ng << 8) | nb) as u32;
 }
 
+// Pixel centre inside a rounded rect (corner radius clamped to half the short side).
+fn pai_in_rrect(cxp: f64, cyp: f64, x: f64, y: f64, w: f64, h: f64, radius: f64) -> bool {
+    if cxp < x || cxp >= x + w || cyp < y || cyp >= y + h {
+        return false;
+    }
+    let rad = lay_min(radius, lay_min(w, h) / 2.0);
+    if rad <= 0.5 {
+        return true;
+    }
+    let mut ccx = -1.0;
+    let mut ccy = -1.0;
+    if cxp < x + rad && cyp < y + rad {
+        ccx = x + rad; ccy = y + rad;
+    } else if cxp > x + w - rad && cyp < y + rad {
+        ccx = x + w - rad; ccy = y + rad;
+    } else if cxp < x + rad && cyp > y + h - rad {
+        ccx = x + rad; ccy = y + h - rad;
+    } else if cxp > x + w - rad && cyp > y + h - rad {
+        ccx = x + w - rad; ccy = y + h - rad;
+    }
+    if ccx < 0.0 {
+        return true;
+    }
+    return (cxp - ccx) * (cxp - ccx) + (cyp - ccy) * (cyp - ccy) <= rad * rad;
+}
+
 fn pai_fill_rect(fb: &mut Framebuffer, x: f64, y: f64, w: f64, h: f64,
                  color: i64, alpha: f64, radius: f64, style: i32,
                  clip_x: f64, clip_y: f64, clip_w: f64, clip_h: f64) {
@@ -397,7 +438,13 @@ fn pai_fill_rect(fb: &mut Framebuffer, x: f64, y: f64, w: f64, h: f64,
             let cxp = (px as f64) + 0.5;
             let cyp = (py as f64) + 0.5;
             let mut inside = cxp >= x && cxp < x + w && cyp >= y && cyp < y + h;
-            if inside && rad > 0.5 {
+            if style >= 1000 {
+                // border ring: outer rounded rect minus the inset one
+                let bw = (style - 1000) as f64;
+                inside = pai_in_rrect(cxp, cyp, x, y, w, h, radius) &&
+                    !pai_in_rrect(cxp, cyp, x + bw, y + bw, w - 2.0 * bw, h - 2.0 * bw,
+                                  lay_max(0.0, rad - bw));
+            } else if inside && rad > 0.5 {
                 let mut ccx = -1.0;
                 let mut ccy = -1.0;
                 if cxp < x + rad && cyp < y + rad {
@@ -1063,4 +1110,19 @@ fn pai_inline_svg_and_grid_pixels() {
     let outside = (80 * 400 + 200) * 3;
     assert_eq!(pixels[outside] as i32, 255);
     assert_eq!(pixels[outside + 2] as i32, 255);
+}
+
+#[test]
+fn pai_rounded_uniform_border_is_a_ring() {
+    let doc = html_parse("<html><head><style>body{margin:0} div{width:96px;height:46px;border:2px solid #000000;border-radius:25px}</style></head><body><div></div></body></html>");
+    let cs = sty_compute(&doc, 200.0, 100.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 200.0, 100.0);
+    let dl = pai_build(&doc, &cs, &lay);
+    let canvas = pai_canvas_color(&doc, &cs);
+    let pixels = pai_raster(&doc, &cs, &font, &dl, 200, 100, 0.0, canvas);
+    // corner is cut away, left edge mid-height is border, centre is empty
+    assert_eq!(pixels[0] as i32, 255);
+    assert_eq!(pixels[(25 * 200 + 1) * 3] as i32, 0);
+    assert_eq!(pixels[(25 * 200 + 50) * 3] as i32, 255);
 }
