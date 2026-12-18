@@ -117,6 +117,16 @@ pub fn byt_to_string(buf: &Vec<u8>) -> String {
 // Copy s[start..end] into a fresh String (no string slicing in
 // Ferra 4.9.0, so this is the substring primitive).
 pub fn byt_substr(s: &str, start: i32, end: i32) -> String {
+    // ponytail: native slice (memcpy) when neither cut point splits a UTF-8
+    // sequence (s is always valid UTF-8, so then the slice is valid too);
+    // a cut inside a sequence takes the byte loop below, which repairs.
+    let n = s.len();
+    let e = if end > n { n } else { end };
+    if start >= 0 && start < e {
+        let cs = start > 0 && (s[start] as i32 & 192) == 128;
+        let ce = e < n && (s[e] as i32 & 192) == 128;
+        if !cs && !ce { return s[start..e]; }
+    }
     let mut buf: Vec<u8> = Vec::new();
     let mut i = start;
     let mut ascii = true;

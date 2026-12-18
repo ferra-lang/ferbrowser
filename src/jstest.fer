@@ -547,6 +547,24 @@ fn jst_lazy_parse() {
     assert!(pass == s.len());
 }
 
+// dot5i: byt_substr uses a native slice when no cut splits a UTF-8 sequence. Lazy bodies
+// nested several levels deep and holding non-ASCII text must still force correctly, and a
+// syntax error in a deep body is still thrown when that body is first called.
+#[test]
+fn jst_lazy_nested_utf8() {
+    let mut pad = String::from("/*");
+    let mut i = 0;
+    while i < 9000 { pad.push_str("x"); i += 1; }
+    pad.push_str("*/\n");
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, &format!("{}function a(x){{ function b(y){{ function c(z){{ return () => {{ return x + y + z + 'é€😀'; }}; }} return c(2)(); }} return b(1); }} a(0)", pad), "3é€😀");
+    jst_add(&mut s, &mut e, &format!("{}function é(ñ){{ let ü = ñ + 1; return () => ü + 'ß'; }} é(1)()", pad), "2ß");
+    jst_add(&mut s, &mut e, &format!("{}function a(){{ function b(){{ function c(){{ let = = 1; }} return c; }} return b; }} let r = typeof a()(); try {{ a()()(); }} catch (e) {{ r += ' ' + e.name; }} r", pad), "function SyntaxError");
+    let pass = jst_run(&s, &e);
+    assert!(pass == s.len());
+}
+
 // dot5f: skip-mode lexing of lazy bodies (no token text built): escapes, numbers,
 // keyword-looking identifiers and regex/divide decisions must tokenise as before.
 #[test]
