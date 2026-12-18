@@ -1336,7 +1336,7 @@ fn lay_inline_lines(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font:
                 continue;
             }
             let add = (if j == i { 0.0 } else { items.space_w[j] }) + items.w[j];
-            if j > i && line_w + add > avail && items.breakable[j] == 1 {
+            if j > i && line_w + add > avail + 0.01 && items.breakable[j] == 1 { // epsilon: shrink-to-fit width is summed in another order
                 break;
             }
             if j > i && line_w + add > avail && items.breakable[j] == 0 {
@@ -4998,4 +4998,15 @@ fn lay_block_inside_inline_gets_own_line() {
     assert!(lay_near(lay.w[d], 800.0));
     assert!(lay_near(lay.y[p], lay.y[d] + 20.0));
     assert!(lay_near(lay.w[p], 800.0));
+}
+
+#[test]
+fn lay_shrink_to_fit_text_stays_on_one_line() {
+    // google sign-in button: inline-block, white-space normal, text width == shrink-to-fit width
+    let doc = html_parse("<html><head><style>body{margin:0;font:13px Arial} a.b{display:inline-block;font-size:14px;font-weight:500;padding:10px 12px;line-height:18px;box-sizing:border-box;min-width:85px}</style></head><body><a id=a class=b href=#>&#272;&#259;ng nh&#7853;p</a></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let a = lay_box_for_node(&lay, dom_by_id(&doc, "a"));
+    assert!(lay_near(lay.h[a], 38.0)); // one 18px line + 20px padding
 }
