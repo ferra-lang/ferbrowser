@@ -1605,6 +1605,10 @@ pub fn web_install_abort(vm: &mut JsVm) {
     // ponytail: CSSStyleSheet stub = rule list only, no selector validation (github
     // probes selectors via insertRule); upgrade = real constructable sheets in css.fer.
     js_run(&mut *vm, "globalThis.CSSStyleSheet=class CSSStyleSheet{constructor(){this.cssRules=[];}insertRule(r,i){i=i||0;this.cssRules.splice(i,0,r);return i;}deleteRule(i){this.cssRules.splice(i,1);}replaceSync(){}replace(){return Promise.resolve(this);}};");
+    // ponytail: WeakRef holds its target strongly (no GC observable from script; deref()
+    // never returns undefined) and FinalizationRegistry never calls back. google.com's
+    // main bundle dies on 'WeakRef is not defined'. Upgrade: weak edges in the JS heap.
+    js_run(&mut *vm, "globalThis.WeakRef=class WeakRef{#t;constructor(t){if(t===null||(typeof t!=='object'&&typeof t!=='function'))throw new TypeError('WeakRef: invalid target');this.#t=t;}deref(){return this.#t;}};globalThis.FinalizationRegistry=class FinalizationRegistry{constructor(cb){if(typeof cb!=='function')throw new TypeError('FinalizationRegistry: callback must be a function');}register(){}unregister(){return false;}};");
 }
 
 fn web_install_globals(vm: &mut JsVm) {
@@ -5551,6 +5555,7 @@ pub fn web_exec_traced(vm: &mut JsVm, node: i32, label: &str) {
 // Run the page lifecycle: scripts, DOMContentLoaded, load,
 // then pump timers for the given budget.
 pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
+    vm.deadline_ns = std::time::monotonic_nanos() + 10000000000;
     let scripts = dom_by_tag(&vm.host.doc, "script");
     let mut pf_classic: Vec<String> = Vec::new();
     let mut pf_module: Vec<String> = Vec::new();
@@ -5625,6 +5630,7 @@ pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
     web_host_prefetch_clear(&mut vm.host);
     net_trace("pump-start");
     web_pump(&mut *vm, pump_budget_ms, 10000);
+    vm.deadline_ns = 0;
     net_trace("pump-done");
 }
 
@@ -7676,4 +7682,18 @@ fn web_form_backspace_removes_one_utf8_char() {
     web_page_input_edit(&mut page, q, -1);
     web_page_input_edit(&mut page, q, -1);
     assert_eq!(web_control_value(&page.vm, q), "ki");
+}
+
+#[test]
+fn web_weakref_stub_and_script_deadline() {
+    let mut page = web_test_page("<body></body>");
+    let got = web_test_eval(&mut page,
+        "const o = {a: 1}; const w = new WeakRef(o); const f = new FinalizationRegistry(() => {}); f.register(o, 1); let bad = 'no'; try { new WeakRef(1); } catch (e) { bad = e.name; } [w.deref() === o, f.unregister(o), bad].join('|')");
+    assert_eq!(got, "true|false|TypeError");
+    // An already-expired deadline must stop a runaway loop (not the 200M step limit).
+    page.vm.deadline_ns = 1;
+    let _ = web_test_eval(&mut page, "for (;;) {}");
+    assert_eq!(page.vm.deadline_ns, 0);
+    assert_eq!(page.vm.step_limit, 0);
+    assert!(page.vm.console_buf.len() > 0);
 }
