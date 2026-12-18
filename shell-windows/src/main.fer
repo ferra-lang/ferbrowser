@@ -1868,6 +1868,8 @@ fn sh_navigate_inner(
     // Repaint the chrome with the loading status before
     // the synchronous load blocks the message loop.
     sh_frame(&mut *sh, &*page, font);
+    // keep cookies across navigations (the SG_SS challenge redirect needs them)
+    let prev_jar = ferbrowser::net::net_jar_copy(&page.wp.vm.host.client.jar);
     *page = sh_page_blank(sh.vp_w, sh.vp_h);
     sh_log_t(&*sh, "load-start");
     let mut final_url = url.clone();
@@ -1877,6 +1879,7 @@ fn sh_navigate_inner(
     if sh_starts_with(&url, "http://") || sh_starts_with(&url, "https://") {
         let mut client = ferbrowser::net::net_client_new();
         client.ca_pem = sh.ca_pem.clone();
+        client.jar = prev_jar;
         page.wp = ferbrowser::webhost::web_page_load_early(
             client,
             &url,

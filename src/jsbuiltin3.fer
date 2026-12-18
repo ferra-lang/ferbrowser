@@ -1720,6 +1720,12 @@ pub fn js_nat_date(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32,
     if id == 1313 || id == 1335 {
         return js_str_val(&mut *vm, js_date_string(millis));
     }
+    if id == 1347 {
+        // toUTCString / toGMTString: "Fri, 18 Dec 2026 20:35:06 GMT" (google's SG_SS cookie expiry)
+        let p = js_date_parts(millis);
+        return js_str_val(&mut *vm, format!("{}, {} {} {} {}:{}:{} GMT", js_day_name(p[3]), js_pad_num(p[2], 2), js_month_name(p[1]),
+            js_pad_num(p[0], 4), js_pad_num(p[4], 2), js_pad_num(p[5], 2), js_pad_num(p[6], 2)));
+    }
     if id == 1314 {
         let p = js_date_parts(millis);
         return js_str_val(&mut *vm, js_date_day_string(&p));

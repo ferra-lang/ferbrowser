@@ -492,6 +492,8 @@ pub fn js_install_members2(vm: &mut JsVm) {
     js_define_native(&mut *vm, pd, "toISOString", 1312, 0);
     js_define_native(&mut *vm, pd, "toString", 1313, 0);
     js_define_native(&mut *vm, pd, "toDateString", 1314, 0);
+    js_define_native(&mut *vm, pd, "toUTCString", 1347, 0);
+    js_define_native(&mut *vm, pd, "toGMTString", 1347, 0);
     js_define_native(&mut *vm, pd, "toTimeString", 1315, 0);
     js_define_native(&mut *vm, pd, "toJSON", 1333, 0);
     js_define_native(&mut *vm, pd, "getTimezoneOffset", 1334, 0);

@@ -683,6 +683,25 @@ pub fn net_client_jar_store(client: &mut HttpClient, url: &Url,
     net_jar_store(&mut client.jar, url, header);
 }
 
+// Deep copy of a jar. The shell makes a fresh client per navigation;
+// carrying the jar over keeps the SG_SS cookie a script challenge sets
+// before the redirect it triggers.
+pub fn net_jar_copy(from: &CookieJar) -> CookieJar {
+    let mut jar = net_jar_new();
+    let mut i = 0;
+    while i < from.name.len() {
+        jar.name.push(from.name[i].clone());
+        jar.value.push(from.value[i].clone());
+        jar.domain.push(from.domain[i].clone());
+        jar.path.push(from.path[i].clone());
+        jar.host_only.push(from.host_only[i]);
+        jar.secure.push(from.secure[i]);
+        jar.expires.push(from.expires[i]);
+        i += 1;
+    }
+    return jar;
+}
+
 pub fn net_jar_header(jar: &CookieJar, url: &Url) -> String {
     let now = std::time::unix_now();
     let mut out = String::from("");
@@ -3412,6 +3431,15 @@ fn net_cookies_round_trip() {
     net_jar_store(&mut jar, &url, "theme=; Domain=example.com; Path=/; Max-Age=0");
     let h4 = net_jar_header(&jar, &url);
     assert!(css_find(&h4, "theme", 0) < 0);
+}
+
+#[test]
+fn net_jar_copy_keeps_cookies() {
+    let mut jar = net_jar_new();
+    let url = url_parse("https://example.com/");
+    net_jar_store(&mut jar, &url, "SG_SS=tok; Path=/; Max-Age=600");
+    let copy = net_jar_copy(&jar);
+    assert!(css_find(&net_jar_header(&copy, &url), "SG_SS=tok", 0) >= 0);
 }
 
 #[test]
