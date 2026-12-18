@@ -1789,6 +1789,7 @@ pub fn jsp_function(vm: &mut JsVm, p: &mut JsParser, is_decl: bool, is_async: bo
     if jsp_body_is_strict(&mut *vm, body) || p.strict > 0 {
         flags += 64;
     }
+    if is_decl { flags += 128; } // declaration: no own-name binding inside its body
     return js_ast(&mut *vm, JS_A_FUNC, params, body, -1, -1, name, 0.0, flags);
 }
 pub fn jsp_body_is_strict(vm: &mut JsVm, body: i32) -> bool {

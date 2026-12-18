@@ -98,7 +98,7 @@ pub const JS_A_THIS: i32 = 7;
 pub const JS_A_ARRAY: i32 = 8;    // a = first elem (next chain), holes a=-2
 pub const JS_A_OBJECT: i32 = 9;   // a = first prop node
 pub const JS_A_PROP: i32 = 10;    // a=key expr or -1 (a_str), b=value, flags: 1 computed,2 get,4 set,8 spread,16 method,32 shorthand
-pub const JS_A_FUNC: i32 = 11;    // a=params, b=body block, a_str=name, flags:1 arrow,2 async,4 generator,8 method,16 getter,32 setter,64 strict
+pub const JS_A_FUNC: i32 = 11;    // a=params, b=body block, a_str=name, flags:1 arrow,2 async,4 generator,8 method,16 getter,32 setter,64 strict,128 declaration (no own-name binding)
 pub const JS_A_PARAM: i32 = 12;   // a=pattern, b=default or -1, flags:1 rest
 pub const JS_A_CALL: i32 = 13;    // a=callee, b=args, flags:1 optional
 pub const JS_A_NEW: i32 = 14;     // a=callee, b=args

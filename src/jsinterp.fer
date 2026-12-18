@@ -1012,7 +1012,7 @@ pub fn js_call_user(vm: &mut JsVm, fn_obj: i32, this_v: &JsVal, base: i32, argc:
         result = js_construct_class(&mut *vm, fn_obj, node, env, base, argc, new_target);
     } else {
         // Named function expression name binding.
-        if vm.a_str[node] >= 0 && (vm.a_flags[node] & 8) == 0 {
+        if vm.a_str[node] >= 0 && (vm.a_flags[node] & (8 + 128)) == 0 {
             let fv = js_objv(fn_obj);
             js_prop_define(&mut *vm, env_obj, vm.a_str[node], &fv, JS_P_CONST + JS_P_FNAME);
         }

@@ -651,6 +651,26 @@ fn jst_bigint_mixed_spec() {
     assert_eq!(pass, s.len() as i32);
 }
 
+// dot5k: a function DECLARATION has no own-name binding of its own; `h = ...`
+// inside `function h() {}` assigns the enclosing binding (Babel _wrapNativeSuper
+// pattern, github landing-pages). Real const / function-expression names still throw.
+#[test]
+fn jst_fn_decl_name_assignable() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "'use strict'; function h(d) { return (h = function (x) { return 'in' + x; })(d); } h(1) + '|' + h(2)", "in1|in2");
+    jst_add(&mut s, &mut e, "function h(d) { return (h = function (x) { return 'in' + x; })(d); } h(1) + '|' + h(2)", "in1|in2");
+    jst_add(&mut s, &mut e, "'use strict'; function h() { h = 5; } h(); typeof h", "number");
+    jst_add(&mut s, &mut e, "'use strict'; function h() { h++; } h(); typeof h", "number");
+    jst_add(&mut s, &mut e, "'use strict'; (function () { function h() { h = 7; return h; } return h(); })()", "7");
+    jst_add(&mut s, &mut e, "let r; try { (function h() { 'use strict'; h = 2; })(); } catch (x) { r = x.name; } r", "TypeError");
+    jst_add(&mut s, &mut e, "'use strict'; let r; try { const c = 1; (function () { c = 2; })(); } catch (x) { r = x.name; } r", "TypeError");
+    jst_add(&mut s, &mut e, "'use strict'; let r; try { function k() { k = 1; } const q = k; k(); q(); r = 'ok'; } catch (x) { r = x.name; } r", "ok");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
+
+
 // dot4a: ArrayBuffer, integer typed arrays, DataView (src/jstyped.fer).
 #[test]
 fn jst_typed_arrays() {
