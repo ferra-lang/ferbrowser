@@ -2599,6 +2599,62 @@ fn lay_flex_line(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &F
                  container_cross: f64, cx: f64, cy: f64, cw: f64,
                  definite_ch: f64, cross_cursor: f64, single_line: i32,
                  float_floor: i32, cb_box: i32, depth: i32) -> Edges {
+    // Effective base sizes. A column item with auto height has base -1
+    // (content); when some item grows, measure those provisionally so the
+    // free space excludes them (Google's footer under a flex-grow filler).
+    let mut eff: Vec<f64> = Vec::new();
+    let mut any_grow = false;
+    let mut k0 = 0;
+    while k0 < count {
+        eff.push(base_main[start + k0]);
+        let n0 = item_node[order_idx[start + k0]];
+        if n0 >= 0 && cs.flex_grow[n0] > 0.0 {
+            any_grow = true;
+        }
+        k0 += 1;
+    }
+    if !row && container_main >= 0.0 && any_grow {
+        let mut km = 0;
+        while km < count {
+            let idx = start + km;
+            let enode = item_node[order_idx[idx]];
+            if base_main[idx] < 0.0 && enode >= 0 {
+                let align = lay_flex_align(cs, node, enode);
+                let e = lay_edges(cs, enode, cw);
+                let spec_w = lay_spec_cw(cs, enode, cw, &e);
+                let mut forced_cw = -1.0;
+                let mut mode = 1;
+                if spec_w >= 0.0 {
+                    forced_cw = spec_w;
+                    mode = 2;
+                } else if align == 0 {
+                    forced_cw = lay_max(0.0, cw - extra_cross[idx]);
+                    mode = 2;
+                }
+                let cp = lay_checkpoint(&*lay);
+                let keep_last = lay.last_child[box_id];
+                let mb = lay_block(&mut *lay, doc, cs, font, enode, box_id, 0.0, cw,
+                                   definite_ch, 0.0, mode, forced_cw, -1.0,
+                                   float_floor, cb_box, depth + 1);
+                eff[km] = lay.ch[mb];
+                lay_rollback(&mut *lay, cp);
+                // Unlink the measuring subtree and detach it from its DOM nodes
+                // (node lookups must find the real boxes, not these).
+                let mut od = mb;
+                while od <= lay.sub_end[mb] {
+                    lay.node[od] = -1;
+                    od += 1;
+                }
+                lay.last_child[box_id] = keep_last;
+                if keep_last >= 0 {
+                    lay.next_sibling[keep_last] = -1;
+                } else {
+                    lay.first_child[box_id] = -1;
+                }
+            }
+            km += 1;
+        }
+    }
     // Grow/shrink within the line.
     let mut line_used = main_gap * ((count - 1) as f64);
     let mut total_grow = 0.0;
@@ -2606,18 +2662,18 @@ fn lay_flex_line(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &F
     let mut k = 0;
     while k < count {
         let idx = start + k;
-        line_used += lay_max(0.0, base_main[idx]) + extra_main[idx];
+        line_used += lay_max(0.0, eff[k]) + extra_main[idx];
         let enode = item_node[order_idx[idx]];
         if enode >= 0 {
             total_grow += cs.flex_grow[enode];
-            total_shrink += cs.flex_shrink[enode] * lay_max(0.0, base_main[idx]);
+            total_shrink += cs.flex_shrink[enode] * lay_max(0.0, eff[k]);
         }
         k += 1;
     }
     let mut final_main: Vec<f64> = Vec::new();
     let mut k2 = 0;
     while k2 < count {
-        final_main.push(base_main[start + k2]);
+        final_main.push(eff[k2]);
         k2 += 1;
     }
     if container_main >= 0.0 {
@@ -2628,7 +2684,7 @@ fn lay_flex_line(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &F
             while k3 < count {
                 let enode = item_node[order_idx[start + k3]];
                 if enode >= 0 && cs.flex_grow[enode] > 0.0 {
-                    final_main[k3] = lay_max(0.0, base_main[start + k3])
+                    final_main[k3] = lay_max(0.0, eff[k3])
                         + free_space * cs.flex_grow[enode] / total_grow;
                 }
                 k3 += 1;
@@ -2638,8 +2694,8 @@ fn lay_flex_line(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &F
             while k3 < count {
                 let enode = item_node[order_idx[start + k3]];
                 if enode >= 0 {
-                    let shrink = cs.flex_shrink[enode] * lay_max(0.0, base_main[start + k3]);
-                    final_main[k3] = lay_max(0.0, base_main[start + k3]
+                    let shrink = cs.flex_shrink[enode] * lay_max(0.0, eff[k3]);
+                    final_main[k3] = lay_max(0.0, eff[k3]
                         + free_space * shrink / total_shrink);
                 }
                 k3 += 1;
@@ -5111,4 +5167,16 @@ fn lay_flex_text_only_item_has_pref_width() {
     let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
     let d = lay_box_for_node(&lay, dom_by_id(&doc, "d"));
     assert!(lay.w[d] >= fnt_measure(&font, "Che do AI", 14.0, 400, 0) - 0.01);
+}
+
+#[test]
+fn lay_flex_column_grow_leaves_room_for_auto_item() {
+    let doc = html_parse("<html><head><style>html,body{height:100%;margin:0} .c{display:flex;flex-direction:column;height:100%} .h{height:60px;flex-shrink:0} .g{flex-grow:1} .f{flex-shrink:0}</style></head><body><div class=c><div class=h></div><div id=g class=g></div><div id=f class=f><p style='margin:0;height:50px'>footer</p></div></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let g = lay_box_for_node(&lay, dom_by_id(&doc, "g"));
+    let f = lay_box_for_node(&lay, dom_by_id(&doc, "f"));
+    assert!(lay_near(lay.h[g], 490.0));
+    assert!(lay_near(lay.y[f], 550.0));
 }
