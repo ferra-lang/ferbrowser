@@ -603,6 +603,21 @@ fn jst_accessor_flag_and_callee_name() {
     assert_eq!(pass, s.len() as i32);
 }
 
+// G8b: member assignment evaluates object and key before the right side,
+// and a compound assignment evaluates them once (google BotGuard bundle).
+#[test]
+fn jst_assign_member_eval_order() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "let l = []; function o() { l.push(\"o\"); return {}; } function r() { l.push(\"r\"); return 1; } o().a = r(); l.join()", "o,r");
+    jst_add(&mut s, &mut e, "let l = []; function o() { l.push(\"o\"); return {}; } function k() { l.push(\"k\"); return \"z\"; } function r() { l.push(\"r\"); return 1; } o()[k()] = r(); l.join()", "o,k,r");
+    jst_add(&mut s, &mut e, "let l = []; function o() { l.push(\"o\"); return {b: 2}; } function r() { l.push(\"r\"); return 3; } o().b += r(); l.join()", "o,r");
+    jst_add(&mut s, &mut e, "let C = function() {}; let Q; (Q = (C.q = function() { return 7; }, {}), Q).w = C.q(); Q.w", "7");
+    jst_add(&mut s, &mut e, "let a = {n: 1}; a.n += 4; a.n *= 2; a.n", "10");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
+
 // dot5b: static blocks/fields run after every method exists (github
 // decorators read the prototype accessor in a static block).
 #[test]

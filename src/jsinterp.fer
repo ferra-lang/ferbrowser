@@ -2698,6 +2698,30 @@ pub fn js_eval_binary(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
 pub fn js_eval_assign(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
     let op = vm.a_c[node];
     let target = vm.a_a[node];
+    // obj.k = rhs / obj.k op= rhs: object and key are evaluated once, before the
+    // right-hand side (google BotGuard: (Q=(g$(3,CX),CX),Q).w=CX.qV() needs the
+    // left side first).
+    if vm.a_kind[target] == JS_A_MEMBER && op != JS_OP_AND && op != JS_OP_OR && op != JS_OP_NULLISH {
+        let base = js_eval(&mut *vm, vm.a_a[target], env);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let name = js_member_name(&mut *vm, target, env, &base);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let strict = js_env_strict(&mut *vm, env);
+        if op == 0 {
+            let v = js_eval(&mut *vm, vm.a_b[node], env);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+            js_set_value(&mut *vm, &base, name, &v, strict);
+            return v;
+        }
+        let old = js_get_value(&mut *vm, &base, name);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let rhs = js_eval(&mut *vm, vm.a_b[node], env);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let v = js_apply_binary_values(&mut *vm, op, &old, &rhs);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        js_set_value(&mut *vm, &base, name, &v, strict);
+        return v;
+    }
     if op == 0 {
         let v = js_eval(&mut *vm, vm.a_b[node], env);
         if vm.flow == JS_F_THROW { return js_undef(); }
