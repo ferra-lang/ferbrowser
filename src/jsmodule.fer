@@ -483,7 +483,8 @@ pub fn js_module_load_graph(vm: &mut JsVm, realm: i32, url: &str,
     vm.mod_ast.push(-1);
     vm.mod_meta.push(-1);
     vm.mod_json.push(if json { 1 } else { 0 });
-    vm.mod_text.push(src.clone());
+    // Source text is only read back for JSON modules (JS module source lives in vm.lazy_src).
+    vm.mod_text.push(if json { src.clone() } else { String::from("") });
     vm.mod_err_k.push(0);
     vm.mod_err_n.push(0.0);
     vm.mod_err_o.push(-1);

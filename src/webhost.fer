@@ -3994,6 +3994,7 @@ pub fn web_pump(vm: &mut JsVm, budget_ms: i32,
         vm.current_realm = saved_realm;
         web_mo_deliver(&mut *vm);
         web_drain_microtasks(&mut *vm);
+        web_gc_point(&mut *vm);
     }
     return ran;
 }
@@ -5494,10 +5495,20 @@ pub fn web_execute_script(vm: &mut JsVm, node: i32) {
     web_drain_microtasks(&mut *vm);
 }
 
+// GC safe point: top-level host code between tasks (no JS frame live, every
+// host-held object is in host_roots), so Ferra locals cannot hold unrooted ids.
+// Without it the object/property arenas grow for the whole page lifetime.
+pub fn web_gc_point(vm: &mut JsVm) {
+    if vm.alloc_since_gc > 20000 && vm.call_depth == 0 {
+        js_collect(&mut *vm);
+    }
+}
+
 pub fn web_exec_traced(vm: &mut JsVm, node: i32, label: &str) {
     let src = dom_get_attr(&vm.host.doc, node, "src");
     net_trace(&format!("script-start {} k={} {}", label, web_script_kind(&*vm, node), src.clone()));
     web_execute_script(&mut *vm, node);
+    web_gc_point(&mut *vm);
     net_trace(&format!("script-end {} {}", label, src.clone()));
 }
 

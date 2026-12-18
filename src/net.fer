@@ -853,6 +853,11 @@ fn net_cache_store(cache: &mut HttpCache, url: &str, resp: &HttpResponse) {
     if resp.status != 200 {
         return;
     }
+    // Big script bodies are consumed once (module records keep their own
+    // source); caching them held a third copy and a doubling arena for the page lifetime.
+    if resp.body.len() > 32768 && css_find(&css_lower(&net_header(resp, "content-type")), "javascript", 0) >= 0 {
+        return;
+    }
     let fresh = net_freshness(resp);
     if fresh < 0 {
         return;
