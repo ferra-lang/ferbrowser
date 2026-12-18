@@ -248,7 +248,7 @@ pub struct JsVm {
     en_obj: Vec<i32>,
     en_this_k: Vec<i32>, en_this_n: Vec<f64>, en_this_o: Vec<i32>,
     en_flags: Vec<i32>,    // 1 has this, 2 function env, 4 strict, 8 with-env, 16 derived-ctor (this TDZ until super)
-    en_home: Vec<i32>,
+    en_home: Vec<i32>, en_nt: Vec<i32>, en_fn: Vec<i32>,
     en_super: Vec<i32>,
     en_mark: Vec<i32>,
     en_free: Vec<i32>,
@@ -409,7 +409,7 @@ pub fn js_vm_new() -> JsVm {
     let en_this_k: Vec<i32> = Vec::new();
     let en_this_o: Vec<i32> = Vec::new();
     let en_flags: Vec<i32> = Vec::new();
-    let en_home: Vec<i32> = Vec::new();
+    let en_home: Vec<i32> = Vec::new(); let en_nt: Vec<i32> = Vec::new(); let en_fn: Vec<i32> = Vec::new();
     let en_super: Vec<i32> = Vec::new();
     let en_mark: Vec<i32> = Vec::new();
     let en_free: Vec<i32> = Vec::new();
@@ -523,7 +523,7 @@ pub fn js_vm_new() -> JsVm {
         en_this_k: en_this_k,
         en_this_o: en_this_o,
         en_flags: en_flags,
-        en_home: en_home,
+        en_home: en_home, en_nt: en_nt, en_fn: en_fn,
         en_super: en_super,
         en_mark: en_mark,
         en_free: en_free,
@@ -805,13 +805,13 @@ pub fn js_env_new(vm: &mut JsVm, parent: i32, obj: i32, flags: i32) -> i32 {
         vm.en_free.truncate(vm.en_free.len() - 1);
         vm.en_parent[id] = parent; vm.en_obj[id] = obj;
         vm.en_this_k[id] = 0; vm.en_this_n[id] = 0.0; vm.en_this_o[id] = -1;
-        vm.en_flags[id] = flags; vm.en_home[id] = -1;
+        vm.en_flags[id] = flags; vm.en_home[id] = -1; vm.en_nt[id] = -1; vm.en_fn[id] = -1;
         vm.en_super[id] = -1; vm.en_mark[id] = 0;
         return id;
     }
     vm.en_parent.push(parent); vm.en_obj.push(obj);
     vm.en_this_k.push(0); vm.en_this_n.push(0.0); vm.en_this_o.push(-1);
-    vm.en_flags.push(flags); vm.en_home.push(-1);
+    vm.en_flags.push(flags); vm.en_home.push(-1); vm.en_nt.push(-1); vm.en_fn.push(-1);
     vm.en_super.push(-1); vm.en_mark.push(0);
     return vm.en_parent.len() - 1;
 }
@@ -2049,6 +2049,8 @@ pub fn js_collect(vm: &mut JsVm) {
             js_gc_root_obj(&*vm, &mut stack, vm.en_obj[e]);
             js_gc_root_val(&*vm, &mut stack, vm.en_this_k[e], vm.en_this_o[e]);
             if vm.en_home[e] >= 0 { js_gc_root_obj(&*vm, &mut stack, vm.en_home[e]); }
+            if vm.en_nt[e] >= 0 { js_gc_root_obj(&*vm, &mut stack, vm.en_nt[e]); }
+            if vm.en_fn[e] >= 0 { js_gc_root_obj(&*vm, &mut stack, vm.en_fn[e]); }
             if vm.en_super[e] >= 0 { js_gc_root_obj(&*vm, &mut stack, vm.en_super[e]); }
         }
         if stack.len() == 0 { break; }

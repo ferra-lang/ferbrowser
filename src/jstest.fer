@@ -635,6 +635,19 @@ fn jst_fn_expr_name_shadowed() {
     let pass = jst_run(&s, &e);
     assert_eq!(pass, s.len() as i32);
 }
+// dot5m: `this` in a derived class with an explicit constructor gets the most-derived
+// prototype (three.js PerspectiveCamera: this.updateProjectionMatrix is not a function).
+#[test]
+fn jst_derived_ctor_prototype() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "class B { constructor() { this.b = 1; } } class C extends B { constructor(x = 5) { super(), this.v = x, this.w = this.m(); } m() { return 7; } } let c = new C(); [c.w, Object.getPrototypeOf(c) === C.prototype, c instanceof B, c.b].join()", "7,true,true,1");
+    jst_add(&mut s, &mut e, "class A { constructor() { this.a = 1; } hi() { return 'A'; } } class B extends A { constructor() { super(); } hi() { return 'B' + super.hi(); } } class C extends B { constructor() { super(); this.s = super.hi(); } } let c = new C(); [Object.getPrototypeOf(c) === C.prototype, c.hi(), c.s].join()", "true,BA,BA");
+    jst_add(&mut s, &mut e, "class A {} class B extends A { f = 5; constructor() { super(); this.g = this.f + 1; } } new B().g", "6");
+    jst_add(&mut s, &mut e, "class E { constructor() { this.k = 1; } m() { return 1; } } class G {} Object.getPrototypeOf(Reflect.construct(E, [], G)) === G.prototype", "true");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
 #[test]
 fn jst_bigint_mixed_spec() {
     let mut s: Vec<String> = Vec::new();

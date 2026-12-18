@@ -783,6 +783,7 @@ pub fn js_make_class(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
     let pv = js_objv(proto);
     let pn = vm.nm_prototype;
     js_prop_define(&mut *vm, ctor, pn, &pv, JS_P_W);
+    vm.o_home[ctor] = proto; // super.x inside the constructor looks up from the prototype
     // Length from constructor params.
     let mut m = vm.a_b[node];
     let mut ctor_len = 0;
@@ -1004,6 +1005,7 @@ pub fn js_call_user(vm: &mut JsVm, fn_obj: i32, this_v: &JsVal, base: i32, argc:
     vm.en_this_o[env] = this_val.o;
     vm.en_home[env] = vm.o_home[fn_obj];
     vm.en_super[env] = vm.o_super[fn_obj];
+    if is_class { vm.en_nt[env] = new_target; vm.en_fn[env] = fn_obj; }
     vm.root_envs.push(env);
     let saved_flow = vm.flow;
     vm.flow = JS_F_NORMAL;
@@ -2108,8 +2110,10 @@ pub fn js_eval(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
         // the class node of the constructing ctor. For the
         // common case (super is base class), this object's
         // prototype must be the derived prototype: fix after.
-        let home = if e >= 0 { vm.en_home[e] } else { -1 };
-        let nt = if home >= 0 { home } else { super_ctor };
+        // new.target of the running derived constructor, so `this` gets the
+        // most-derived prototype (was: super_ctor, which dropped the subclass's methods).
+        let cur_nt = if e >= 0 { vm.en_nt[e] } else { -1 };
+        let nt = if cur_nt >= 0 { cur_nt } else { super_ctor };
         let r = js_call(&mut *vm, &sv, &undef, base, argc, nt);
         vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
         if vm.flow == JS_F_THROW { return js_undef(); }
@@ -2117,7 +2121,7 @@ pub fn js_eval(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
             vm.en_this_k[e] = r.k; vm.en_this_n[e] = r.n; vm.en_this_o[e] = r.o;
             vm.en_flags[e] = vm.en_flags[e] & (0 - 1 - 16);
             // Initialize derived instance fields now.
-            let home = vm.en_home[e];
+            let home = vm.en_fn[e];
             if home >= 0 && vm.o_kind[home] == JS_O_FUNC && (vm.o_flags[home] & 16) != 0 {
                 let class_node = vm.o_fn[home];
                 js_init_instance_fields(&mut *vm, class_node, env, &r, home);
