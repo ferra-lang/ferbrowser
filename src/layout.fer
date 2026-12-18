@@ -789,12 +789,15 @@ fn lay_pref_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &
             // Block container: widest block child or inline group.
             let mut best = 0.0;
             let mut inline_w = 0.0;
+            let mut ws_end = true;
             let mut child = doc.first_child[node];
             while child >= 0 {
                 let kind = doc.kinds[child];
                 if kind == 3 {
-                    inline_w += lay_pref_text_width(doc, cs, font, child);
+                    inline_w += lay_pref_text_width(doc, cs, font, child, ws_end);
+                    ws_end = lay_text_ends_ws(doc, child, ws_end);
                 } else if kind == 2 && cs.display[child] != 2 {
+                    ws_end = doc.names[child] == "br" || (lay_block_level(cs, child) && cs.float_kind[child] == 0);
                     if cs.position[child] == 2 || cs.position[child] == 3 {
                         // out of flow: no contribution
                     } else if doc.names[child] == "br" {
@@ -833,12 +836,14 @@ fn lay_pref_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &
     return result;
 }
 
-fn lay_pref_text_width(doc: &Document, cs: &ComputedStyles, font: &Font, node: i32) -> f64 {
+// prev_ws: the preceding inline content already ends in collapsible white space,
+// so a leading space here collapses into it (otherwise it counts once).
+fn lay_pref_text_width(doc: &Document, cs: &ComputedStyles, font: &Font, node: i32, prev_ws: bool) -> f64 {
     let text = fnt_nfc(&doc.texts[node]);
     let mono = fnt_is_mono(&cs.font_family[node].clone());
     // Collapse whitespace runs to single spaces for the estimate.
     let mut buf: Vec<u8> = Vec::new();
-    let mut prev_ws = true;
+    let mut prev_ws = prev_ws;
     let mut i = 0;
     while i < text.len() {
         let c = text[i] as i32;
@@ -857,6 +862,12 @@ fn lay_pref_text_width(doc: &Document, cs: &ComputedStyles, font: &Font, node: i
     return fnt_measure(font, &collapsed, cs.font_size[node], cs.font_weight[node], mono);
 }
 
+fn lay_text_ends_ws(doc: &Document, node: i32, prev: bool) -> bool {
+    let t = &doc.texts[node];
+    if t.len() == 0 { return prev; }
+    return byt_is_ws(t[t.len() - 1] as i32);
+}
+
 fn lay_pref_inline_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
                          node: i32, depth: i32) -> f64 {
     if depth > 60 {
@@ -864,11 +875,14 @@ fn lay_pref_inline_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, 
     }
     let mut sum = 0.0;
     let mut widest = 0.0; // finished lines before a <br>
+    let mut ws_end = true;
     let mut child = doc.first_child[node];
     while child >= 0 {
         if doc.kinds[child] == 3 {
-            sum += lay_pref_text_width(doc, cs, font, child);
+            sum += lay_pref_text_width(doc, cs, font, child, ws_end);
+            ws_end = lay_text_ends_ws(doc, child, ws_end);
         } else if doc.kinds[child] == 2 && cs.display[child] != 2 {
+            ws_end = doc.names[child] == "br";
             if doc.names[child] == "br" {
                 if sum > widest { widest = sum; }
                 sum = 0.0;
@@ -2410,7 +2424,7 @@ fn lay_flex(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
             let mut k = item_kid_start[item];
             while k < item_kid_start[item] + item_kid_count[item] {
                 if doc.kinds[kids[k]] == 3 {
-                    w += lay_pref_text_width(doc, cs, font, kids[k]);
+                    w += lay_pref_text_width(doc, cs, font, kids[k], true);
                 }
                 k += 1;
             }
@@ -3905,7 +3919,7 @@ fn lay_grid(lay: &mut Layout, doc: &Document, cs: &ComputedStyles,
             let mut kk = item_kid_start[item];
             while kk < item_kid_start[item] + item_kid_count[item] {
                 if doc.kinds[kids[kk]] == 3 {
-                    w += lay_pref_text_width(doc, cs, font, kids[kk]);
+                    w += lay_pref_text_width(doc, cs, font, kids[kk], true);
                 }
                 kk += 1;
             }
@@ -5009,4 +5023,17 @@ fn lay_shrink_to_fit_text_stays_on_one_line() {
     let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
     let a = lay_box_for_node(&lay, dom_by_id(&doc, "a"));
     assert!(lay_near(lay.h[a], 38.0)); // one 18px line + 20px padding
+}
+
+#[test]
+fn lay_pref_width_counts_space_between_inline_elements() {
+    // "ab", one collapsed space, "cd": the whitespace-only text node between the links is a real space
+    let doc = html_parse("<html><head><style>body{margin:0;font:13px Arial} #d{display:inline-block}</style></head><body><div id=d>ab <a>cd</a>    <a>ef</a>  </div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let d = lay_box_for_node(&lay, dom_by_id(&doc, "d"));
+    let want = fnt_measure(&font, "ab cd ef", 13.0, 400, 0);
+    assert!(lay.w[d] >= want - 0.01);
+    assert!(lay_near(lay.h[d], lay.h[d]) && lay.h[d] < 20.0); // single line
 }
