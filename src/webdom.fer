@@ -832,17 +832,39 @@ pub fn web_get_handler(vm: &JsVm, target: i32, ev_type: &str) -> i32 {
 // full of handlers costs nothing until used).
 pub fn web_register_inline_handlers(vm: &mut JsVm, root: i32) {
     let types = web_event_types();
+    // ponytail: attribute names built once; elements without any
+    // `on*` attribute (nearly all) skip the per-type scan.
+    let mut attrs: Vec<String> = Vec::new();
+    let mut ai = 0;
+    while ai < types.len() {
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, "on");
+        byt_push_str(&mut buf, &css_lower(&types[ai].clone()));
+        attrs.push(byt_to_string(&buf));
+        ai += 1;
+    }
     let nodes = dom_subtree(&vm.host.doc, root);
     let mut i = 0;
     while i < nodes.len() {
         let node = nodes[i];
+        let mut has_on = false;
         if vm.host.doc.kinds[node] == 2 {
+            let af = vm.host.doc.attr_first[node];
+            let ac = vm.host.doc.attr_count[node];
+            let mut a = 0;
+            while a < ac {
+                let nm = &vm.host.doc.attr_names[af + a];
+                if nm.len() > 2 && (nm[0] as i32) == 111 && (nm[1] as i32) == 110 {
+                    has_on = true;
+                    break;
+                }
+                a += 1;
+            }
+        }
+        if has_on {
             let mut t = 0;
             while t < types.len() {
-                let mut buf: Vec<u8> = Vec::new();
-                byt_push_str(&mut buf, "on");
-                byt_push_str(&mut buf, &css_lower(&types[t].clone()));
-                let attr = byt_to_string(&buf);
+                let attr = attrs[t].clone();
                 if dom_has_attr(&vm.host.doc, node, &attr) {
                     let src = dom_get_attr(&vm.host.doc, node, &attr);
                     // Skip if already registered for this node.
