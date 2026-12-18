@@ -39,8 +39,10 @@ pub struct Images {
     node: Vec<i32>,
     w: Vec<i32>,
     h: Vec<i32>,
-    off: Vec<i32>, // offset into pixels
-    pixels: Vec<u8>, // RGBA8
+    off: Vec<i32>, // first pixel index in pixels
+    // One packed pixel per element, (r<<24)|(g<<16)|(b<<8)|a: a Vec<u8>
+    // element is 8 bytes, so bytes would cost 4x the memory.
+    pixels: Vec<i32>,
 }
 
 pub fn img_arena_new() -> Images {
@@ -48,7 +50,7 @@ pub fn img_arena_new() -> Images {
     let b: Vec<i32> = Vec::new();
     let c: Vec<i32> = Vec::new();
     let d: Vec<i32> = Vec::new();
-    let e: Vec<u8> = Vec::new();
+    let e: Vec<i32> = Vec::new();
     return Images { node: a, w: b, h: c, off: d, pixels: e };
 }
 
@@ -57,10 +59,14 @@ pub fn img_arena_add(images: &mut Images, node: i32, img: &DecodedImage) {
     images.w.push(img.w);
     images.h.push(img.h);
     images.off.push(images.pixels.len());
+    images.pixels.reserve(img.rgba.len() / 4);
     let mut i = 0;
-    while i < img.rgba.len() {
-        images.pixels.push(img.rgba[i]);
-        i += 1;
+    while i + 3 < img.rgba.len() {
+        images.pixels.push(((img.rgba[i] as i32) << 24) |
+                           ((img.rgba[i + 1] as i32) << 16) |
+                           ((img.rgba[i + 2] as i32) << 8) |
+                           (img.rgba[i + 3] as i32));
+        i += 4;
     }
 }
 
@@ -93,7 +99,7 @@ pub fn img_arena_decode(images: &mut Images, node: i32,
         images.node.push(node);
         images.w.push(wp.w);
         images.h.push(wp.h);
-        images.off.push(images.pixels.len() - wp.w * wp.h * 4);
+        images.off.push(images.pixels.len() - wp.w * wp.h);
         return done;
     }
     let decoded = img_decode(data);

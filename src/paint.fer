@@ -859,13 +859,12 @@ fn pai_image(fb: &mut Framebuffer, cs: &ComputedStyles, dl: &DisplayList,
             while px < x1 {
                 let sx = (((px as f64) + 0.5 - cx) / cw * (iw as f64)) as i32;
                 if sx >= 0 && sx < iw {
-                    let src = off + (sy * iw + sx) * 4;
-                    let a = ((images.pixels[src + 3] as f64) * alpha) as i32;
+                    let p = images.pixels[off + sy * iw + sx];
+                    let a = (((p & 255) as f64) * alpha) as i32;
                     if a > 0 {
                         pai_blend(&mut *fb, px, py,
-                                  images.pixels[src] as i32,
-                                  images.pixels[src + 1] as i32,
-                                  images.pixels[src + 2] as i32, a);
+                                  (p >> 24) & 255, (p >> 16) & 255,
+                                  (p >> 8) & 255, a);
                     }
                 }
                 px += 1;

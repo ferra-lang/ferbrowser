@@ -5771,7 +5771,9 @@ fn web_page_load_opts(client_in: HttpClient, raw_url: &str,
                       vw: f64, vh: f64, pump_budget_ms: i32,
                       early: bool) -> WebPage {
     let mut client = client_in;
-    let loaded = lod_load_full(&mut client, raw_url, vw, vh, !early, true);
+    let mut images = img_arena_new();
+    let loaded = lod_load_full_into(&mut client, raw_url, vw, vh, !early,
+                                    true, &mut images);
     let final_url = loaded.final_url.clone();
     let status = loaded.status;
     let html_bytes = loaded.html_bytes;
@@ -5804,8 +5806,7 @@ fn web_page_load_opts(client_in: HttpClient, raw_url: &str,
     }
     let img_olds = dom_by_tag(&loaded.doc, "img");
     let img_news = dom_by_tag(&cloned, "img");
-    let images = web_take_images_remapped(&img_olds, &img_news,
-                                          &loaded.images);
+    web_remap_images(&img_olds, &img_news, &mut images);
     net_trace("web-clone-done");
     web_host_set_doc(&mut vm.host, cloned);
     sn = 0;
@@ -6050,36 +6051,23 @@ pub fn web_remap_node(old_doc: &Document, new_doc: &Document,
     return -1;
 }
 
-// Copies the arena and renumbers its node column to the cloned
-// document; olds/news are dom_by_tag(.., "img") of old/new docs.
-pub fn web_take_images_remapped(olds: &Vec<i32>,
-                                news: &Vec<i32>,
-                                src: &Images) -> Images {
-    // ponytail: one reserve (each Vec<u8> element is 8 bytes, so
-    // doubling-and-copying a 25M-pixel arena cost ~0.6 s); the copy
-    // itself stays element-wise (no Vec clone/move-out in Ferra).
-    let mut out = img_arena_new();
-    out.pixels.reserve(src.pixels.len());
+// Renumbers the arena's node column in place to the cloned document
+// (the loader fills the arena in place via lod_load_full_into: copying it
+// doubled the pixel memory at the peak and cost ~0.3 s); olds/news are
+// dom_by_tag(.., "img") of the old/new docs.
+pub fn web_remap_images(olds: &Vec<i32>, news: &Vec<i32>,
+                        images: &mut Images) {
     let mut i = 0;
-    while i < src.node.len() {
+    while i < images.node.len() {
         let mut r = -1;
         let mut k = 0;
         while k < olds.len() && k < news.len() {
-            if olds[k] == src.node[i] { r = news[k]; break; }
+            if olds[k] == images.node[i] { r = news[k]; break; }
             k += 1;
         }
-        out.node.push(r);
-        out.w.push(src.w[i]);
-        out.h.push(src.h[i]);
-        out.off.push(src.off[i]);
+        images.node[i] = r;
         i += 1;
     }
-    let mut p = 0;
-    while p < src.pixels.len() {
-        out.pixels.push(src.pixels[p]);
-        p += 1;
-    }
-    return out;
 }
 
 pub fn web_clone_images_remapped(old_doc: &Document,
@@ -6163,13 +6151,15 @@ fn web_take_images_remaps_and_keeps_pixels() {
     let d = DecodedImage { w: 1, h: 1, rgba: px, format: String::from("png"), error: String::new() };
     img_arena_add(&mut src, olds[1], &d);
     img_arena_add(&mut src, 9999, &d);
-    let out = web_take_images_remapped(&olds, &news, &src);
+    let mut out = src;
+    web_remap_images(&olds, &news, &mut out);
     assert_eq!(out.node.len(), 2);
     assert_eq!(out.node[0], news[1]);
     assert_eq!(out.node[1], -1);
-    assert_eq!(out.pixels.len(), 8);
-    assert_eq!(out.off[1], 4);
-    assert_eq!(out.pixels[6] as i32, 3);
+    assert_eq!(out.pixels.len(), 2);
+    assert_eq!(out.off[1], 1);
+    // packed (r<<24)|(g<<16)|(b<<8)|a of 1,2,3,4
+    assert_eq!(out.pixels[1], 16909060);
 }
 
 #[test]

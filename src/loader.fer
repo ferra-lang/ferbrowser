@@ -577,6 +577,20 @@ pub fn lod_load_opts(client: &mut HttpClient, raw_url: &str,
 pub fn lod_load_full(client: &mut HttpClient, raw_url: &str,
                      vw: f64, vh: f64, with_images: bool,
                      with_scripts: bool) -> Page {
+    let mut images = img_arena_new();
+    let mut page = lod_load_full_into(&mut *client, raw_url, vw, vh,
+                                      with_images, with_scripts,
+                                      &mut images);
+    page.images = images;
+    return page;
+}
+
+// Same, but decoded images land in the caller's arena (page.images stays
+// empty): the caller can then keep/remap the arena without copying it.
+pub fn lod_load_full_into(client: &mut HttpClient, raw_url: &str,
+                          vw: f64, vh: f64, with_images: bool,
+                          with_scripts: bool,
+                          images: &mut Images) -> Page {
     let resp = net_fetch(&mut *client, raw_url);
     let empty_nodes: Vec<i32> = Vec::new();
     let empty_css: Vec<String> = Vec::new();
@@ -713,7 +727,6 @@ pub fn lod_load_full(client: &mut HttpClient, raw_url: &str,
         let cs = sty_compute_cached(&doc, &sheet_nodes, &sheet_css, "", vw, vh, &mut style_cache);
         net_trace("style-compute-done");
         // Images.
-        let mut images = img_arena_new();
         if with_images {
             lod_prefetch_images(&mut *client, &doc, &base,
                                 &resp.final_url.clone());
@@ -724,14 +737,15 @@ pub fn lod_load_full(client: &mut HttpClient, raw_url: &str,
             istats.push(0);
             istats.push(0);
             let imgs = dom_by_tag(&doc, "img");
-            // One up-front arena reserve (~1.25M elements per image, virtual
-            // until touched): every Vec element is 8 bytes, so doubling-and-
-            // copying as images land cost ~0.35 s on github. Skipped when the
-            // embedder set resource caps (FerOS shell, small heap).
+            // One up-front arena reserve (~320k pixels per image, virtual
+            // until touched): doubling-and-copying as images land cost
+            // ~0.35 s on github and its transient old+new copy dominated the
+            // peak. Skipped when the embedder set resource caps (FerOS
+            // shell, small heap).
             // ponytail: average-size guess; exact total needs a header prescan.
             if imgs.len() >= 4 && client.image_cap == 0 && client.img_cap == 0 {
-                let want = imgs.len() * 1250000;
-                images.pixels.reserve(if want > 40000000 { 40000000 } else { want });
+                let want = imgs.len() * 320000;
+                images.pixels.reserve(if want > 10000000 { 10000000 } else { want });
             }
             let mut ii = 0;
             while ii < imgs.len() &&
@@ -742,7 +756,7 @@ pub fn lod_load_full(client: &mut HttpClient, raw_url: &str,
                 let srcset = dom_get_attr(&doc, node, "srcset");
                 lod_image_one(&mut *client, &base,
                               &resp.final_url.clone(), node, &src,
-                              &srcset, &mut images, &mut istats);
+                              &srcset, &mut *images, &mut istats);
                 ii += 1;
             }
             page.img_fetched = istats[0];
@@ -760,7 +774,6 @@ pub fn lod_load_full(client: &mut HttpClient, raw_url: &str,
         page.style_cache = style_cache;
         page.doc = doc;
         page.cs = cs;
-        page.images = images;
     }
     return page;
 }

@@ -1346,14 +1346,14 @@ fn vp8_clip8(v: i32) -> u8 {
 // ponytail: the 9/3/3/1 chroma blend is done as a vertical 3:1 pass per
 // output row (au/av) then a horizontal 3:1 pass: same integers as the
 // 4-tap form, 4x fewer plane reads. Bias 32768 keeps shifts non-negative.
-fn vp8_to_rgba(st: &Vp8, out: &mut Vec<u8>) {
+fn vp8_to_rgba(st: &Vp8, out: &mut Vec<i32>) {
     let w = st.w;
     let h = st.h;
     let cw = (w + 1) >> 1;
     let chh = (h + 1) >> 1;
     let cs = st.cs;
     let ys = st.ys;
-    out.reserve(w * h * 4);
+    out.reserve(w * h);
     let mut au: Vec<i32> = vp8_zeros(cw);
     let mut av: Vec<i32> = vp8_zeros(cw);
     let mut y = 0;
@@ -1412,10 +1412,7 @@ fn vp8_to_rgba(st: &Vp8, out: &mut Vec<u8>) {
                     } else if b > 255 {
                         b = 255;
                     }
-                    out.push(r as u8);
-                    out.push(g as u8);
-                    out.push(b as u8);
-                    out.push(255 as u8);
+                    out.push((r << 24) | (g << 16) | (b << 8) | 255);
                 }
                 s += 1;
             }
@@ -1429,15 +1426,31 @@ fn vp8_to_rgba(st: &Vp8, out: &mut Vec<u8>) {
 
 // Decodes the VP8 key frame at data[off..off+len].
 pub fn vp8_decode(data: &Vec<u8>, off: i32, len: i32) -> Vp8Img {
-    let mut rgba: Vec<u8> = Vec::new();
-    let mut img = vp8_decode_into(data, off, len, &mut rgba);
-    img.rgba = rgba;
+    let mut px: Vec<i32> = Vec::new();
+    let mut img = vp8_decode_into(data, off, len, &mut px);
+    img.rgba = vp8_unpack(&px);
     return img;
 }
 
-// Same, appending RGBA straight onto out (the image arena): img.rgba is
-// left empty. Nothing is appended on error.
-pub fn vp8_decode_into(data: &Vec<u8>, off: i32, len: i32, out: &mut Vec<u8>) -> Vp8Img {
+fn vp8_unpack(px: &Vec<i32>) -> Vec<u8> {
+    let mut rgba: Vec<u8> = Vec::new();
+    rgba.reserve(px.len() * 4);
+    let mut i = 0;
+    while i < px.len() {
+        let p = px[i];
+        rgba.push(((p >> 24) & 255) as u8);
+        rgba.push(((p >> 16) & 255) as u8);
+        rgba.push(((p >> 8) & 255) as u8);
+        rgba.push((p & 255) as u8);
+        i += 1;
+    }
+    return rgba;
+}
+
+// Same, appending one packed pixel per element ((r<<24)|(g<<16)|(b<<8)|a,
+// the image arena layout; a Vec<u8> element costs 8 bytes) straight onto
+// out: img.rgba is left empty. Nothing is appended on error.
+pub fn vp8_decode_into(data: &Vec<u8>, off: i32, len: i32, out: &mut Vec<i32>) -> Vp8Img {
     if len < 10 || off + len > data.len() {
         return vp8_fail("webp: truncated VP8 chunk");
     }
@@ -1577,13 +1590,13 @@ fn vp8_tag(data: &Vec<u8>, p: i32, a: i32, b: i32, c: i32, d: i32) -> bool {
 
 // RIFF/WebP container: simple (VP8 ) and extended (VP8X) files.
 pub fn webp_decode(data: &Vec<u8>) -> Vp8Img {
-    let mut rgba: Vec<u8> = Vec::new();
-    let mut img = webp_decode_into(data, &mut rgba);
-    img.rgba = rgba;
+    let mut px: Vec<i32> = Vec::new();
+    let mut img = webp_decode_into(data, &mut px);
+    img.rgba = vp8_unpack(&px);
     return img;
 }
 
-pub fn webp_decode_into(data: &Vec<u8>, out: &mut Vec<u8>) -> Vp8Img {
+pub fn webp_decode_into(data: &Vec<u8>, out: &mut Vec<i32>) -> Vp8Img {
     if data.len() < 20 {
         return vp8_fail("webp: truncated file");
     }
@@ -1612,15 +1625,7 @@ pub fn webp_decode_into(data: &Vec<u8>, out: &mut Vec<u8>) -> Vp8Img {
 
 #[test]
 fn vp8_real_webp_fixture() {
-    // avatar-4.webp from the github landing page (1234 B, 96x96 lossy). Pixels cross-checked vs ffmpeg.
-    let hex = "52494646ca0400005745425056503820be040000b018009d012a600060003e6d2c9145a422a4187a8e944006c4b280642a36423380d3b1509773a2ca5be4c6e2f74a8c29acb24cba1978ea137538b53005cd7f741d5b34e5d8b5d7375008df2dc6512451f71a3b6268a7b50de3a52f2eebf4827fc9a8757a4f1ad91f1d387f28189984bbf0bb847b33b2b84dc42af1c9f3741a43cf5bde92cf42d7048e1561cb49500abe7676d94f2a942bfff378c63ba5e75605525e5c23ee1a8abdeb3098501aabcfd36caf4e8381d6e9d4fd86bc15c5581f6f75a575952e541b294906d1e1958000fef8c8a7dc0551db5ea264a09e34bf3ff85f5d2d7b92256a097c4b3d621abe6bed064177b43dc0599f52d63b5ce1772e19e13b21eead13d93a0b7fe100616b94c80c4ebe449f5d669b40d89a07e18a087d35ed2423daa40b1a8f162f8ed4581a4c731f6f578178fa92b79fb7520282fab03504e69bd81cd3adfd93d0bdd33a091b38bbb1a164176509bd7f8c648d6023003ebe1f9832eb5cd9308dc4b22517cac26cbcd34f5b5dae40c96a97da4191b002fd8eb33acb29ee21a27dede4598bcf2d09f4b0521b56fa2cdf739e856fa3c832934ccc4851e1e6c09d0f7cd865cab2f947c7992f2d58cd2fb5fcf3fbeb745a57afa8afd0091f208ebfee8463fff107ae6545513719a1e7cc482f1a2e39a124e6338d93c23b28e8455ceac26588808b7691d4e096fc26166b2d3af94b876343091cc47f05f79211971518c39bbbc57b964b2475fb1f1ed978d077dce68e43a7600421b21288a23b6e25ee76192cd7699eeea469b26bc6867522c7a4530d46a0173c3e128d0facf637b6d51fc695ea3e6569630bcc1ee908286b110dea29934fc01a3507556cb65893984eb4db5bb610e0d55886b32a06827b7f3009443c106dab7c3e3994d165b79511a7f3dc1b3e821740b96544144072308cd1a103f77b1682f67245cc4adabd1d2da06fe01d32cd3c13f3fc4ed10f925f72aed607ce4da7f65cfa48633eb9dc6ae3f6fe29de95a1046a87519c41e9b535554efe6af5efad3a50a226045ccd75cfac47c77739ba54158cb7e1fd5c066045a6dfd79aa14e205ad130015fda5796aee0e66fd8b06eb7a2db3558be2e6b032d9fed56b09f0f1d97d0a93383099e849a4e13af2036db77883ae8b49a0a71251a9f2c42ad7d390c56d90e3ab8c8fd5c6ad0df5b04f8a03917435bfc35b8025dcd71f76bfebb6a033cffc26d3521626272b073d85d0dca140f4333c3054c7dcb31bc94d25e4de436c2b3b08b17ef26f5406b6f45d51e0d8fc968920798c937a201ef661494681276d371c7bd91a60276669b0b3a950714a09a2294f4d6338f2691c2510c7e23f9bd50c2b843243056b7ed8c8e179ace2e3c72fbd6e18f358958be7cec7821fa17e13916246dbbe5ca58638b0a297c7e5e98cca3d8cff65c9a2d9684bd6593d73714aa6e7c3a2b3cc8f07730f7c276892115ae870479be4f9bf6a1a5d7dfa6dd86a56526ada4129bcc10d5bc3c68583333c12183c324c3e20f48f929d63d5e51872cb95dd4b7f4acc9c0524307834edb385a2193d5fc8323506406d94d19678f9a6da558d3affd43907713d806dcb9c9313c5fd2dce847029c0ffb86ecef9835c8d0f3de63982d62de32927aac70930e15303f35fc09505f5cf3a4a7557daf0b4b9823a54de204950eb463804c1dd51e34b0d7c91de5be28842311be6c238a0800";
-    let tab = vp8_hex_tab(hex, 2);
-    let mut data: Vec<u8> = Vec::new();
-    let mut i = 0;
-    while i < tab.len() {
-        data.push(tab[i] as u8);
-        i += 1;
-    }
+    let data = vp8_fixture_bytes();
     let img = webp_decode(&data);
     assert_eq!(img.error, "");
     assert_eq!(img.w, 96);
@@ -1638,4 +1643,42 @@ fn vp8_real_webp_fixture() {
         }
         p += 5;
     }
+}
+
+// The image arena stores one packed pixel per element: decoding straight
+// into it must agree with the plain RGBA decode, and offsets are in pixels.
+#[test]
+fn vp8_arena_packed_pixels_match_rgba() {
+    let data = vp8_fixture_bytes();
+    let plain = webp_decode(&data);
+    let mut arena = img_arena_new();
+    let d1 = img_arena_decode(&mut arena, 7, &data);
+    let d2 = img_arena_decode(&mut arena, 8, &data);
+    assert_eq!(d1.error, "");
+    assert_eq!(d2.w, 96);
+    assert_eq!(arena.pixels.len(), 2 * 96 * 96);
+    assert_eq!(arena.off[0], 0);
+    assert_eq!(arena.off[1], 96 * 96);
+    let mut i = 0;
+    while i < 96 * 96 {
+        let p = arena.pixels[arena.off[1] + i];
+        assert_eq!((p >> 24) & 255, plain.rgba[i * 4] as i32);
+        assert_eq!((p >> 16) & 255, plain.rgba[i * 4 + 1] as i32);
+        assert_eq!((p >> 8) & 255, plain.rgba[i * 4 + 2] as i32);
+        assert_eq!(p & 255, 255);
+        i += 1;
+    }
+}
+
+fn vp8_fixture_bytes() -> Vec<u8> {
+    // avatar-4.webp from the github landing page (1234 B, 96x96 lossy). Pixels cross-checked vs ffmpeg.
+    let hex = "52494646ca0400005745425056503820be040000b018009d012a600060003e6d2c9145a422a4187a8e944006c4b280642a36423380d3b1509773a2ca5be4c6e2f74a8c29acb24cba1978ea137538b53005cd7f741d5b34e5d8b5d7375008df2dc6512451f71a3b6268a7b50de3a52f2eebf4827fc9a8757a4f1ad91f1d387f28189984bbf0bb847b33b2b84dc42af1c9f3741a43cf5bde92cf42d7048e1561cb49500abe7676d94f2a942bfff378c63ba5e75605525e5c23ee1a8abdeb3098501aabcfd36caf4e8381d6e9d4fd86bc15c5581f6f75a575952e541b294906d1e1958000fef8c8a7dc0551db5ea264a09e34bf3ff85f5d2d7b92256a097c4b3d621abe6bed064177b43dc0599f52d63b5ce1772e19e13b21eead13d93a0b7fe100616b94c80c4ebe449f5d669b40d89a07e18a087d35ed2423daa40b1a8f162f8ed4581a4c731f6f578178fa92b79fb7520282fab03504e69bd81cd3adfd93d0bdd33a091b38bbb1a164176509bd7f8c648d6023003ebe1f9832eb5cd9308dc4b22517cac26cbcd34f5b5dae40c96a97da4191b002fd8eb33acb29ee21a27dede4598bcf2d09f4b0521b56fa2cdf739e856fa3c832934ccc4851e1e6c09d0f7cd865cab2f947c7992f2d58cd2fb5fcf3fbeb745a57afa8afd0091f208ebfee8463fff107ae6545513719a1e7cc482f1a2e39a124e6338d93c23b28e8455ceac26588808b7691d4e096fc26166b2d3af94b876343091cc47f05f79211971518c39bbbc57b964b2475fb1f1ed978d077dce68e43a7600421b21288a23b6e25ee76192cd7699eeea469b26bc6867522c7a4530d46a0173c3e128d0facf637b6d51fc695ea3e6569630bcc1ee908286b110dea29934fc01a3507556cb65893984eb4db5bb610e0d55886b32a06827b7f3009443c106dab7c3e3994d165b79511a7f3dc1b3e821740b96544144072308cd1a103f77b1682f67245cc4adabd1d2da06fe01d32cd3c13f3fc4ed10f925f72aed607ce4da7f65cfa48633eb9dc6ae3f6fe29de95a1046a87519c41e9b535554efe6af5efad3a50a226045ccd75cfac47c77739ba54158cb7e1fd5c066045a6dfd79aa14e205ad130015fda5796aee0e66fd8b06eb7a2db3558be2e6b032d9fed56b09f0f1d97d0a93383099e849a4e13af2036db77883ae8b49a0a71251a9f2c42ad7d390c56d90e3ab8c8fd5c6ad0df5b04f8a03917435bfc35b8025dcd71f76bfebb6a033cffc26d3521626272b073d85d0dca140f4333c3054c7dcb31bc94d25e4de436c2b3b08b17ef26f5406b6f45d51e0d8fc968920798c937a201ef661494681276d371c7bd91a60276669b0b3a950714a09a2294f4d6338f2691c2510c7e23f9bd50c2b843243056b7ed8c8e179ace2e3c72fbd6e18f358958be7cec7821fa17e13916246dbbe5ca58638b0a297c7e5e98cca3d8cff65c9a2d9684bd6593d73714aa6e7c3a2b3cc8f07730f7c276892115ae870479be4f9bf6a1a5d7dfa6dd86a56526ada4129bcc10d5bc3c68583333c12183c324c3e20f48f929d63d5e51872cb95dd4b7f4acc9c0524307834edb385a2193d5fc8323506406d94d19678f9a6da558d3affd43907713d806dcb9c9313c5fd2dce847029c0ffb86ecef9835c8d0f3de63982d62de32927aac70930e15303f35fc09505f5cf3a4a7557daf0b4b9823a54de204950eb463804c1dd51e34b0d7c91de5be28842311be6c238a0800";
+    let tab = vp8_hex_tab(hex, 2);
+    let mut data: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < tab.len() {
+        data.push(tab[i] as u8);
+        i += 1;
+    }
+    return data;
 }
