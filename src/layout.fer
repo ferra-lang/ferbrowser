@@ -611,7 +611,7 @@ fn lay_intrinsic_size(lay: &Layout, doc: &Document, cs: &ComputedStyles, font: &
             let label = dom_get_attr(doc, node, "value");
             let text = if label.len() > 0 { label.clone() } else { String::from("Submit") };
             if w < 0.0 {
-                w = fnt_measure(font, &text, cs.font_size[node], cs.font_weight[node], 0) + 12.0;
+                w = fnt_measure(font, &text, cs.font_size[node], cs.font_weight[node], fnt_face(font, &cs.font_family[node].clone())) + 12.0;
             }
             if h < 0.0 { h = cs.line_height[node] + 2.0; }
         } else if ty == "image" {
@@ -626,7 +626,7 @@ fn lay_intrinsic_size(lay: &Layout, doc: &Document, cs: &ComputedStyles, font: &
     } else if tag == "button" {
         let text = dom_text_content(doc, node);
         if w < 0.0 {
-            w = fnt_measure(font, &css_trim(&text), cs.font_size[node], cs.font_weight[node], 0) + 12.0;
+            w = fnt_measure(font, &css_trim(&text), cs.font_size[node], cs.font_weight[node], fnt_face(font, &cs.font_family[node].clone())) + 12.0;
         }
         if h < 0.0 { h = cs.line_height[node] + 2.0; }
     } else if tag == "select" {
@@ -840,7 +840,7 @@ fn lay_pref_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &
 // so a leading space here collapses into it (otherwise it counts once).
 fn lay_pref_text_width(doc: &Document, cs: &ComputedStyles, font: &Font, node: i32, prev_ws: bool) -> f64 {
     let text = fnt_nfc(&doc.texts[node]);
-    let mono = fnt_is_mono(&cs.font_family[node].clone());
+    let mono = fnt_face(font, &cs.font_family[node].clone());
     // Collapse whitespace runs to single spaces for the estimate.
     let mut buf: Vec<u8> = Vec::new();
     let mut prev_ws = prev_ws;
@@ -1178,7 +1178,7 @@ fn lay_flatten_text(doc: &Document, cs: &ComputedStyles, font: &Font, node: i32,
     let no_wrap = ws == 1 || ws == 2;
     let fs = cs.font_size[node];
     let weight = cs.font_weight[node];
-    let mono = fnt_is_mono(&cs.font_family[node].clone());
+    let mono = fnt_face(font, &cs.font_family[node].clone());
     let space_adv = fnt_advance(font, 32, fs, weight, mono);
     let mut buf: Vec<u8> = Vec::new();
     let mut i = 0;
@@ -1213,7 +1213,10 @@ fn lay_flatten_text(doc: &Document, cs: &ComputedStyles, font: &Font, node: i32,
                     state.space_w = state.space_w + w;
                 }
             } else {
-                if state.space_w < 0.0 {
+                // <= 0: also after a CJK char / hyphen / ZWSP, which leave
+                // space_w at 0 (break opportunity, no glue) - the space
+                // there used to be dropped ("한국어 Привет" ran together).
+                if state.space_w <= 0.0 {
                     state.space_w = space_adv;
                     state.space_breakable = 1;
                 }
@@ -1366,7 +1369,7 @@ fn lay_inline_lines(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font:
             if items.kind[i] == 0 && items.w[i] > avail && avail > 4.0 {
                 let node = items.node[i];
                 let fs = cs.font_size[node];
-                let mono = fnt_is_mono(&cs.font_family[node].clone());
+                let mono = fnt_face(font, &cs.font_family[node].clone());
                 let text = items.text[i].clone();
                 let mut cut = 0;
                 let mut w_acc = 0.0;
@@ -2305,7 +2308,7 @@ fn lay_add_marker(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &
     } else {
         text = css_concat(&css_int_string(ordinal), ".");
     }
-    let w = fnt_measure(font, &text, fs, cs.font_weight[node], 0);
+    let w = fnt_measure(font, &text, fs, cs.font_weight[node], fnt_face(font, &cs.font_family[node].clone()));
     lay.mk_node.push(node);
     lay.mk_box.push(box_id);
     lay.mk_x.push(cx - 8.0 - w);

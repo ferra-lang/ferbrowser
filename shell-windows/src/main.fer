@@ -1481,6 +1481,33 @@ fn sh_raster(
         page.px = sh_scale(&big, lw, lh, sh.vp_w, sh.vp_h, sh_ez(sh));
     }
     page.px_scroll = scroll;
+    // Glyph bitmaps asked for while painting are rasterized now (GDI), then
+    // the viewport is painted again with them (one extra pass, once).
+    if ferbrowser::font::fnt_ext_pending(font) > 0 {
+        let _f = sysfont::sf_fill_pending(&sh.api, font);
+        sh_raster(sh, &mut *page, font, scroll);
+    }
+}
+
+// Advances of the common faces/ASCII up front, so the first layout of a
+// page rarely needs a second pass.
+fn sh_gdi_prefill(sh: &Shell, font: &ferbrowser::font::Font) {
+    let mut face = 2;
+    while face <= 5 {
+        if face == 2 || face == 5 {
+            let mut bold = 0;
+            while bold < 2 {
+                let mut c = 32;
+                while c < 127 {
+                    let _k = ferbrowser::font::fnt_gdi_get(font, ferbrowser::font::fnt_gkey(c, face, bold, 0, 0));
+                    c += 1;
+                }
+                bold += 1;
+            }
+        }
+        face += 1;
+    }
+    let _f = sysfont::sf_fill_pending(&sh.api, font);
 }
 
 // Scroll without rastering the whole viewport again: shift the
@@ -1536,6 +1563,11 @@ fn sh_raster_scroll(
         page.canvas,
         &page.wp.images,
     );
+    if ferbrowser::font::fnt_ext_pending(font) > 0 {
+        let _f = sysfont::sf_fill_pending(&sh.api, font);
+        sh_raster(sh, &mut *page, font, scroll);
+        return;
+    }
     let mut j = 0;
     let n = adel * w;
     let base = dst_row * w;
@@ -1557,7 +1589,11 @@ fn sh_render_active(
     // Glyphs outside the atlas come from the OS fonts (src/sysfont.fer).
     let missing = ferbrowser::webhost::web_page_missing_cps(&page.wp, font, 128);
     sysfont::sf_fill(&sh.api, font, &missing);
-    let (canvas, page_h) = ferbrowser::webhost::web_page_render_parts(
+    if ferbrowser::font::fnt_ext_nearly_full(font) {
+        ferbrowser::font::fnt_ext_reset(font);
+        sh_gdi_prefill(&*sh, font);
+    }
+    let (canvas0, page_h0) = ferbrowser::webhost::web_page_render_parts(
         &mut page.wp,
         font,
         sh_lw(&*sh) as f64,
@@ -1566,6 +1602,26 @@ fn sh_render_active(
         &mut page.lay,
         &mut page.dl,
     );
+    let mut canvas = canvas0;
+    let mut page_h = page_h0;
+    // Advances the layout asked for are measured now; lay out again with
+    // them (new characters only, so at most a few passes).
+    let mut pass = 0;
+    while pass < 3 && ferbrowser::font::fnt_ext_pending(font) > 0 {
+        let _f = sysfont::sf_fill_pending(&sh.api, font);
+        let (c2, h2) = ferbrowser::webhost::web_page_render_parts(
+            &mut page.wp,
+            font,
+            sh_lw(&*sh) as f64,
+            sh_lh(&*sh) as f64,
+            &mut page.cs,
+            &mut page.lay,
+            &mut page.dl,
+        );
+        canvas = c2;
+        page_h = h2;
+        pass += 1;
+    }
     page.canvas = canvas;
     page.page_h = page_h;
     page.mutations = ferbrowser::webhost::web_page_mutations(&page.wp);
@@ -3397,7 +3453,7 @@ fn sh_find_run(sh: &mut Shell, page: &Page, font: &ferbrowser::font::Font) {
                 let node = page.dl.node[i];
                 let fs = page.cs.font_size[node];
                 let weight = page.cs.font_weight[node];
-                let mono = ferbrowser::font::fnt_is_mono(&page.cs.font_family[node].clone());
+                let mono = ferbrowser::font::fnt_face(font, &page.cs.font_family[node].clone());
                 let mut p = 0;
                 while p + ql <= t.len() && sh.find_x.len() < FIND_MAX {
                     if ferbrowser::bytes::byt_match_ci(&t, p, &q) {
@@ -4690,6 +4746,8 @@ fn sh_app_main(shared: i64) -> i32 {
     println!("ferbrowser: load font");
     // System-glyph table for codepoints the atlas lacks (see sysfont.fer).
     let font = ferbrowser::font::fnt_load_ext(sysfont::sf_alloc(&sh.api, 2097152), 2097152);
+    ferbrowser::font::fnt_ext_set_gdi(&font);
+    sh_gdi_prefill(&sh, &font);
     sh_icons_load(&mut sh);
     // First PeekMessage creates this thread's message queue;
     // only then may the UI thread PostThreadMessage to us.

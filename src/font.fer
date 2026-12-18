@@ -162,6 +162,28 @@ pub fn fnt_advance(font: &Font, cp: i32, font_size: f64, weight: i32, mono: i32)
     if mono == 1 {
         return font_size * 0.6;
     }
+    if mono >= 2 && font.ext != 0 {
+        // GDI face: unhinted advance (1/65536 em), pending -> atlas below.
+        let c = if cp == 160 { 32 } else { cp };
+        if c >= 768 && c <= 879 {
+            return 0.0;
+        }
+        let bd = if fnt_is_bold(weight) { 1 } else { 0 };
+        // Whole-pixel advance of the glyph GDI draws at this size, so the
+        // pen steps match the 1:1 bitmaps (even spacing); outside the size
+        // range the unhinted advance (1/65536 em) scales.
+        let px = (font_size + 0.5).floor() as i32;
+        if px >= 4 && px <= 120 {
+            let eh = fnt_gdi_get(font, fnt_gkey(c, mono, bd, 0, px));
+            if eh >= 0 {
+                return fnt_ext_field(font, eh, 1) as f64;
+            }
+        }
+        let e = fnt_gdi_get(font, fnt_gkey(c, mono, bd, 0, 0));
+        if e >= 0 {
+            return (fnt_ext_field(font, e, 1) as f64) * font_size / 65536.0;
+        }
+    }
     let g = fnt_glyph_x(font, if cp == 160 { 32 } else { cp });
     if g >= fnt_ext_g() {
         return (fnt_ext_field(font, g - fnt_ext_g(), 1) as f64) * font_size / 832.0;
@@ -190,27 +212,31 @@ pub fn fnt_measure(font: &Font, text: &str, font_size: f64, weight: i32, mono: i
 
 
 // ---- System glyph table -------------------------------------------
-// Glyphs the Inter atlas lacks (Latin-1, symbols, CJK, ...) are
-// rasterized by the host from the OS fonts (the Windows shell uses GDI
-// font linking, the same fallback list Windows apps get) and stored in
-// a flat memory block the host allocates once and never moves. Layout:
-//   word 0 entries used | word 1 alpha bytes used | word 2 alpha cap
-//   words 16..16+8192   hash slots (entry index + 1, 0 = empty)
-//   then 4096 entries x 8 words:
-//     0 cp+1 | 1 advance (1/64 px at 13px em) | 2 bx | 3 by (from baseline)
-//     4 w | 5 h | 6 alpha offset | 7 unused
-//   then the alpha pool (w*h bytes per glyph, 13px em like the atlas).
-// Lookups are cached by construction: a codepoint is rasterized once
-// and found by hash afterwards. Glyph index fnt_ext_g() + entry marks
-// these in fnt_glyph_x; fnt_glyph itself stays atlas-only.
+// Glyphs the Inter atlas lacks (Latin-1, symbols, CJK, ...) and, in GDI
+// mode, ALL page text are rasterized by the host from the OS fonts (the
+// Windows shell uses GDI) and stored in a flat memory block the host
+// allocates once and never moves. Layout:
+//   words 0..16 header: 0 entries used | 1 alpha bytes used | 2 alpha cap |
+//     3 pending entries | 4 GDI mode flag
+//   words 16..16+32768   hash slots (entry index + 1, 0 = empty)
+//   then 16384 entries x 8 words:
+//     0 key+1 | 1 advance | 2 bx | 3 by (from baseline) | 4 w | 5 h |
+//     6 alpha offset | 7 status (0 ready, 1 pending, 2 unsupported)
+//   then the alpha pool (w*h bytes per glyph).
+// Two kinds of key (fnt_gkey): a bare codepoint is the legacy 13px-em
+// fallback glyph for atlas text (advance = 1/64 px at 13px em); a key with
+// face >= 2 is GDI text: px == 0 holds the unhinted advance of
+// (cp, face, bold) in 1/65536 em, px > 0 a glyph bitmap rasterized at that
+// exact pixel size (cp, face, bold, italic, px). A lookup that misses adds a
+// PENDING entry (status 1) and uses the atlas meanwhile; the host fills
+// pending entries (fnt_ext_put) and re-runs layout/paint.
 // Table geometry as functions: this codebase has no consts, and a lib
 // const used across crates read as 0 in the Windows build.
 pub fn fnt_ext_g() -> i32 { return 1000000; }
-// slots = 8192; probing masks with 8191 (power of two, no integer division)
-fn fnt_ext_slots() -> i32 { return 8192; }
-fn fnt_ext_maxe() -> i32 { return 4096; }
-fn fnt_ext_ent() -> i32 { return 16 + 8192; }
-fn fnt_ext_pool() -> i32 { return 16 + 8192 + 4096 * 8; }
+fn fnt_ext_slots() -> i32 { return 32768; }
+fn fnt_ext_maxe() -> i32 { return 16384; }
+fn fnt_ext_ent() -> i32 { return 16 + 32768; }
+fn fnt_ext_pool() -> i32 { return 16 + 32768 + 16384 * 8; }
 
 // i64 words a host must reserve for an alpha pool of alpha_cap bytes.
 pub fn fnt_ext_words(alpha_cap: i32) -> i32 {
@@ -236,6 +262,8 @@ pub fn fnt_ext_attach(font: &mut Font, base: i64, alpha_cap: i32) {
     fnt_ext_wr(base, 0, 0);
     fnt_ext_wr(base, 1, 0);
     fnt_ext_wr(base, 2, alpha_cap as i64);
+    fnt_ext_wr(base, 3, 0);
+    fnt_ext_wr(base, 4, 0);
     font.ext = base;
 }
 
@@ -246,25 +274,98 @@ pub fn fnt_load_ext(base: i64, alpha_cap: i32) -> Font {
     return f;
 }
 
-// Entry index of cp in the table, -1 when absent.
-pub fn fnt_ext_find(font: &Font, cp: i32) -> i32 {
+// Page text goes through the OS font (face codes >= 2, see fnt_face).
+pub fn fnt_ext_set_gdi(font: &Font) {
+    if font.ext != 0 {
+        fnt_ext_wr(font.ext, 4, 1);
+    }
+}
+
+pub fn fnt_gdi(font: &Font) -> bool {
+    return font.ext != 0 && fnt_ext_rd(font.ext, 4) == 1;
+}
+
+// Drop every entry (the host does this before a render when the table
+// is nearly full); slots are cleared, the pool restarts.
+pub fn fnt_ext_reset(font: &Font) {
+    if font.ext == 0 {
+        return;
+    }
+    let mut i = 0;
+    while i < fnt_ext_slots() {
+        fnt_ext_wr(font.ext, 16 + i, 0);
+        i += 1;
+    }
+    fnt_ext_wr(font.ext, 0, 0);
+    fnt_ext_wr(font.ext, 1, 0);
+    fnt_ext_wr(font.ext, 3, 0);
+}
+
+// 1 when the table or pool is over 70% full.
+pub fn fnt_ext_nearly_full(font: &Font) -> bool {
+    if font.ext == 0 {
+        return false;
+    }
+    let count = fnt_ext_rd(font.ext, 0);
+    let used = fnt_ext_rd(font.ext, 1);
+    let cap = fnt_ext_rd(font.ext, 2);
+    return count * 10 > (fnt_ext_maxe() as i64) * 7 || used * 10 > cap * 7;
+}
+
+// Entries used / pending (for the host's fill loop).
+pub fn fnt_ext_count(font: &Font) -> i32 {
+    if font.ext == 0 {
+        return 0;
+    }
+    return fnt_ext_rd(font.ext, 0) as i32;
+}
+
+pub fn fnt_ext_pending(font: &Font) -> i32 {
+    if font.ext == 0 {
+        return 0;
+    }
+    return fnt_ext_rd(font.ext, 3) as i32;
+}
+
+// Key of a glyph: cp (21 bits) | face (4) | bold | italic | px.
+pub fn fnt_gkey(cp: i32, face: i32, bold: i32, italic: i32, px: i32) -> i64 {
+    return (cp as i64) + (face as i64) * 2097152 + (bold as i64) * 33554432
+        + (italic as i64) * 67108864 + (px as i64) * 134217728;
+}
+
+pub fn fnt_ext_key(font: &Font, e: i32) -> i64 {
+    return fnt_ext_rd(font.ext, fnt_ext_ent() + e * 8) - 1;
+}
+
+fn fnt_ext_hash(key: i64) -> i32 {
+    let k = key ^ (key >> 13) ^ (key >> 27);
+    return ((k * 40503) & 32767) as i32;
+}
+
+// Entry index of key in the table, -1 when absent.
+pub fn fnt_ext_findk(font: &Font, key: i64) -> i32 {
     if font.ext == 0 {
         return -1;
     }
-    let mut slot = cp & 8191;
+    let mut slot = fnt_ext_hash(key);
     let mut n = 0;
     while n < fnt_ext_slots() {
         let e = fnt_ext_rd(font.ext, 16 + slot) as i32;
         if e == 0 {
             return -1;
         }
-        if fnt_ext_rd(font.ext, fnt_ext_ent() + (e - 1) * 8) == (cp + 1) as i64 {
+        if fnt_ext_rd(font.ext, fnt_ext_ent() + (e - 1) * 8) == key + 1 {
             return e - 1;
         }
-        slot = (slot + 1) & 8191;
+        slot = (slot + 1) & 32767;
         n += 1;
     }
     return -1;
+}
+
+// Entry index of the legacy (atlas fallback) glyph for cp, -1 when absent.
+pub fn fnt_ext_find(font: &Font, cp: i32) -> i32 {
+    return fnt_ext_findk(font, cp as i64);
 }
 
 pub fn fnt_ext_field(font: &Font, e: i32, k: i32) -> i32 {
@@ -278,19 +379,41 @@ pub fn fnt_ext_alpha(font: &Font, off: i32) -> i32 {
     }
 }
 
-// Store a rasterized glyph (alpha: w*h bytes). Returns false when the
-// table or pool is full; the codepoint then keeps painting as .notdef.
-// w == 0 or h == 0 stores an advance-only (blank) glyph.
-pub fn fnt_ext_add(font: &Font, cp: i32, adv64: i32, bx: i32, by: i32,
-                   w: i32, h: i32, alpha: &Vec<u8>) -> bool {
-    if font.ext == 0 || fnt_ext_find(font, cp) >= 0 {
-        return font.ext != 0;
-    }
+// New entry for key with the given status; -1 when the table is full.
+fn fnt_ext_new(font: &Font, key: i64, status: i32) -> i32 {
     let count = fnt_ext_rd(font.ext, 0) as i32;
+    if count >= fnt_ext_maxe() {
+        return -1;
+    }
+    let eb = fnt_ext_ent() + count * 8;
+    fnt_ext_wr(font.ext, eb, key + 1);
+    fnt_ext_wr(font.ext, eb + 1, 0);
+    fnt_ext_wr(font.ext, eb + 2, 0);
+    fnt_ext_wr(font.ext, eb + 3, 0);
+    fnt_ext_wr(font.ext, eb + 4, 0);
+    fnt_ext_wr(font.ext, eb + 5, 0);
+    fnt_ext_wr(font.ext, eb + 6, 0);
+    fnt_ext_wr(font.ext, eb + 7, status as i64);
+    let mut slot = fnt_ext_hash(key);
+    while fnt_ext_rd(font.ext, 16 + slot) != 0 {
+        slot = (slot + 1) & 32767;
+    }
+    fnt_ext_wr(font.ext, 16 + slot, (count + 1) as i64);
+    fnt_ext_wr(font.ext, 0, (count + 1) as i64);
+    if status == 1 {
+        fnt_ext_wr(font.ext, 3, fnt_ext_rd(font.ext, 3) + 1);
+    }
+    return count;
+}
+
+// Fill entry e (alpha: w*h bytes) and set its status (0 ready,
+// 2 unsupported). Returns false when the pool is full.
+pub fn fnt_ext_put(font: &Font, e: i32, adv: i32, bx: i32, by: i32,
+                   w: i32, h: i32, alpha: &Vec<u8>, status: i32) -> bool {
     let used = fnt_ext_rd(font.ext, 1) as i32;
     let cap = fnt_ext_rd(font.ext, 2) as i32;
     let n = w * h;
-    if count >= fnt_ext_maxe() || used + n > cap || n < 0 || alpha.len() < n {
+    if used + n > cap || n < 0 || alpha.len() < n {
         return false;
     }
     let mut i = 0;
@@ -301,22 +424,52 @@ pub fn fnt_ext_add(font: &Font, cp: i32, adv64: i32, bx: i32, by: i32,
         }
         i += 1;
     }
-    let eb = fnt_ext_ent() + count * 8;
-    fnt_ext_wr(font.ext, eb, (cp + 1) as i64);
-    fnt_ext_wr(font.ext, eb + 1, adv64 as i64);
+    let eb = fnt_ext_ent() + e * 8;
+    if fnt_ext_rd(font.ext, eb + 7) == 1 {
+        fnt_ext_wr(font.ext, 3, fnt_ext_rd(font.ext, 3) - 1);
+    }
+    fnt_ext_wr(font.ext, eb + 1, adv as i64);
     fnt_ext_wr(font.ext, eb + 2, bx as i64);
     fnt_ext_wr(font.ext, eb + 3, by as i64);
     fnt_ext_wr(font.ext, eb + 4, w as i64);
     fnt_ext_wr(font.ext, eb + 5, h as i64);
     fnt_ext_wr(font.ext, eb + 6, used as i64);
-    let mut slot = cp & 8191;
-    while fnt_ext_rd(font.ext, 16 + slot) != 0 {
-        slot = (slot + 1) & 8191;
-    }
-    fnt_ext_wr(font.ext, 16 + slot, (count + 1) as i64);
+    fnt_ext_wr(font.ext, eb + 7, status as i64);
     fnt_ext_wr(font.ext, 1, (used + n) as i64);
-    fnt_ext_wr(font.ext, 0, (count + 1) as i64);
     return true;
+}
+
+// Store a rasterized legacy glyph (alpha: w*h bytes). Returns false when
+// the table or pool is full; the codepoint then keeps painting as .notdef.
+// w == 0 or h == 0 stores an advance-only (blank) glyph.
+pub fn fnt_ext_add(font: &Font, cp: i32, adv64: i32, bx: i32, by: i32,
+                   w: i32, h: i32, alpha: &Vec<u8>) -> bool {
+    if font.ext == 0 || fnt_ext_find(font, cp) >= 0 {
+        return font.ext != 0;
+    }
+    let e = fnt_ext_new(font, cp as i64, 0);
+    if e < 0 {
+        return false;
+    }
+    return fnt_ext_put(font, e, adv64, bx, by, w, h, alpha, 0);
+}
+
+// GDI glyph lookup: entry index when ready, -1 when pending (an entry is
+// added the first time), -2 when the host cannot rasterize it.
+pub fn fnt_gdi_get(font: &Font, key: i64) -> i32 {
+    let e = fnt_ext_findk(font, key);
+    if e < 0 {
+        let _n = fnt_ext_new(font, key, 1);
+        return -1;
+    }
+    let st = fnt_ext_field(font, e, 7);
+    if st == 0 {
+        return e;
+    }
+    if st == 2 {
+        return -2;
+    }
+    return -1;
 }
 
 // Atlas glyph first, then the system table (fnt_ext_g() + entry), else 0.
@@ -338,6 +491,78 @@ pub fn fnt_needs_system_glyph(font: &Font, cp: i32) -> bool {
         return false;
     }
     return fnt_glyph_x(font, cp) == 0;
+}
+
+// ---- Face selection (GDI mode) --------------------------------------
+// CSS font-family -> face code. 0/1 keep the atlas meaning (1 = mono);
+// codes >= 2 name an installed Windows face, like Chrome on Windows:
+// sans-serif -> Arial, system-ui -> Segoe UI, serif -> Times New Roman,
+// monospace -> Consolas. Names that are not installed on a stock Windows
+// (Roboto, Inter, Open Sans ...) are skipped like Chrome does and the next
+// family in the list wins; a list with no known name ends on Segoe UI.
+pub fn fnt_face_name(face: i32) -> &str {
+    if face == 3 { return "Consolas"; }
+    if face == 4 { return "Times New Roman"; }
+    if face == 5 { return "Arial"; }
+    if face == 6 { return "Courier New"; }
+    if face == 7 { return "Georgia"; }
+    if face == 8 { return "Verdana"; }
+    if face == 9 { return "Tahoma"; }
+    if face == 10 { return "Trebuchet MS"; }
+    if face == 11 { return "Calibri"; }
+    if face == 12 { return "Microsoft YaHei UI"; } // CJK ideographs, host only
+    return "Segoe UI";
+}
+
+fn fnt_face_of(name: &str) -> i32 {
+    if name == "segoe ui" || name == "system-ui" || name == "-apple-system" || name == "blinkmacsystemfont" || name == "ui-sans-serif" || name == "segoe ui variable" { return 2; }
+    if name == "consolas" || name == "monospace" || name == "ui-monospace" || name == "menlo" || name == "monaco" || name == "sfmono-regular" || name == "lucida console" { return 3; }
+    if name == "times new roman" || name == "times" || name == "serif" || name == "ui-serif" { return 4; }
+    if name == "arial" || name == "helvetica" || name == "helvetica neue" || name == "sans-serif" || name == "arial unicode ms" { return 5; }
+    if name == "courier new" || name == "courier" { return 6; }
+    if name == "georgia" { return 7; }
+    if name == "verdana" { return 8; }
+    if name == "tahoma" { return 9; }
+    if name == "trebuchet ms" { return 10; }
+    if name == "calibri" { return 11; }
+    return 0;
+}
+
+pub fn fnt_face(font: &Font, family: &str) -> i32 {
+    if !fnt_gdi(font) {
+        return fnt_is_mono(family);
+    }
+    let low = css_lower(family);
+    let n = low.len();
+    let mut i = 0;
+    while i <= n {
+        let mut j = i;
+        while j < n && low[j] != 44 {
+            j += 1;
+        }
+        let mut a = i;
+        let mut b = j;
+        while a < b && (low[a] == 32 || low[a] == 39 || low[a] == 34 || low[a] == 9) {
+            a += 1;
+        }
+        while b > a && (low[b - 1] == 32 || low[b - 1] == 39 || low[b - 1] == 34 || low[b - 1] == 9) {
+            b -= 1;
+        }
+        if b > a {
+            let mut buf: Vec<u8> = Vec::new();
+            let mut k = a;
+            while k < b {
+                buf.push(low[k] as u8);
+                k += 1;
+            }
+            let c = fnt_face_of(&byt_to_string(&buf));
+            if c > 0 {
+                return c;
+            }
+        }
+        i = j + 1;
+    }
+    return 2;
 }
 
 // ---- Unicode composition (NFD -> NFC) ------------------------------
@@ -557,4 +782,41 @@ fn fnt_utf8_decode() {
     let packed2 = fnt_utf8_at("ax", 0);
     assert_eq!(packed2 / 8, 97);
     assert_eq!(packed2 % 8, 1);
+}
+
+#[test]
+fn fnt_gdi_pending_and_face() {
+    let mut font = fnt_load();
+    let mut words: Vec<i64> = Vec::new();
+    let n = fnt_ext_words(4096);
+    let mut i = 0;
+    while i < n {
+        words.push(0 as i64);
+        i += 1;
+    }
+    let mut base: i64 = 0;
+    unsafe {
+        let rp = &raw const words[0];
+        base = rp as i64;
+    }
+    fnt_ext_attach(&mut font, base, 4096);
+    // Without GDI mode every family keeps the atlas faces.
+    assert_eq!(fnt_face(&font, "Arial, sans-serif"), 0);
+    assert_eq!(fnt_face(&font, "monospace"), 1);
+    fnt_ext_set_gdi(&font);
+    assert_eq!(fnt_face(&font, "Consolas, monospace"), 3);
+    assert_eq!(fnt_face(&font, "Times New Roman, serif"), 4);
+    // A miss records a pending entry and the atlas advance stands in.
+    let atlas = fnt_advance(&font, 65, 16.0, 400, 0);
+    assert_eq!(fnt_advance(&font, 65, 16.0, 400, 2), atlas);
+    assert_eq!(fnt_ext_pending(&font), 2); // px 16 and unhinted entries
+    // Host fills them: hinted advance is whole pixels, wins over the atlas.
+    let none: Vec<u8> = Vec::new();
+    let k16 = fnt_gkey(65, 2, 0, 0, 16);
+    let e16 = fnt_ext_findk(&font, k16);
+    assert!(fnt_ext_put(&font, e16, 10, 0, 0, 0, 0, &none, 0));
+    assert_eq!(fnt_advance(&font, 65, 16.0, 400, 2), 10.0);
+    assert_eq!(fnt_advance(&font, 65, 16.4, 400, 2), 10.0);
+    // Bold is a separate key.
+    assert!(fnt_gkey(65, 2, 1, 0, 16) != k16);
 }

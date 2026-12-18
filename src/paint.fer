@@ -173,22 +173,35 @@ fn pai_walk(doc: &Document, cs: &ComputedStyles, lay: &Layout, dl: &mut DisplayL
                 pai_push(&mut *dl, 1, lay.run_x[r], lay.run_y[r], lay.run_w[r], fs,
                          cs.color[rnode], rnode, &lay.run_text[r].clone(),
                          &child_clip, box_alpha * lay.run_alpha[r], 0.0, lay.run_deco[r]);
-                // Decorations.
+                // Decorations: one solid bar per text-decoration run. A space
+                // inside the same text node and line is part of the run (the
+                // gap to the next word is covered), thickness and position
+                // follow the font size and snap to whole pixels.
                 let deco = lay.run_deco[r];
-                if deco % 2 == 1 {
-                    pai_push(&mut *dl, 4, lay.run_x[r], lay.run_y[r] + fs * 0.12,
-                             lay.run_w[r], lay_max(1.0, fs / 14.0), cs.color[rnode],
-                             rnode, "", &child_clip, box_alpha * lay.run_alpha[r], 0.0, 0);
-                }
-                if (deco / 2) % 2 == 1 {
-                    pai_push(&mut *dl, 4, lay.run_x[r], lay.run_y[r] - fs * 0.28,
-                             lay.run_w[r], lay_max(1.0, fs / 14.0), cs.color[rnode],
-                             rnode, "", &child_clip, box_alpha * lay.run_alpha[r], 0.0, 0);
-                }
-                if (deco / 4) % 2 == 1 {
-                    pai_push(&mut *dl, 4, lay.run_x[r], lay.run_y[r] - fs * 0.85,
-                             lay.run_w[r], lay_max(1.0, fs / 14.0), cs.color[rnode],
-                             rnode, "", &child_clip, box_alpha * lay.run_alpha[r], 0.0, 0);
+                if deco > 0 {
+                    let mut dw = lay.run_w[r];
+                    if r + 1 < end && lay.run_node[r + 1] == rnode && lay.run_deco[r + 1] == deco
+                       && lay.run_y[r + 1] == lay.run_y[r] {
+                        let gap = lay.run_x[r + 1] - lay.run_x[r] - lay.run_w[r];
+                        if gap >= 0.0 && gap < fs * 1.5 {
+                            dw = lay.run_x[r + 1] - lay.run_x[r];
+                        }
+                    }
+                    let th = lay_max(1.0, (fs / 14.0 + 0.5).floor());
+                    let base = (lay.run_y[r] + 0.5).floor();
+                    let da = box_alpha * lay.run_alpha[r];
+                    if deco % 2 == 1 {
+                        pai_push(&mut *dl, 4, lay.run_x[r], base + lay_max(1.0, (fs * 0.1 + 0.5).floor()),
+                                 dw, th, cs.color[rnode], rnode, "", &child_clip, da, 0.0, 0);
+                    }
+                    if (deco / 2) % 2 == 1 {
+                        pai_push(&mut *dl, 4, lay.run_x[r], base - (fs * 0.3 + 0.5).floor(),
+                                 dw, th, cs.color[rnode], rnode, "", &child_clip, da, 0.0, 0);
+                    }
+                    if (deco / 4) % 2 == 1 {
+                        pai_push(&mut *dl, 4, lay.run_x[r], base - (fs * 0.85 + 0.5).floor(),
+                                 dw, th, cs.color[rnode], rnode, "", &child_clip, da, 0.0, 0);
+                    }
                 }
             }
             r += 1;
@@ -441,10 +454,80 @@ fn pai_metric(font: &Font, bold: bool, idx: i32) -> i32 {
     return font.reg_metrics[idx] as i32;
 }
 
-// Draw one glyph bitmap scaled, with bilinear alpha sampling.
+// Coverage curve for GDI grayscale glyphs (white on black): t + 0.25 t (1 - t),
+// about t^0.85, so dark-on-light text keeps the weight DirectWrite gives it
+// instead of thinning out in a plain sRGB blend.
+fn pai_gdi_cov(av: i32) -> i32 {
+    if av >= 255 {
+        return 255;
+    }
+    return av;
+}
+
+// Draw one host-rasterized glyph (exact pixel size, no scaling) at an integer
+// pen position; the entry e comes from fnt_gdi_get.
+fn pai_gdi_blit(fb: &mut Framebuffer, font: &Font, e: i32, pen_x: f64, baseline: f64,
+                color: i64, alpha: f64,
+                clip_x: f64, clip_y: f64, clip_w: f64, clip_h: f64) {
+    let gw = fnt_ext_field(font, e, 4);
+    let gh = fnt_ext_field(font, e, 5);
+    if gw <= 0 || gh <= 0 {
+        return;
+    }
+    let a_max = ((css_color_a(color) as f64) * alpha) as i32;
+    if a_max <= 0 {
+        return;
+    }
+    let r = css_color_r(color);
+    let gg = css_color_g(color);
+    let b = css_color_b(color);
+    let off = fnt_ext_field(font, e, 6);
+    let ox = (pen_x + 0.5).floor() as i32 + fnt_ext_field(font, e, 2);
+    let oy = (baseline + 0.5).floor() as i32 + fnt_ext_field(font, e, 3);
+    let cx0 = clip_x.ceil() as i32;
+    let cy0 = clip_y.ceil() as i32;
+    let cx1 = (clip_x + clip_w).floor() as i32;
+    let cy1 = (clip_y + clip_h).floor() as i32;
+    let mut gy = 0;
+    while gy < gh {
+        let py = oy + gy;
+        if py >= cy0 && py < cy1 {
+            let mut gx = 0;
+            while gx < gw {
+                let px = ox + gx;
+                if px >= cx0 && px < cx1 {
+                    let av = fnt_ext_alpha(font, off + gy * gw + gx);
+                    if av > 0 {
+                        pai_blend(&mut *fb, px, py, r, gg, b, pai_gdi_cov(av) * a_max / 255);
+                    }
+                }
+                gx += 1;
+            }
+        }
+        gy += 1;
+    }
+}
+
+// Draw one glyph bitmap scaled, with bilinear alpha sampling. face >= 2 is
+// an OS face (fnt_face): its glyph is rasterized by the host at this exact
+// pixel size and blitted 1:1; until the host has it (pending) the atlas
+// glyph below stands in and the host repaints.
 fn pai_glyph(fb: &mut Framebuffer, font: &Font, cp: i32, pen_x: f64, baseline: f64,
-             font_size: f64, weight: i32, italic: bool, color: i64, alpha: f64,
+             font_size: f64, weight: i32, italic: bool, face: i32, color: i64, alpha: f64,
              clip_x: f64, clip_y: f64, clip_w: f64, clip_h: f64) {
+    if face >= 2 && font.ext != 0 {
+        let px = (font_size + 0.5).floor() as i32;
+        if px >= 4 && px <= 128 {
+            let c = if cp == 160 { 32 } else { cp };
+            let e = fnt_gdi_get(font, fnt_gkey(c, face, if fnt_is_bold(weight) { 1 } else { 0 },
+                                              if italic { 1 } else { 0 }, px));
+            if e >= 0 {
+                pai_gdi_blit(&mut *fb, font, e, pen_x, baseline, color, alpha,
+                             clip_x, clip_y, clip_w, clip_h);
+                return;
+            }
+        }
+    }
     let g = fnt_glyph_x(font, if cp == 160 { 32 } else { cp });
     let sys = g >= fnt_ext_g(); // host-rasterized system glyph, see font.fer
     let bold = fnt_is_bold(weight);
@@ -549,14 +632,14 @@ fn pai_text(fb: &mut Framebuffer, cs: &ComputedStyles, font: &Font, node: i32,
             clip_x: f64, clip_y: f64, clip_w: f64, clip_h: f64) {
     let fs = cs.font_size[node];
     let weight = cs.font_weight[node];
-    let mono = fnt_is_mono(&cs.font_family[node].clone());
+    let mono = fnt_face(font, &cs.font_family[node].clone());
     let italic = cs.font_style[node] != 0;
     let mut pen = x;
     let mut i = 0;
     while i < text.len() {
         let packed = fnt_utf8_at(text, i);
         let cp = packed / 8;
-        pai_glyph(&mut *fb, font, cp, pen, baseline, fs, weight, italic, color,
+        pai_glyph(&mut *fb, font, cp, pen, baseline, fs, weight, italic, mono, color,
                   alpha, clip_x, clip_y, clip_w, clip_h);
         pen += fnt_advance(font, cp, fs, weight, mono);
         i += packed % 8;
@@ -820,7 +903,7 @@ fn pai_placeholder(fb: &mut Framebuffer, doc: &Document, cs: &ComputedStyles,
         };
         let mut label_x = x + 4.0;
         if centred {
-            let lw2 = fnt_measure(font, &label, fs, cs.font_weight[node], 0);
+            let lw2 = fnt_measure(font, &label, fs, cs.font_weight[node], fnt_face(font, &cs.font_family[node].clone()));
             label_x = x + lay_max(2.0, (w - lw2) / 2.0);
         }
         // Clip label to the placeholder box.

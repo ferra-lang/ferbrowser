@@ -199,3 +199,261 @@ pub fn sf_fill(api: &win32::WinApi, font: &ferbrowser::font::Font, cps: &Vec<i32
     let _d2 = win32::win_call1(f_del, bmp);
     let _d3 = win32::win_call1(f_deldc, dc);
 }
+
+// ---- GDI page text (face codes >= 2, see ferbrowser::font::fnt_face) ------
+// Layout/paint ask the font table for (codepoint, face, bold[, italic, px])
+// entries; a miss leaves a PENDING entry. sf_fill_pending resolves them:
+//   px == 0  unhinted advance, measured at a 256 px em (1/65536 em units)
+//   px  > 0  glyph bitmap rasterized by GDI at exactly that pixel size,
+//            real bold/italic faces, ANTIALIASED_QUALITY (grayscale)
+// A face that lacks the glyph (Arial has no CJK) falls back to Segoe UI, whose
+// font linking supplies Yahei/Meiryo/Symbol/Emoji, as Chrome does.
+// ponytail: GDI hinted bitmaps at integer pen positions (no subpixel
+// positioning), no kerning/ligatures. Upgrade: DirectWrite when needed.
+const SG_W: i32 = 640; // scratch bitmap, px
+const SG_H: i32 = 384;
+const SG_X: i32 = 64; // pen origin
+const SG_BASE: i32 = 256; // baseline row
+const SG_MAXPX: i32 = 120;
+
+fn sg_make_font(f_font: i64, face: i32, bold: i32, italic: i32, px: i32) -> i64 {
+    let mut lf = win32::win_words_new(128);
+    win32::win_words_poke32(&mut lf, 0, 0 - (if px == 0 { 256 } else { px }));
+    win32::win_words_poke32(&mut lf, 16, if bold == 1 { 700 } else { 400 });
+    win32::win_poke_u8(win32::win_words_addr(&mut lf) + 20, italic);
+    win32::win_poke_u8(win32::win_words_addr(&mut lf) + 23, 1);
+    win32::win_poke_u8(win32::win_words_addr(&mut lf) + 26, 4);
+    win32::win_words_put_wstr(&mut lf, 28, ferbrowser::font::fnt_face_name(face));
+    return win32::win_call1(f_font, win32::win_words_addr(&mut lf));
+}
+
+// Give up on every pending entry (no GDI): the atlas keeps painting them.
+fn sg_fail_pending(font: &ferbrowser::font::Font) {
+    let none: Vec<u8> = Vec::new();
+    let n = ferbrowser::font::fnt_ext_count(font);
+    let mut e = 0;
+    while e < n {
+        if ferbrowser::font::fnt_ext_field(font, e, 7) == 1 {
+            let _ok = ferbrowser::font::fnt_ext_put(font, e, 0, 0, 0, 0, 0, &none, 2);
+        }
+        e += 1;
+    }
+}
+
+// Resolve all pending entries. True when something was filled (the host
+// re-runs layout / paint).
+pub fn sf_fill_pending(api: &win32::WinApi, font: &ferbrowser::font::Font) -> bool {
+    if ferbrowser::font::fnt_ext_pending(font) == 0 {
+        return false;
+    }
+    if api.get_proc == 0 {
+        sg_fail_pending(font);
+        return true;
+    }
+    let mut s = win32::win_words_new(64);
+    let gdi = win32::win_call1(api.load_library, win32::win_words_put_cstr(&mut s, 0, "gdi32.dll"));
+    let f_dc = sf_proc(api, gdi, "CreateCompatibleDC");
+    let f_dib = sf_proc(api, gdi, "CreateDIBSection");
+    let f_font = sf_proc(api, gdi, "CreateFontIndirectW");
+    let f_sel = sf_proc(api, gdi, "SelectObject");
+    let f_del = sf_proc(api, gdi, "DeleteObject");
+    let f_deldc = sf_proc(api, gdi, "DeleteDC");
+    let f_col = sf_proc(api, gdi, "SetTextColor");
+    let f_bk = sf_proc(api, gdi, "SetBkColor");
+    let f_mode = sf_proc(api, gdi, "SetBkMode");
+    let f_align = sf_proc(api, gdi, "SetTextAlign");
+    let f_out = sf_proc(api, gdi, "ExtTextOutW");
+    let f_ext = sf_proc(api, gdi, "GetTextExtentPoint32W");
+    let f_flush = sf_proc(api, gdi, "GdiFlush");
+    let f_gi = sf_proc(api, gdi, "GetGlyphIndicesW");
+    if f_dc == 0 || f_dib == 0 || f_font == 0 || f_sel == 0 || f_out == 0 || f_ext == 0 {
+        sg_fail_pending(font);
+        return true;
+    }
+    let dc = win32::win_call1(f_dc, 0);
+    if dc == 0 {
+        sg_fail_pending(font);
+        return true;
+    }
+    let mut bmi = win32::win_words_new(128);
+    win32::win_words_poke32(&mut bmi, 0, 40);
+    win32::win_words_poke32(&mut bmi, 4, SG_W);
+    win32::win_words_poke32(&mut bmi, 8, 0 - SG_H);
+    win32::win_words_poke16(&mut bmi, 12, 1);
+    win32::win_words_poke16(&mut bmi, 14, 32);
+    let bmi_addr = win32::win_words_addr(&mut bmi);
+    let bits_slot = bmi_addr + 64;
+    win32::win_poke_u64(bits_slot, 0 as i64);
+    let bmp = win32::win_call(f_dib, &vec![dc, bmi_addr, 0 as i64, bits_slot, 0 as i64, 0 as i64]);
+    let bits = win32::win_peek_u64(bits_slot);
+    if bmp == 0 || bits == 0 {
+        if bmp != 0 { let _d = win32::win_call1(f_del, bmp); }
+        let _d = win32::win_call1(f_deldc, dc);
+        sg_fail_pending(font);
+        return true;
+    }
+    let old_bmp = win32::win_call2(f_sel, dc, bmp);
+    let _a = win32::win_call2(f_col, dc, 16777215 as i64);
+    let _b = win32::win_call2(f_bk, dc, 0 as i64);
+    let _c = win32::win_call2(f_mode, dc, 2 as i64);
+    let _e = win32::win_call2(f_align, dc, 24 as i64); // TA_BASELINE | TA_LEFT
+    let mut txt = win32::win_words_new(32);
+    let taddr = win32::win_words_addr(&mut txt);
+    let mut size = win32::win_words_new(16);
+    let saddr = win32::win_words_addr(&mut size);
+    let none: Vec<u8> = Vec::new();
+    let total = ferbrowser::font::fnt_ext_count(font);
+    let mut cur_style: i64 = -1;
+    let mut hfont: i64 = 0; // the requested face
+    let mut hfont3: i64 = 0; // YaHei UI for CJK ideographs
+    let mut hfont2: i64 = 0; // Segoe UI (font linking) for glyphs the face lacks
+    let mut old_font: i64 = 0;
+    let mut e = 0;
+    while e < total {
+        if ferbrowser::font::fnt_ext_field(font, e, 7) != 1 {
+            e += 1;
+            continue;
+        }
+        let key = ferbrowser::font::fnt_ext_key(font, e);
+        let cp = (key % 2097152) as i32;
+        let style = key / 2097152;
+        let face = (style % 16) as i32;
+        let bold = ((style / 16) % 2) as i32;
+        let italic = ((style / 32) % 2) as i32;
+        let px = (style / 64) as i32;
+        if style != cur_style {
+            if hfont != 0 {
+                let _s = win32::win_call2(f_sel, dc, old_font);
+                let _d1 = win32::win_call1(f_del, hfont);
+                if hfont2 != 0 { let _d2 = win32::win_call1(f_del, hfont2); }
+                if hfont3 != 0 { let _d3 = win32::win_call1(f_del, hfont3); }
+            }
+            hfont3 = 0;
+            hfont = sg_make_font(f_font, face, bold, italic, px);
+            hfont2 = 0;
+            if hfont != 0 && face != 2 {
+                hfont2 = sg_make_font(f_font, 2, bold, italic, px);
+            }
+            cur_style = style;
+            if hfont != 0 {
+                old_font = win32::win_call2(f_sel, dc, hfont);
+            }
+        }
+        if hfont == 0 || px > SG_MAXPX || (px > 0 && px < 4) {
+            let _ok = ferbrowser::font::fnt_ext_put(font, e, 0, 0, 0, 0, 0, &none, 2);
+            e += 1;
+            continue;
+        }
+        // UTF-16 of cp.
+        let mut units = 1;
+        if cp >= 65536 {
+            let v = cp - 65536;
+            win32::win_poke_u16(taddr, 55296 + (v >> 10));
+            win32::win_poke_u16(taddr + 2, 56320 + (v & 1023));
+            units = 2;
+        } else {
+            win32::win_poke_u16(taddr, cp);
+        }
+        // Face without the glyph: draw with Segoe UI (+ linking) instead.
+        let mut use_font = hfont;
+        // CJK ideographs/fullwidth forms: YaHei UI like Chrome (GDI linking
+        // picks a heavier face at large sizes).
+        if (face == 2 || face == 5) && ((cp >= 11904 && cp <= 40959) || (cp >= 65280 && cp <= 65519)) {
+            if hfont3 == 0 {
+                hfont3 = sg_make_font(f_font, 12, bold, italic, px);
+            }
+            if hfont3 != 0 {
+                use_font = hfont3;
+            }
+        }
+        if use_font == hfont && hfont2 != 0 && f_gi != 0 {
+            win32::win_poke_u16(saddr + 8, 0);
+            let _g = win32::win_call(f_gi, &vec![dc, taddr, units as i64, saddr + 8, 1 as i64]);
+            if win32::win_peek_u32(saddr + 8) % 65536 == 65535 {
+                use_font = hfont2;
+            }
+        }
+        if use_font != hfont {
+            let _s = win32::win_call2(f_sel, dc, use_font);
+        }
+        let _x = win32::win_call4(f_ext, dc, taddr, units as i64, saddr);
+        let cx = win32::win_peek_u32(saddr) as i32;
+        let mut adv = cx;
+        if sf_zero_width(cp) || (cp >= 768 && cp <= 879) {
+            adv = 0;
+        }
+        if px == 0 {
+            adv = adv * 256;
+            let _ok = ferbrowser::font::fnt_ext_put(font, e, adv, 0, 0, 0, 0, &none, 0);
+        } else {
+            let y0 = if SG_BASE - px * 3 / 2 - 4 > 0 { SG_BASE - px * 3 / 2 - 4 } else { 0 };
+            let y1 = if SG_BASE + px * 3 / 4 + 4 < SG_H { SG_BASE + px * 3 / 4 + 4 } else { SG_H };
+            let x1 = if SG_X + px * 3 + 8 < SG_W { SG_X + px * 3 + 8 } else { SG_W };
+            win32::win_poke_u32(bmi_addr + 72, 0);
+            win32::win_poke_u32(bmi_addr + 76, y0);
+            win32::win_poke_u32(bmi_addr + 80, x1);
+            win32::win_poke_u32(bmi_addr + 84, y1);
+            let _r = win32::win_call(f_out, &vec![dc, 0 as i64, 0 as i64, 2 as i64, bmi_addr + 72, 0 as i64, 0 as i64, 0 as i64]);
+            if !sf_zero_width(cp) {
+                let _t = win32::win_call(f_out, &vec![dc, SG_X as i64, SG_BASE as i64, 0 as i64, 0 as i64, taddr, units as i64, 0 as i64]);
+            }
+            if f_flush != 0 {
+                let _g = win32::win_call0(f_flush);
+            }
+            let mut minx = SG_W;
+            let mut miny = SG_H;
+            let mut maxx = -1;
+            let mut maxy = -1;
+            let mut y = y0;
+            while y < y1 {
+                let mut x = 0;
+                while x < x1 {
+                    let px4 = win32::win_peek_u32(bits + ((y * SG_W + x) as i64) * 4);
+                    if ((px4 >> 8) & 255) > 0 {
+                        if x < minx { minx = x; }
+                        if x > maxx { maxx = x; }
+                        if y < miny { miny = y; }
+                        if y > maxy { maxy = y; }
+                    }
+                    x += 1;
+                }
+                y += 1;
+            }
+            let mut w = 0;
+            let mut h = 0;
+            let mut alpha: Vec<u8> = Vec::new();
+            if maxx >= minx && maxy >= miny {
+                w = maxx - minx + 1;
+                h = maxy - miny + 1;
+                let mut yy = miny;
+                while yy <= maxy {
+                    let mut xx = minx;
+                    while xx <= maxx {
+                        let p4 = win32::win_peek_u32(bits + ((yy * SG_W + xx) as i64) * 4);
+                        alpha.push(((p4 >> 8) & 255) as u8);
+                        xx += 1;
+                    }
+                    yy += 1;
+                }
+            }
+            let ok = ferbrowser::font::fnt_ext_put(font, e, adv, minx - SG_X, miny - SG_BASE, w, h, &alpha, 0);
+            if !ok {
+                let _ok2 = ferbrowser::font::fnt_ext_put(font, e, 0, 0, 0, 0, 0, &none, 2);
+            }
+        }
+        if use_font != hfont {
+            let _s = win32::win_call2(f_sel, dc, hfont);
+        }
+        e += 1;
+    }
+    if hfont != 0 {
+        let _s = win32::win_call2(f_sel, dc, old_font);
+        let _d1 = win32::win_call1(f_del, hfont);
+        if hfont2 != 0 { let _d2 = win32::win_call1(f_del, hfont2); }
+        if hfont3 != 0 { let _d3 = win32::win_call1(f_del, hfont3); }
+    }
+    let _s2 = win32::win_call2(f_sel, dc, old_bmp);
+    let _d3 = win32::win_call1(f_del, bmp);
+    let _d4 = win32::win_call1(f_deldc, dc);
+    return true;
+}
