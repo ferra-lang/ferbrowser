@@ -145,6 +145,7 @@ pub struct JsParser {
     module: i32,           // parsing an ES module
     allow_module_decl: i32, // at module top level
     lazy: i32,             // 1: skip function bodies, parse on first call (big sources)
+    skip: i32,             // 1: skipping a lazy body (tokens only: no text allocation)
     lazy_idx: i32,         // index of this parser's source in vm.lazy_src (-1 = not stored yet)
 }
 
@@ -157,7 +158,7 @@ pub fn js_parser_new(src: String) -> JsParser {
         brace_stack: brace_stack, error: String::from(""),
         strict: 0, in_async: 0, in_generator: 0, in_function: 0,
         allow_in: 1, depth: 0,
-        module: 0, allow_module_decl: 0, lazy: 0, lazy_idx: -1,
+        module: 0, allow_module_decl: 0, lazy: 0, skip: 0, lazy_idx: -1,
     };
 }
 pub fn js_ast(vm: &mut JsVm, kind: i32, a: i32, b: i32, c: i32, d: i32, s: i32, num: f64, flags: i32) -> i32 {
@@ -438,12 +439,34 @@ pub fn jsp_advance(p: &mut JsParser) {
     // Identifier / keyword.
     if jsp_is_id_start(c) {
         let start = p.pos;
-        while p.pos < p.src.len() && jsp_is_id_char(p.src[p.pos] as i32) {
-            // \u escapes in identifiers: accept and decode coarsely.
-            p.pos += 1;
+        let slen = p.src.len();
+        let mut q = p.pos;
+        while q < slen {
+            let ch = p.src[q] as i32;
+            if (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95 || ch == 36 || ch >= 128 {
+                q += 1;
+            } else {
+                break;
+            }
         }
+        p.pos = q;
         // Identifier with escapes: re-scan if backslash present
         // (rare; handled by raw text compare failing keywords).
+        if p.skip != 0 {
+            // Skipping a lazy body: only the token kind matters. Keywords start with
+            // one of v l c f r i e w d s b t n and are 2..10 long; anything else is
+            // an identifier without building its text.
+            let n = q - start;
+            if n < 2 || n > 10 { p.tok = TK_IDENT; return; }
+            let k0 = c;
+            if k0 == 118 || k0 == 108 || k0 == 99 || k0 == 102 || k0 == 114 || k0 == 105 || k0 == 101 || k0 == 119 || k0 == 100 || k0 == 115 || k0 == 98 || k0 == 116 || k0 == 110 {
+                let kw = byt_substr(&p.src, start, q);
+                p.tok = jsp_keyword(&kw);
+            } else {
+                p.tok = TK_IDENT;
+            }
+            return;
+        }
         let word = byt_substr(&p.src, start, p.pos);
         p.tok = jsp_keyword(&word);
         p.tok_text = word;
@@ -480,12 +503,39 @@ pub fn jsp_advance(p: &mut JsParser) {
     }
     // Number.
     if js_is_digit(c) || (c == 46 && js_is_digit(jsp_peek(&*p, 1))) {
+        if p.skip != 0 {
+            // Plain run of digits not followed by . e x b o n _ or a letter: just a number token.
+            let mut q = p.pos;
+            let slen = p.src.len();
+            while q < slen && (p.src[q] as i32) >= 48 && (p.src[q] as i32) <= 57 { q += 1; }
+            let nc = if q < slen { p.src[q] as i32 } else { 32 };
+            if c != 46 && !((nc >= 97 && nc <= 122) || (nc >= 65 && nc <= 90) || nc == 46 || nc == 95 || nc == 36 || nc >= 128) {
+                p.pos = q;
+                p.tok = TK_NUM;
+                return;
+            }
+        }
         jsp_scan_number(&mut *p);
         return;
     }
     // String.
     if c == 34 || c == 39 {
         let quote = c;
+        if p.skip != 0 {
+            // Clean string (no escape, no newline): jump to the closing quote.
+            let mut q = p.pos + 1;
+            let slen = p.src.len();
+            while q < slen {
+                let ch = p.src[q] as i32;
+                if ch == quote || ch == 92 || ch == 10 || ch == 13 { break; }
+                q += 1;
+            }
+            if q < slen && (p.src[q] as i32) == quote {
+                p.pos = q + 1;
+                p.tok = TK_STR;
+                return;
+            }
+        }
         p.pos += 1;
         let mut buf: Vec<u8> = Vec::new();
         let mut closed = false;
@@ -824,6 +874,7 @@ pub fn jsp_func_block(vm: &mut JsVm, p: &mut JsParser) -> i32 {
     let mut heads: Vec<i32> = Vec::new();
     let mut last = TK_EOF;
     let mut last2 = TK_EOF;
+    p.skip = 1;
     jsp_advance(&mut *p);
     while p.error.len() == 0 && p.tok != TK_EOF {
         let t = p.tok;
@@ -842,6 +893,7 @@ pub fn jsp_func_block(vm: &mut JsVm, p: &mut JsParser) -> i32 {
         last = t;
         jsp_advance(&mut *p);
     }
+    p.skip = 0;
     if p.tok != TK_RBRACE {
         jsp_expect(&mut *p, TK_RBRACE, "'}'");
         return js_ast(&mut *vm, JS_A_BLOCK, -1, -1, -1, -1, -1, 0.0, 0);
