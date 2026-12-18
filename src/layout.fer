@@ -1619,6 +1619,15 @@ fn lay_atomic_box(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &
     } else if spec_w < 0.0 && forced_cw < 0.0 && ch != intr.mr && intr.mr > 0.0 {
         cw = ch * intr.mt / intr.mr;
     }
+    // CSS 2.1 10.3.2: an <svg> with a viewBox ratio but no width/height
+    // (attribute or CSS) takes the containing block width, not the 300px
+    // default (Google's 24px "apps" icon sits in a 24px content box).
+    if doc.names[node].clone() == "svg" && forced_cw < 0.0 && spec_w < 0.0 && spec_h < 0.0 &&
+       lay_attr_num(doc, node, "width") < 0.0 && lay_attr_num(doc, node, "height") < 0.0 &&
+       dom_get_attr(doc, node, "viewbox").len() > 0 && cb_w > 0.0 && cb_w < cw {
+        ch = ch * cb_w / cw;
+        cw = cb_w;
+    }
     cw = lay_clamp_cw(cs, node, cb_w, &e, lay_max(0.0, cw));
     ch = lay_clamp_ch(cs, node, cb_h, &e, lay_max(0.0, ch));
     let box_id = lay_new_box(&mut *lay, node, 6, parent_box);
