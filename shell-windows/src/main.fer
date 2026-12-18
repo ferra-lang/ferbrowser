@@ -4864,6 +4864,8 @@ fn sh_app_main(shared: i64) -> i32 {
         if sh.dump_due > 0 && tick >= sh.dump_due {
             sh.dump_due = 0;
             sh_dump(&mut sh);
+            // test-only: DOM next to the bitmap (<dump>.html) to find controls that are not on screen
+            let _ = std::fs::write(&format!("{}.html", sh.dump), &ferbrowser::webhost::web_page_serialize(&page.wp));
         }
         sh_dpi_poll(&mut sh, &mut page, &font);
         if sh.pending_w > 0 && tick - sh.pending_since >= 90 {

@@ -39,6 +39,8 @@ pub struct WebHost {
     ready_state: i32,        // 0 loading, 1 interactive, 2 complete
     errors: Vec<String>,     // uncaught script/listener errors
     nav_url: String,         // pending navigation request, "" none
+    tr_log: Vec<String>,     // load diagnostics (cookie writes, nav requests), flushed to the console after load
+    tr_cookie_gets: i32,     // document.cookie reads during load
     current_script: i32,     // node id or -1
     ce_pending: i32,         // node HTMLElement() adopts while a custom-element ctor runs, or -1
     active_element: i32,     // node id or -1 (body fallback)
@@ -327,7 +329,8 @@ pub fn web_host_new() -> WebHost {
         url: String::from("about:blank"),
         base_url: String::from("about:blank"),
         vw: 1280.0, vh: 800.0, ready_state: 0,
-        nav_url: String::from(""), current_script: -1, ce_pending: -1,
+        nav_url: String::from(""), tr_log: Vec::new(), tr_cookie_gets: 0,
+        current_script: -1, ce_pending: -1,
         active_element: -1, scripts_run: 0,
         scripts_failed: 0, scripts_skipped: 0,
         fetch_count: 0, mutation_count: 0, lay_valid: -1,
@@ -554,7 +557,9 @@ pub fn web_host_set_string(host: &mut WebHost, field: i32,
                            value: String) {
     if field == 1 { host.url = value;
     } else if field == 2 { host.base_url = value;
-    } else if field == 3 { host.nav_url = value;
+    } else if field == 3 {
+        host.tr_log.push(format!("nav-request {}", value));
+        host.nav_url = value;
     }
 }
 
@@ -850,8 +855,10 @@ pub fn web_net_request(host: &mut WebHost, method: &str,
                        url: &Url, hnames: &Vec<String>,
                        hvalues: &Vec<String>,
                        body: &str) -> HttpResponse {
-    return net_request(&mut host.client, method, url, hnames,
-                       hvalues, body);
+    let resp = net_request(&mut host.client, method, url, hnames,
+                           hvalues, body);
+    host.tr_log.push(format!("net {} {}{} -> {}", method, url.host, url.path, resp.status));
+    return resp;
 }
 
 pub fn web_client_context(host: &mut WebHost, referer: &str,
@@ -5581,13 +5588,63 @@ pub fn web_exec_traced(vm: &mut JsVm, node: i32, label: &str) {
 
 // Run the page lifecycle: scripts, DOMContentLoaded, load,
 // then pump timers for the given budget.
+// Load diagnostics for the shell console ("ferbrowser: console: trace: ..."): what the page did to
+// cookies and navigation, and what was still queued when the load-time pump stopped. Names only.
+fn web_trace_summary(vm: &mut JsVm, shell: bool) {
+    // only script-only shells (google /search): ordinary pages keep a clean console
+    if !shell {
+        vm.host.tr_log.clear();
+        return;
+    }
+    let mut n = 0;
+    let mut soon = 0;
+    let mut i = 0;
+    while i < vm.host.tm_id.len() {
+        if vm.host.tm_active[i] == 1 {
+            n += 1;
+            if vm.host.tm_due[i] < web_now_ms() + 1000.0 {
+                soon += 1;
+            }
+            let pend = format!("trace: pending timer id={} due-in={}ms", vm.host.tm_id[i], (vm.host.tm_due[i] - web_now_ms()) as i32);
+            vm.console_buf.push(pend);
+        }
+        i += 1;
+    }
+    let mut jar = String::from("");
+    let mut j = 0;
+    while j < vm.host.client.jar.name.len() {
+        if jar.len() > 0 {
+            jar.push_str(",");
+        }
+        jar.push_str(&vm.host.client.jar.name[j].clone());
+        j += 1;
+    }
+    let mut k = 0;
+    while k < vm.host.tr_log.len() {
+        let line = format!("trace: {}", vm.host.tr_log[k].clone());
+        vm.console_buf.push(line);
+        k += 1;
+    }
+    vm.host.tr_log.clear();
+    let line = format!("trace: end-of-load timers={} due<1s={} microtasks={} scripts run={} failed={} cookie-reads={} jar=[{}]",
+        n, soon, vm.mq.len() - vm.mq_head, vm.host.scripts_run, vm.host.scripts_failed,
+        vm.host.tr_cookie_gets, jar);
+    vm.console_buf.push(line);
+}
+
 pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
     // ponytail: 5 s cap, not a fix: google.com/xjs main bundle still burns the whole budget in its
     // PNa/Zma string-table decoder (O(n) string ops per call; ASCII fast paths cut but not remove it).
     // Upgrade: per-string metadata (cp length, ascii flag) so every string method is O(1), then raise.
     // A page whose body has no visible element yet is a script-only shell (google /search serves a
     // BotGuard challenge that ends in location.replace; it needs ~15-20 s here): give it 60 s.
-    let cap_secs: i64 = if web_body_is_script_shell(&*vm) { 60 } else { 5 };
+    let shell = web_body_is_script_shell(&*vm);
+    let cap_secs: i64 = if shell { 60 } else { 5 };
+    // The challenge's last step is a timer (google: setTimeout ~2 s -> location.replace sg_ss). The
+    // shell's 1.5 s pump window ended before it was due, so the real run never navigated (g8e).
+    // ponytail: the whole script phase blocks the UI thread (WM_CLOSE waits up to the 60 s cap).
+    // Upgrade: pump window messages between scripts, or run the VM off the UI thread.
+    let pump_budget_ms = if shell && pump_budget_ms < 10000 { 10000 } else { pump_budget_ms };
     vm.deadline_ns = std::time::monotonic_nanos() + cap_secs * 1000000000;
     let scripts = dom_by_tag(&vm.host.doc, "script");
     let mut pf_classic: Vec<String> = Vec::new();
@@ -5663,6 +5720,7 @@ pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
     web_host_prefetch_clear(&mut vm.host);
     net_trace("pump-start");
     web_pump(&mut *vm, pump_budget_ms, 10000);
+    web_trace_summary(&mut *vm, shell);
     // The load-time cap must not outlive the load: it zeroes step_limit, which made every later
     // click/input/submit listener throw "Script step limit exceeded" (google search never submitted).
     vm.deadline_ns = 0;
@@ -7773,4 +7831,22 @@ fn web_run_page_restores_step_limit_after_deadline() {
     let mut page = web_test_page("<body><p>x</p><script>for (;;) {}</script></body>");
     assert_eq!(page.vm.step_limit, 200000000);
     assert_eq!(web_test_eval(&mut page, "[1, 2].join('+')"), "1+2");
+}
+
+#[test]
+fn web_script_shell_pump_waits_for_late_timer() {
+    // pump window (300 ms) is shorter than the 800 ms timer: a script-only shell must still reach it
+    let mut page = web_page_from_html(
+        "<html><body><script>setTimeout(function () { location.replace('/next'); }, 800)</script></body></html>",
+        "https://example.test/page", 1280.0, 800.0, 300);
+    assert_eq!(web_page_take_nav_url(&mut page), "https://example.test/next");
+}
+
+#[test]
+fn web_normal_page_pump_keeps_short_window() {
+    // a normal page keeps the short window: the late timer stays pending
+    let mut p2 = web_page_from_html(
+        "<html><body><p>hi</p><script>setTimeout(function () { location.replace('/next'); }, 800)</script></body></html>",
+        "https://example.test/page", 1280.0, 800.0, 300);
+    assert_eq!(web_page_take_nav_url(&mut p2), "");
 }

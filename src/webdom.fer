@@ -2480,6 +2480,7 @@ pub fn web_document_getter(vm: &mut JsVm, code: i32) -> JsVal {
         let u = url_parse(&vm.host.url.clone());
         if u.valid == 1 {
             let header = net_jar_header(&vm.host.client.jar, &u);
+            vm.host.tr_cookie_gets += 1;
             return web_str(&mut *vm, &header);
         }
         return web_str(&mut *vm, "");
@@ -2840,6 +2841,9 @@ pub fn web_setter(vm: &mut JsVm, code: i32, this_v: &JsVal,
         let text = js_to_string(&mut *vm, value);
         let u = url_parse(&vm.host.url.clone());
         if u.valid == 1 {
+            let eq = css_find(&text, "=", 0);
+            let names = if eq > 0 { byt_substr(&text, 0, eq) } else { String::from("") };
+            vm.host.tr_log.push(format!("cookie-set {}", names));
             web_net_jar_store(&mut vm.host, &u, &text);
         }
         return js_clone(value);
