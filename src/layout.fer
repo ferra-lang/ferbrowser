@@ -884,6 +884,7 @@ fn lay_pref_table_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, f
                         node: i32, depth: i32) -> f64 {
     let rows = lay_table_rows(doc, cs, node);
     let mut cols: Vec<f64> = Vec::new();
+    let mut pcts: Vec<f64> = Vec::new();
     let mut r = 0;
     while r < rows.len() {
         let cells = lay_row_cells(doc, cs, rows[r]);
@@ -898,9 +899,13 @@ fn lay_pref_table_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, f
             if span == 1 {
                 while cols.len() <= col {
                     cols.push(0.0);
+                    pcts.push(0.0);
                 }
                 if cw > cols[col] {
                     cols[col] = cw;
+                }
+                if cs.width_pct[cell] > pcts[col] {
+                    pcts[col] = cs.width_pct[cell];
                 }
             }
             col += span;
@@ -908,13 +913,48 @@ fn lay_pref_table_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, f
         }
         r += 1;
     }
-    let mut sum = 2.0 * ((cols.len() + 1) as f64);
+    // Auto layout with percent columns (CSS 2.1 17.5.2.2, as Blink): the
+    // table is at least wide enough that every percent column fits its
+    // content and the non-percent columns fit in what the percents leave.
+    let spacing = lay_cellspacing(doc, node);
+    let mut sum = 0.0;
+    let mut non_pct = 0.0;
+    let mut total_pct = 0.0;
+    let mut max_pct = 0.0;
     let mut i = 0;
     while i < cols.len() {
         sum += cols[i];
+        if pcts[i] > 0.0 {
+            total_pct += pcts[i];
+            let need = cols[i] * 100.0 / pcts[i];
+            if need > max_pct {
+                max_pct = need;
+            }
+        } else {
+            non_pct += cols[i];
+        }
         i += 1;
     }
-    return sum;
+    if non_pct > 0.0 && total_pct < 100.0 {
+        let need = non_pct * 100.0 / (100.0 - total_pct);
+        if need > max_pct {
+            max_pct = need;
+        }
+    }
+    if max_pct > sum {
+        sum = max_pct;
+    }
+    return sum + spacing * ((cols.len() + 1) as f64);
+}
+
+// Space between cells and around the grid: cellspacing attribute, UA default 2px.
+// ponytail: no CSS border-spacing / border-collapse yet.
+fn lay_cellspacing(doc: &Document, table: i32) -> f64 {
+    let v = lay_attr_num(doc, table, "cellspacing");
+    if v >= 0.0 {
+        return v;
+    }
+    return 2.0;
 }
 
 // Vertical placement of a table cell's content: 1 top, 2 middle,
@@ -1250,7 +1290,8 @@ fn lay_inline_lines(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font:
     let mut i = 0;
     let mut first_line = true;
     let strut_lh = cs.line_height[container];
-    let align = cs.text_align[container];
+    let mut align = cs.text_align[container];
+    if align == 6 { align = 2; } // -webkit-center: inline content centres like center
     while i < n {
         // Forced break at line start = empty line.
         if items.kind[i] == 2 {
@@ -1470,6 +1511,14 @@ fn lay_expand_children(doc: &Document, cs: &ComputedStyles, node: i32, depth: i3
     return out;
 }
 
+// Blink: a block whose parent has text-align -webkit-center (<center>,
+// align=center) and no auto margins is centred in it, tables included.
+fn lay_webkit_center(doc: &Document, cs: &ComputedStyles, node: i32) -> bool {
+    let p = dom_parent(doc, node);
+    return p >= 0 && cs.text_align[p] == 6 && cs.float_kind[node] == 0 &&
+        cs.position[node] != 2 && cs.position[node] != 3;
+}
+
 // Solve content width + used horizontal margins.
 // mode: 0 fill containing block, 1 shrink-to-fit, 2 forced cw.
 // Returns Edges with mt=cw, mr=ml, mb=mr.
@@ -1501,6 +1550,9 @@ fn lay_solve_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: 
                 ml = leftover;
             } else if e.mr_auto == 1 {
                 mr = leftover;
+            } else if leftover > 0.0 && lay_webkit_center(doc, cs, node) {
+                ml = e.ml + leftover / 2.0;
+                mr = e.mr + leftover / 2.0;
             } else {
                 mr = e.mr + leftover; // over-constrained: right absorbs (LTR)
             }
@@ -1518,6 +1570,9 @@ fn lay_solve_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: 
             // Table with auto margins centres like a block.
             let leftover = cb_w - extras - cw - ml - mr;
             if e.ml_auto == 1 && e.mr_auto == 1 && leftover > 0.0 {
+                ml += leftover / 2.0;
+                mr += leftover / 2.0;
+            } else if e.ml_auto == 0 && e.mr_auto == 0 && leftover > 0.0 && lay_webkit_center(doc, cs, node) {
                 ml += leftover / 2.0;
                 mr += leftover / 2.0;
             }
@@ -4083,7 +4138,7 @@ fn lay_grid(lay: &mut Layout, doc: &Document, cs: &ComputedStyles,
 fn lay_table(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
              box_id: i32, node: i32, cx: f64, cy: f64, cw: f64, definite_ch: f64,
              float_floor: i32, cb_box: i32, depth: i32) -> f64 {
-    let spacing = 2.0;
+    let spacing = lay_cellspacing(doc, node);
     let mut y = cy;
     // Captions first (block layout above the grid).
     let kids = lay_expand_children(doc, cs, node, 0);
@@ -4109,6 +4164,7 @@ fn lay_table(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
     // Column widths.
     let mut col_w: Vec<f64> = Vec::new();
     let mut col_spec: Vec<i32> = Vec::new();
+    let mut col_pct: Vec<f64> = Vec::new();
     let mut r = 0;
     while r < rows.len() {
         let cells = lay_row_cells(doc, cs, rows[r]);
@@ -4120,12 +4176,20 @@ fn lay_table(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
             while col_w.len() < col + span {
                 col_w.push(0.0);
                 col_spec.push(0);
+                col_pct.push(0.0);
             }
             if span == 1 {
                 let e = lay_edges(cs, cell, cw);
                 let spec = lay_spec_cw(cs, cell, cw, &e);
                 let mut want = 0.0;
-                if spec >= 0.0 {
+                if cs.width_pct[cell] > 0.0 && cs.width[cell] < 0.0 {
+                    // percent column: share of the table's width, set below
+                    if cs.width_pct[cell] > col_pct[col] {
+                        col_pct[col] = cs.width_pct[cell];
+                    }
+                    want = lay_pref_width(&mut *lay, doc, cs, font, cell, depth)
+                        + e.pl + e.pr + e.bl + e.br;
+                } else if spec >= 0.0 {
                     want = spec + e.pl + e.pr + e.bl + e.br;
                     col_spec[col] = 1;
                 } else {
@@ -4144,6 +4208,17 @@ fn lay_table(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
     let n_cols = col_w.len();
     if n_cols == 0 {
         return y - cy;
+    }
+    // Percent columns take their share of the table width (less spacing);
+    // the auto columns then grow or shrink around them.
+    let pct_avail = lay_max(0.0, cw - spacing * ((n_cols + 1) as f64));
+    let mut pc = 0;
+    while pc < n_cols {
+        if col_pct[pc] > 0.0 {
+            col_w[pc] = pct_avail * col_pct[pc] / 100.0;
+            col_spec[pc] = 1;
+        }
+        pc += 1;
     }
     let mut total = spacing * ((n_cols + 1) as f64);
     let mut i = 0;
@@ -4831,4 +4906,25 @@ fn lay_grid_auto_slash_span() {
     assert!(lay_near(lay.w[a], 600.0));
     assert!(lay_near(lay.w[b], 300.0) && lay_near(lay.y[b], 20.0));
     assert!(lay_near(lay.w[c], 300.0) && lay_near(lay.x[c], 300.0) && lay_near(lay.y[c], 20.0));
+}
+
+#[test]
+fn lay_table_percent_cols_centered_in_center() {
+    // google.com search row: auto-width table, 25% side columns, nowrap middle
+    // column (input size=57 ~ 505px). Blink: table = 505 / (1 - 0.5) = 1010 wide,
+    // centred by <center>, side columns 252.5 each, link flush right of the input.
+    let doc = html_parse("<html><head><style>body{margin:0}</style></head><body><center><form><table id=t cellpadding=0 cellspacing=0><tr valign=top><td id=a width=\"25%\">&nbsp;</td><td id=b align=center nowrap><div style=\"width:505px;height:20px\"></div></td><td id=c nowrap width=\"25%\">x</td></tr></table></form></center></body></html>");
+    let cs = sty_compute(&doc, 1200.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 1200.0, 600.0);
+    let t = lay_box_for_node(&lay, dom_by_id(&doc, "t"));
+    let a = lay_box_for_node(&lay, dom_by_id(&doc, "a"));
+    let b = lay_box_for_node(&lay, dom_by_id(&doc, "b"));
+    let c = lay_box_for_node(&lay, dom_by_id(&doc, "c"));
+    println!("t x{} w{} a x{} w{} b x{} w{} c x{} w{}", lay.x[t], lay.w[t], lay.x[a], lay.w[a], lay.x[b], lay.w[b], lay.x[c], lay.w[c]);
+    assert!(lay_near(lay.w[t], 1010.0));
+    assert!(lay_near(lay.x[t], 95.0)); // (1200 - 1010) / 2
+    assert!(lay_near(lay.w[a], 252.5) && lay_near(lay.w[c], 252.5));
+    assert!(lay_near(lay.x[b], 95.0 + 252.5));
+    assert!(lay_near(lay.x[c], 95.0 + 252.5 + 505.0));
 }

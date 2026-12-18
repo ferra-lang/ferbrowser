@@ -346,6 +346,9 @@ fn sty_enum_code(pid: i32, value: &str) -> i32 {
         if v == "left" { return 0; }
         if v == "right" { return 1; }
         if v == "center" { return 2; }
+        if v == "-webkit-center" { return 6; } // centres inline content AND block children (Blink)
+        if v == "-webkit-left" { return 0; }
+        if v == "-webkit-right" { return 1; }
         if v == "justify" { return 3; }
         if v == "start" { return 4; }
         if v == "end" { return 5; }
@@ -502,6 +505,7 @@ pub fn sty_text_align_name(code: i32) -> String {
     if code == 0 { return String::from("left"); }
     if code == 1 { return String::from("right"); }
     if code == 2 { return String::from("center"); }
+    if code == 6 { return String::from("-webkit-center"); }
     if code == 3 { return String::from("justify"); }
     if code == 5 { return String::from("end"); }
     return String::from("start");
@@ -1046,7 +1050,7 @@ pub fn sty_ua_css() -> String {
     byt_push_str(&mut buf, "u,ins { text-decoration: underline } s,strike,del { text-decoration: line-through }\n");
     byt_push_str(&mut buf, "th { font-weight: bold; text-align: center } td,th { padding: 1px }\n");
     byt_push_str(&mut buf, "caption { text-align: center }\n");
-    byt_push_str(&mut buf, "center { display: block; text-align: center }\n");
+    byt_push_str(&mut buf, "center { display: block; text-align: -webkit-center }\n");
     byt_push_str(&mut buf, "input[type=hidden] { display: none }\n");
     byt_push_str(&mut buf, "button,input,select,textarea { font-size: 13.33px; color: #000; background-color: #efefef; border: 1px solid #767676; padding: 1px 6px }\n");
     byt_push_str(&mut buf, "input,textarea,select { background-color: #fff }\n");
@@ -2166,6 +2170,110 @@ fn sty_tier(origin: i32, important: i32, inline: i32) -> i64 {
     return 1;
 }
 
+// ---- presentational HTML attributes ----
+// Hints are author-level at specificity 0, ahead of every author rule
+// (key = tier 1, order -1) and above the UA sheet. Mapped: align (block
+// text-align, table margin auto), td/th nowrap + width + bgcolor, table
+// width + bgcolor, cellpadding onto the table's cells.
+// ponytail: table border=, hspace/vspace, td height, col width, float
+// table align=left/right are not mapped; add when a page needs them.
+fn sty_hint(best_key: &mut Vec<i64>, best_val: &mut Vec<String>, has: &mut Vec<i32>,
+            prop: &str, value: &str) {
+    let pid = sty_prop_id(prop);
+    let key: i64 = 72057594037927935;
+    if pid >= 0 && sty_value_ok(pid, value) && key >= best_key[pid] {
+        best_key[pid] = key;
+        best_val[pid] = String::from(value);
+        has[pid] = 1;
+    }
+}
+
+// Attribute length -> CSS: "25%" stays, "100" and "100px" become px.
+fn sty_hint_dim(raw: &str, allow_pct: bool) -> String {
+    let s = css_trim(raw);
+    let n = css_parse_number(&s);
+    if n.ok != 1 || n.value < 0.0 {
+        return String::from("");
+    }
+    let rest = css_lower(&css_trim(&byt_substr(&s, n.len, s.len())));
+    if rest == "%" {
+        if !allow_pct { return String::from(""); }
+        return format!("{}%", n.value);
+    }
+    if rest == "" || rest == "px" {
+        return format!("{}px", n.value);
+    }
+    return String::from("");
+}
+
+fn sty_hint_tag(tag: &str) -> bool {
+    return tag == "td" || tag == "th" || tag == "table" || tag == "tr" || tag == "tbody" ||
+        tag == "thead" || tag == "tfoot" || tag == "div" || tag == "p" || tag == "center" ||
+        tag == "caption" || tag == "body" || tag == "h1" || tag == "h2" || tag == "h3" ||
+        tag == "h4" || tag == "h5" || tag == "h6";
+}
+
+// True when the element's own attributes feed a hint (blocks style sharing).
+fn sty_has_hint(doc: &Document, node: i32) -> bool {
+    if !sty_hint_tag(&doc.names[node]) {
+        return false;
+    }
+    return dom_has_attr(doc, node, "align") || dom_has_attr(doc, node, "nowrap") ||
+        dom_has_attr(doc, node, "width") || dom_has_attr(doc, node, "bgcolor");
+}
+
+fn sty_apply_hints(doc: &Document, node: i32, tag: &str, best_key: &mut Vec<i64>,
+                   best_val: &mut Vec<String>, has: &mut Vec<i32>) {
+    if !sty_hint_tag(tag) {
+        return;
+    }
+    let cell = tag == "td" || tag == "th";
+    let table = tag == "table";
+    if dom_has_attr(doc, node, "align") {
+        let a = css_lower(&css_trim(&dom_get_attr(doc, node, "align")));
+        if table {
+            if a == "center" || a == "middle" {
+                sty_hint(&mut *best_key, &mut *best_val, &mut *has, "margin-left", "auto");
+                sty_hint(&mut *best_key, &mut *best_val, &mut *has, "margin-right", "auto");
+            }
+        } else if a == "center" || a == "middle" {
+            sty_hint(&mut *best_key, &mut *best_val, &mut *has, "text-align", "-webkit-center");
+        } else if a == "left" || a == "right" || a == "justify" {
+            sty_hint(&mut *best_key, &mut *best_val, &mut *has, "text-align", &a);
+        }
+    }
+    if (cell || table) && dom_has_attr(doc, node, "width") {
+        let w = sty_hint_dim(&dom_get_attr(doc, node, "width"), true);
+        if w.len() > 0 {
+            sty_hint(&mut *best_key, &mut *best_val, &mut *has, "width", &w);
+        }
+    }
+    if cell && dom_has_attr(doc, node, "nowrap") {
+        sty_hint(&mut *best_key, &mut *best_val, &mut *has, "white-space", "nowrap");
+    }
+    if (cell || table || tag == "tr" || tag == "body") && dom_has_attr(doc, node, "bgcolor") {
+        sty_hint(&mut *best_key, &mut *best_val, &mut *has, "background-color",
+                 &dom_get_attr(doc, node, "bgcolor"));
+    }
+    if cell {
+        let mut t = dom_parent(doc, node);
+        let mut hops = 0;
+        while t >= 0 && hops < 3 && doc.names[t] != "table" {
+            t = dom_parent(doc, t);
+            hops += 1;
+        }
+        if t >= 0 && doc.names[t] == "table" && dom_has_attr(doc, t, "cellpadding") {
+            let p = sty_hint_dim(&dom_get_attr(doc, t, "cellpadding"), false);
+            if p.len() > 0 {
+                sty_hint(&mut *best_key, &mut *best_val, &mut *has, "padding-top", &p);
+                sty_hint(&mut *best_key, &mut *best_val, &mut *has, "padding-right", &p);
+                sty_hint(&mut *best_key, &mut *best_val, &mut *has, "padding-bottom", &p);
+                sty_hint(&mut *best_key, &mut *best_val, &mut *has, "padding-left", &p);
+            }
+        }
+    }
+}
+
 // Resolve one element: gather candidates, pick winners, compute.
 // Returns the element's font size (caller tracks the root's).
 fn sty_resolve_element(
@@ -2380,6 +2488,8 @@ fn sty_resolve_element(
     }
     sty_visit_chain(cache.idx_any, &mut *cs, cache, doc, node, pbase, &*bl, &mut *rule_active, ent_first_use, seg_next, seg_base, vw, vh,
         &mut best_key, &mut best_val, &mut has, &mut cust_w_names, &mut cust_w_vals, &mut cust_w_keys, &mut cust_w_idx);
+
+    sty_apply_hints(doc, node, &tag, &mut best_key, &mut best_val, &mut has);
 
     // Inline style attribute.
     if dom_has_attr(doc, node, "style") {
@@ -3118,7 +3228,7 @@ fn sty_share_donor(doc: &Document, cs: &ComputedStyles, cache: &StyleCache, node
     if node == doc.html || doc.parents[node] < 0 {
         return -1;
     }
-    if dom_has_attr(doc, node, "style") || dom_has_attr(doc, node, "id") {
+    if dom_has_attr(doc, node, "style") || dom_has_attr(doc, node, "id") || sty_has_hint(doc, node) {
         return -1;
     }
     let tag = doc.names[node].clone();
@@ -3130,6 +3240,7 @@ fn sty_share_donor(doc: &Document, cs: &ComputedStyles, cache: &StyleCache, node
             tries += 1;
             if cs.share_ok[sib] == 1 && doc.names[sib] == tag
                 && !dom_has_attr(doc, sib, "style") && !dom_has_attr(doc, sib, "id")
+                && !sty_has_hint(doc, sib)
                 && dom_get_attr(doc, sib, "class") == cls
                 && sty_sens_same(doc, cache, node, sib) {
                 return sib;
