@@ -624,7 +624,7 @@ fn lay_intrinsic_size(lay: &Layout, doc: &Document, cs: &ComputedStyles, font: &
             if h < 0.0 { h = cs.line_height[node] + 2.0; }
         }
     } else if tag == "button" {
-        let text = dom_text_content(doc, node);
+        let text = dom_label_text(doc, node);
         if w < 0.0 {
             w = fnt_measure(font, &css_trim(&text), cs.font_size[node], cs.font_weight[node], fnt_face(font, &cs.font_family[node].clone())) + 12.0;
         }

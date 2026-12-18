@@ -308,6 +308,46 @@ pub fn dom_text_content(doc: &Document, id: i32) -> String {
     return byt_to_string(&buf);
 }
 
+// Rendered label text of a control (button): textContent minus
+// <style>/<script>/<template> subtrees (google's AI-mode button
+// carries a <style> child whose CSS showed up as the label).
+pub fn dom_label_text(doc: &Document, id: i32) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stack: Vec<i32> = Vec::new();
+    let mut top = 1;
+    stack.push(id);
+    while top > 0 {
+        top -= 1;
+        let node = stack[top];
+        if doc.kinds[node] == 3 {
+            byt_push_str(&mut buf, &doc.texts[node].clone());
+        }
+        if doc.kinds[node] == 2 {
+            let n = doc.names[node].clone();
+            if n == "style" || n == "script" || n == "template" {
+                continue;
+            }
+        }
+        let mut kids: Vec<i32> = Vec::new();
+        let mut child = doc.first_child[node];
+        while child >= 0 {
+            kids.push(child);
+            child = doc.next_sibling[child];
+        }
+        let mut k = kids.len();
+        while k > 0 {
+            k -= 1;
+            if top < stack.len() {
+                stack[top] = kids[k];
+            } else {
+                stack.push(kids[k]);
+            }
+            top += 1;
+        }
+    }
+    return byt_to_string(&buf);
+}
+
 // The document's <title> text, or "".
 pub fn dom_title(doc: &Document) -> String {
     let titles = dom_by_tag(doc, "title");

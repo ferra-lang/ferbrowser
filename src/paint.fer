@@ -324,7 +324,7 @@ fn pai_placeholder_label(doc: &Document, node: i32) -> String {
         return dom_get_attr(doc, node, "placeholder");
     }
     if tag == "button" || tag == "textarea" {
-        return css_trim(&dom_text_content(doc, node));
+        return css_trim(&dom_label_text(doc, node));
     }
     if tag == "select" {
         let options = dom_by_tag(doc, "option");
