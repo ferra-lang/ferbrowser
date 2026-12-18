@@ -718,6 +718,27 @@ fn jst_use_strict_inherited() {
     assert_eq!(pass, s.len() as i32);
 }
 
+// dot5l: Float32Array / Float64Array / DataView get|setFloat32|64 (IEEE-754 by arithmetic).
+#[test]
+fn jst_typed_floats() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "new Float32Array([1.5, -2.25, 1024]).join() + '|' + Float32Array.BYTES_PER_ELEMENT + '|' + Float64Array.BYTES_PER_ELEMENT + '|' + new Float32Array(3).byteLength + '|' + typeof Float64Array", "1.5,-2.25,1024|4|8|12|function");
+    jst_add(&mut s, &mut e, "let f = new Float32Array([0.1, -0, 1e39, -Infinity, NaN]); let u = new Uint8Array(f.buffer); [0, 1, 2, 3, 4].map(i => u.slice(i * 4, i * 4 + 4).join('.')).join('|') + '|' + f[2] + '|' + (1 / f[1])", "205.204.204.61|0.0.0.128|0.0.128.127|0.0.128.255|0.0.192.127|Infinity|-Infinity");
+    jst_add(&mut s, &mut e, "new Float32Array([16777217, 16777219, 16777218.5, 0.5]).join() + '|' + (new Float32Array([0.1])[0] === 0.1)", "16777216,16777220,16777218,0.5|false");
+    jst_add(&mut s, &mut e, "let f = new Float32Array(2); f[0] = 1e-45; f[1] = 3.4028235e38; let u = new Uint8Array(f.buffer); u.slice(0, 4).join('.') + '|' + u.slice(4, 8).join('.') + '|' + (f[0] > 1.4e-45 && f[0] < 1.41e-45)", "1.0.0.0|255.255.127.127|true");
+    jst_add(&mut s, &mut e, "let f = new Float64Array([1.5, 0.1, -0, NaN, -Infinity]); let u = new Uint8Array(f.buffer); [0, 1, 2, 3, 4].map(i => u.slice(i * 8, i * 8 + 8).join('.')).join('|')", "0.0.0.0.0.0.248.63|154.153.153.153.153.153.185.63|0.0.0.0.0.0.0.128|0.0.0.0.0.0.248.127|0.0.0.0.0.0.240.255");
+    jst_add(&mut s, &mut e, "let f = new Float64Array(1); [1, -1, 0.1, 123456.789, 1e10, 1e-10, Math.PI, 1e300, 1e-300, 1.7976931348623157e308].every(v => { f[0] = v; return f[0] === v; })", "true");
+    jst_add(&mut s, &mut e, "let b = new ArrayBuffer(16); let u = new Uint8Array(b); u[0] = 1; for (let i = 8; i < 14; i++) u[i] = 255; u[14] = 239; u[15] = 127; let f = new Float64Array(b); let c = new Float64Array(2); c[0] = f[0]; c[1] = f[1]; [f[0] > 0 && f[0] < 1e-300, f[1] > 1.79e308 && f[1] < Infinity, new Uint8Array(c.buffer).join() === u.join()].join()", "true,true,true");
+    jst_add(&mut s, &mut e, "let b = new ArrayBuffer(8); let u = new Uint8Array(b); u[0] = 1; u[4] = 255; u[5] = 255; u[6] = 127; let f = new Float32Array(b); let c = new Float32Array(2); c[0] = f[0]; c[1] = f[1]; [f[0] > 0, f[1] < 1.1754944e-38, new Uint8Array(c.buffer).join() === u.join()].join()", "true,true,true");
+    jst_add(&mut s, &mut e, "let d = new DataView(new ArrayBuffer(16)); d.setFloat32(0, 1.5); d.setFloat64(4, -2.5, true); [d.getUint8(0), d.getUint8(1), d.getFloat32(0), d.getFloat32(0, true) < 1, d.getFloat64(4, true), d.getFloat64(4) < 1e-300].join()", "63,192,1.5,true,-2.5,true");
+    jst_add(&mut s, &mut e, "try { new DataView(new ArrayBuffer(7)).getFloat64(0); } catch (err) { err.name }", "RangeError");
+    jst_add(&mut s, &mut e, "let f = new Float64Array([3.5, 1.25, 2]); f.sort(); let s = f.subarray(1); s[0] = 9.75; f.join() + '|' + f.slice(1, 2)[0] + '|' + f.length + '|' + f.reduce((a, b) => a + b, 0) + '|' + (f instanceof Float64Array)", "1.25,9.75,3.5|9.75|3|14.5|true");
+    jst_add(&mut s, &mut e, "let b = new ArrayBuffer(8); new Uint32Array(b)[0] = 7; new DataView(b).getUint32(0, true) + '|' + new Float32Array(2).fill(2.5).join()", "7|2.5,2.5");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
+
 // Buffers are freed when unreachable and reused; live views keep theirs.
 #[test]
 fn jst_typed_array_gc() {

@@ -216,7 +216,7 @@ pub struct JsVm {
     o_free: Vec<i32>,
     // ArrayBuffer bytes live in one arena; a buffer is a slot (base, cap).
     // Swept buffers free their slot for reuse; the arena never shrinks.
-    // Constructors: typed arrays 0..6, ArrayBuffer 7, DataView 8.
+    // Constructors: typed arrays 0..8, ArrayBuffer 9, DataView 10.
     ab_data: Vec<u8>,
     ab_base: Vec<i32>,
     ab_cap: Vec<i32>,
