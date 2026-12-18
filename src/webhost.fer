@@ -5555,7 +5555,10 @@ pub fn web_exec_traced(vm: &mut JsVm, node: i32, label: &str) {
 // Run the page lifecycle: scripts, DOMContentLoaded, load,
 // then pump timers for the given budget.
 pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
-    vm.deadline_ns = std::time::monotonic_nanos() + 10000000000;
+    // ponytail: 5 s cap, not a fix: google.com/xjs main bundle still burns the whole budget in its
+    // PNa/Zma string-table decoder (O(n) string ops per call; ASCII fast paths cut but not remove it).
+    // Upgrade: per-string metadata (cp length, ascii flag) so every string method is O(1), then raise.
+    vm.deadline_ns = std::time::monotonic_nanos() + 5000000000;
     let scripts = dom_by_tag(&vm.host.doc, "script");
     let mut pf_classic: Vec<String> = Vec::new();
     let mut pf_module: Vec<String> = Vec::new();
