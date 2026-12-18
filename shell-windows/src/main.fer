@@ -104,6 +104,7 @@ const FIND_MAX: i32 = 2000;
 const MENU_W: i32 = 320; // spec section 4
 const MENU_ROW: i32 = 32;
 const MENU_ROWS: i32 = 12;
+const DL_W: i32 = 360; // downloads popover, spec section 4
 
 
 struct Page {
@@ -165,6 +166,14 @@ struct Shell {
     find_w: Vec<f64>,
     find_h: Vec<f64>,
     bookmarks: Vec<String>,
+    dl_open: bool,
+    dl_sel: i32, // keyboard-selected visible row, -1 = none
+    dl_top: i32, // first visible row
+    dl_name: Vec<String>,
+    dl_total: Vec<i64>,
+    dl_done: Vec<i64>,
+    dl_state: Vec<i32>, // 0 downloading, 1 paused, 2 complete, 3 error
+    dl_eta: Vec<i32>, // seconds left
     loading: bool,
     load_pct: i32,
     load_t0: i64, // GetTickCount64 at load start
@@ -308,6 +317,14 @@ fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
         find_w: Vec::new(),
         find_h: Vec::new(),
         bookmarks: Vec::new(),
+        dl_open: false,
+        dl_sel: -1,
+        dl_top: 0,
+        dl_name: Vec::new(),
+        dl_total: Vec::new(),
+        dl_done: Vec::new(),
+        dl_state: Vec::new(),
+        dl_eta: Vec::new(),
         loading: false,
         load_pct: 0,
         load_t0: 0,
@@ -1843,6 +1860,15 @@ fn sh_tab_w(sh: &Shell) -> i32 {
 // 31 forward, 32 reload/stop, 33 address, 34 star,
 // 35 download, 36 menu, 0 nothing.
 fn sh_hit(sh: &Shell, x: i32, y: i32) -> i32 {
+    if sh.dl_open {
+        let dh = sh_dl_hit(sh, x, y);
+        if dh >= 0 {
+            return dh;
+        }
+        if dh == -2 {
+            return 79;
+        }
+    }
     let fh = sh_find_hit(sh, x, y);
     if fh != 0 {
         return fh;
@@ -1946,7 +1972,7 @@ fn sh_tool_btn(sh: &mut Shell, id: i32, key: &str, x: i32, y: i32, colour: i64, 
     if enabled && sh.hover_ui == id && sh.press_ui == id {
         let pv = sh.th.pressed;
         sh_rrect(&mut *sh, x, y, theme::BTN, theme::BTN, theme::R_BTN, pv, false);
-    } else if enabled && (sh.hover_ui == id || (id == 36 && sh.menu_open)) {
+    } else if enabled && (sh.hover_ui == id || (id == 36 && sh.menu_open) || (id == 35 && sh.dl_open)) {
         let hv = sh.th.hover;
         sh_rrect(&mut *sh, x, y, theme::BTN, theme::BTN, theme::R_BTN, hv, false);
     }
@@ -2064,7 +2090,7 @@ fn sh_menu_top() -> i32 {
 }
 
 fn sh_menu_enabled(code: i32) -> bool {
-    return code == 0 || code == 6 || code == 8 || code == 101 || code == 102 || code == 10 || code == 11 || code >= 110;
+    return code == 0 || code == 6 || code == 8 || code == 101 || code == 102 || code == 3 || code == 10 || code == 11 || code >= 110;
 }
 
 fn sh_menu_row_on(i: i32) -> bool {
@@ -2330,6 +2356,11 @@ fn sh_compose_chrome(sh: &mut Shell, font: &ferbrowser::font::Font) {
     sh_tool_btn(&mut *sh, 31, "forward", 44, by, c_text, can_fwd);
     sh_tool_btn(&mut *sh, 32, if sh.loading { "stop" } else { "reload" }, 80, by, c_text, true);
     sh_tool_btn(&mut *sh, 35, "download", sh.win_w - 76, by, c_text, true);
+    if sh_dl_active(&*sh) > 0 {
+        let rx = sh.win_w - 76 + 16;
+        let rp = sh_dl_pct(&*sh);
+        sh_dl_ring(&mut *sh, rx, by + 16, rp);
+    }
     sh_tool_btn(&mut *sh, 36, "menu", sh.win_w - 40, by, c_text, true);
     // Address bar.
     let ax = 120;
@@ -2477,6 +2508,10 @@ fn sh_compose(
     if status_text.len() == 0 {
         if sh.loading {
             status_text = String::from("Đang tải...");
+        } else if sh_dl_active(&*sh) > 0 {
+            status_text = String::from("Đang tải ");
+            status_text.push_str(&sh_i32_string(sh_dl_active(&*sh)));
+            status_text.push_str(" tệp");
         } else if sh.load_err || sh.load_ms <= 0 {
             status_text = sh.status.clone();
         } else {
@@ -2493,6 +2528,9 @@ fn sh_compose(
     let _z = sh_text(&mut *sh, font, sh.win_w - theme::STATUS_PAD - zw, status_y + 16, &zoom, theme::fs_small(), theme::W_REG, c_text2);
     if sh.find_open {
         sh_draw_find(&mut *sh, font);
+    }
+    if sh.dl_open {
+        sh_draw_dl(&mut *sh, font);
     }
     if sh.menu_open {
         sh_draw_menu(&mut *sh, font);
@@ -3006,6 +3044,348 @@ fn sh_draw_find(sh: &mut Shell, font: &ferbrowser::font::Font) {
     sh_find_btn(&mut *sh, 42, bx + 324, by + 6, "close", true);
 }
 
+// ---- downloads popover (spec section 4/5, screen 05) ----------------
+// The shell has no download engine yet: dl_* is the model the panel reads
+// (newest first); --demo-downloads fills it with sample rows. States:
+// 0 downloading, 1 paused, 2 complete, 3 error.
+// Hit ids: 50 "Mở thư mục", 51 footer, 60+k row action, 70+k row body
+// (k = visible row), -2 inside but inert, -1 outside.
+
+fn sh_dl_add(sh: &mut Shell, name: &str, total: i64, done: i64, state: i32, eta: i32) {
+    sh.dl_name.insert(0, String::from(name));
+    sh.dl_total.insert(0, total);
+    sh.dl_done.insert(0, done);
+    sh.dl_state.insert(0, state);
+    sh.dl_eta.insert(0, eta);
+}
+
+fn sh_dl_active(sh: &Shell) -> i32 {
+    let mut n = 0;
+    let mut i = 0;
+    while i < sh.dl_state.len() {
+        if sh.dl_state[i] == 0 {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+// Overall progress of the running downloads, 0..100.
+fn sh_dl_pct(sh: &Shell) -> i32 {
+    let mut done: i64 = 0;
+    let mut total: i64 = 0;
+    let mut i = 0;
+    while i < sh.dl_state.len() {
+        if sh.dl_state[i] == 0 {
+            done += sh.dl_done[i];
+            total += sh.dl_total[i];
+        }
+        i += 1;
+    }
+    if total <= 0 {
+        return 0;
+    }
+    return (done * 100 / total) as i32;
+}
+
+fn sh_dl_rows(sh: &Shell) -> i32 {
+    let n = sh.dl_name.len() - sh.dl_top;
+    return if n > 5 { 5 } else { n };
+}
+
+fn sh_dl_row_h(sh: &Shell, i: i32) -> i32 {
+    return if sh.dl_state[i] == 0 { 64 } else { 56 };
+}
+
+fn sh_dl_list_h(sh: &Shell) -> i32 {
+    let n = sh_dl_rows(sh);
+    if n <= 0 {
+        return 160;
+    }
+    let mut h = 0;
+    let mut k = 0;
+    while k < n {
+        h += sh_dl_row_h(sh, sh.dl_top + k);
+        k += 1;
+    }
+    return h;
+}
+
+fn sh_dl_h(sh: &Shell) -> i32 {
+    return 44 + sh_dl_list_h(sh) + 40;
+}
+
+fn sh_dl_x(sh: &Shell) -> i32 {
+    return sh.win_w - 8 - DL_W;
+}
+
+fn sh_dl_y() -> i32 {
+    return theme::CHROME_H + 4;
+}
+
+fn sh_dl_row_y(sh: &Shell, k: i32) -> i32 {
+    let mut y = sh_dl_y() + 44;
+    let mut j = 0;
+    while j < k {
+        y += sh_dl_row_h(sh, sh.dl_top + j);
+        j += 1;
+    }
+    return y;
+}
+
+fn sh_dl_hit(sh: &Shell, x: i32, y: i32) -> i32 {
+    let px = sh_dl_x(sh);
+    let py = sh_dl_y();
+    let ph = sh_dl_h(sh);
+    if x < px || x >= px + DL_W || y < py || y >= py + ph {
+        return -1;
+    }
+    if y < py + 44 {
+        if x >= px + DL_W - 112 && y >= py + 8 && y < py + 36 {
+            return 50;
+        }
+        return -2;
+    }
+    if y >= py + ph - 40 {
+        return 51;
+    }
+    let n = sh_dl_rows(sh);
+    let mut k = 0;
+    while k < n {
+        let ry = sh_dl_row_y(sh, k);
+        let rh = sh_dl_row_h(sh, sh.dl_top + k);
+        if y >= ry && y < ry + rh {
+            if x >= px + DL_W - 12 - 28 && x < px + DL_W - 12 && y >= ry + 14 && y < ry + 42 {
+                return 60 + k;
+            }
+            return 70 + k;
+        }
+        k += 1;
+    }
+    return -2;
+}
+
+fn sh_fmt_size(b: i64) -> String {
+    if b < 1048576 {
+        let mut s = sh_i32_string((b / 1024) as i32);
+        s.push_str(" KB");
+        return s;
+    }
+    let t = ((b * 10 + 524288) / 1048576) as i32;
+    let mut s = sh_i32_string(t / 10);
+    s.push_str(",");
+    s.push_str(&sh_i32_string(t % 10));
+    s.push_str(" MB");
+    return s;
+}
+
+fn sh_dl_info(sh: &Shell, i: i32) -> String {
+    let st = sh.dl_state[i];
+    let total = sh.dl_total[i];
+    let pct = if total > 0 { (sh.dl_done[i] * 100 / total) as i32 } else { 0 };
+    let mut s = String::from("");
+    if st == 0 {
+        s.push_str(&sh_i32_string(pct));
+        s.push_str("% · ");
+        let d = sh_fmt_size(sh.dl_done[i]);
+        let t = sh_fmt_size(total);
+        // "18,4/29,6 MB": drop the unit from the first number.
+        s.push_str(&ferbrowser::bytes::byt_substr(&d, 0, d.len() - 3));
+        s.push_str("/");
+        s.push_str(&t);
+        s.push_str(" · còn ");
+        if sh.dl_eta[i] >= 60 {
+            s.push_str(&sh_i32_string(sh.dl_eta[i] / 60));
+            s.push_str(" phút");
+        } else {
+            s.push_str(&sh_i32_string(sh.dl_eta[i]));
+            s.push_str(" giây");
+        }
+    } else if st == 1 {
+        s.push_str("Đã tạm dừng · ");
+        s.push_str(&sh_i32_string(pct));
+        s.push_str("%");
+    } else if st == 2 {
+        s.push_str(&sh_fmt_size(total));
+        s.push_str(" · Hoàn tất");
+    } else {
+        s.push_str("Lỗi mạng · Thử lại");
+    }
+    return s;
+}
+
+fn sh_dl_icon(name: &str) -> String {
+    let n = ferbrowser::bytes::byt_lower_substr(name, 0, name.len());
+    if sh_ends_with(&n, ".zip") || sh_ends_with(&n, ".7z") || sh_ends_with(&n, ".rar") || sh_ends_with(&n, ".gz") {
+        return String::from("file-zip");
+    }
+    if sh_ends_with(&n, ".svg") || sh_ends_with(&n, ".html") || sh_ends_with(&n, ".js") || sh_ends_with(&n, ".json") || sh_ends_with(&n, ".css") {
+        return String::from("file-code");
+    }
+    if sh_ends_with(&n, ".ttf") || sh_ends_with(&n, ".otf") || sh_ends_with(&n, ".woff") || sh_ends_with(&n, ".woff2") {
+        return String::from("file-font");
+    }
+    return String::from("file");
+}
+
+fn sh_ends_with(s: &str, suffix: &str) -> bool {
+    if s.len() < suffix.len() {
+        return false;
+    }
+    return ferbrowser::bytes::byt_substr(s, s.len() - suffix.len(), s.len()) == suffix;
+}
+
+// Row action (pause / resume / retry / open folder).
+fn sh_dl_activate(sh: &mut Shell, id: i32) {
+    if id == 50 {
+        sh.status = String::from("Chưa có thư mục tải xuống");
+    } else if id == 51 {
+        sh.dl_open = false;
+        sh.status = String::from("Chưa có trang Tải xuống");
+    } else if id >= 60 && id < 70 {
+        let i = sh.dl_top + (id - 60);
+        if i < sh.dl_name.len() {
+            let st = sh.dl_state[i];
+            if st == 0 {
+                sh.dl_state[i] = 1;
+            } else if st == 1 {
+                sh.dl_state[i] = 0;
+            } else if st == 3 {
+                sh.dl_state[i] = 0;
+                sh.dl_done[i] = 0;
+                sh.dl_eta[i] = 30;
+            } else {
+                sh.status = String::from("Mở thư mục: ") + &sh.dl_name[i].clone();
+            }
+        }
+    }
+    sh.dirty = true;
+}
+
+// Progress ring around the toolbar download button: pct of a 2px circle
+// (radius 14) starting at 12 o'clock, clockwise, over a faint track.
+fn sh_dl_ring(sh: &mut Shell, cx: i32, cy: i32, pct: i32) {
+    let steps = 120;
+    let lit = steps * pct / 100;
+    let c_acc = sh.th.accent;
+    let c_track = sh.th.border;
+    let mut s = 0;
+    while s < steps {
+        let ang = (s as f64) * 6.283185307179586 / (steps as f64);
+        let fx = (cx as f64) + 14.0 * ang.sin();
+        let fy = (cy as f64) - 14.0 * ang.cos();
+        let col = if s < lit { c_acc } else { c_track };
+        let x0 = fx as i32 - 1;
+        let y0 = fy as i32 - 1;
+        let mut j = 0;
+        while j < 4 {
+            let mut i = 0;
+            while i < 4 {
+                let dx = ((x0 + i) as f64) + 0.5 - fx;
+                let dy = ((y0 + j) as f64) + 0.5 - fy;
+                let a = sh_cov((dx * dx + dy * dy).sqrt() - 1.0);
+                if a > 0 {
+                    sh_blend_px(&mut *sh, x0 + i, y0 + j, col, a);
+                }
+                i += 1;
+            }
+            j += 1;
+        }
+        s += 1;
+    }
+}
+
+fn sh_draw_dl(sh: &mut Shell, font: &ferbrowser::font::Font) {
+    let px = sh_dl_x(&*sh);
+    let py = sh_dl_y();
+    let ph = sh_dl_h(&*sh);
+    let c_raised = sh.th.raised;
+    let c_border = sh.th.border;
+    let c_text = sh.th.text;
+    let c_text2 = sh.th.text2;
+    let c_hover = sh.th.hover;
+    let c_pressed = sh.th.pressed;
+    let c_acc = sh.th.accent;
+    let c_acc_h = sh.th.accent_hover;
+    let c_err = sh.th.error;
+    let c_paused = sh.th.paused;
+    let sh_a = if sh.th.dark { 70 } else { 24 };
+    sh_shadow(&mut *sh, px, py, DL_W, ph, sh_a);
+    sh_rring(&mut *sh, px, py, DL_W, ph, theme::R_MENU, 1, c_border, c_raised);
+    // Header.
+    let _t = sh_text(&mut *sh, font, px + 16, py + 27, "Tải xuống", theme::fs_panel(), theme::W_SEMI, c_text);
+    let ol = "Mở thư mục";
+    let olw = sh_text_w(font, ol, theme::fs_body(), theme::W_MED);
+    let olc = if sh.hover_ui == 50 { c_acc_h } else { c_acc };
+    let _o = sh_text(&mut *sh, font, px + DL_W - 16 - olw, py + 26, ol, theme::fs_body(), theme::W_MED, olc);
+    sh_fill_rect(&mut *sh, px + 1, py + 44, DL_W - 2, 1, c_border);
+    // Rows.
+    let n = sh_dl_rows(&*sh);
+    if n <= 0 {
+        sh_icon(&mut *sh, "tray", 32, px + (DL_W - 32) / 2, py + 44 + 52, c_text2, 255);
+        let em = "Chưa có tệp tải xuống nào";
+        let ew = sh_text_w(font, em, theme::fs_body(), theme::W_REG);
+        let _e = sh_text(&mut *sh, font, px + (DL_W - ew) / 2, py + 44 + 108, em, theme::fs_body(), theme::W_REG, c_text2);
+    }
+    let mut k = 0;
+    while k < n {
+        let i = sh.dl_top + k;
+        let ry = sh_dl_row_y(&*sh, k);
+        let rh = sh_dl_row_h(&*sh, i);
+        let st = sh.dl_state[i];
+        let hot = sh.hover_ui == 70 + k || sh.hover_ui == 60 + k || sh.dl_sel == k;
+        if hot {
+            sh_fill_rect(&mut *sh, px + 1, ry, DL_W - 2, rh - 1, c_hover);
+        }
+        // Icon tile 32x32 r6 (COL_HOVER; a notch darker on a hovered row).
+        let tile = if hot { c_pressed } else { c_hover };
+        sh_rrect(&mut *sh, px + 12, ry + 12, 32, 32, theme::R_BTN, tile, false);
+        let ic = if st == 0 { c_acc } else if st == 3 { c_err } else { c_text };
+        let ik = sh_dl_icon(&sh.dl_name[i].clone());
+        sh_icon(&mut *sh, &ik, 20, px + 18, ry + 18, ic, 255);
+        let nm = sh_fit(font, &sh.dl_name[i].clone(), theme::fs_body(), theme::W_MED, DL_W - 56 - 12 - 28 - 8);
+        let _n = sh_text(&mut *sh, font, px + 56, ry + 24, &nm, theme::fs_body(), theme::W_MED, c_text);
+        let info = sh_dl_info(&*sh, i);
+        let infc = if st == 3 { c_err } else { c_text2 };
+        let infs = sh_fit(font, &info, theme::fs_small(), theme::W_REG, DL_W - 56 - 12 - 28 - 8);
+        let _i = sh_text(&mut *sh, font, px + 56, ry + 42, &infs, theme::fs_small(), theme::W_REG, infc);
+        // Action button 28x28.
+        let bx = px + DL_W - 12 - 28;
+        let by = ry + 14;
+        let bid = 60 + k;
+        if sh.hover_ui == bid {
+            let bg = if sh.press_ui == bid { c_border } else { c_pressed };
+            sh_rrect(&mut *sh, bx, by, 28, 28, theme::R_BTN, bg, false);
+        }
+        let ak = if st == 0 { "pause" } else if st == 1 { "play" } else if st == 2 { "folder-open" } else { "retry" };
+        let ac = if st == 3 { c_err } else { c_text };
+        sh_icon(&mut *sh, ak, 16, bx + 6, by + 6, ac, 255);
+        // Progress bar (4px) 8px under the info line, text-left to right-12.
+        if st == 0 || st == 1 {
+            let total = sh.dl_total[i];
+            let bw = DL_W - 56 - 12;
+            sh_rrect(&mut *sh, px + 56, ry + 55, bw, 4, 2, c_border, false);
+            let fw = if total > 0 { (bw as i64 * sh.dl_done[i] / total) as i32 } else { 0 };
+            if fw > 0 {
+                let fc = if st == 0 { c_acc } else { c_paused };
+                sh_rrect(&mut *sh, px + 56, ry + 55, if fw < 4 { 4 } else { fw }, 4, 2, fc, false);
+            }
+        }
+        sh_fill_rect(&mut *sh, px + 1, ry + rh - 1, DL_W - 2, 1, c_border);
+        k += 1;
+    }
+    // Footer.
+    let fy = py + ph - 40;
+    if n <= 0 {
+        sh_fill_rect(&mut *sh, px + 1, fy, DL_W - 2, 1, c_border);
+    }
+    let fl = "Xem tất cả tải xuống";
+    let flw = sh_text_w(font, fl, theme::fs_body(), theme::W_MED);
+    let flc = if sh.hover_ui == 51 { c_acc_h } else { c_acc };
+    let _f = sh_text(&mut *sh, font, px + (DL_W - flw) / 2, fy + 25, fl, theme::fs_body(), theme::W_MED, flc);
+}
+
 // ---- zoom -----------------------------------------------------------
 
 fn sh_zoom_set(sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, z: i32) {
@@ -3081,6 +3461,10 @@ fn sh_menu_activate(
     } else if code == 6 {
         sh.menu_open = false;
         sh_find_open(&mut *sh, &*page, font);
+    } else if code == 3 {
+        sh.menu_open = false;
+        sh.dl_open = true;
+        sh.dl_sel = -1;
     } else if code == 101 {
         sh_zoom_step(&mut *sh, &mut *page, font, -1);
     } else if code == 102 {
@@ -3126,7 +3510,13 @@ fn sh_on_click(
             sh_focus_addr(&mut *sh);
         } else if id == 34 {
             sh_toggle_bookmark(&mut *sh);
+        } else if id == 35 {
+            sh.dl_open = !sh.dl_open;
+            sh.dl_sel = -1;
+            sh.menu_open = false;
+            sh.dirty = true;
         } else if id == 36 {
+            sh.dl_open = false;
             sh.menu_open = !sh.menu_open;
             sh.menu_sel = -1;
             sh.dirty = true;
@@ -3227,6 +3617,14 @@ fn sh_on_key(
         sh_find_open(&mut *sh, &*page, font);
         return true;
     }
+    if ctrl && vk == 74 {
+        // Ctrl+J
+        sh.dl_open = !sh.dl_open;
+        sh.dl_sel = -1;
+        sh.menu_open = false;
+        sh.dirty = true;
+        return true;
+    }
     if ctrl && vk == 76 {
         // Ctrl+L
         sh_focus_addr(&mut *sh);
@@ -3254,6 +3652,21 @@ fn sh_on_key(
     if sys && vk == VK_F {
         sh.menu_open = !sh.menu_open;
         sh.menu_sel = if sh.menu_open { 0 } else { -1 };
+        sh.dirty = true;
+        return true;
+    }
+    if sh.dl_open {
+        let n = sh_dl_rows(&*sh);
+        if vk == VK_ESCAPE {
+            sh.dl_open = false;
+            sh.dl_sel = -1;
+        } else if vk == VK_DOWN && n > 0 {
+            sh.dl_sel = if sh.dl_sel + 1 >= n { 0 } else { sh.dl_sel + 1 };
+        } else if vk == VK_UP && n > 0 {
+            sh.dl_sel = if sh.dl_sel <= 0 { n - 1 } else { sh.dl_sel - 1 };
+        } else if vk == VK_RETURN && sh.dl_sel >= 0 {
+            sh_dl_activate(&mut *sh, 60 + sh.dl_sel);
+        }
         sh.dirty = true;
         return true;
     }
@@ -3503,6 +3916,24 @@ fn sh_handle_message(
             }
             return true;
         }
+        if sh.dl_open {
+            let dh = sh_dl_hit(&*sh, x, y);
+            if dh >= 0 {
+                sh.press_ui = dh;
+            } else if dh == -1 {
+                let th = sh_hit(&*sh, x, y);
+                if y < theme::CHROME_H && th == 35 {
+                    sh.press_ui = 35;
+                } else {
+                    sh.dl_open = false;
+                    if y < theme::CHROME_H && th != 0 {
+                        sh.press_ui = th;
+                    }
+                }
+            }
+            sh.dirty = true;
+            return true;
+        }
         if sh.find_open && sh_find_hit(&*sh, x, y) != 0 {
             sh.press_ui = sh_find_hit(&*sh, x, y);
             sh.addr_focus = false;
@@ -3540,6 +3971,10 @@ fn sh_handle_message(
             let hid = sh_hit(&*sh, x, y);
             if id >= 40 && id <= 43 {
                 sh_find_click(&mut *sh, &mut *page, font, id, hid);
+            } else if id >= 50 && id < 80 {
+                if sh.dl_open && hid == id {
+                    sh_dl_activate(&mut *sh, id);
+                }
             } else if id != 0 && y < theme::CHROME_H && hid == id {
                 if !sh_on_click(&mut *sh, &mut *page, font, x, y) {
                     sh.quit = true;
@@ -3605,6 +4040,12 @@ fn sh_handle_message(
             if delta != 0 {
                 sh_zoom_step(&mut *sh, &mut *page, font, if delta > 0 { 1 } else { -1 });
             }
+            return true;
+        }
+        if sh.dl_open && sh.dl_name.len() > 5 {
+            let mx = sh.dl_name.len() - 5;
+            sh.dl_top = sh_clamp(sh.dl_top + if delta > 0 { -1 } else { 1 }, 0, mx);
+            sh.dirty = true;
             return true;
         }
         let scroll = sh.tab_scroll[sh.active];
@@ -3682,6 +4123,12 @@ fn sh_app_main(shared: i64) -> i32 {
             sh.theme_mode = 0;
         } else if args[ai] == "--theme=system" {
             sh.theme_mode = 2;
+        } else if args[ai] == "--demo-downloads" {
+            // Sample rows for screenshots / manual checks (no download engine yet).
+            sh_dl_add(&mut sh, "logo.svg", 1048576, 419430, 1, 0);
+            sh_dl_add(&mut sh, "font-inter.ttf", 819200, 204800, 3, 0);
+            sh_dl_add(&mut sh, "ferbrowser-guide.pdf", 2202010, 2202010, 2, 0);
+            sh_dl_add(&mut sh, "ferra-0.9.2-win64.zip", 31037850, 19293798, 0, 12);
         } else {
             start_url = args[ai].clone();
         }
