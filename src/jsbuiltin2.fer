@@ -885,9 +885,29 @@ pub fn js_nat_string(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
         }
         return js_str_val(&mut *vm, byt_to_string(&buf));
     }
+    // charAt/charCodeAt/codePointAt/at on an ASCII string: O(1) (see js_str_ascii).
+    if id >= 411 && id <= 414 && this_v.k == 4 {
+        let sid = this_v.o;
+        if js_str_ascii(&mut *vm, sid) {
+            let slen = vm.strings[sid].len();
+            let x = js_arg_integer(&mut *vm, base, 0, argc) as i32;
+            let idx = if id == 414 && x < 0 { slen + x } else { x };
+            if idx < 0 || idx >= slen {
+                if id == 411 { return js_str_val(&mut *vm, String::from("")); }
+                if id == 414 { return js_undef(); }
+                return js_num(js_nan());
+            }
+            let cp = vm.strings[sid][idx] as i32;
+            if id == 411 || id == 414 {
+                return js_str_val(&mut *vm, js_cp_string(cp));
+            }
+            return js_num(cp as f64);
+        }
+    }
     let s = js_this_string(&mut *vm, this_v);
     if vm.flow == JS_F_THROW { return js_undef(); }
-    let clen = js_str_cp_len(&s);
+    let ascii = this_v.k == 4 && js_str_ascii(&mut *vm, this_v.o);
+    let clen = if ascii { s.len() } else { js_str_cp_len(&s) };
     if id == 411 || id == 412 || id == 413 || id == 414 {
         let x = js_arg_integer(&mut *vm, base, 0, argc) as i32;
         let idx = if id == 414 && x < 0 { clen + x } else { x };
@@ -955,7 +975,7 @@ pub fn js_nat_string(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
     if id == 420 {
         let start = js_rel_index(&mut *vm, base, 0, argc, clen, 0);
         let end = js_rel_index(&mut *vm, base, 1, argc, clen, clen);
-        return js_str_val(&mut *vm, js_str_slice_cp(&s, start, end));
+        return js_str_val(&mut *vm, if ascii { if end <= start { String::from("") } else { byt_substr(&s, start, end) } } else { js_str_slice_cp(&s, start, end) });
     }
     if id == 421 {
         let mut start = if argc > 0 {
@@ -969,7 +989,7 @@ pub fn js_nat_string(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
         if start > end {
             let t = start; start = end; end = t;
         }
-        return js_str_val(&mut *vm, js_str_slice_cp(&s, start, end));
+        return js_str_val(&mut *vm, if ascii { if end <= start { String::from("") } else { byt_substr(&s, start, end) } } else { js_str_slice_cp(&s, start, end) });
     }
     if id == 422 {
         let start = js_rel_index(&mut *vm, base, 0, argc, clen, 0);
@@ -978,7 +998,7 @@ pub fn js_nat_string(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
             if x < 0 { 0 } else { x }
         } else { clen };
         let end = if start + count > clen { clen } else { start + count };
-        return js_str_val(&mut *vm, js_str_slice_cp(&s, start, end));
+        return js_str_val(&mut *vm, if ascii { if end <= start { String::from("") } else { byt_substr(&s, start, end) } } else { js_str_slice_cp(&s, start, end) });
     }
     if id == 423 {
         return js_str_split(&mut *vm, &s, base, argc);

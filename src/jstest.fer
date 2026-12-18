@@ -92,6 +92,7 @@ fn jst_corpus_core() {
     jst_add(&mut s, &mut e, "'2026-12-16'.replace(/(\\d+)-(\\d+)-(\\d+)/, '$3/$2/$1')", "16/12/2026");
     jst_add(&mut s, &mut e, "'abcdef'.slice(1, -1) + 'abcdef'.substring(4, 2)", "bcdecd");
     jst_add(&mut s, &mut e, "'caf\\u00e9'.length + ':' + 'caf\\u00e9'.charCodeAt(3)", "4:233");
+    jst_add(&mut s, &mut e, "var a = 'abc'; [a.charCodeAt(1), a.charAt(2), a.at(-1), a.codePointAt(0), a.charCodeAt(5), a.charAt(9) === '', a.at(7), a.length, a[1], a[7], 'abcdef'.slice(1, -1), 'abcdef'.substring(4, 2), 'abcdef'.substr(-3, 2), 'abcdef'.slice(9)].join('|')", "98|c|c|97|NaN|true||3|b||bcde|cd|de|");
     jst_add(&mut s, &mut e, "String.fromCharCode(72, 105) + String(42) + String(null)", "Hi42null");
     let pass = jst_run(&s, &e);
     assert_eq!(pass, s.len() as i32);

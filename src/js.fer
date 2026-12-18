@@ -279,6 +279,8 @@ pub struct JsVm {
     step_limit: i64,
     deadline_ns: i64, // 0 = none; host-set wall-clock cap on script execution
     alloc_since_gc: i32,
+    ascii_id: i32,   // one-entry cache: string id last scanned for charAt/charCodeAt fast path
+    ascii_ok: i32,
     parse_error: String,
     last_result_k: i32, last_result_n: f64, last_result_o: i32,
     // Microtask queue of entry ids.
@@ -561,7 +563,7 @@ pub fn js_vm_new() -> JsVm {
         comp_o: -1,
         strict_depth: 0,
         call_depth: 0,
-        alloc_since_gc: 0,
+        alloc_since_gc: 0, ascii_id: -1, ascii_ok: 0,
         last_result_o: -1,
         mq_head: 0,
         proto_object: -1,
@@ -1494,6 +1496,24 @@ pub fn js_get_sym(vm: &mut JsVm, obj: i32, sym: i32) -> JsVal {
     let name = js_sym_prop_name(&mut *vm, sym);
     return js_get(&mut *vm, obj, name);
 }
+
+// ponytail: one-entry cache (string id -> all bytes < 128). Strings are immutable and ids are
+// never reused, so an ASCII string answers .length / [i] / charCodeAt in O(1); the generic path
+// clones the string and counts code points per access (quadratic loops in google's decoder).
+// Upgrade: per-string metadata (ascii flag, cp length) for all string methods.
+pub fn js_str_ascii(vm: &mut JsVm, sid: i32) -> bool {
+    if vm.ascii_id != sid {
+        let mut a = 1;
+        let mut j = 0;
+        while j < vm.strings[sid].len() {
+            if (vm.strings[sid][j] as i32) >= 128 { a = 0; break; }
+            j += 1;
+        }
+        vm.ascii_id = sid;
+        vm.ascii_ok = a;
+    }
+    return vm.ascii_ok == 1;
+}
 // [[Get]] on any value (boxes primitives; throws on null/undef).
 pub fn js_get_value(vm: &mut JsVm, v: &JsVal, name: i32) -> JsVal {
     if v.k == 5 { return js_get(&mut *vm, v.o, name); }
@@ -1510,6 +1530,16 @@ pub fn js_get_value(vm: &mut JsVm, v: &JsVal, name: i32) -> JsVal {
         return js_undef();
     }
     if v.k == 4 {
+        if js_str_ascii(&mut *vm, v.o) {
+            let slen = vm.strings[v.o].len();
+            if name == vm.nm_length { return js_num(slen as f64); }
+            let aidx = js_array_index(&vm.strings[name].clone());
+            if aidx >= 0 && aidx < slen {
+                let ab = vm.strings[v.o][aidx] as i32;
+                return js_str_val(&mut *vm, js_cp_string(ab));
+            }
+            return js_get_recv(&mut *vm, vm.proto_string, name, v);
+        }
         let s = vm.strings[v.o].clone();
         if name == vm.nm_length { return js_num(js_str_cp_len(&s) as f64); }
         let idx = js_array_index(&vm.strings[name].clone());
