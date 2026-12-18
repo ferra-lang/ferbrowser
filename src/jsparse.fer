@@ -633,8 +633,16 @@ pub fn jsp_scan_number(p: &mut JsParser) {
         break;
     }
     if jsp_peek(&*p, 0) == 110 {
-        jsp_err(&mut *p, "BigInt literals are not supported in Stage 5a");
         p.pos += 1;
+        let txt = byt_to_string(&buf);
+        if txt.contains(".") || txt.contains("e") || txt.contains("E") {
+            jsp_err(&mut *p, "Invalid BigInt literal");
+        }
+        p.tok = TK_NUM;
+        p.tok_num = 0.0;
+        p.tok_text = txt;
+        p.tok_text2 = String::from("n");
+        return;
     }
     let _ = start;
     p.tok = TK_NUM;
@@ -2408,6 +2416,13 @@ pub fn jsp_primary(vm: &mut JsVm, p: &mut JsParser) -> i32 {
     let t = p.tok;
     if t == TK_NUM {
         let v = p.tok_num;
+        if p.tok_text2.len() > 0 {
+            // BigInt literal 123n: interned canonical text, flags 1.
+            let canon = jbi_parse(&p.tok_text.clone());
+            let id = js_intern(&mut *vm, &canon);
+            jsp_advance(&mut *p);
+            return js_ast(&mut *vm, JS_A_NUM, -1, -1, -1, -1, id, 0.0, 1);
+        }
         jsp_advance(&mut *p);
         return js_ast(&mut *vm, JS_A_NUM, -1, -1, -1, -1, -1, v, 0);
     }

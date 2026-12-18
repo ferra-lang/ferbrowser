@@ -16,6 +16,7 @@ pub fn js_native_dispatch(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, arg
     if id < 500 { return js_nat_string(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
     if id < 1400 { return js_nat_misc(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
     if id < 1500 { return js_nat_regexp(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
+    if id >= 2200 && id < 2210 { return js_nat_bigint(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
     if id >= 2000 && id < 2200 { return js_nat_typed(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
     if id >= 1800 && id < 1830 { return js_nat_proxy_reflect(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
     if id >= 1830 && id < 1840 { return js_nat_module(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
@@ -225,6 +226,10 @@ pub fn js_install_builtins(vm: &mut JsVm) {
     vm.proto_symbol = js_ctor_proto(&mut *vm, vm.ctor_symbol);
     vm.o_kind[vm.proto_symbol] = JS_O_BOXED;
     vm.o_box_k[vm.proto_symbol] = 6;
+    vm.ctor_bigint = js_make_ctor(&mut *vm, "BigInt", 2200, 1, vm.proto_object, vm.proto_function);
+    vm.proto_bigint = js_ctor_proto(&mut *vm, vm.ctor_bigint);
+    vm.o_kind[vm.proto_bigint] = JS_O_BOXED;
+    vm.o_box_k[vm.proto_bigint] = 7;
     vm.ctor_error = js_make_ctor(&mut *vm, "Error", 900, 1, vm.proto_object, vm.proto_function);
     vm.proto_error = js_ctor_proto(&mut *vm, vm.ctor_error);
     vm.ctor_promise = js_make_ctor(&mut *vm, "Promise", 1000, 1, vm.proto_object, vm.proto_function);
@@ -530,6 +535,11 @@ pub fn js_install_members2(vm: &mut JsVm) {
     let desc_name = js_intern(&mut *vm, "description");
     js_prop_define_accessor(&mut *vm, psy, desc_name, desc_get, -1, JS_P_C);
     js_set_tag(&mut *vm, psy, "Symbol");
+    let pbi = vm.proto_bigint;
+    js_define_native(&mut *vm, pbi, "toString", 2201, 0);
+    js_define_native(&mut *vm, pbi, "valueOf", 2202, 0);
+    js_define_native(&mut *vm, pbi, "toLocaleString", 2203, 0);
+    js_set_tag(&mut *vm, pbi, "BigInt");
     // Well-known symbol props on Symbol ctor.
     js_sym_const(&mut *vm, csy, "iterator", vm.sym_iterator);
     js_sym_const(&mut *vm, csy, "asyncIterator", vm.sym_async_iterator);
@@ -613,6 +623,7 @@ pub fn js_install_globals(vm: &mut JsVm) {
     js_global_ctor(&mut *vm, "Number", vm.ctor_number);
     js_global_ctor(&mut *vm, "Boolean", vm.ctor_boolean);
     js_global_ctor(&mut *vm, "Symbol", vm.ctor_symbol);
+    js_global_ctor(&mut *vm, "BigInt", vm.ctor_bigint);
     js_global_ctor(&mut *vm, "Error", vm.ctor_error);
     js_global_ctor(&mut *vm, "TypeError", vm.ctor_type_error);
     js_global_ctor(&mut *vm, "RangeError", vm.ctor_range_error);

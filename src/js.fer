@@ -289,12 +289,12 @@ pub struct JsVm {
     // Well-known prototypes / constructors (object ids).
     proto_object: i32, proto_function: i32, proto_array: i32,
     proto_string: i32, proto_number: i32, proto_boolean: i32,
-    proto_symbol: i32, proto_error: i32, proto_promise: i32,
+    proto_symbol: i32, proto_error: i32, proto_promise: i32, proto_bigint: i32,
     proto_map: i32, proto_set: i32, proto_date: i32,
     proto_regexp: i32, proto_weakmap: i32, proto_weakset: i32,
     ctor_object: i32, ctor_function: i32, ctor_array: i32,
     ctor_string: i32, ctor_number: i32, ctor_boolean: i32,
-    ctor_symbol: i32, ctor_error: i32, ctor_promise: i32,
+    ctor_symbol: i32, ctor_bigint: i32, ctor_error: i32, ctor_promise: i32,
     ctor_map: i32, ctor_set: i32, ctor_date: i32,
     ctor_regexp: i32, ctor_weakmap: i32, ctor_weakset: i32,
     ctor_type_error: i32, ctor_range_error: i32,
@@ -569,7 +569,7 @@ pub fn js_vm_new() -> JsVm {
         proto_string: -1,
         proto_number: -1,
         proto_boolean: -1,
-        proto_symbol: -1,
+        proto_symbol: -1, proto_bigint: -1,
         proto_error: -1,
         proto_promise: -1,
         proto_map: -1,
@@ -584,7 +584,7 @@ pub fn js_vm_new() -> JsVm {
         ctor_string: -1,
         ctor_number: -1,
         ctor_boolean: -1,
-        ctor_symbol: -1,
+        ctor_symbol: -1, ctor_bigint: -1,
         ctor_error: -1,
         ctor_promise: -1,
         ctor_map: -1,
@@ -1151,6 +1151,7 @@ pub fn js_to_bool(vm: &JsVm, v: &JsVal) -> bool {
     if v.k == 2 { return v.n != 0.0; }
     if v.k == 3 { return v.n != 0.0 && !js_is_nan(v.n); }
     if v.k == 4 { return vm.strings[v.o].len() > 0; }
+    if v.k == 7 { return vm.strings[v.o].len() != 1 || (vm.strings[v.o][0] as i32) != 48; }
     return true;
 }
 pub fn js_typeof(vm: &JsVm, v: &JsVal) -> String {
@@ -1160,6 +1161,7 @@ pub fn js_typeof(vm: &JsVm, v: &JsVal) -> String {
     if v.k == 3 { return String::from("number"); }
     if v.k == 4 { return String::from("string"); }
     if v.k == 6 { return String::from("symbol"); }
+    if v.k == 7 { return String::from("bigint"); }
     if js_is_callable(vm, v) {
         return String::from("function");
     }
@@ -1234,6 +1236,7 @@ pub fn js_arg_at(vm: &mut JsVm, base: i32, i: i32, argc: i32) -> JsVal {
     return JsVal { k: vm.arg_k[base + i], n: vm.arg_n[base + i], o: vm.arg_o[base + i] };
 }
 pub fn js_to_number(vm: &mut JsVm, v: &JsVal) -> f64 {
+    if v.k == 7 { js_throw_type(&mut *vm, "Cannot convert a BigInt value to a number"); return js_nan(); }
     if v.k == 3 { return v.n; }
     if v.k == 0 { return js_nan(); }
     if v.k == 1 { return 0.0; }
@@ -1253,6 +1256,7 @@ pub fn js_to_number(vm: &mut JsVm, v: &JsVal) -> f64 {
 }
 pub fn js_to_string(vm: &mut JsVm, v: &JsVal) -> String {
     if v.k == 4 { return vm.strings[v.o].clone(); }
+    if v.k == 7 { return vm.strings[v.o].clone(); }
     if v.k == 0 { return String::from("undefined"); }
     if v.k == 1 { return String::from("null"); }
     if v.k == 2 { if v.n != 0.0 { return String::from("true"); } return String::from("false"); }
@@ -1337,6 +1341,7 @@ pub fn js_abstract_eq(vm: &mut JsVm, a: &JsVal, b: &JsVal) -> bool {
         let bn = js_num(if b.n != 0.0 { 1.0 } else { 0.0 });
         return js_abstract_eq(&mut *vm, a, &bn);
     }
+    if a.k == 7 || b.k == 7 { return jbi_loose_eq(&mut *vm, a, b); }
     if a.k == 5 && (b.k == 3 || b.k == 4 || b.k == 6) {
         let p = js_to_primitive(&mut *vm, a, 0);
         if vm.flow == JS_F_THROW { return false; }
@@ -1516,6 +1521,7 @@ pub fn js_get_value(vm: &mut JsVm, v: &JsVal, name: i32) -> JsVal {
     if v.k == 3 { return js_get_recv(&mut *vm, vm.proto_number, name, v); }
     if v.k == 2 { return js_get_recv(&mut *vm, vm.proto_boolean, name, v); }
     if v.k == 6 { return js_get_recv(&mut *vm, vm.proto_symbol, name, v); }
+    if v.k == 7 { return js_get_recv(&mut *vm, vm.proto_bigint, name, v); }
     return js_undef();
 }
 pub fn js_has(vm: &mut JsVm, obj: i32, name: i32) -> bool {
@@ -2146,7 +2152,7 @@ pub fn js_gc_registry(vm: &JsVm) -> Vec<i32> {
     v.push(vm.proto_object); v.push(vm.proto_function);
     v.push(vm.proto_array); v.push(vm.proto_string);
     v.push(vm.proto_number); v.push(vm.proto_boolean);
-    v.push(vm.proto_symbol); v.push(vm.proto_error);
+    v.push(vm.proto_symbol); v.push(vm.proto_bigint); v.push(vm.proto_error);
     v.push(vm.proto_promise); v.push(vm.proto_map);
     v.push(vm.proto_set); v.push(vm.proto_date);
     v.push(vm.proto_regexp); v.push(vm.proto_weakmap);
@@ -2154,7 +2160,7 @@ pub fn js_gc_registry(vm: &JsVm) -> Vec<i32> {
     v.push(vm.ctor_object); v.push(vm.ctor_function);
     v.push(vm.ctor_array); v.push(vm.ctor_string);
     v.push(vm.ctor_number); v.push(vm.ctor_boolean);
-    v.push(vm.ctor_symbol); v.push(vm.ctor_error);
+    v.push(vm.ctor_symbol); v.push(vm.ctor_bigint); v.push(vm.ctor_error);
     v.push(vm.ctor_promise); v.push(vm.ctor_map);
     v.push(vm.ctor_set); v.push(vm.ctor_date);
     v.push(vm.ctor_regexp); v.push(vm.ctor_weakmap);

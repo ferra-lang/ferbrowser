@@ -1051,6 +1051,7 @@ pub fn js_box_primitive(vm: &mut JsVm, v: &JsVal) -> JsVal {
         else if v.k == 3 { vm.proto_number }
         else if v.k == 2 { vm.proto_boolean }
         else if v.k == 6 { vm.proto_symbol }
+        else if v.k == 7 { vm.proto_bigint }
         else { vm.proto_object };
     let obj = js_obj_new(&mut *vm, JS_O_BOXED, proto);
     vm.o_box_k[obj] = v.k;
@@ -1916,7 +1917,10 @@ pub fn js_eval(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
     js_step(&mut *vm);
     if vm.flow == JS_F_THROW { return js_undef(); }
     let kind = vm.a_kind[node];
-    if kind == JS_A_NUM { return js_num(vm.a_num[node]); }
+    if kind == JS_A_NUM {
+        if vm.a_flags[node] == 1 { return JsVal { k: 7, n: 0.0, o: vm.a_str[node] }; }
+        return js_num(vm.a_num[node]);
+    }
     if kind == JS_A_STR { return js_strv(vm.a_str[node]); }
     if kind == JS_A_BOOL { return js_bool(vm.a_a[node] != 0); }
     if kind == JS_A_NULL { return js_null(); }
@@ -2513,6 +2517,7 @@ pub fn js_eval_unary(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
         return js_undef();
     }
     if op == JS_OP_NEG {
+        if v.k == 7 { let t = jbi_neg(&vm.strings[v.o].clone()); return jbi_val(&mut *vm, &t); }
         let n = js_to_number(&mut *vm, &v);
         return js_num(-n);
     }
@@ -2540,6 +2545,7 @@ pub fn js_add(vm: &mut JsVm, a: &JsVal, b: &JsVal) -> JsVal {
         byt_push_str(&mut buf, &sb);
         return js_str_val(&mut *vm, byt_to_string(&buf));
     }
+    if pa.k == 7 || pb.k == 7 { return jbi_arith(&mut *vm, JS_OP_ADD, &pa, &pb); }
     let na = js_to_number(&mut *vm, &pa);
     let nb = js_to_number(&mut *vm, &pb);
     return js_num(na + nb);
@@ -2557,6 +2563,7 @@ pub fn js_relational(vm: &mut JsVm, a: &JsVal, b: &JsVal, op: i32) -> bool {
         if op == JS_OP_GT { return sb < sa; }
         return sb < sa || sa == sb;
     }
+    if pa.k == 7 || pb.k == 7 { return jbi_relational(&mut *vm, &pa, &pb, op); }
     let na = js_to_number(&mut *vm, &pa);
     let nb = js_to_number(&mut *vm, &pb);
     if op == JS_OP_LT { return na < nb; }
@@ -2647,6 +2654,7 @@ pub fn js_eval_binary(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
     if op == JS_OP_INSTANCEOF {
         return js_bool(js_instanceof(&mut *vm, &a, &b));
     }
+    if a.k == 7 || b.k == 7 { return jbi_arith(&mut *vm, op, &a, &b); }
     let na = js_to_number(&mut *vm, &a);
     if vm.flow == JS_F_THROW { return js_undef(); }
     let nb = js_to_number(&mut *vm, &b);
@@ -2718,6 +2726,7 @@ pub fn js_eval_assign(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
 }
 pub fn js_apply_binary_values(vm: &mut JsVm, op: i32, a: &JsVal, b: &JsVal) -> JsVal {
     if op == JS_OP_ADD { return js_add(&mut *vm, a, b); }
+    if a.k == 7 || b.k == 7 { return jbi_arith(&mut *vm, op, a, b); }
     let na = js_to_number(&mut *vm, a);
     let nb = js_to_number(&mut *vm, b);
     if op == JS_OP_SUB { return js_num(na - nb); }

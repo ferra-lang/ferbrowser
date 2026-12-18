@@ -112,6 +112,7 @@ mod jsinterp;
 mod jsbuiltins;
 mod jsbuiltin2;
 mod jsbuiltin3;
+mod jsbigint;
 mod jsregexp;
 mod jsproxy;
 mod jsmodule;
