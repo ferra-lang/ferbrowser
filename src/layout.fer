@@ -1498,6 +1498,40 @@ fn lay_inline_lines(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font:
 
 // Expand display:contents children in place.
 fn lay_expand_children(doc: &Document, cs: &ComputedStyles, node: i32, depth: i32) -> Vec<i32> {
+    return lay_expand_kids(doc, cs, node, depth, false);
+}
+
+fn lay_flow_kids(doc: &Document, cs: &ComputedStyles, node: i32) -> Vec<i32> {
+    let d = cs.display[node];
+    return lay_expand_kids(doc, cs, node, 0, !(d == 8 || d == 9 || d == 10 || d == 11));
+}
+
+// Does this inline element (or an inline descendant chain) hold a block-level
+// child in normal flow? Such an element is split around the block (CSS 2.1 9.2.1.1).
+fn lay_inline_has_block(doc: &Document, cs: &ComputedStyles, node: i32, depth: i32) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let mut c = doc.first_child[node];
+    while c >= 0 {
+        if doc.kinds[c] == 2 && cs.display[c] != 2 && cs.float_kind[c] == 0 &&
+           cs.position[c] != 2 && cs.position[c] != 3 {
+            if lay_block_level(cs, c) {
+                return true;
+            }
+            if cs.display[c] == 0 && !lay_is_replaced(doc, c) && lay_inline_has_block(doc, cs, c, depth + 1) {
+                return true;
+            }
+        }
+        c = doc.next_sibling[c];
+    }
+    return false;
+}
+
+// split_inline: also unwrap inline elements that contain blocks (block flow
+// only; flex/grid items keep their own boxes).
+// ponytail: the unwrapped inline loses its own padding/border/background.
+fn lay_expand_kids(doc: &Document, cs: &ComputedStyles, node: i32, depth: i32, split_inline: bool) -> Vec<i32> {
     let mut out: Vec<i32> = Vec::new();
     if depth > 50 {
         let empty: Vec<i32> = Vec::new();
@@ -1505,8 +1539,11 @@ fn lay_expand_children(doc: &Document, cs: &ComputedStyles, node: i32, depth: i3
     }
     let mut child = doc.first_child[node];
     while child >= 0 {
-        if doc.kinds[child] == 2 && cs.display[child] == 12 {
-            let inner = lay_expand_children(doc, cs, child, depth + 1);
+        if doc.kinds[child] == 2 && (cs.display[child] == 12 ||
+           (split_inline && cs.display[child] == 0 && cs.float_kind[child] == 0 &&
+            cs.position[child] != 2 && cs.position[child] != 3 &&
+            !lay_is_replaced(doc, child) && lay_inline_has_block(doc, cs, child, 0))) {
+            let inner = lay_expand_kids(doc, cs, child, depth + 1, split_inline);
             let mut i = 0;
             while i < inner.len() {
                 out.push(inner[i]);
@@ -1631,7 +1668,7 @@ fn lay_collapsed_mt(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font:
         return mt;
     }
     let sol = lay_solve_width(&mut *lay, doc, cs, font, node, cb_w, 0, -1.0, &e, depth);
-    let kids = lay_expand_children(doc, cs, node, 0);
+    let kids = lay_flow_kids(doc, cs, node);
     let mut i = 0;
     while i < kids.len() {
         let child = kids[i];
@@ -1757,7 +1794,7 @@ fn lay_flow(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
             box_id: i32, node: i32, cx: f64, cy: f64, cw: f64, child_cb_h: f64,
             float_floor: i32, cb_box: i32, depth: i32,
             collapse_top: i32, collapse_bottom: i32) -> FlowRes {
-    let kids = lay_expand_children(doc, cs, node, 0);
+    let kids = lay_flow_kids(doc, cs, node);
     let mut cursor = cy;
     let mut prev_mb = 0.0;
     let mut has = 0;
@@ -4947,4 +4984,18 @@ fn lay_pref_width_stops_at_br() {
     let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
     let d = lay_box_for_node(&lay, dom_by_id(&doc, "d"));
     assert!(lay_near(lay.w[d], 100.0));
+}
+
+#[test]
+fn lay_block_inside_inline_gets_own_line() {
+    // google footer: <span><div>links</div><p>(c)</p></span> -> p on its own line below the div
+    let doc = html_parse("<html><head><style>body{margin:0}</style></head><body><span><div id=d style=\"height:20px\"></div><p id=p style=\"margin:0;height:10px\"></p></span></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let d = lay_box_for_node(&lay, dom_by_id(&doc, "d"));
+    let p = lay_box_for_node(&lay, dom_by_id(&doc, "p"));
+    assert!(lay_near(lay.w[d], 800.0));
+    assert!(lay_near(lay.y[p], lay.y[d] + 20.0));
+    assert!(lay_near(lay.w[p], 800.0));
 }
