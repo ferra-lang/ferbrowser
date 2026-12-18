@@ -1678,6 +1678,32 @@ pub fn js_nat_date(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32,
         vm.o_num[this_v.o] = x;
         return js_num(x);
     }
+    if id >= 1340 && id <= 1346 {
+        // setMilliseconds..setFullYear (+UTC twins; the engine clock is UTC):
+        // replace the named fields from the arguments, then rebuild.
+        if js_is_nan(millis) && id != 1346 { return js_num(js_nan()); }
+        let p = js_date_parts(if js_is_nan(millis) { 0.0 } else { millis });
+        // p: 0 year, 1 month, 2 date, 3 day, 4 hours, 5 minutes, 6 seconds, 7 ms
+        let first = if id == 1346 { 0 } else if id == 1345 { 1 } else if id == 1344 { 2 }
+            else if id == 1343 { 4 } else if id == 1342 { 5 } else if id == 1341 { 6 } else { 7 };
+        let mut f: Vec<f64> = Vec::new();
+        let mut k = 0;
+        while k < 8 { f.push(p[k] as f64); k += 1; }
+        let mut bad = argc < 1;
+        let mut j = 0;
+        let maxa = if id == 1340 || id == 1344 { 1 } else if id == 1341 || id == 1345 { 2 } else if id == 1343 { 4 } else { 3 };
+        while j < argc && j < maxa {
+            let slot = first + j;
+            let x = js_arg_num(&mut *vm, base, j, argc);
+            if js_is_nan(x) || js_is_inf(x) || x > 2147483647.0 || x < -2147483647.0 { bad = true; }
+            f[slot] = x.floor();
+            j += 1;
+        }
+        if bad { vm.o_num[this_v.o] = js_nan(); return js_num(js_nan()); }
+        let r = js_date_millis(f[0] as i32, f[1] as i32, f[2] as i32, f[4] as i32, f[5] as i32, f[6] as i32, f[7] as i32);
+        vm.o_num[this_v.o] = r;
+        return js_num(r);
+    }
     if id == 1334 { return js_num(0.0); }
     if js_is_nan(millis) {
         if id == 1312 {

@@ -618,6 +618,20 @@ fn jst_assign_member_eval_order() {
     assert_eq!(pass, s.len() as i32);
 }
 
+// G8b: Date setters (google search challenge: b.setSeconds(b.getSeconds()+300)).
+#[test]
+fn jst_date_setters() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "let d = new Date(Date.UTC(2026, 11, 19, 10, 20, 30, 400)); d.setSeconds(d.getSeconds() + 45); d.toISOString()", "2026-12-19T10:21:15.400Z");
+    jst_add(&mut s, &mut e, "let d = new Date(Date.UTC(2026, 11, 31, 23, 0, 0, 0)); d.setHours(25, 5); d.toISOString()", "2027-01-01T01:05:00.000Z");
+    jst_add(&mut s, &mut e, "let d = new Date(Date.UTC(2026, 0, 31, 0, 0, 0, 0)); d.setMonth(1, 3); d.toISOString()", "2026-02-03T00:00:00.000Z");
+    jst_add(&mut s, &mut e, "let d = new Date(Date.UTC(2026, 0, 1)); d.setFullYear(2030, 5, 15); d.setUTCMinutes(7); d.setMilliseconds(9); d.setDate(20); d.toISOString()", "2030-06-20T00:07:00.009Z");
+    jst_add(&mut s, &mut e, "let d = new Date(0); let r = d.setSeconds(NaN); isNaN(r) + \"/\" + isNaN(d.getTime())", "true/true");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
+
 // dot5b: static blocks/fields run after every method exists (github
 // decorators read the prototype accessor in a static block).
 #[test]
