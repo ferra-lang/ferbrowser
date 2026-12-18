@@ -1757,8 +1757,15 @@ fn lay_atomic_box(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &
     } else if spec_w >= 0.0 {
         cw = spec_w;
     }
+    // Only img/svg/video/canvas have an intrinsic ratio; form controls
+    // and iframes keep their own default height when only width is set
+    // (Google's textarea is width:100% with rows=1).
+    let rtag = doc.names[node].clone();
+    let has_ratio = rtag == "img" || rtag == "svg" || rtag == "video" || rtag == "canvas";
     if spec_h >= 0.0 {
         ch = spec_h;
+    } else if !has_ratio {
+        // keep the intrinsic height
     } else if (spec_w >= 0.0 || forced_cw >= 0.0) && intr.mt > 0.0 && intr.mr > 0.0 {
         ch = cw * intr.mr / intr.mt; // preserve aspect ratio
     } else if spec_w < 0.0 && forced_cw < 0.0 && ch != intr.mr && intr.mr > 0.0 {
@@ -5044,4 +5051,15 @@ fn lay_pref_width_counts_space_between_inline_elements() {
     let want = fnt_measure(&font, "ab cd ef", 13.0, 400, 0);
     assert!(lay.w[d] >= want - 0.01);
     assert!(lay_near(lay.h[d], lay.h[d]) && lay.h[d] < 20.0); // single line
+}
+
+#[test]
+fn lay_textarea_width_does_not_scale_height() {
+    // google search box: textarea rows=1 width:100% keeps one 22px line (no aspect ratio for form controls)
+    let doc = html_parse("<html><head><style>body{margin:0;font:16px Arial} textarea{display:block;margin:0;border:none;padding:0;width:100%;line-height:22px}</style></head><body><textarea id=t rows=1></textarea></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let t = lay_box_for_node(&lay, dom_by_id(&doc, "t"));
+    assert!(lay_near(lay.h[t], 22.0));
 }
