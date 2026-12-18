@@ -293,3 +293,143 @@ pub fn pg_error(k: &mut Vec<String>, v: &mut Vec<String>, kind: i32, url: &str, 
     k.push(String::from("icon")); v.push(String::from(icon));
     return pg_fill(pagedata::pg_tpl_error(), &*k, &*v);
 }
+
+fn pg_two(n: i32) -> String {
+    if n < 10 {
+        return format!("0{}", n);
+    }
+    return format!("{}", n);
+}
+
+// Days since 1970-01-01 for yyyymmdd (civil-from-days inverse).
+fn pg_ymd(w: i64) -> i32 {
+    return (w / (10000 as i64)) as i32;
+}
+
+fn pg_hm(w: i64) -> i32 {
+    return (w % (10000 as i64)) as i32;
+}
+
+fn pg_days(ymd: i32) -> i32 {
+    let mut y = ymd / 10000;
+    let m = (ymd / 100) % 100;
+    let d = ymd % 100;
+    if m <= 2 {
+        y -= 1;
+    }
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+fn pg_dow(days: i32) -> &str {
+    let w = (days + 4) % 7;
+    if w == 0 { return "Chủ nhật"; }
+    if w == 1 { return "Thứ Hai"; }
+    if w == 2 { return "Thứ Ba"; }
+    if w == 3 { return "Thứ Tư"; }
+    if w == 4 { return "Thứ Năm"; }
+    if w == 5 { return "Thứ Sáu"; }
+    return "Thứ Bảy";
+}
+
+// "Hôm nay - Thứ Sáu, 18/12/2026" (en dash is not in the Inter bitmap; span margin gives the spaces)
+fn pg_day_label(ymd: i32, today: i32) -> String {
+    let dd = pg_days(today) - pg_days(ymd);
+    let date = format!("{}, {}/{}/{}", pg_dow(pg_days(ymd)), pg_two(ymd % 100), pg_two((ymd / 100) % 100), ymd / 10000);
+    if dd == 0 {
+        return format!("Hôm nay<span class=\"sp\">-</span>{}", date);
+    }
+    if dd == 1 {
+        return format!("Hôm qua<span class=\"sp\">-</span>{}", date);
+    }
+    return date;
+}
+
+// URL without scheme, "www." and trailing "/".
+pub fn pg_short(url: &str) -> String {
+    let mut s = url.clone();
+    let p = ferbrowser::css::css_find(&s, "://", 0);
+    if p >= 0 {
+        s = ferbrowser::bytes::byt_substr(&s, p + 3, s.len());
+    }
+    if s.len() > 4 && ferbrowser::bytes::byt_substr(&s, 0, 4) == "www." {
+        s = ferbrowser::bytes::byt_substr(&s, 4, s.len());
+    }
+    if s.len() > 1 && (s[s.len() - 1] as i32) == 47 {
+        s = ferbrowser::bytes::byt_substr(&s, 0, s.len() - 1);
+    }
+    return s;
+}
+
+fn pg_chip(i: i32, url: &str, extra: &str) -> String {
+    return format!("<span class=\"fv {}c{}\">{}</span>", extra, i % 2, pg_initials(&pg_host(url)));
+}
+
+fn pg_empty(icon: &str, head: &str, sub: &str) -> String {
+    return format!("<div class=\"cd\"><div class=\"em\"><span class=\"ic\"><img width=\"16\" height=\"16\" src=\"{}\"></span><b>{}</b>{}</div></div>", icon, head, sub);
+}
+
+// History / bookmarks page (spec screen 06). wall = packed local time
+// ((y*100+m)*100+d)*10000 + h*100 + mi, oldest first.
+pub fn pg_history(k: &mut Vec<String>, v: &mut Vec<String>, urls: &Vec<String>, titles: &Vec<String>, wall: &Vec<i64>, now: i64, icon: &str) -> String {
+    let today = pg_ymd(now);
+    let mut body = String::from("");
+    let mut clear = String::from("");
+    let mut i = urls.len() - 1;
+    while i >= 0 {
+        let day = pg_ymd(wall[i]);
+        if i == urls.len() - 1 || pg_ymd(wall[i + 1]) != day {
+            body.push_str(&format!("<div class=\"dh\">{}</div><div class=\"cd\">", pg_day_label(day, today)));
+        }
+        let last = i == 0 || pg_ymd(wall[i - 1]) != day;
+        let mut t = titles[i].clone();
+        if t.len() == 0 {
+            t = pg_host(&urls[i]);
+        }
+        let hm = pg_hm(wall[i]);
+        body.push_str(&format!("<a class=\"rw{}\" href=\"{}\"><span class=\"tm\">{}:{}</span>{}<span class=\"tt\">{}<span>{}</span></span></a>",
+            if last { " l" } else { "" }, pg_esc(&urls[i]), pg_two(hm / 100), pg_two(hm % 100),
+            pg_chip(i as i32, &urls[i], ""), pg_esc(&t), pg_esc(&pg_short(&urls[i]))));
+        if last {
+            body.push_str("</div>");
+        }
+        i -= 1;
+    }
+    if urls.len() == 0 {
+        body = pg_empty(icon, "Chưa có lịch sử duyệt web", "");
+    } else {
+        clear = String::from("<a class=\"x\" href=\"fer://xoa-lich-su\">Xóa lịch sử</a>");
+    }
+    k.push(String::from("title")); v.push(String::from("Lịch sử"));
+    k.push(String::from("heading")); v.push(String::from("Lịch sử"));
+    k.push(String::from("on1")); v.push(String::from(" on"));
+    k.push(String::from("clear")); v.push(clear);
+    k.push(String::from("body")); v.push(body);
+    return pg_fill(pagedata::pg_tpl_history(), &*k, &*v);
+}
+
+pub fn pg_bookmarks(k: &mut Vec<String>, v: &mut Vec<String>, urls: &Vec<String>, icon: &str) -> String {
+    let mut body = String::from("");
+    if urls.len() == 0 {
+        body = pg_empty(icon, "Chưa có dấu trang", "<div>Nhấn ngôi sao trên ô địa chỉ để lưu trang</div>");
+    } else {
+        body.push_str("<div class=\"cd\">");
+        let mut i = 0;
+        while i < urls.len() {
+            body.push_str(&format!("<a class=\"rw{}\" href=\"{}\">{}<span class=\"tt tt2\">{}</span></a>",
+                if i == urls.len() - 1 { " l" } else { "" }, pg_esc(&urls[i]), pg_chip(i as i32, &urls[i], "fv2 "), pg_esc(&pg_short(&urls[i]))));
+            i += 1;
+        }
+        body.push_str("</div>");
+    }
+    k.push(String::from("title")); v.push(String::from("Dấu trang"));
+    k.push(String::from("heading")); v.push(String::from("Dấu trang"));
+    k.push(String::from("on2")); v.push(String::from(" on"));
+    k.push(String::from("clear")); v.push(String::from(""));
+    k.push(String::from("body")); v.push(body);
+    return pg_fill(pagedata::pg_tpl_history(), &*k, &*v);
+}

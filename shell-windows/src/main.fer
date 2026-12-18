@@ -171,6 +171,7 @@ struct Shell {
     hl_url: Vec<String>, // session history log, oldest first
     hl_title: Vec<String>,
     hl_tick: Vec<i64>,
+    hl_wall: Vec<i64>, // local time packed ((y*100+m)*100+d)*10000+h*100+mi
     dl_open: bool,
     dl_sel: i32, // keyboard-selected visible row, -1 = none
     dl_top: i32, // first visible row
@@ -325,6 +326,7 @@ fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
         hl_url: Vec::new(),
         hl_title: Vec::new(),
         hl_tick: Vec::new(),
+        hl_wall: Vec::new(),
         dl_open: false,
         dl_sel: -1,
         dl_top: 0,
@@ -1060,11 +1062,11 @@ fn sh_newtab_html(sh: &Shell) -> String {
 
 // 48px Lucide icon as an RGB PNG data: URL (the engine does not draw
 // stroked inline SVG): alpha bitmap tinted fg over a flat bg.
-fn sh_icon_data_url(sh: &Shell, key: &str, fg: i64, bg: i64) -> String {
+fn sh_icon_data_url(sh: &Shell, key: &str, size: i32, fg: i64, bg: i64) -> String {
     let mut found = -1;
     let mut k = 0;
     while k < sh.ico_key.len() {
-        if sh.ico_px[k] == 48 && sh.ico_sc[k] == 100 && sh.ico_key[k] == key {
+        if sh.ico_px[k] == size && sh.ico_sc[k] == 100 && sh.ico_key[k] == key {
             found = k;
             k = sh.ico_key.len();
         }
@@ -1076,7 +1078,7 @@ fn sh_icon_data_url(sh: &Shell, key: &str, fg: i64, bg: i64) -> String {
     let off = sh.ico_off[found];
     let mut px: Vec<u8> = Vec::new();
     let mut i = 0;
-    while i < 48 * 48 {
+    while i < size * size {
         let a = sh.ico_alpha[off + i] as i64;
         let mut sft = 16;
         while sft >= 0 {
@@ -1088,7 +1090,7 @@ fn sh_icon_data_url(sh: &Shell, key: &str, fg: i64, bg: i64) -> String {
         }
         i += 1;
     }
-    let png = ferbrowser::png::png_encode_rgb(48, 48, &px);
+    let png = ferbrowser::png::png_encode_rgb(size, size, &px);
     let digits = "0123456789ABCDEF";
     let mut out = String::from("data:image/png,");
     i = 0;
@@ -1102,12 +1104,60 @@ fn sh_icon_data_url(sh: &Shell, key: &str, fg: i64, bg: i64) -> String {
     return out;
 }
 
+// Local time packed as ((y*100+m)*100+d)*10000 + h*100 + mi.
+fn sh_wall_now(sh: &mut Shell) -> i64 {
+    let a = win32::win_words_addr(&mut sh.scratch) + 2300;
+    let _r = win32::win_call1(sh.api.get_local_time, a);
+    let ym = win32::win_words_peek32(&mut sh.scratch, 2300);
+    let dd = win32::win_words_peek32(&mut sh.scratch, 2304);
+    let hm = win32::win_words_peek32(&mut sh.scratch, 2308);
+    let y = ym & 65535;
+    let mo = (ym >> 16) & 65535;
+    let d = (dd >> 16) & 65535;
+    let h = hm & 65535;
+    let mi = (hm >> 16) & 65535;
+    let c100: i64 = 100;
+    let c10k: i64 = 10000;
+    return ((y * c100 + mo) * c100 + d) * c10k + h * c100 + mi;
+}
+
+// Sidebar icon for the history/bookmark pages (tinted, flat bg).
+fn sh_side_icon(sh: &Shell, key: &str, size: i32, on: bool) -> String {
+    let fg = if on { sh.th.accent } else { sh.th.text };
+    let bg = if on { sh.th.accent_soft } else { sh.th.toolbar };
+    return format!("<img width=\"{}\" height=\"{}\" src=\"{}\">", size, size, sh_icon_data_url(&*sh, key, size, fg, bg));
+}
+
+fn sh_hist_vars(sh: &Shell, k: &mut Vec<String>, v: &mut Vec<String>, h_on: bool) {
+    sh_page_vars(&sh.th, &mut *k, &mut *v);
+    k.push(String::from("i_history")); v.push(sh_side_icon(&*sh, "history", 16, h_on));
+    k.push(String::from("i_bookmark")); v.push(sh_side_icon(&*sh, "bookmark", 16, !h_on));
+    k.push(String::from("i_download")); v.push(sh_side_icon(&*sh, "download", 20, false));
+}
+
+fn sh_history_html(sh: &mut Shell) -> String {
+    let now = sh_wall_now(&mut *sh);
+    let mut k: Vec<String> = Vec::new();
+    let mut v: Vec<String> = Vec::new();
+    sh_hist_vars(&*sh, &mut k, &mut v, true);
+    let icon = sh_icon_data_url(&*sh, "history", 16, sh.th.accent, sh.th.accent_soft);
+    return pages::pg_history(&mut k, &mut v, &sh.hl_url, &sh.hl_title, &sh.hl_wall, now, &icon);
+}
+
+fn sh_bookmarks_html(sh: &Shell) -> String {
+    let mut k: Vec<String> = Vec::new();
+    let mut v: Vec<String> = Vec::new();
+    sh_hist_vars(&*sh, &mut k, &mut v, false);
+    let icon = sh_icon_data_url(&*sh, "bookmark", 16, sh.th.accent, sh.th.accent_soft);
+    return pages::pg_bookmarks(&mut k, &mut v, &sh.bookmarks, &icon);
+}
+
 // Load-error page (spec screen 07) for a loader error string.
 fn sh_error_page(sh: &Shell, url: &str, detail: &str) -> String {
     let kind = pages::pg_err_kind(detail);
     let bg = if kind == 2 { sh.th.error_soft } else { sh.th.page };
     let fg = if kind == 2 { sh.th.error } else { sh.th.text2 };
-    let icon = sh_icon_data_url(&*sh, pages::pg_err_icon(kind), fg, bg);
+    let icon = sh_icon_data_url(&*sh, pages::pg_err_icon(kind), 48, fg, bg);
     let mut k: Vec<String> = Vec::new();
     let mut v: Vec<String> = Vec::new();
     sh_page_vars(&sh.th, &mut k, &mut v);
@@ -1513,10 +1563,13 @@ fn sh_hlog_add(sh: &mut Shell, url: &str) {
         sh.hl_url.remove(0);
         sh.hl_title.remove(0);
         sh.hl_tick.remove(0);
+        sh.hl_wall.remove(0);
     }
     sh.hl_url.push(url.clone());
     sh.hl_title.push(sh.tab_title[sh.active].clone());
     sh.hl_tick.push(win32::win_call0(sh.api.get_tick_count64));
+    let wall = sh_wall_now(&mut *sh);
+    sh.hl_wall.push(wall);
 }
 
 fn sh_navigate(
@@ -1541,6 +1594,21 @@ fn sh_navigate_inner(
     if url == "fer://search" {
         // newtab search box: focus the address bar, no navigation
         sh_focus_addr(&mut *sh);
+        return;
+    }
+    if url == "fer://tai-xuong" {
+        sh.menu_open = false;
+        sh.dl_open = true;
+        sh.dl_sel = -1;
+        sh.dirty = true;
+        return;
+    }
+    if url == "fer://xoa-lich-su" {
+        sh.hl_url = Vec::new();
+        sh.hl_title = Vec::new();
+        sh.hl_tick = Vec::new();
+        sh.hl_wall = Vec::new();
+        sh_navigate_inner(&mut *sh, &mut *page, font, "fer://lich-su", false, depth);
         return;
     }
     sh.menu_open = false;
@@ -1617,7 +1685,17 @@ fn sh_navigate_inner(
             }
         }
     } else {
-        let r = sh_fetch_local(&*sh, &url);
+        // ponytail: history is session-only (sh.hl_*, no disk persistence), bookmarks are
+        // in-memory; no search box, per-row actions or folders. Add with a profile store.
+        let is_hist = url == "fer://lich-su";
+        let is_bm = url == "fer://dau-trang";
+        let r = if is_hist {
+            FetchRes { ok: true, url: url.clone(), html: sh_history_html(&mut *sh), status: String::from("built-in page") }
+        } else if is_bm {
+            FetchRes { ok: true, url: url.clone(), html: sh_bookmarks_html(&*sh), status: String::from("built-in page") }
+        } else {
+            sh_fetch_local(&*sh, &url)
+        };
         if r.url.len() > 0 {
             final_url = r.url.clone();
         }
@@ -1629,6 +1707,9 @@ fn sh_navigate_inner(
             sh_lh(&*sh) as f64,
             PUMP_MS,
         );
+        if is_hist || is_bm {
+            ferbrowser::webhost::web_page_load_finish(&mut page.wp, 0);
+        }
     }
     sh_log_t(&*sh, "doc-css-done");
     sh.load_pct = 45;
@@ -2243,7 +2324,7 @@ fn sh_menu_top() -> i32 {
 }
 
 fn sh_menu_enabled(code: i32) -> bool {
-    return code == 0 || code == 6 || code == 8 || code == 101 || code == 102 || code == 3 || code == 10 || code == 11 || code >= 110;
+    return code == 0 || code == 2 || code == 4 || code == 6 || code == 8 || code == 101 || code == 102 || code == 3 || code == 10 || code == 11 || code >= 110;
 }
 
 fn sh_menu_row_on(i: i32) -> bool {
@@ -3620,6 +3701,10 @@ fn sh_menu_activate(
 ) -> bool {
     if code == 0 {
         sh_new_tab(&mut *sh, &mut *page, font, "about:home");
+    } else if code == 2 {
+        sh_new_tab(&mut *sh, &mut *page, font, "fer://lich-su");
+    } else if code == 4 {
+        sh_new_tab(&mut *sh, &mut *page, font, "fer://dau-trang");
     } else if code == 6 {
         sh.menu_open = false;
         sh_find_open(&mut *sh, &*page, font);
@@ -3777,6 +3862,16 @@ fn sh_on_key(
         // Ctrl+F
         sh.menu_open = false;
         sh_find_open(&mut *sh, &*page, font);
+        return true;
+    }
+    if ctrl && vk == 72 {
+        // Ctrl+H
+        sh_new_tab(&mut *sh, &mut *page, font, "fer://lich-su");
+        return true;
+    }
+    if ctrl && vk == 79 && (win32::win_call1(sh.api.get_key_state, 16) & 32768) != 0 {
+        // Ctrl+Shift+O
+        sh_new_tab(&mut *sh, &mut *page, font, "fer://dau-trang");
         return true;
     }
     if ctrl && vk == 74 {

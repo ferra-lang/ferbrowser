@@ -778,6 +778,7 @@ pub struct WinApi {
     get_module_handle: i64,
     sleep: i64,
     get_tick_count64: i64,
+    get_local_time: i64,
     get_current_thread_id: i64,
     create_mutex: i64,
     wait_single: i64,
@@ -824,6 +825,7 @@ fn win_api_blank() -> WinApi {
         get_module_handle: 0,
         sleep: 0,
         get_tick_count64: 0,
+        get_local_time: 0,
         get_current_thread_id: 0,
         create_mutex: 0,
         wait_single: 0,
@@ -871,6 +873,7 @@ fn win_api_copy(api: &WinApi) -> WinApi {
         get_module_handle: api.get_module_handle,
         sleep: api.sleep,
         get_tick_count64: api.get_tick_count64,
+        get_local_time: api.get_local_time,
         get_current_thread_id: api.get_current_thread_id,
         create_mutex: api.create_mutex,
         wait_single: api.wait_single,
@@ -1099,6 +1102,12 @@ pub fn win_bootstrap() -> WinApi {
         &mut scratch,
         kernel32,
         "GetTickCount64",
+    );
+    api.get_local_time = win_require(
+        &mut api,
+        &mut scratch,
+        kernel32,
+        "GetLocalTime",
     );
 
     api.get_current_thread_id = win_require(
