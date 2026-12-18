@@ -18,6 +18,9 @@ else {
     try { Invoke-WebRequest -UseBasicParsing "https://curl.se/ca/cacert.pem" -OutFile $caDst }
     catch { Write-Warning "Could not download cacert.pem; HTTPS sites whose root CA is missing from the Windows store will fail." }
 }
+# Window icon fallback (the exe also embeds it): same file as assets/ferbrowser.ico.
+$ico = Join-Path $PSScriptRoot "ferbrowser.ico"
+if (Test-Path $ico) { Copy-Item -Force $ico (Join-Path $dstDir "ferbrowser.ico") }
 $shell = New-Object -ComObject WScript.Shell
 foreach ($dir in @([Environment]::GetFolderPath("Desktop"),
                    (Join-Path ([Environment]::GetFolderPath("StartMenu")) "Programs"))) {

@@ -502,6 +502,56 @@ pub fn win_exe_dir(api: &WinApi) -> String {
     }
     return dir;
 }
+// Window icon for hIcon (small = false: SM_CXICON) / hIconSm
+// (small = true: SM_CXSMICON): the RT_GROUP_ICON id 1 resource
+// that ferra embeds from `[windows] icon` (ferra.toml), sized by
+// GetSystemMetrics; if the exe has none, `ferbrowser.ico` next to
+// the exe (LR_LOADFROMFILE). 0 when neither works (default icon).
+pub fn win_load_icon(api: &WinApi, hinstance: i64, small: bool) -> i64 {
+    if api.load_library == 0 || api.get_proc == 0 {
+        return 0;
+    }
+    let mut scratch = win_words_new(512);
+    let u32m = win_call1(api.load_library, win_words_put_cstr(&mut scratch, 0, "user32.dll"));
+    let metrics = win_resolve(api, &mut scratch, u32m, "GetSystemMetrics");
+    let load = win_resolve(api, &mut scratch, u32m, "LoadImageW");
+    if metrics == 0 || load == 0 {
+        return 0;
+    }
+    // SM_CXICON 11, SM_CYICON 12, SM_CXSMICON 49, SM_CYSMICON 50.
+    let mut cx = win_call1(metrics, 11);
+    let mut cy = win_call1(metrics, 12);
+    if small {
+        cx = win_call1(metrics, 49);
+        cy = win_call1(metrics, 50);
+    }
+    // IMAGE_ICON 1, MAKEINTRESOURCE(1), LR_DEFAULTCOLOR 0.
+    let mut args: Vec<i64> = Vec::new();
+    args.push(hinstance);
+    args.push(1);
+    args.push(1);
+    args.push(cx);
+    args.push(cy);
+    args.push(0);
+    let mut icon = win_call(load, &args);
+    if icon == 0 {
+        // ponytail: win_exe_dir is ANSI-per-byte; a non-ASCII install path misses the fallback.
+        let mut path = win_exe_dir(api);
+        path.push_str("ferbrowser.ico");
+        let wpath = win_words_put_wstr(&mut scratch, 64, &path);
+        // LR_LOADFROMFILE 0x10; the file is parsed by size like the resource.
+        let mut fargs: Vec<i64> = Vec::new();
+        fargs.push(0);
+        fargs.push(wpath);
+        fargs.push(1);
+        fargs.push(cx);
+        fargs.push(cy);
+        fargs.push(16);
+        icon = win_call(load, &fargs);
+    }
+    return icon;
+}
+
 // ---- PE parsing ---------------------------------------------------
 
 fn win_anchor() -> i64 {

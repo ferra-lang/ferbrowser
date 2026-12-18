@@ -9,3 +9,8 @@ ferbrowser = { path = ".." }
 [[bin]]
 name = "ferbrowser"
 path = "src/main.fer"
+
+# Window/exe icon: ferra embeds this .ico as .rsrc (icon id 1).
+# To change the logo, replace assets/ferbrowser.ico and rebuild.
+[windows]
+icon = "../assets/ferbrowser.ico"

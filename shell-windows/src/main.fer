@@ -2196,6 +2196,10 @@ fn sh_create_window(sh: &mut Shell) -> bool {
         wc + 24,
         hinstance,
     );
+    let icon_big = win32::win_load_icon(&sh.api, hinstance, false);
+    let icon_small = win32::win_load_icon(&sh.api, hinstance, true);
+    win32::win_words_poke64(&mut sh.scratch, wc + 32, icon_big);
+    win32::win_words_poke64(&mut sh.scratch, wc + 72, icon_small);
     let cursor_arrow = sh.cursor_arrow;
     win32::win_words_poke64(
         &mut sh.scratch,

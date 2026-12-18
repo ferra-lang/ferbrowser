@@ -34,6 +34,10 @@ the shell on any host. The shell itself only runs on Windows:
 `win_bootstrap` scans its own PE image, which does not exist in a
 Linux/macOS build.
 
+## Logo
+
+Change logo: replace `../assets/ferbrowser.ico` and rebuild (`ferra build --target windows-x86_64`); no code changes. The `[windows] icon` key in `ferra.toml` embeds it into the exe (icon id 1: Explorer, taskbar, Alt+Tab); the shell also loads it with `LoadImageW` for the window class, falling back to `ferbrowser.ico` next to the exe (`packaging/install.ps1` copies it there).
+
 ## How it works
 
 ### Bootstrapping Win32 without FFI (`src/win32.fer`)
