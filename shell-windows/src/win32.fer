@@ -779,6 +779,10 @@ pub struct WinApi {
     sleep: i64,
     get_tick_count64: i64,
     get_local_time: i64,
+    move_file: i64,
+    close_handle: i64,
+    write_file: i64,
+    create_file: i64,
     get_current_thread_id: i64,
     create_mutex: i64,
     wait_single: i64,
@@ -826,6 +830,10 @@ fn win_api_blank() -> WinApi {
         sleep: 0,
         get_tick_count64: 0,
         get_local_time: 0,
+        move_file: 0,
+        close_handle: 0,
+        write_file: 0,
+        create_file: 0,
         get_current_thread_id: 0,
         create_mutex: 0,
         wait_single: 0,
@@ -874,6 +882,10 @@ fn win_api_copy(api: &WinApi) -> WinApi {
         sleep: api.sleep,
         get_tick_count64: api.get_tick_count64,
         get_local_time: api.get_local_time,
+        move_file: api.move_file,
+        close_handle: api.close_handle,
+        write_file: api.write_file,
+        create_file: api.create_file,
         get_current_thread_id: api.get_current_thread_id,
         create_mutex: api.create_mutex,
         wait_single: api.wait_single,
@@ -1108,6 +1120,30 @@ pub fn win_bootstrap() -> WinApi {
         &mut scratch,
         kernel32,
         "GetLocalTime",
+    );
+    api.move_file = win_require(
+        &mut api,
+        &mut scratch,
+        kernel32,
+        "MoveFileExW",
+    );
+    api.close_handle = win_require(
+        &mut api,
+        &mut scratch,
+        kernel32,
+        "CloseHandle",
+    );
+    api.write_file = win_require(
+        &mut api,
+        &mut scratch,
+        kernel32,
+        "WriteFile",
+    );
+    api.create_file = win_require(
+        &mut api,
+        &mut scratch,
+        kernel32,
+        "CreateFileW",
     );
 
     api.get_current_thread_id = win_require(

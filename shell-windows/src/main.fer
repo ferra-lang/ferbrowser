@@ -60,6 +60,8 @@ const WS_OVERLAPPEDWINDOW: i64 = 13565952; // 0xCF0000
 const CW_USEDEFAULT: i64 = -2147483648i64;
 
 const SW_SHOWNORMAL: i64 = 1;
+const SW_SHOWNOACTIVATE: i64 = 4;
+const WS_EX_BG: i64 = 134217856; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW (test-only --bg window)
 
 const PM_REMOVE: i64 = 1;
 
@@ -187,6 +189,9 @@ struct Shell {
     load_err: bool,
     // Packed buffers (see win32.fer header).
     fb: Vec<i64>,
+    dump_due: i64, // tick when the idle dump is due (0 = none)
+    dump: String, // --dump=<path> (tests only): write the presented framebuffer as BMP
+    bg: bool, // --bg (tests only): off-screen window, never takes focus
     fb_w: i32,
     fb_h: i32,
     scratch: Vec<i64>,
@@ -341,6 +346,9 @@ fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
         load_ms: 0,
         load_err: false,
         fb: win32::win_words_new(8),
+        dump_due: 0,
+        dump: String::from(""),
+        bg: false,
         fb_w: 0,
         fb_h: 0,
         scratch: win32::win_words_new(4096),
@@ -2856,6 +2864,61 @@ fn sh_frame(
     if got {
         win32::win_unlock(&sh.api, lock);
     }
+    if sh.dump.len() > 0 {
+        sh.dump_due = win32::win_call0(sh.api.get_tick_count64) + 700;
+    }
+}
+
+// Test-only (--dump=<path>, ASCII path): the presented framebuffer, chrome
+// included, at physical pixels, as a top-down 32bpp BMP. Written to <path>.tmp
+// then MoveFileExW'd over <path>, so a reader never sees a half-written file.
+// X byte is whatever the framebuffer holds (0): readers must ignore alpha.
+// ponytail: dumped 700 ms after the last frame (idle), test runs only; never on by default.
+fn sh_dump(sh: &mut Shell) {
+    let w = sh.fb_w;
+    let h = sh.fb_h;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let mut s = win32::win_words_new(2048);
+    let tmp = format!("{}.tmp", sh.dump);
+    let a = win32::win_words_put_wstr(&mut s, 0, &tmp);
+    let c = win32::win_words_put_wstr(&mut s, 1024, &sh.dump);
+    // BITMAPFILEHEADER (14) + BITMAPINFOHEADER (40) at s+1536: top-down 32bpp.
+    let hp = win32::win_words_addr(&mut s) + 1536;
+    win32::win_words_poke16(&mut s, 1536, 19778);
+    win32::win_words_poke32(&mut s, 1538, 54 + w * h * 4);
+    win32::win_words_poke32(&mut s, 1542, 0);
+    win32::win_words_poke32(&mut s, 1546, 54);
+    win32::win_words_poke32(&mut s, 1550, 40);
+    win32::win_words_poke32(&mut s, 1554, w);
+    win32::win_words_poke32(&mut s, 1558, 0 - h);
+    win32::win_words_poke16(&mut s, 1562, 1);
+    win32::win_words_poke16(&mut s, 1564, 32);
+    win32::win_words_poke32(&mut s, 1566, 0);
+    win32::win_words_poke32(&mut s, 1570, w * h * 4);
+    win32::win_words_poke32(&mut s, 1574, 0);
+    win32::win_words_poke32(&mut s, 1578, 0);
+    win32::win_words_poke32(&mut s, 1582, 0);
+    win32::win_words_poke32(&mut s, 1586, 0);
+    let mut args: Vec<i64> = Vec::new();
+    args.push(a);
+    args.push(1073741824); // GENERIC_WRITE
+    args.push(0);
+    args.push(0);
+    args.push(2); // CREATE_ALWAYS
+    args.push(128); // FILE_ATTRIBUTE_NORMAL
+    args.push(0);
+    let fh = win32::win_call(sh.api.create_file, &args);
+    if fh == 0 || fh == -1 {
+        return;
+    }
+    let wr = win32::win_words_addr(&mut s) + 1800;
+    let _a = win32::win_call5(sh.api.write_file, fh, hp, 54, wr, 0);
+    let pix = win32::win_words_addr(&mut sh.fb);
+    let _b = win32::win_call5(sh.api.write_file, fh, pix, (w * h * 4) as i64, wr, 0);
+    let _c = win32::win_call1(sh.api.close_handle, fh);
+    let _mv = win32::win_call3(sh.api.move_file, a, c, 1);
 }
 
 fn sh_update_window_title(sh: &mut Shell) {
@@ -2894,6 +2957,20 @@ fn sh_update_window_title(sh: &mut Shell) {
 }
 
 // ---- window creation ------------------------------------------------
+
+// --bg: test-only. Window at (-32000,-32000), no-activate tool window,
+// SW_SHOWNOACTIVATE and no SetFocus, so test runs never touch the user's desktop.
+fn sh_arg_bg() -> bool {
+    let args = std::env::args();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--bg" {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
 
 fn sh_create_window(sh: &mut Shell) -> bool {
     if sh.api.set_process_dpi_aware != 0 {
@@ -2964,12 +3041,13 @@ fn sh_create_window(sh: &mut Shell) -> bool {
         return false;
     }
     let mut args: Vec<i64> = Vec::new();
-    args.push(0); // dwExStyle
+    sh.bg = sh_arg_bg();
+    args.push(if sh.bg { WS_EX_BG } else { 0 }); // dwExStyle
     args.push(class_name);
     args.push(title);
     args.push(WS_OVERLAPPEDWINDOW);
-    args.push(CW_USEDEFAULT);
-    args.push(CW_USEDEFAULT);
+    args.push(if sh.bg { -32000 } else { CW_USEDEFAULT });
+    args.push(if sh.bg { -32000 } else { CW_USEDEFAULT });
     args.push(1280);
     args.push(860);
     args.push(0); // hWndParent
@@ -2984,10 +3062,12 @@ fn sh_create_window(sh: &mut Shell) -> bool {
     let _show = win32::win_call2(
         sh.api.show_window,
         sh.hwnd,
-        SW_SHOWNORMAL,
+        if sh.bg { SW_SHOWNOACTIVATE } else { SW_SHOWNORMAL },
     );
     let _upd = win32::win_call1(sh.api.update_window, sh.hwnd);
-    let _focus = win32::win_call1(sh.api.set_focus, sh.hwnd);
+    if !sh.bg {
+        let _focus = win32::win_call1(sh.api.set_focus, sh.hwnd);
+    }
     sh_read_client(&mut *sh);
     return true;
 }
@@ -3736,7 +3816,9 @@ fn sh_on_click(
     x: i32,
     y: i32,
 ) -> bool {
-    let _focus = win32::win_call1(sh.api.set_focus, sh.hwnd);
+    if !sh.bg {
+        let _focus = win32::win_call1(sh.api.set_focus, sh.hwnd);
+    }
     if y < theme::CHROME_H {
         let id = sh_hit(&*sh, x, y);
         if id >= 11 && id <= 18 {
@@ -4380,6 +4462,10 @@ fn sh_app_main(shared: i64) -> i32 {
             sh.theme_mode = 0;
         } else if args[ai] == "--theme=system" {
             sh.theme_mode = 2;
+        } else if args[ai].len() > 7 && ferbrowser::bytes::byt_substr(&args[ai], 0, 7) == "--dump=" {
+            sh.dump = ferbrowser::bytes::byt_substr(&args[ai], 7, args[ai].len());
+        } else if args[ai] == "--bg" {
+            sh.bg = true;
         } else if args[ai] == "--demo-downloads" {
             // Sample rows for screenshots / manual checks (no download engine yet).
             sh_dl_add(&mut sh, "logo.svg", 1048576, 419430, 1, 0);
@@ -4436,6 +4522,10 @@ fn sh_app_main(shared: i64) -> i32 {
             break;
         }
         let tick = win32::win_call0(sh.api.get_tick_count64);
+        if sh.dump_due > 0 && tick >= sh.dump_due {
+            sh.dump_due = 0;
+            sh_dump(&mut sh);
+        }
         if sh.pending_w > 0 && tick - sh.pending_since >= 90 {
             let w = sh.pending_w;
             let h = sh.pending_h;
