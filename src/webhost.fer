@@ -5633,7 +5633,11 @@ pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
     web_host_prefetch_clear(&mut vm.host);
     net_trace("pump-start");
     web_pump(&mut *vm, pump_budget_ms, 10000);
+    // The load-time cap must not outlive the load: it zeroes step_limit, which made every later
+    // click/input/submit listener throw "Script step limit exceeded" (google search never submitted).
     vm.deadline_ns = 0;
+    vm.step_limit = 200000000;
+    vm.steps = 0;
     net_trace("pump-done");
 }
 
@@ -6037,7 +6041,9 @@ pub fn web_page_is_text_input(page: &WebPage, node: i32) -> bool {
     if node < 0 || node >= page.vm.host.doc.kinds.len() {
         return false;
     }
-    return web_is_text_input(&page.vm, node);
+    // google.com's search box is a <textarea rows=1>, not an <input>
+    return web_is_text_input(&page.vm, node) ||
+        (page.vm.host.doc.kinds[node] == 2 && page.vm.host.doc.names[node] == "textarea");
 }
 
 // Append one code point (cp >= 0) or delete the last one (cp < 0) of the
@@ -6066,7 +6072,12 @@ pub fn web_page_input_edit(page: &mut WebPage, node: i32, cp: i32) {
     }
     let next = byt_to_string(&buf);
     web_set_control_value(&mut page.vm, node, &next);
-    web_dom_set_attr(&mut page.vm.host, node, "value", &next);
+    if page.vm.host.doc.names[node] == "textarea" {
+        // the painter shows a textarea's child text, not a value attribute
+        web_set_text_content(&mut page.vm, node, &next);
+    } else {
+        web_dom_set_attr(&mut page.vm.host, node, "value", &next);
+    }
     web_fire(&mut page.vm, node, "input", true, false);
     web_drain_microtasks(&mut page.vm);
 }
@@ -7628,6 +7639,21 @@ fn web_form_enter_in_input_uses_first_submit_button() {
 }
 
 #[test]
+fn web_form_textarea_search_box_types_and_submits() {
+    let mut page = web_test_page(
+        "<body><form id=f action=/search method=GET><textarea id=q name=q rows=1></textarea><input id=b type=submit name=btnK value=Go></form></body>");
+    let q = dom_by_id(&page.vm.host.doc, "q");
+    assert!(web_page_is_text_input(&page, q));
+    web_test_type(&mut page, "q", "ferra lang!");
+    web_page_input_edit(&mut page, q, -1);
+    assert_eq!(web_control_value(&page.vm, q), "ferra lang");
+    assert_eq!(dom_label_text(&page.vm.host.doc, q), "ferra lang");
+    web_test_enter(&mut page, "q");
+    assert_eq!(web_page_take_nav_url(&mut page),
+               "https://example.test/search?q=ferra+lang&btnK=Go");
+}
+
+#[test]
 fn web_form_prevent_default_blocks_navigation() {
     let mut page = web_test_page(
         "<body><form id=f action=/s><input id=q name=q value=a><button id=b>go</button></form></body>");
@@ -7699,4 +7725,12 @@ fn web_weakref_stub_and_script_deadline() {
     assert_eq!(page.vm.deadline_ns, 0);
     assert_eq!(page.vm.step_limit, 0);
     assert!(page.vm.console_buf.len() > 0);
+}
+
+#[test]
+fn web_run_page_restores_step_limit_after_deadline() {
+    // page construction runs web_run_page: the runaway script trips the 5 s cap (~5 s test)
+    let mut page = web_test_page("<body><script>for (;;) {}</script></body>");
+    assert_eq!(page.vm.step_limit, 200000000);
+    assert_eq!(web_test_eval(&mut page, "[1, 2].join('+')"), "1+2");
 }
