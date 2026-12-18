@@ -726,6 +726,7 @@ pub fn lod_load_full_into(client: &mut HttpClient, raw_url: &str,
         net_trace("css-fetch-done");
         let cs = sty_compute_cached(&doc, &sheet_nodes, &sheet_css, "", vw, vh, &mut style_cache);
         net_trace("style-compute-done");
+        net_trace(&format!("style-stats parse_ms={} walk_ms={} elements={} resolved={} shared={} rule_hits={} bloom_checks={} bloom_rejects={}", cs.parse_ms, cs.walk_ms, cs.element_count, cs.resolved_elems, cs.shared_elems, cs.matched_rule_hits, cs.bloom_checks, cs.bloom_rejects));
         // Images.
         if with_images {
             lod_prefetch_images(&mut *client, &doc, &base,
