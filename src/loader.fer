@@ -438,6 +438,104 @@ pub fn lod_image_one(client: &mut HttpClient, base: &Url,
 }
 
 // Load a page: document + external CSS + images.
+pub fn lod_script_kind(doc: &Document, node: i32) -> i32 {
+    // 0 classic, 1 defer, 2 async, 3 skip, 4 module (deferred),
+    // 5 importmap, 6 async module
+    let type_attr = css_lower(&css_trim(
+        &dom_get_attr(doc, node, "type")));
+    let has_src = dom_get_attr(doc, node, "src").len() > 0;
+    if type_attr == "importmap" {
+        return 5;
+    }
+    if type_attr == "module" {
+        if has_src && dom_has_attr(doc, node, "async") {
+            return 6;
+        }
+        return 4;
+    }
+    if type_attr.len() > 0 && type_attr != "text/javascript" &&
+       type_attr != "application/javascript" &&
+       type_attr != "text/ecmascript" &&
+       type_attr != "application/ecmascript" {
+        return 3;
+    }
+    if dom_has_attr(doc, node, "nomodule") {
+        return 3;
+    }
+    if has_src && dom_has_attr(doc, node, "async") {
+        return 2;
+    }
+    if has_src && dom_has_attr(doc, node, "defer") {
+        return 1;
+    }
+    return 0;
+}
+
+
+// Prefetch script / module URLs on one h2 connection per origin
+// (same request contexts as the later sequential fetches).
+pub fn lod_prefetch_script_urls(client: &mut HttpClient, page_url: &str,
+                                urls: &Vec<String>, module: bool) {
+    if urls.len() < 2 {
+        return;
+    }
+    let origin = cmp_origin(page_url);
+    if !module {
+        net_client_set_context(&mut *client, page_url, &origin,
+                               "script", "no-cors", 0, 1);
+        net_prefetch(&mut *client, urls);
+        net_client_clear_context(&mut *client);
+        return;
+    }
+    let mut same: Vec<String> = Vec::new();
+    let mut cross: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < urls.len() {
+        if cmp_same_origin(page_url, &urls[i]) {
+            same.push(urls[i].clone());
+        } else {
+            cross.push(urls[i].clone());
+        }
+        i += 1;
+    }
+    net_client_set_context(&mut *client, page_url, &origin,
+                           "empty", "cors", 0, 1);
+    net_prefetch(&mut *client, &same);
+    net_client_clear_context(&mut *client);
+    net_client_set_context(&mut *client, page_url, &origin,
+                           "empty", "cors", 1, 1);
+    net_prefetch(&mut *client, &cross);
+    net_client_clear_context(&mut *client);
+}
+
+// Prefetch the external <script src> / module URLs that
+// web_run_page will request, right after the HTML is parsed
+// (it only re-checks the table: hits skip the network).
+pub fn lod_prefetch_scripts(client: &mut HttpClient, doc: &Document,
+                            base: &Url, page_url: &str) {
+    let scripts = dom_by_tag(doc, "script");
+    let mut classic: Vec<String> = Vec::new();
+    let mut module: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < scripts.len() && i < 128 {
+        let k = lod_script_kind(doc, scripts[i]);
+        let src = css_trim(&dom_get_attr(doc, scripts[i], "src"));
+        if src.len() > 0 && k != 3 && k != 5 {
+            let u = url_resolve(base, &src);
+            if u.valid == 1 {
+                if k == 4 || k == 6 {
+                    module.push(url_to_string(&u));
+                } else {
+                    classic.push(url_to_string(&u));
+                }
+            }
+        }
+        i += 1;
+    }
+    lod_prefetch_script_urls(&mut *client, page_url, &classic, false);
+    lod_prefetch_script_urls(&mut *client, page_url, &module, true);
+}
+
 pub fn lod_load(client: &mut HttpClient, raw_url: &str,
                 vw: f64, vh: f64) -> Page {
     return lod_load_opts(&mut *client, raw_url, vw, vh, true);
@@ -448,6 +546,16 @@ pub fn lod_load(client: &mut HttpClient, raw_url: &str,
 // images afterwards.
 pub fn lod_load_opts(client: &mut HttpClient, raw_url: &str,
                      vw: f64, vh: f64, with_images: bool) -> Page {
+    return lod_load_full(&mut *client, raw_url, vw, vh, with_images,
+                         false);
+}
+
+// with_scripts = true also prefetches the page's scripts and
+// modules right after the CSS prefetch and leaves them in the
+// client's prefetch table for web_run_page (which clears it).
+pub fn lod_load_full(client: &mut HttpClient, raw_url: &str,
+                     vw: f64, vh: f64, with_images: bool,
+                     with_scripts: bool) -> Page {
     let resp = net_fetch(&mut *client, raw_url);
     let empty_nodes: Vec<i32> = Vec::new();
     let empty_css: Vec<String> = Vec::new();
@@ -531,7 +639,7 @@ pub fn lod_load_opts(client: &mut HttpClient, raw_url: &str,
         // document order.
         let mut pf_urls: Vec<String> = Vec::new();
         let mut pi = 0;
-        while pi < links.len() && pi < lod_sheet_cap(&*client) {
+        while pi < links.len() && pf_urls.len() < lod_sheet_cap(&*client) {
             if lod_sheet_candidate(&doc, links[pi]) {
                 let pu = url_resolve(&base,
                     &dom_get_attr(&doc, links[pi], "href"));
@@ -546,6 +654,10 @@ pub fn lod_load_opts(client: &mut HttpClient, raw_url: &str,
                                "style", "no-cors", 0, 1);
         net_prefetch(&mut *client, &pf_urls);
         net_client_clear_context(&mut *client);
+        if with_scripts {
+            lod_prefetch_scripts(&mut *client, &doc, &base,
+                                 &resp.final_url.clone());
+        }
         let mut li = 0;
         while li < links.len() &&
               stats[0] + stats[1] < lod_sheet_cap(&*client) &&
@@ -609,7 +721,9 @@ pub fn lod_load_opts(client: &mut HttpClient, raw_url: &str,
             page.img_bytes = istats[3];
             page.mixed_blocked += istats[4];
         }
-        net_prefetch_clear(&mut *client);
+        if !with_scripts {
+            net_prefetch_clear(&mut *client);
+        }
         net_trace("images-done");
         page.sheet_nodes = sheet_nodes;
         page.sheet_css = sheet_css;
@@ -619,6 +733,26 @@ pub fn lod_load_opts(client: &mut HttpClient, raw_url: &str,
         page.images = images;
     }
     return page;
+}
+
+#[test]
+fn lod_script_kind_classes() {
+    let doc = html_parse("<script src=a.js></script><script defer src=b.js></script><script async src=c.js></script><script type=module src=d.js></script><script type=module async src=e.js></script><script type=importmap>{}</script><script type=text/x-tmpl>x</script><script nomodule src=f.js></script>");
+    let sc = dom_by_tag(&doc, "script");
+    assert_eq!(sc.len(), 8);
+    assert_eq!(lod_script_kind(&doc, sc[0]), 0);
+    assert_eq!(lod_script_kind(&doc, sc[1]), 1);
+    assert_eq!(lod_script_kind(&doc, sc[2]), 2);
+    assert_eq!(lod_script_kind(&doc, sc[3]), 4);
+    assert_eq!(lod_script_kind(&doc, sc[4]), 6);
+    assert_eq!(lod_script_kind(&doc, sc[5]), 5);
+    assert_eq!(lod_script_kind(&doc, sc[6]), 3);
+    assert_eq!(lod_script_kind(&doc, sc[7]), 3);
+    // Offline client: nothing to fetch, must not panic or leave context.
+    let mut client = net_client_new();
+    let base = url_parse("http://x.test/");
+    lod_prefetch_scripts(&mut client, &doc, &base, "http://x.test/");
+    assert_eq!(client.req_dest.len(), 0);
 }
 
 #[test]
