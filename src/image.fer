@@ -75,6 +75,34 @@ pub fn img_arena_find(images: &Images, node: i32) -> i32 {
     return -1;
 }
 
+// Decode and add to the arena. WebP decodes straight into the arena
+// (no per-byte copy of the pixels); the returned image's rgba is then
+// empty. Other formats: decode, then copy as img_arena_add.
+pub fn img_arena_decode(images: &mut Images, node: i32,
+                        data: &Vec<u8>) -> DecodedImage {
+    if data.len() >= 12 && (data[0] as i32) == 82 &&
+       (data[8] as i32) == 87 && (data[9] as i32) == 69 {
+        let wp = webp_decode_into(data, &mut images.pixels);
+        if wp.error.len() > 0 {
+            return img_fail(&wp.error.clone());
+        }
+        let mut done = img_blank();
+        done.w = wp.w;
+        done.h = wp.h;
+        done.format = String::from("webp");
+        images.node.push(node);
+        images.w.push(wp.w);
+        images.h.push(wp.h);
+        images.off.push(images.pixels.len() - wp.w * wp.h * 4);
+        return done;
+    }
+    let decoded = img_decode(data);
+    if decoded.error.len() == 0 {
+        img_arena_add(&mut *images, node, &decoded);
+    }
+    return decoded;
+}
+
 pub fn img_decode(data: &Vec<u8>) -> DecodedImage {
     if data.len() >= 8 && (data[0] as i32) == 137 &&
        (data[1] as i32) == 80 && (data[2] as i32) == 78 &&

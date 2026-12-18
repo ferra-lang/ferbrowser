@@ -1082,12 +1082,23 @@ fn vp8_adjust(st: &mut Vp8, outer: i32, q: i32, a: i32) -> i32 {
 }
 
 // kind: 0 sub-block edge, 1 macroblock edge, 2 simple filter.
+// ponytail: the two common paths (kind 0 / kind 1 without high edge
+// variance) are hand-inlined (clamp via if, floor shifts via bias): no
+// calls per pixel position. Other paths use vp8_adjust/vp8_sar.
 fn vp8_lf_pos(st: &mut Vp8, q: i32, a: i32, kind: i32, e: i32, il: i32, hvt: i32) {
     let p1 = st.pix[q - 2 * a] as i32;
     let p0 = st.pix[q - a] as i32;
     let q0 = st.pix[q] as i32;
     let q1 = st.pix[q + a] as i32;
-    if vp8_abs(p0 - q0) * 2 + (vp8_abs(p1 - q1) >> 1) > e {
+    let mut ad = p0 - q0;
+    if ad < 0 {
+        ad = 0 - ad;
+    }
+    let mut ad1 = p1 - q1;
+    if ad1 < 0 {
+        ad1 = 0 - ad1;
+    }
+    if ad * 2 + (ad1 >> 1) > e {
         return;
     }
     if kind == 2 {
@@ -1098,34 +1109,130 @@ fn vp8_lf_pos(st: &mut Vp8, q: i32, a: i32, kind: i32, e: i32, il: i32, hvt: i32
     let p2 = st.pix[q - 3 * a] as i32;
     let q2 = st.pix[q + 2 * a] as i32;
     let q3 = st.pix[q + 3 * a] as i32;
-    if vp8_abs(p3 - p2) > il || vp8_abs(p2 - p1) > il || vp8_abs(p1 - p0) > il ||
-       vp8_abs(q3 - q2) > il || vp8_abs(q2 - q1) > il || vp8_abs(q1 - q0) > il {
+    let nil = 0 - il;
+    let d32 = p3 - p2;
+    let d21 = p2 - p1;
+    let d10 = p1 - p0;
+    let e10 = q1 - q0;
+    let e21 = q2 - q1;
+    let e32 = q3 - q2;
+    if d32 > il || d32 < nil || d21 > il || d21 < nil || d10 > il || d10 < nil ||
+       e32 > il || e32 < nil || e21 > il || e21 < nil || e10 > il || e10 < nil {
         return;
     }
-    let hev = vp8_abs(p1 - p0) > hvt || vp8_abs(q1 - q0) > hvt;
-    if kind == 0 {
-        let adj = vp8_adjust(&mut *st, if hev { 1 } else { 0 }, q, a);
-    let aa = vp8_sar(adj + 1, 1);
-        if !hev {
-            st.pix[q + a] = (vp8_c8(q1 - 128 - aa) + 128) as u8;
-            st.pix[q - 2 * a] = (vp8_c8(p1 - 128 + aa) + 128) as u8;
-        }
-        return;
-    }
+    let nh = 0 - hvt;
+    let hev = d10 > hvt || d10 < nh || e10 > hvt || e10 < nh;
     if hev {
         vp8_adjust(&mut *st, 1, q, a);
         return;
     }
-    let w = vp8_c8(vp8_c8(p1 - q1) + 3 * (q0 - p0));
-    let a0 = vp8_c8(vp8_sar(27 * w + 63, 7));
-    st.pix[q] = (vp8_c8(q0 - 128 - a0) + 128) as u8;
-    st.pix[q - a] = (vp8_c8(p0 - 128 + a0) + 128) as u8;
-    let a1 = vp8_c8(vp8_sar(18 * w + 63, 7));
-    st.pix[q + a] = (vp8_c8(q1 - 128 - a1) + 128) as u8;
-    st.pix[q - 2 * a] = (vp8_c8(p1 - 128 + a1) + 128) as u8;
-    let a2 = vp8_c8(vp8_sar(9 * w + 63, 7));
-    st.pix[q + 2 * a] = (vp8_c8(q2 - 128 - a2) + 128) as u8;
-    st.pix[q - 3 * a] = (vp8_c8(p2 - 128 + a2) + 128) as u8;
+    if kind == 0 {
+        let p0s = p0 - 128;
+        let q0s = q0 - 128;
+        let mut x = 3 * (q0s - p0s);
+        if x < -128 {
+            x = -128;
+        } else if x > 127 {
+            x = 127;
+        }
+        let mut xb = x + 3;
+        if xb > 127 {
+            xb = 127;
+        }
+        let mut xa = x + 4;
+        if xa > 127 {
+            xa = 127;
+        }
+        let b = ((xb + 128) >> 3) - 16;
+        let aa = ((xa + 128) >> 3) - 16;
+        let mut nq = q0s - aa;
+        if nq < -128 {
+            nq = -128;
+        } else if nq > 127 {
+            nq = 127;
+        }
+        let mut np = p0s + b;
+        if np < -128 {
+            np = -128;
+        } else if np > 127 {
+            np = 127;
+        }
+        st.pix[q] = (nq + 128) as u8;
+        st.pix[q - a] = (np + 128) as u8;
+        let a2 = ((aa + 17) >> 1) - 8;
+        let mut nq1 = q1 - 128 - a2;
+        if nq1 < -128 {
+            nq1 = -128;
+        } else if nq1 > 127 {
+            nq1 = 127;
+        }
+        let mut np1 = p1 - 128 + a2;
+        if np1 < -128 {
+            np1 = -128;
+        } else if np1 > 127 {
+            np1 = 127;
+        }
+        st.pix[q + a] = (nq1 + 128) as u8;
+        st.pix[q - 2 * a] = (np1 + 128) as u8;
+        return;
+    }
+    let mut w = p1 - q1;
+    if w < -128 {
+        w = -128;
+    } else if w > 127 {
+        w = 127;
+    }
+    w = w + 3 * (q0 - p0);
+    if w < -128 {
+        w = -128;
+    } else if w > 127 {
+        w = 127;
+    }
+    let a0 = ((27 * w + 4159) >> 7) - 32;
+    let mut v = q0 - 128 - a0;
+    if v < -128 {
+        v = -128;
+    } else if v > 127 {
+        v = 127;
+    }
+    st.pix[q] = (v + 128) as u8;
+    v = p0 - 128 + a0;
+    if v < -128 {
+        v = -128;
+    } else if v > 127 {
+        v = 127;
+    }
+    st.pix[q - a] = (v + 128) as u8;
+    let a1 = ((18 * w + 4159) >> 7) - 32;
+    v = q1 - 128 - a1;
+    if v < -128 {
+        v = -128;
+    } else if v > 127 {
+        v = 127;
+    }
+    st.pix[q + a] = (v + 128) as u8;
+    v = p1 - 128 + a1;
+    if v < -128 {
+        v = -128;
+    } else if v > 127 {
+        v = 127;
+    }
+    st.pix[q - 2 * a] = (v + 128) as u8;
+    let a2 = ((9 * w + 4159) >> 7) - 32;
+    v = q2 - 128 - a2;
+    if v < -128 {
+        v = -128;
+    } else if v > 127 {
+        v = 127;
+    }
+    st.pix[q + 2 * a] = (v + 128) as u8;
+    v = p2 - 128 + a2;
+    if v < -128 {
+        v = -128;
+    } else if v > 127 {
+        v = 127;
+    }
+    st.pix[q - 3 * a] = (v + 128) as u8;
 }
 
 fn vp8_lf_edge(st: &mut Vp8, q: i32, across: i32, along: i32, n: i32,
@@ -1236,56 +1343,101 @@ fn vp8_clip8(v: i32) -> u8 {
     return t as u8;
 }
 
-fn vp8_to_rgba(st: &Vp8) -> Vec<u8> {
+// ponytail: the 9/3/3/1 chroma blend is done as a vertical 3:1 pass per
+// output row (au/av) then a horizontal 3:1 pass: same integers as the
+// 4-tap form, 4x fewer plane reads. Bias 32768 keeps shifts non-negative.
+fn vp8_to_rgba(st: &Vp8, out: &mut Vec<u8>) {
     let w = st.w;
     let h = st.h;
     let cw = (w + 1) >> 1;
     let chh = (h + 1) >> 1;
-    let mut out: Vec<u8> = Vec::new();
+    let cs = st.cs;
+    let ys = st.ys;
+    out.reserve(w * h * 4);
+    let mut au: Vec<i32> = vp8_zeros(cw);
+    let mut av: Vec<i32> = vp8_zeros(cw);
     let mut y = 0;
     while y < h {
         let cy = y >> 1;
-        let mut cy2 = if (y & 1) == 1 { cy + 1 } else { cy - 1 };
+        let mut cy2 = cy - 1;
+        if (y & 1) == 1 {
+            cy2 = cy + 1;
+        }
         if cy2 < 0 {
             cy2 = 0;
         }
         if cy2 >= chh {
             cy2 = chh - 1;
         }
-        let r0 = (cy + 1) * st.cs;
-        let r1 = (cy2 + 1) * st.cs;
-        let mut x = 0;
-        while x < w {
-            let cx = x >> 1;
-            let mut cx2 = if (x & 1) == 1 { cx + 1 } else { cx - 1 };
-            if cx2 < 0 {
-                cx2 = 0;
+        let u0 = st.u_off + (cy + 1) * cs + 1;
+        let u1 = st.u_off + (cy2 + 1) * cs + 1;
+        let v0 = st.v_off + (cy + 1) * cs + 1;
+        let v1 = st.v_off + (cy2 + 1) * cs + 1;
+        let mut c = 0;
+        while c < cw {
+            au[c] = 3 * (st.pix[u0 + c] as i32) + (st.pix[u1 + c] as i32);
+            av[c] = 3 * (st.pix[v0 + c] as i32) + (st.pix[v1 + c] as i32);
+            c += 1;
+        }
+        let yr = (y + 1) * ys + 1;
+        let mut cx = 0;
+        while cx < cw {
+            let cl = if cx > 0 { cx - 1 } else { 0 };
+            let cr = if cx + 1 < cw { cx + 1 } else { cx };
+            let ac = 3 * au[cx];
+            let bc = 3 * av[cx];
+            let mut s = 0;
+            while s < 2 {
+                let x = cx * 2 + s;
+                if x < w {
+                    let o = if s == 0 { cl } else { cr };
+                    let u = (ac + au[o] + 8) >> 4;
+                    let v = (bc + av[o] + 8) >> 4;
+                    let yy = ((st.pix[yr + x] as i32) * 19077) >> 8;
+                    let mut r = ((yy + ((v * 26149) >> 8) + 18534) >> 6) - 512;
+                    let mut g = ((yy - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 41476) >> 6) - 512;
+                    let mut b = ((yy + ((u * 33050) >> 8) + 15083) >> 6) - 512;
+                    if r < 0 {
+                        r = 0;
+                    } else if r > 255 {
+                        r = 255;
+                    }
+                    if g < 0 {
+                        g = 0;
+                    } else if g > 255 {
+                        g = 255;
+                    }
+                    if b < 0 {
+                        b = 0;
+                    } else if b > 255 {
+                        b = 255;
+                    }
+                    out.push(r as u8);
+                    out.push(g as u8);
+                    out.push(b as u8);
+                    out.push(255 as u8);
+                }
+                s += 1;
             }
-            if cx2 >= cw {
-                cx2 = cw - 1;
-            }
-            let uo = st.u_off;
-            let vo = st.v_off;
-            let u = (9 * (st.pix[uo + r0 + cx + 1] as i32) + 3 * (st.pix[uo + r0 + cx2 + 1] as i32) +
-                     3 * (st.pix[uo + r1 + cx + 1] as i32) + (st.pix[uo + r1 + cx2 + 1] as i32) + 8) >> 4;
-            let v = (9 * (st.pix[vo + r0 + cx + 1] as i32) + 3 * (st.pix[vo + r0 + cx2 + 1] as i32) +
-                     3 * (st.pix[vo + r1 + cx + 1] as i32) + (st.pix[vo + r1 + cx2 + 1] as i32) + 8) >> 4;
-            let yy = (((st.pix[(y + 1) * st.ys + x + 1] as i32) * 19077) >> 8);
-            out.push(vp8_clip8(yy + ((v * 26149) >> 8) - 14234));
-            out.push(vp8_clip8(yy - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708));
-            out.push(vp8_clip8(yy + ((u * 33050) >> 8) - 17685));
-            out.push(255 as u8);
-            x += 1;
+            cx += 1;
         }
         y += 1;
     }
-    return out;
 }
 
 // ---- frame ----
 
 // Decodes the VP8 key frame at data[off..off+len].
 pub fn vp8_decode(data: &Vec<u8>, off: i32, len: i32) -> Vp8Img {
+    let mut rgba: Vec<u8> = Vec::new();
+    let mut img = vp8_decode_into(data, off, len, &mut rgba);
+    img.rgba = rgba;
+    return img;
+}
+
+// Same, appending RGBA straight onto out (the image arena): img.rgba is
+// left empty. Nothing is appended on error.
+pub fn vp8_decode_into(data: &Vec<u8>, off: i32, len: i32, out: &mut Vec<u8>) -> Vp8Img {
     if len < 10 || off + len > data.len() {
         return vp8_fail("webp: truncated VP8 chunk");
     }
@@ -1413,7 +1565,8 @@ pub fn vp8_decode(data: &Vec<u8>, off: i32, len: i32) -> Vp8Img {
         my += 1;
     }
     vp8_loop_filter(&mut st);
-    let rgba = vp8_to_rgba(&st);
+    vp8_to_rgba(&st, &mut *out);
+    let rgba: Vec<u8> = Vec::new();
     return Vp8Img { w: w, h: h, rgba: rgba, error: String::from("") };
 }
 
@@ -1424,6 +1577,13 @@ fn vp8_tag(data: &Vec<u8>, p: i32, a: i32, b: i32, c: i32, d: i32) -> bool {
 
 // RIFF/WebP container: simple (VP8 ) and extended (VP8X) files.
 pub fn webp_decode(data: &Vec<u8>) -> Vp8Img {
+    let mut rgba: Vec<u8> = Vec::new();
+    let mut img = webp_decode_into(data, &mut rgba);
+    img.rgba = rgba;
+    return img;
+}
+
+pub fn webp_decode_into(data: &Vec<u8>, out: &mut Vec<u8>) -> Vp8Img {
     if data.len() < 20 {
         return vp8_fail("webp: truncated file");
     }
@@ -1437,7 +1597,7 @@ pub fn webp_decode(data: &Vec<u8>) -> Vp8Img {
             size = data.len() - body;
         }
         if vp8_tag(data, pos, 86, 80, 56, 32) {
-            return vp8_decode(data, body, size);
+            return vp8_decode_into(data, body, size, &mut *out);
         }
         if vp8_tag(data, pos, 86, 80, 56, 76) {
             lossless = true;

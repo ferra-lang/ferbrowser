@@ -444,12 +444,11 @@ pub fn lod_image_one(client: &mut HttpClient, base: &Url,
     if fetched {
         stats[0] += 1;
         stats[3] += bytes.len();
-        let decoded = img_decode(&bytes);
+        let decoded = img_arena_decode(&mut *images, node, &bytes);
         net_trace(&format!("img len={} ct={} magic={} fmt={} err={} {}",
             bytes.len(), img_ct, lod_magic_hex(&bytes), decoded.format,
             decoded.error, src));
         if decoded.error.len() == 0 {
-            img_arena_add(&mut *images, node, &decoded);
             stats[1] += 1;
         } else {
             stats[2] += 1;
