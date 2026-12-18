@@ -791,19 +791,14 @@ pub fn js_make_class(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
     let len_v = js_num(ctor_len as f64);
     let nm_len = vm.nm_length;
     js_prop_define(&mut *vm, ctor, nm_len, &len_v, JS_P_C);
-    // Members.
+    // Members, pass 1: computed keys and methods. Static blocks
+    // and static fields run in pass 2, after every method exists
+    // (e.g. a static block can see the prototype's accessors).
     m = vm.a_b[node];
     while m >= 0 {
         let flags = vm.a_flags[m];
         let is_static = (flags & 1) != 0;
         if (flags & 64) != 0 {
-            // Static block: run now with this = ctor.
-            let f = js_make_function(&mut *vm, vm.a_a[m], class_env, ctor, -1);
-            let fv = js_objv(f);
-            let base = vm.arg_k.len();
-            js_call(&mut *vm, &fv, &cv, base, 0, -1);
-            vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
-            if vm.flow == JS_F_THROW { return js_undef(); }
             m = vm.a_next[m];
             continue;
         }
@@ -815,16 +810,7 @@ pub fn js_make_class(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
             vm.a_str[m] = mname;
         }
         if (flags & 16) != 0 {
-            // Field: static fields initialize now; instance
-            // fields at construction.
-            if is_static {
-                let mut v = js_undef();
-                if vm.a_a[m] >= 0 {
-                    v = js_eval_class_field(&mut *vm, m, class_env, &cv, ctor, super_ctor);
-                    if vm.flow == JS_F_THROW { return js_undef(); }
-                }
-                js_prop_define(&mut *vm, ctor, mname, &v, JS_P_DEF);
-            }
+            // Field: handled in pass 2 (static) or at construction.
         } else if (flags & 32) == 0 {
             let target = if is_static { ctor } else { proto };
             let f = js_make_function(&mut *vm, vm.a_a[m], class_env, target, mname);
@@ -841,6 +827,28 @@ pub fn js_make_class(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
                 let fv = js_objv(f);
                 js_prop_define(&mut *vm, target, mname, &fv, JS_P_W | JS_P_C);
             }
+        }
+        m = vm.a_next[m];
+    }
+    // Pass 2: static blocks and static fields, in source order.
+    m = vm.a_b[node];
+    while m >= 0 {
+        let flags = vm.a_flags[m];
+        if (flags & 64) != 0 {
+            // Static block: run now with this = ctor.
+            let f = js_make_function(&mut *vm, vm.a_a[m], class_env, ctor, -1);
+            let fv = js_objv(f);
+            let base = vm.arg_k.len();
+            js_call(&mut *vm, &fv, &cv, base, 0, -1);
+            vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
+            if vm.flow == JS_F_THROW { return js_undef(); }
+        } else if (flags & 16) != 0 && (flags & 1) != 0 {
+            let mut v = js_undef();
+            if vm.a_a[m] >= 0 {
+                v = js_eval_class_field(&mut *vm, m, class_env, &cv, ctor, super_ctor);
+                if vm.flow == JS_F_THROW { return js_undef(); }
+            }
+            js_prop_define(&mut *vm, ctor, vm.a_str[m], &v, JS_P_DEF);
         }
         m = vm.a_next[m];
     }

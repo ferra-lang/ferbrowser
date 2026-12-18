@@ -563,6 +563,20 @@ fn jst_accessor_flag_and_callee_name() {
     assert_eq!(pass, s.len() as i32);
 }
 
+// dot5b: static blocks/fields run after every method exists (github
+// decorators read the prototype accessor in a static block).
+#[test]
+fn jst_class_static_after_methods() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "let r; class A { static { r = typeof Object.getOwnPropertyDescriptor(A.prototype, 'g'); } get g() { return 1; } } r", "object");
+    jst_add(&mut s, &mut e, "class B { static x = typeof B.m; static m() {} } B.x", "function");
+    jst_add(&mut s, &mut e, "let o = []; class C { static a = o.push('a'); static { o.push('b'); } static c = o.push('c'); m() {} } o.join('')", "abc");
+    jst_add(&mut s, &mut e, "let k = 0; class D { static [k++] = 'x'; [k++]() {} } Object.keys(D).join() + Object.getOwnPropertyNames(D.prototype).includes('1')", "0true");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
+
 // dot4a: ArrayBuffer, integer typed arrays, DataView (src/jstyped.fer).
 #[test]
 fn jst_typed_arrays() {

@@ -1469,6 +1469,12 @@ pub fn web_install(vm: &mut JsVm, url: &str, vw: f64, vh: f64) {
         "hidden=29+ title=30+ value=31+ checked=32+ disabled=33+ name=34+ type=35+ href=36+ src=37+ alt=38+ placeholder=39+ selectedIndex=40+ offsetWidth=41 offsetHeight=42 offsetTop=43 offsetLeft=44 clientWidth=45 clientHeight=46 scrollWidth=47 scrollHeight=48 options=183 form=218 elements=217 length=224 action=221+ method=222+ target=223+ htmlFor=220+ control=219 rel=199+ async=197 defer=198 naturalWidth=193 naturalHeight=194 complete=195 currentSrc=196 defaultValue=201 files=181 protocol=186 host=187 hostname=188 pathname=189 search=190 hash=191 origin=192 content=225+ readOnly=226 required=227 min=228 max=229 selectionStart=180 lang=230+ dir=231+ tabIndex=232+ contentEditable=233+ draggable=234+ spellcheck=235+ offsetParent=236");
     web_define_methods(&mut *vm, html_p,
         "click=31=0 focus=32=0 blur=33=0 submit=63=0 reset=64=0 requestSubmit=65=0 select=66=0 setSelectionRange=67=2 stepUp=68=0 stepDown=68=0 reportValidity=69=0 checkValidity=70=0 setCustomValidity=71=1 showModal=902=0 show=902=0 close=902=0 play=902=0 pause=902=0 load=902=0");
+    // DocumentFragment: ParentNode query/mutation subset.
+    let frag_p = vm.host.proto_fragment;
+    web_define_methods(&mut *vm, frag_p,
+        "querySelector=16=1 querySelectorAll=17=1 append=6=1 prepend=7=1");
+    web_define_accessors(&mut *vm, frag_p,
+        "children=16 firstElementChild=19 lastElementChild=20 childElementCount=206");
     // Document.
     web_define_accessors(&mut *vm, doc_p,
         "documentElement=60 head=61 body=62+ title=63+ readyState=64 URL=65 documentURI=66 domain=67 referrer=68 cookie=69+ activeElement=70 currentScript=71 forms=72 images=73 links=74 scripts=75 compatMode=76 characterSet=77 contentType=78 location=79 defaultView=80 hidden=81 visibilityState=82 implementation=83 doctype=84 scrollingElement=210 fullscreenElement=211 adoptedStyleSheets=212");
@@ -1583,6 +1589,21 @@ pub fn web_install(vm: &mut JsVm, url: &str, vw: f64, vh: f64) {
     }
     web_install_globals(&mut *vm);
     web_register_inline_handlers(&mut *vm, 0);
+    web_install_abort(&mut *vm);
+}
+
+// AbortSignal / AbortController. ponytail: JS prelude, signal.aborted and
+// signal.reason are plain data properties, no 'abort' Event object (a plain
+// stand-in is passed), fetch ignores the signal. Upgrade: native EventTarget
+// subclass + fetch cancel when a page needs real request cancellation.
+pub fn web_install_abort(vm: &mut JsVm) {
+    let r = js_run(&mut *vm, "(function(){var T={};function mk(s){return {type:'abort',target:s,currentTarget:s,bubbles:false,cancelable:false,defaultPrevented:false,isTrusted:true,preventDefault:function(){},stopPropagation:function(){},stopImmediatePropagation:function(){}}}function fire(s,r){if(s.aborted)return;s.aborted=true;s.reason=r===undefined?new DOMException('This operation was aborted','AbortError'):r;var e=mk(s);if(typeof s.onabort==='function'){try{s.onabort(e)}catch(x){}}var l=s._l.slice();for(var i=0;i<l.length;i++){var h=l[i];if(h.once)s.removeEventListener('abort',h.fn);try{if(typeof h.fn==='function')h.fn.call(s,e);else h.fn.handleEvent(e)}catch(x){}}}class AbortSignal{constructor(t){if(t!==T)throw new TypeError('Illegal constructor');this.aborted=false;this.reason=undefined;this.onabort=null;Object.defineProperty(this,'_l',{value:[]})}addEventListener(t,f,o){if(t!=='abort'||!f)return;for(var i=0;i<this._l.length;i++)if(this._l[i].fn===f)return;this._l.push({fn:f,once:!!(o&&typeof o==='object'&&o.once)})}removeEventListener(t,f){for(var i=0;i<this._l.length;i++)if(this._l[i].fn===f){this._l.splice(i,1);return}}dispatchEvent(e){return true}throwIfAborted(){if(this.aborted)throw this.reason}static abort(r){var s=new AbortSignal(T);fire(s,r);return s}static timeout(ms){var s=new AbortSignal(T);setTimeout(function(){fire(s,new DOMException('The operation timed out.','TimeoutError'))},ms);return s}static any(a){var s=new AbortSignal(T);a=Array.from(a);for(var i=0;i<a.length;i++){if(a[i].aborted){fire(s,a[i].reason);return s}}a.forEach(function(x){x.addEventListener('abort',function(){fire(s,x.reason)})});return s}}class AbortController{constructor(){this.signal=new AbortSignal(T)}abort(r){fire(this.signal,r)}}globalThis.AbortSignal=AbortSignal;globalThis.AbortController=AbortController})()");
+    if !r.ok {
+        net_trace("abort-prelude-failed");
+    }
+    // ponytail: CSSStyleSheet stub = rule list only, no selector validation (github
+    // probes selectors via insertRule); upgrade = real constructable sheets in css.fer.
+    js_run(&mut *vm, "globalThis.CSSStyleSheet=class CSSStyleSheet{constructor(){this.cssRules=[];}insertRule(r,i){i=i||0;this.cssRules.splice(i,0,r);return i;}deleteRule(i){this.cssRules.splice(i,1);}replaceSync(){}replace(){return Promise.resolve(this);}};");
 }
 
 fn web_install_globals(vm: &mut JsVm) {
@@ -2010,8 +2031,10 @@ pub fn web_construct(vm: &mut JsVm, index: i32, base: i32,
     if index == 12 {
         let raw = web_arg_str(&mut *vm, base, argc, 0);
         let mut href = String::from("");
-        if argc > 1 {
-            let base_arg = web_arg_str(&mut *vm, base, argc, 1);
+        // undefined base == absent (spec); "undefined" is never a valid base anyway.
+        let mut base_arg = String::from("undefined");
+        if argc > 1 { base_arg = web_arg_str(&mut *vm, base, argc, 1); }
+        if base_arg != "undefined" {
             let base_url = url_parse(&base_arg);
             if base_url.valid == 1 {
                 let resolved = url_resolve(&base_url, &raw);
@@ -6160,6 +6183,17 @@ fn web_take_images_remaps_and_keeps_pixels() {
     assert_eq!(out.off[1], 1);
     // packed (r<<24)|(g<<16)|(b<<8)|a of 1,2,3,4
     assert_eq!(out.pixels[1], 16909060);
+}
+
+#[test]
+fn web_fragment_query_and_abort_signal() {
+    let mut page = web_test_page("<body></body>");
+    let got = web_test_eval(&mut page,
+        "const f = document.createDocumentFragment(); const d = document.createElement('div'); d.innerHTML = '<p class=a>x</p><p>y</p>'; f.appendChild(d); [f.querySelectorAll('p').length, f.querySelector('.a').textContent, f.querySelector('.zz') === null, f.children.length].join('|')");
+    assert_eq!(got, "2|x|true|1");
+    let got2 = web_test_eval(&mut page,
+        "const c = new AbortController(); let n = 0; c.signal.addEventListener('abort', () => n++); c.signal.addEventListener('abort', () => n += 10, {once: true}); const before = c.signal.aborted; c.abort(); c.abort(); const s = AbortSignal.abort('why'); let t = ''; try { s.throwIfAborted(); } catch (e) { t = e; } [before, c.signal.aborted, n, c.signal.reason.name, s.aborted, t, typeof AbortSignal.timeout].join('|')");
+    assert_eq!(got2, "false|true|11|AbortError|true|why|function");
 }
 
 #[test]
