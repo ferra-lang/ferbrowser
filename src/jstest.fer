@@ -546,3 +546,19 @@ fn jst_lazy_parse() {
     let pass = jst_run(&s, &e);
     assert!(pass == s.len());
 }
+
+// dot4a: accessor flags via Object.defineProperty (GET bit must not
+// overflow into SET) and callee text in "is not a function".
+#[test]
+fn jst_accessor_flag_and_callee_name() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "let o = {}; Object.defineProperty(o, 'x', {get(){ return 5; }, configurable: true}); o.x", "5");
+    jst_add(&mut s, &mut e, "let o = {}; let h = 0; Object.defineProperty(o, 'x', {get(){ return h; }, set(v){ h = v * 2; }}); o.x = 4; o.x", "8");
+    jst_add(&mut s, &mut e, "let o = {}; Object.defineProperty(o, 'x', {get(){ return 1; }}); let d = Object.getOwnPropertyDescriptor(o, 'x'); typeof d.get + '/' + typeof d.set", "function/undefined");
+    jst_add(&mut s, &mut e, "let o = {a: {}}; try { o.a.b(); } catch (err) { err.message }", "o.a.b is not a function");
+    jst_add(&mut s, &mut e, "let q = 1; try { q(); } catch (err) { err.message }", "q is not a function");
+    jst_add(&mut s, &mut e, "let o = {a: {}}; try { o?.a.b(); } catch (err) { err.message }", "o.a.b is not a function");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}

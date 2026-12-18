@@ -7274,3 +7274,31 @@ fn web_page_sync_style_keeps_cache_between_syncs() {
     let full = web_host_compute_style(&mut page.vm.host, 1280.0, 800.0);
     sty_test_same(&page.vm.host.doc, &cs, &full);
 }
+
+// dot4a: <template>.content, :defined, customElements.whenDefined.
+#[test]
+fn web_template_content_defined_whendefined() {
+    let mut page = web_test_page(
+        "<body><template id=t><p class=a>one</p><span>two</span></template><x-a id=xa></x-a></body>");
+    let got = web_test_eval(&mut page,
+        "const t = document.getElementById('t'); const c = t.content; [c.nodeType, c.childNodes.length, c.firstChild.className, t.content === c, t.childNodes.length].join('|')");
+    assert_eq!(got, "11|2|a|true|0");
+    let cloned = web_test_eval(&mut page,
+        "const n = document.getElementById('t').content.cloneNode(true); document.body.appendChild(n); document.querySelectorAll('p.a').length + '|' + document.querySelectorAll('span').length");
+    assert_eq!(cloned, "1|1");
+    // :defined parses (no SyntaxError) and matches; :not(:defined) matches nothing.
+    let def = web_test_eval(&mut page,
+        "[document.querySelectorAll(':defined').length > 0, document.querySelectorAll(':not(:defined)').length, document.querySelectorAll(':not(:defined),x-a').length].join('|')");
+    assert_eq!(def, "true|0|1");
+    // whenDefined stays pending until define, then resolves with the constructor.
+    let wd = web_test_eval(&mut page,
+        "window.__w = []; customElements.whenDefined('x-late').then(c => window.__w.push('late:' + (typeof c))); Promise.resolve().then(() => window.__w.push('tick')); 1");
+    assert_eq!(wd, "1");
+    let before = web_test_eval(&mut page, "window.__w.join(',')");
+    assert_eq!(before, "tick");
+    let after = web_test_eval(&mut page,
+        "customElements.define('x-late', class extends HTMLElement {}); customElements.whenDefined('x-late').then(c => window.__w.push('again:' + (typeof c))); 1");
+    assert_eq!(after, "1");
+    let fin = web_test_eval(&mut page, "window.__w.join(',')");
+    assert_eq!(fin, "tick,late:function,again:function");
+}
