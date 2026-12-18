@@ -2727,38 +2727,38 @@ fn sty_resolve_element(
     let mut width = 0.0;
     let mut width_pct = 0.0;
     let mut width_auto = 0;
-    if l_width.kind == 2 { width_pct = l_width.pct; } else if l_width.kind == 3 { width = -1.0; width_auto = 1; } else { width = l_width.px; }
-    if width < 0.0 && width_auto == 0 { width = -1.0; }
+    if l_width.kind == 2 { width_pct = l_width.pct; width = l_width.px; } else if l_width.kind == 3 { width = -1.0; width_auto = 1; } else { width = l_width.px; }
+    if width < 0.0 && width_auto == 0 && l_width.kind != 2 { width = -1.0; }
     let l_height = sty_len_or(&vals, &has, 33, 0, p_height, p_height_pct, 0, -1.0, 1, font_size, rem, vw, vh, 1);
     let mut height = 0.0;
     let mut height_pct = 0.0;
     let mut height_auto = 0;
-    if l_height.kind == 2 { height_pct = l_height.pct; } else if l_height.kind == 3 { height = -1.0; height_auto = 1; } else { height = l_height.px; }
-    if height < 0.0 && height_auto == 0 { height = -1.0; }
+    if l_height.kind == 2 { height_pct = l_height.pct; height = l_height.px; } else if l_height.kind == 3 { height = -1.0; height_auto = 1; } else { height = l_height.px; }
+    if height < 0.0 && height_auto == 0 && l_height.kind != 2 { height = -1.0; }
     let l_max_width = sty_len_or(&vals, &has, 34, 0, p_max_width, p_max_width_pct, 0, -1.0, 1, font_size, rem, vw, vh, 1);
     let mut max_width = 0.0;
     let mut max_width_pct = 0.0;
     let mut max_width_auto = 0;
-    if l_max_width.kind == 2 { max_width_pct = l_max_width.pct; } else if l_max_width.kind == 3 { max_width = -1.0; max_width_auto = 1; } else { max_width = l_max_width.px; }
-    if max_width < 0.0 && max_width_auto == 0 { max_width = -1.0; }
+    if l_max_width.kind == 2 { max_width_pct = l_max_width.pct; max_width = l_max_width.px; } else if l_max_width.kind == 3 { max_width = -1.0; max_width_auto = 1; } else { max_width = l_max_width.px; }
+    if max_width < 0.0 && max_width_auto == 0 && l_max_width.kind != 2 { max_width = -1.0; }
     let l_max_height = sty_len_or(&vals, &has, 35, 0, p_max_height, p_max_height_pct, 0, -1.0, 1, font_size, rem, vw, vh, 1);
     let mut max_height = 0.0;
     let mut max_height_pct = 0.0;
     let mut max_height_auto = 0;
-    if l_max_height.kind == 2 { max_height_pct = l_max_height.pct; } else if l_max_height.kind == 3 { max_height = -1.0; max_height_auto = 1; } else { max_height = l_max_height.px; }
-    if max_height < 0.0 && max_height_auto == 0 { max_height = -1.0; }
+    if l_max_height.kind == 2 { max_height_pct = l_max_height.pct; max_height = l_max_height.px; } else if l_max_height.kind == 3 { max_height = -1.0; max_height_auto = 1; } else { max_height = l_max_height.px; }
+    if max_height < 0.0 && max_height_auto == 0 && l_max_height.kind != 2 { max_height = -1.0; }
     let l_min_width = sty_len_or(&vals, &has, 36, 0, p_min_width, p_min_width_pct, 0, 0.0, 0, font_size, rem, vw, vh, 0);
     let mut min_width = 0.0;
     let mut min_width_pct = 0.0;
     let mut min_width_auto = 0;
-    if l_min_width.kind == 2 { min_width_pct = l_min_width.pct; } else if l_min_width.kind == 3 { min_width = -1.0; min_width_auto = 1; } else { min_width = l_min_width.px; }
-    if min_width < 0.0 && min_width_auto == 0 { min_width = 0.0; }
+    if l_min_width.kind == 2 { min_width_pct = l_min_width.pct; min_width = l_min_width.px; } else if l_min_width.kind == 3 { min_width = -1.0; min_width_auto = 1; } else { min_width = l_min_width.px; }
+    if min_width < 0.0 && min_width_auto == 0 && l_min_width.kind != 2 { min_width = 0.0; }
     let l_min_height = sty_len_or(&vals, &has, 37, 0, p_min_height, p_min_height_pct, 0, 0.0, 0, font_size, rem, vw, vh, 0);
     let mut min_height = 0.0;
     let mut min_height_pct = 0.0;
     let mut min_height_auto = 0;
-    if l_min_height.kind == 2 { min_height_pct = l_min_height.pct; } else if l_min_height.kind == 3 { min_height = -1.0; min_height_auto = 1; } else { min_height = l_min_height.px; }
-    if min_height < 0.0 && min_height_auto == 0 { min_height = 0.0; }
+    if l_min_height.kind == 2 { min_height_pct = l_min_height.pct; min_height = l_min_height.px; } else if l_min_height.kind == 3 { min_height = -1.0; min_height_auto = 1; } else { min_height = l_min_height.px; }
+    if min_height < 0.0 && min_height_auto == 0 && l_min_height.kind != 2 { min_height = 0.0; }
 
     cs.display[node] = display;
     cs.visibility[node] = visibility;
