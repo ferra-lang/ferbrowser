@@ -485,11 +485,31 @@ fn lay_clamp_ch(cs: &ComputedStyles, node: i32, cb_h: f64, e: &Edges, ch: f64) -
     return lay_max(0.0, out);
 }
 
+// A <button> with element children (icon span, svg, styled label) is
+// laid out as an inline-block container; a text-only button stays a
+// replaced control that paints its label.
+fn lay_button_has_element_child(doc: &Document, node: i32) -> bool {
+    let mut child = doc.first_child[node];
+    while child >= 0 {
+        if doc.kinds[child] == 2 {
+            let n = doc.names[child].clone();
+            if n != "style" && n != "script" && n != "template" {
+                return true;
+            }
+        }
+        child = doc.next_sibling[child];
+    }
+    return false;
+}
+
 pub fn lay_is_replaced(doc: &Document, node: i32) -> bool {
     if doc.kinds[node] != 2 {
         return false;
     }
     let tag = doc.names[node].clone();
+    if tag == "button" && lay_button_has_element_child(doc, node) {
+        return false;
+    }
     return tag == "img" || tag == "input" || tag == "button" || tag == "select" ||
         tag == "textarea" || tag == "iframe" || tag == "video" || tag == "canvas" ||
         tag == "svg" || tag == "embed" || tag == "object" || tag == "audio";
@@ -725,6 +745,15 @@ fn lay_pref_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &
                     let ce = lay_edges(cs, child, 0.0);
                     let item = lay_pref_width(&mut *lay, doc, cs, font, child, depth + 1)
                         + ce.pl + ce.pr + ce.bl + ce.br + ce.ml + ce.mr;
+                    if row {
+                        sum += item;
+                    } else if item > sum {
+                        sum = item;
+                    }
+                    count += 1;
+                } else if doc.kinds[child] == 3 && !byt_all_ws(&doc.texts[child].clone()) {
+                    // text run directly inside a flex container is an anonymous item
+                    let item = lay_pref_text_width(doc, cs, font, child, true);
                     if row {
                         sum += item;
                     } else if item > sum {
@@ -2175,6 +2204,15 @@ fn lay_block(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
         lay_add_marker(&mut *lay, doc, cs, font, box_id, node, cx, cy);
     }
     lay_finish_box(&mut *lay, box_id);
+    // A <button> centres its content vertically (Google's AI-mode pill is a
+    // 36px button around a 20px label row).
+    if doc.names[node].clone() == "button" && definite_ch > content_h + 0.5 &&
+       lay.sub_end[box_id] > box_id {
+        lay_shift_range_r(&mut *lay, box_id + 1, lay.sub_end[box_id], 0.0,
+                          (definite_ch - content_h) / 2.0,
+                          lay.run_lo[box_id], lay.run_hi[box_id],
+                          lay.mk_lo[box_id], lay.mk_hi[box_id]);
+    }
     // Relative / sticky offset: visual only, flow unaffected.
     if cs.position[node] == 1 || cs.position[node] == 4 {
         let mut dx = 0.0;
@@ -5062,4 +5100,15 @@ fn lay_textarea_width_does_not_scale_height() {
     let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
     let t = lay_box_for_node(&lay, dom_by_id(&doc, "t"));
     assert!(lay_near(lay.h[t], 22.0));
+}
+
+#[test]
+fn lay_flex_text_only_item_has_pref_width() {
+    // button label span is display:flex with a bare text child: shrink-to-fit must not collapse it
+    let doc = html_parse("<html><head><style>body{margin:0;font:14px Arial} #d{display:inline-block} #f{display:flex}</style></head><body><div id=d><div id=f>Che do AI</div></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let d = lay_box_for_node(&lay, dom_by_id(&doc, "d"));
+    assert!(lay.w[d] >= fnt_measure(&font, "Che do AI", 14.0, 400, 0) - 0.01);
 }

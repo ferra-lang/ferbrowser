@@ -208,6 +208,20 @@ pub struct ComputedStyles {
 
 // Property ids (cascade-internal). Order is arbitrary but fixed.
 fn sty_prop_id(prop: &str) -> i32 {
+    // Logical properties, left-to-right horizontal writing mode only.
+    // ponytail: no rtl/vertical modes; map by direction when a page needs it.
+    if prop == "margin-inline-start" { return 15; }
+    if prop == "margin-inline-end" { return 13; }
+    if prop == "margin-block-start" { return 12; }
+    if prop == "margin-block-end" { return 14; }
+    if prop == "padding-inline-start" { return 19; }
+    if prop == "padding-inline-end" { return 17; }
+    if prop == "padding-block-start" { return 16; }
+    if prop == "padding-block-end" { return 18; }
+    if prop == "inset-inline-start" { return 51; }
+    if prop == "inset-inline-end" { return 49; }
+    if prop == "inset-block-start" { return 48; }
+    if prop == "inset-block-end" { return 50; }
     if prop == "display" { return 0; }
     if prop == "visibility" { return 1; }
     if prop == "color" { return 2; }
@@ -4177,4 +4191,14 @@ fn sty_bloom_through_sibling_combinator() {
     assert!(sty_test_color(&cs, ps[0], 255, 0, 0));
     assert!(!sty_test_color(&cs, ps[1], 255, 0, 0));
     assert!(cs.bloom_rejects >= 1);
+}
+
+#[test]
+fn sty_logical_properties_map_to_physical_ltr() {
+    let doc = html_parse("<html><body><div id=a>x</div></body></html>");
+    let cs = sty_compute_css(&doc, "#a{margin-inline-start:20px;padding-inline-end:7px;margin-block-end:3px}", 800.0, 600.0);
+    let a = dom_by_id(&doc, "a");
+    assert!(sty_near(cs.margin_left[a], 20.0));
+    assert!(sty_near(cs.padding_right[a], 7.0));
+    assert!(sty_near(cs.margin_bottom[a], 3.0));
 }
