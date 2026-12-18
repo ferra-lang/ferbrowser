@@ -1069,6 +1069,88 @@ fn sh_fetch_local(url: &str) -> FetchRes {
 
 // ---- rendering + navigation ---------------------------------------
 
+// Zoom: the page is laid out at the "virtual" viewport (screen size * 100 / zoom)
+// and the raster is resampled to the screen. tab_scroll / page_h / find_* are
+// all in virtual (layout) pixels.
+fn sh_lw(sh: &Shell) -> i32 {
+    return (sh.vp_w * 100 + sh.zoom - 1) / sh.zoom;
+}
+
+fn sh_lh(sh: &Shell) -> i32 {
+    return (sh.vp_h * 100 + sh.zoom - 1) / sh.zoom;
+}
+
+// Bilinear resample of an sw x sh XRGB raster to dw x dh at scale zoom/100
+// (pixel-centre aligned; destination pixel c samples source (c+0.5)*100/zoom-0.5).
+fn sh_scale(src: &Vec<u32>, sw: i32, shh: i32, dw: i32, dh: i32, zoom: i32) -> Vec<u32> {
+    let mut xi: Vec<i32> = Vec::new();
+    let mut xf: Vec<i32> = Vec::new();
+    let mut c = 0;
+    while c < dw {
+        let mut p = ((2 * c + 1) * 128 * 100) / zoom - 128;
+        if p < 0 {
+            p = 0;
+        }
+        let mut i = p / 256;
+        let mut f = p % 256;
+        if i >= sw - 1 {
+            i = sw - 1;
+            f = 0;
+        }
+        xi.push(i);
+        xf.push(f);
+        c += 1;
+    }
+    let mut out: Vec<u32> = Vec::new();
+    let mut y = 0;
+    while y < dh {
+        let mut p = ((2 * y + 1) * 128 * 100) / zoom - 128;
+        if p < 0 {
+            p = 0;
+        }
+        let mut j = p / 256;
+        let mut fy = p % 256;
+        if j >= shh - 1 {
+            j = shh - 1;
+            fy = 0;
+        }
+        let j1 = if fy == 0 { j } else { j + 1 };
+        let r0 = j * sw;
+        let r1 = j1 * sw;
+        let mut x = 0;
+        while x < dw {
+            let i0 = xi[x];
+            let fx = xf[x];
+            let i1 = if fx == 0 { i0 } else { i0 + 1 };
+            let a = src[r0 + i0] as i64;
+            let b = src[r0 + i1] as i64;
+            let cc = src[r1 + i0] as i64;
+            let d = src[r1 + i1] as i64;
+            let mut v: i64 = 0;
+            let mut sft: i64 = 0;
+            let fx6 = fx as i64;
+            let fy6 = fy as i64;
+            let gx6 = (256 - fx) as i64;
+            let gy6 = (256 - fy) as i64;
+            while sft <= 16 {
+                let a1 = (a >> sft) & 255;
+                let b1 = (b >> sft) & 255;
+                let c1 = (cc >> sft) & 255;
+                let d1 = (d >> sft) & 255;
+                let top = a1 * gx6 + b1 * fx6;
+                let bot = c1 * gx6 + d1 * fx6;
+                let ch = (top * gy6 + bot * fy6) / 65536;
+                v = v | (ch << sft);
+                sft += 8;
+            }
+            out.push(v as u32);
+            x += 1;
+        }
+        y += 1;
+    }
+    return out;
+}
+
 fn sh_raster(
     sh: &Shell,
     page: &mut Page,
@@ -1077,17 +1159,34 @@ fn sh_raster(
 ) {
     let empty: Vec<u32> = Vec::new();
     page.px = empty;
-    page.px = ferbrowser::paint::pai_raster_packed_images(
-        &page.wp.vm.host.doc,
-        &page.cs,
-        font,
-        &page.dl,
-        sh.vp_w,
-        sh.vp_h,
-        scroll as f64,
-        page.canvas,
-        &page.wp.images,
-    );
+    if sh.zoom == 100 {
+        page.px = ferbrowser::paint::pai_raster_packed_images(
+            &page.wp.vm.host.doc,
+            &page.cs,
+            font,
+            &page.dl,
+            sh.vp_w,
+            sh.vp_h,
+            scroll as f64,
+            page.canvas,
+            &page.wp.images,
+        );
+    } else {
+        let lw = sh_lw(sh);
+        let lh = sh_lh(sh);
+        let big = ferbrowser::paint::pai_raster_packed_images(
+            &page.wp.vm.host.doc,
+            &page.cs,
+            font,
+            &page.dl,
+            lw,
+            lh,
+            scroll as f64,
+            page.canvas,
+            &page.wp.images,
+        );
+        page.px = sh_scale(&big, lw, lh, sh.vp_w, sh.vp_h, sh.zoom);
+    }
     page.px_scroll = scroll;
 }
 
@@ -1107,7 +1206,7 @@ fn sh_raster_scroll(
     let h = sh.vp_h;
     let d = scroll - page.px_scroll;
     let adel = if d < 0 { 0 - d } else { d };
-    if page.px.len() != w * h || adel == 0 || adel >= h {
+    if sh.zoom != 100 || page.px.len() != w * h || adel == 0 || adel >= h {
         sh_raster(sh, &mut *page, font, scroll);
         return;
     }
@@ -1165,8 +1264,8 @@ fn sh_render_active(
     let (canvas, page_h) = ferbrowser::webhost::web_page_render_parts(
         &mut page.wp,
         font,
-        sh.vp_w as f64,
-        sh.vp_h as f64,
+        sh_lw(&*sh) as f64,
+        sh_lh(&*sh) as f64,
         &mut page.cs,
         &mut page.lay,
         &mut page.dl,
@@ -1180,7 +1279,7 @@ fn sh_render_active(
     } else {
         sh.tab_title[t] = sh.tab_url[t].clone();
     }
-    let max_scroll = page.page_h - sh.vp_h;
+    let max_scroll = page.page_h - sh_lh(&*sh);
     if sh.tab_scroll[t] > max_scroll {
         sh.tab_scroll[t] = max_scroll;
     }
@@ -1311,8 +1410,8 @@ fn sh_navigate_inner(
         page.wp = ferbrowser::webhost::web_page_load_early(
             client,
             &url,
-            sh.vp_w as f64,
-            sh.vp_h as f64,
+            sh_lw(&*sh) as f64,
+            sh_lh(&*sh) as f64,
         );
         if page.wp.error.len() > 0 {
             println!(
@@ -1324,8 +1423,8 @@ fn sh_navigate_inner(
             page.wp = ferbrowser::webhost::web_page_from_html(
                 &html,
                 &url,
-                sh.vp_w as f64,
-                sh.vp_h as f64,
+                sh_lw(&*sh) as f64,
+                sh_lh(&*sh) as f64,
                 0,
             );
             base_status = detail;
@@ -1362,8 +1461,8 @@ fn sh_navigate_inner(
         page.wp = ferbrowser::webhost::web_page_from_html(
             &r.html,
             &final_url,
-            sh.vp_w as f64,
-            sh.vp_h as f64,
+            sh_lw(&*sh) as f64,
+            sh_lh(&*sh) as f64,
             PUMP_MS,
         );
     }
@@ -1538,7 +1637,7 @@ fn sh_scroll_to(
     font: &ferbrowser::font::Font,
     y: i32,
 ) {
-    let max_scroll = page.page_h - sh.vp_h;
+    let max_scroll = page.page_h - sh_lh(&*sh);
     let mut v = y;
     if v > max_scroll {
         v = max_scroll;
@@ -1637,7 +1736,7 @@ fn sh_ancestor_href(page: &Page, node: i32) -> String {
 }
 
 fn sh_link_at(sh: &Shell, page: &Page, x: i32, y: i32) -> String {
-    let node = sh_node_at(page, x, y, sh.tab_scroll[sh.active]);
+    let node = sh_node_at(page, x * 100 / sh.zoom, y * 100 / sh.zoom, sh.tab_scroll[sh.active]);
     if node < 0 {
         return String::from("");
     }
@@ -1693,8 +1792,8 @@ fn sh_viewport_click(
 ) {
     let node = sh_node_at(
         &*page,
-        x,
-        y,
+        x * 100 / sh.zoom,
+        y * 100 / sh.zoom,
         sh.tab_scroll[sh.active],
     );
     if node < 0 {
@@ -1965,7 +2064,7 @@ fn sh_menu_top() -> i32 {
 }
 
 fn sh_menu_enabled(code: i32) -> bool {
-    return code == 0 || code == 6 || code == 8 || code == 10 || code == 11 || code >= 110;
+    return code == 0 || code == 6 || code == 8 || code == 101 || code == 102 || code == 10 || code == 11 || code >= 110;
 }
 
 fn sh_menu_row_on(i: i32) -> bool {
@@ -2356,12 +2455,13 @@ fn sh_compose(
     let sb_x = sh.win_w - theme::SCROLL_W;
     let c_track = sh.th.frame;
     sh_fill_rect(&mut *sh, sb_x, theme::CHROME_H, theme::SCROLL_W, sh.vp_h, c_track);
-    if page.page_h > sh.vp_h {
-        let mut thumb_h = sh.vp_h * sh.vp_h / page.page_h;
+    let lh = sh_lh(&*sh);
+    if page.page_h > lh {
+        let mut thumb_h = sh.vp_h * lh / page.page_h;
         if thumb_h < 24 {
             thumb_h = 24;
         }
-        let max_scroll = page.page_h - sh.vp_h;
+        let max_scroll = page.page_h - lh;
         let thumb_y = theme::CHROME_H + (sh.vp_h - thumb_h) * sh.tab_scroll[t] / max_scroll;
         let c_thumb = sh.th.scroll_thumb;
         sh_rrect(&mut *sh, sb_x + 2, thumb_y, theme::SCROLL_W - 4, thumb_h, 4, c_thumb, false);
@@ -2385,11 +2485,12 @@ fn sh_compose(
             status_text.push_str(" ms");
         }
     }
-    let zoom = "100%";
-    let zw = sh_text_w(font, zoom, theme::fs_small(), theme::W_REG);
+    let mut zoom = sh_i32_string(sh.zoom);
+    zoom.push_str("%");
+    let zw = sh_text_w(font, &zoom, theme::fs_small(), theme::W_REG);
     let fitted = sh_fit(font, &status_text, theme::fs_small(), theme::W_REG, sh.win_w - 2 * theme::STATUS_PAD - zw - 16);
     let _s = sh_text(&mut *sh, font, theme::STATUS_PAD, status_y + 16, &fitted, theme::fs_small(), theme::W_REG, c_text2);
-    let _z = sh_text(&mut *sh, font, sh.win_w - theme::STATUS_PAD - zw, status_y + 16, zoom, theme::fs_small(), theme::W_REG, c_text2);
+    let _z = sh_text(&mut *sh, font, sh.win_w - theme::STATUS_PAD - zw, status_y + 16, &zoom, theme::fs_small(), theme::W_REG, c_text2);
     if sh.find_open {
         sh_draw_find(&mut *sh, font);
     }
@@ -2754,7 +2855,7 @@ fn sh_find_goto(sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, 
     sh.find_cur = k;
     let y = sh.find_y[k] as i32;
     let scroll = sh.tab_scroll[sh.active];
-    let vph = sh.vp_h;
+    let vph = sh_lh(&*sh);
     if y < scroll + 8 || y + 24 > scroll + vph {
         sh_scroll_to(&mut *sh, &mut *page, font, y - vph / 3);
     }
@@ -2828,14 +2929,15 @@ fn sh_mul_px(sh: &mut Shell, x: i32, y: i32, colour: i64) {
 
 fn sh_draw_find_marks(sh: &mut Shell) {
     let scroll = sh.tab_scroll[sh.active];
+    let z = sh.zoom;
     let mut i = 0;
     while i < sh.find_x.len() {
-        let top = (sh.find_y[i] as i32) - scroll;
-        let h = sh.find_h[i] as i32 + 1;
+        let top = ((sh.find_y[i] - scroll as f64) * z as f64 / 100.0) as i32;
+        let h = (sh.find_h[i] * z as f64 / 100.0) as i32 + 1;
         if top + h > 0 && top < sh.vp_h {
             let col = if i == sh.find_cur { theme::th_light().find_current } else { theme::th_light().find_hit };
-            let x0 = sh.find_x[i] as i32 - 1;
-            let x1 = (sh.find_x[i] + sh.find_w[i]) as i32 + 1;
+            let x0 = (sh.find_x[i] * z as f64 / 100.0) as i32 - 1;
+            let x1 = ((sh.find_x[i] + sh.find_w[i]) * z as f64 / 100.0) as i32 + 1;
             let mut yy = if top < 0 { 0 } else { top };
             let ye = if top + h > sh.vp_h { sh.vp_h } else { top + h };
             while yy < ye {
@@ -2904,6 +3006,69 @@ fn sh_draw_find(sh: &mut Shell, font: &ferbrowser::font::Font) {
     sh_find_btn(&mut *sh, 42, bx + 324, by + 6, "close", true);
 }
 
+// ---- zoom -----------------------------------------------------------
+
+fn sh_zoom_set(sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, z: i32) {
+    let nz = sh_clamp(z, 25, 500);
+    if nz == sh.zoom {
+        return;
+    }
+    let old_h = if page.page_h > 0 { page.page_h } else { 1 };
+    let old_scroll = sh.tab_scroll[sh.active];
+    sh.zoom = nz;
+    sh_render_active(&mut *sh, &mut *page, font);
+    // Keep the same relative position in the (reflowed) document.
+    let target = old_scroll * page.page_h / old_h;
+    sh_scroll_to(&mut *sh, &mut *page, font, target);
+    if sh.find_open {
+        sh_find_run(&mut *sh, &*page, font);
+    }
+    sh.dirty = true;
+}
+
+// dir > 0 next preset up, dir < 0 next preset down, 0 reset to 100.
+fn sh_zoom_step(sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, dir: i32) {
+    let mut steps: Vec<i32> = Vec::new();
+    steps.push(25);
+    steps.push(33);
+    steps.push(50);
+    steps.push(67);
+    steps.push(75);
+    steps.push(80);
+    steps.push(90);
+    steps.push(100);
+    steps.push(110);
+    steps.push(125);
+    steps.push(150);
+    steps.push(175);
+    steps.push(200);
+    steps.push(250);
+    steps.push(300);
+    steps.push(400);
+    steps.push(500);
+    let mut z = 100;
+    if dir > 0 {
+        z = 500;
+        let mut i = steps.len();
+        while i > 0 {
+            i -= 1;
+            if steps[i] > sh.zoom {
+                z = steps[i];
+            }
+        }
+    } else if dir < 0 {
+        z = 25;
+        let mut i = 0;
+        while i < steps.len() {
+            if steps[i] < sh.zoom {
+                z = steps[i];
+            }
+            i += 1;
+        }
+    }
+    sh_zoom_set(&mut *sh, &mut *page, font, z);
+}
+
 // Run a menu row / sub-control. Returns false to quit the app.
 fn sh_menu_activate(
     sh: &mut Shell,
@@ -2916,6 +3081,10 @@ fn sh_menu_activate(
     } else if code == 6 {
         sh.menu_open = false;
         sh_find_open(&mut *sh, &*page, font);
+    } else if code == 101 {
+        sh_zoom_step(&mut *sh, &mut *page, font, -1);
+    } else if code == 102 {
+        sh_zoom_step(&mut *sh, &mut *page, font, 1);
     } else if code == 10 {
         sh_navigate(&mut *sh, &mut *page, font, "about:about", true);
     } else if code == 11 {
@@ -2974,9 +3143,10 @@ fn sh_on_click(
     if y >= theme::CHROME_H && y < sh.win_h - theme::STATUS_H {
         if x >= sh.win_w - theme::SCROLL_W {
             // Scrollbar: page toward the click.
-            if page.page_h > sh.vp_h {
-                let max_scroll = page.page_h - sh.vp_h;
-                let mut thumb_h = sh.vp_h * sh.vp_h / page.page_h;
+            let lh = sh_lh(&*sh);
+            if page.page_h > lh {
+                let max_scroll = page.page_h - lh;
+                let mut thumb_h = sh.vp_h * lh / page.page_h;
                 if thumb_h < 24 {
                     thumb_h = 24;
                 }
@@ -2986,14 +3156,14 @@ fn sh_on_click(
                         &mut *sh,
                         &mut *page,
                         font,
-                        sh.tab_scroll[sh.active] - sh.vp_h + 48,
+                        sh.tab_scroll[sh.active] - lh + 48,
                     );
                 } else if y > thumb_y + thumb_h {
                     sh_scroll_to(
                         &mut *sh,
                         &mut *page,
                         font,
-                        sh.tab_scroll[sh.active] + sh.vp_h - 48,
+                        sh.tab_scroll[sh.active] + lh - 48,
                     );
                 }
             }
@@ -3035,6 +3205,21 @@ fn sh_on_key(
             font,
             sh.active,
         );
+    }
+    if ctrl && (vk == 187 || vk == 107) {
+        // Ctrl +
+        sh_zoom_step(&mut *sh, &mut *page, font, 1);
+        return true;
+    }
+    if ctrl && (vk == 189 || vk == 109) {
+        // Ctrl -
+        sh_zoom_step(&mut *sh, &mut *page, font, -1);
+        return true;
+    }
+    if ctrl && (vk == 48 || vk == 96) {
+        // Ctrl 0
+        sh_zoom_step(&mut *sh, &mut *page, font, 0);
+        return true;
     }
     if ctrl && vk == 70 {
         // Ctrl+F
@@ -3132,19 +3317,20 @@ fn sh_on_key(
         }
     }
     let scroll = sh.tab_scroll[sh.active];
+    let lhv = sh_lh(&*sh);
     if vk == VK_NEXT || vk == VK_SPACE {
         sh_scroll_to(
             &mut *sh,
             &mut *page,
             font,
-            scroll + sh.vp_h - 48,
+            scroll + lhv - 48,
         );
     } else if vk == VK_PRIOR {
         sh_scroll_to(
             &mut *sh,
             &mut *page,
             font,
-            scroll - sh.vp_h + 48,
+            scroll - lhv + 48,
         );
     } else if vk == VK_DOWN {
         sh_scroll_to(&mut *sh, &mut *page, font, scroll + 48);
@@ -3414,12 +3600,19 @@ fn sh_handle_message(
     }
     if message == WM_MOUSEWHEEL {
         let delta = win32::win_hi_word(wparam);
+        if (wparam & 8) != 0 {
+            // Ctrl+wheel: zoom (delta is signed: up = in).
+            if delta != 0 {
+                sh_zoom_step(&mut *sh, &mut *page, font, if delta > 0 { 1 } else { -1 });
+            }
+            return true;
+        }
         let scroll = sh.tab_scroll[sh.active];
         sh_scroll_to(
             &mut *sh,
             &mut *page,
             font,
-            scroll - delta * 72 / 120,
+            scroll - delta * 72 / 120 * 100 / sh.zoom,
         );
         return true;
     }
