@@ -27,6 +27,7 @@
 // Usage: ferbrowser [url]   (default https://example.com/)
 
 mod win32;
+mod icondata;
 
 const TAB_H: i32 = 34;
 
