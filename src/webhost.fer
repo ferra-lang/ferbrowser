@@ -6008,6 +6008,56 @@ pub fn web_page_click(page: &mut WebPage, node: i32) {
     let _ran = web_pump(&mut page.vm, 250, 1000);
 }
 
+// Text-input editing for the embedder (focus is the embedder's state).
+pub fn web_page_is_text_input(page: &WebPage, node: i32) -> bool {
+    if node < 0 || node >= page.vm.host.doc.kinds.len() {
+        return false;
+    }
+    return web_is_text_input(&page.vm, node);
+}
+
+// Append one code point (cp >= 0) or delete the last one (cp < 0) of the
+// control's value, mirror it into the value attribute (the painter reads
+// attributes only) and fire `input`.
+// ponytail: caret is always at the end, no selection; add when a page needs it.
+pub fn web_page_input_edit(page: &mut WebPage, node: i32, cp: i32) {
+    if !web_page_is_text_input(&*page, node) {
+        return;
+    }
+    let cur = web_control_value(&page.vm, node);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut n = cur.len();
+    if cp >= 0 {
+        byt_push_str(&mut buf, &cur);
+        byt_push_cp(&mut buf, cp);
+    } else {
+        if n == 0 {
+            return;
+        }
+        n -= 1;
+        while n > 0 && (cur[n] as i32) >= 128 && (cur[n] as i32) < 192 {
+            n -= 1;
+        }
+        byt_push_str(&mut buf, &byt_substr(&cur, 0, n));
+    }
+    let next = byt_to_string(&buf);
+    web_set_control_value(&mut page.vm, node, &next);
+    web_dom_set_attr(&mut page.vm.host, node, "value", &next);
+    web_fire(&mut page.vm, node, "input", true, false);
+    web_drain_microtasks(&mut page.vm);
+}
+
+// Enter in a text input (implicit submission); the resulting navigation
+// request lands in web_page_take_nav_url.
+pub fn web_page_enter(page: &mut WebPage, node: i32) {
+    if !web_page_is_text_input(&*page, node) {
+        return;
+    }
+    web_implicit_submit(&mut page.vm, node);
+    web_drain_microtasks(&mut page.vm);
+    let _ran = web_pump(&mut page.vm, 250, 1000);
+}
+
 // Run due timers (budget bounds waiting for future ones).
 // Returns tasks run; re-render when web_page_mutations moved.
 pub fn web_page_pump(page: &mut WebPage, budget_ms: i32) -> i32 {
@@ -7501,4 +7551,109 @@ fn web_template_content_defined_whendefined() {
     assert_eq!(after, "1");
     let fin = web_test_eval(&mut page, "window.__w.join(',')");
     assert_eq!(fin, "tick,late:function,again:function");
+}
+
+// ---- G8: form submission (button, Enter, preventDefault, encoding) ----
+
+fn web_test_click(page: &mut WebPage, id: &str) {
+    let n = dom_by_id(&page.vm.host.doc, id);
+    web_page_click(&mut *page, n);
+}
+
+fn web_test_enter(page: &mut WebPage, id: &str) {
+    let n = dom_by_id(&page.vm.host.doc, id);
+    web_page_enter(&mut *page, n);
+}
+
+fn web_test_type(page: &mut WebPage, id: &str, text: &str) {
+    let node = dom_by_id(&page.vm.host.doc, id);
+    let mut i = 0;
+    while i < text.len() {
+        let packed = fnt_utf8_at(text, i);
+        web_page_input_edit(&mut *page, node, packed / 8);
+        i += packed % 8;
+    }
+}
+
+const WEB_TEST_GOOGLE_FORM: &str =
+    "<body><form id=f action='/search?old=1' method=GET name=f>          <input type=hidden name=hl value=vi>          <input id=q name=q autocomplete=off>          <input name=nameless value=x type=hidden disabled>          <input id=b type=submit name=btnK value='Tìm trên Google'>          <input id=l type=submit name=btnI value=Lucky>          </form></body>";
+
+#[test]
+fn web_form_click_submit_button_builds_google_url() {
+    let mut page = web_test_page(WEB_TEST_GOOGLE_FORM);
+    web_test_type(&mut page, "q", "ferra lang");
+    web_test_click(&mut page, "b");
+    // old action query replaced, space -> +, submitter name/value included,
+    // the other submit button and the disabled input left out
+    assert_eq!(web_page_take_nav_url(&mut page),
+               "https://example.test/search?hl=vi&q=ferra+lang&btnK=T%C3%ACm+tr%C3%AAn+Google");
+}
+
+#[test]
+fn web_form_enter_in_input_uses_first_submit_button() {
+    let mut page = web_test_page(WEB_TEST_GOOGLE_FORM);
+    web_test_type(&mut page, "q", "ferra lang");
+    web_test_enter(&mut page, "q");
+    assert_eq!(web_page_take_nav_url(&mut page),
+               "https://example.test/search?hl=vi&q=ferra+lang&btnK=T%C3%ACm+tr%C3%AAn+Google");
+}
+
+#[test]
+fn web_form_prevent_default_blocks_navigation() {
+    let mut page = web_test_page(
+        "<body><form id=f action=/s><input id=q name=q value=a><button id=b>go</button></form></body>");
+    web_test_eval(&mut page,
+        "document.getElementById('f').addEventListener('submit', e => { e.preventDefault(); window.__n = (window.__n||0)+1; }); 1");
+    web_test_click(&mut page, "b");
+    web_test_enter(&mut page, "q");
+    assert_eq!(web_page_take_nav_url(&mut page), "");
+    assert_eq!(web_test_eval(&mut page, "String(window.__n)"), "2");
+}
+
+#[test]
+fn web_form_relative_action_and_utf8_encoding() {
+    let mut page = web_test_page(
+        "<body><form action=find method=get><input id=q name=q></form></body>");
+    web_test_type(&mut page, "q", "tìm kiếm & a=b");
+    // single text field, no submit button: Enter still submits
+    web_test_enter(&mut page, "q");
+    assert_eq!(web_page_take_nav_url(&mut page),
+               "https://example.test/find?q=t%C3%ACm+ki%E1%BA%BFm+%26+a%3Db");
+    // no action: the document URL (old query replaced, #fragment kept)
+    let mut p2 = web_test_page("<body><form><input id=q name=q></form></body>");
+    web_test_type(&mut p2, "q", "x y");
+    web_test_enter(&mut p2, "q");
+    assert_eq!(web_page_take_nav_url(&mut p2), "https://example.test/page?q=x+y#frag");
+}
+
+#[test]
+fn web_form_two_text_fields_without_button_do_not_submit_on_enter() {
+    let mut page = web_test_page(
+        "<body><form action=/s><input id=a name=a value=1><input name=b value=2></form></body>");
+    web_test_enter(&mut page, "a");
+    assert_eq!(web_page_take_nav_url(&mut page), "");
+}
+
+#[test]
+fn web_form_submit_method_skips_event_and_request_submit_fires_it() {
+    let mut page = web_test_page(
+        "<body><form id=f action=/s><input name=q value=a></form></body>");
+    web_test_eval(&mut page,
+        "window.__n = 0; document.getElementById('f').addEventListener('submit', e => { window.__n++; e.preventDefault(); }); 1");
+    web_test_eval(&mut page, "document.getElementById('f').submit(); 1");
+    assert_eq!(web_page_take_nav_url(&mut page), "https://example.test/s?q=a");
+    assert_eq!(web_test_eval(&mut page, "String(window.__n)"), "0");
+    web_test_eval(&mut page, "document.getElementById('f').requestSubmit(); 1");
+    assert_eq!(web_page_take_nav_url(&mut page), "");
+    assert_eq!(web_test_eval(&mut page, "String(window.__n)"), "1");
+}
+
+#[test]
+fn web_form_backspace_removes_one_utf8_char() {
+    let mut page = web_test_page("<body><form action=/s><input id=q name=q></form></body>");
+    web_test_type(&mut page, "q", "kiếm");
+    let q = dom_by_id(&page.vm.host.doc, "q");
+    web_page_input_edit(&mut page, q, -1);
+    web_page_input_edit(&mut page, q, -1);
+    assert_eq!(web_control_value(&page.vm, q), "ki");
 }

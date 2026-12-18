@@ -124,6 +124,7 @@ struct Page {
     px: Vec<u32>, // cached viewport raster, vp_w x vp_h XRGB
     px_scroll: i32, // scroll offset px was rastered at
     mutations: i32,
+    focus: i32, // page text input receiving typing (-1 none)
 }
 
 struct Shell {
@@ -250,6 +251,7 @@ fn sh_page_blank(vp_w: i32, vp_h: i32) -> Page {
         px: px,
         px_scroll: 0,
         mutations: -1,
+        focus: -1,
     };
 }
 
@@ -2134,7 +2136,7 @@ fn sh_node_at(page: &Page, x: i32, y: i32, scroll: i32) -> i32 {
             let node = page.lay.node[b];
             if node >= 0 && fx >= page.lay.x[b] && fx <= page.lay.x[b] + page.lay.w[b] && doc_y >= page.lay.y[b] && doc_y <= page.lay.y[b] + page.lay.h[b] {
                 let area = page.lay.w[b] * page.lay.h[b];
-                if best < 0 || area < best_area {
+                if best < 0 || area <= best_area {
                     let el = sh_element_ancestor(page, node);
                     if el >= 0 {
                         best = el;
@@ -2233,6 +2235,7 @@ fn sh_viewport_click(
         return;
     }
     let href = sh_ancestor_href(&*page, node);
+    page.focus = if ferbrowser::webhost::web_page_is_text_input(&page.wp, node) { node } else { -1 };
     ferbrowser::webhost::web_page_click(&mut page.wp, node);
     sh_print_console(&mut *page);
     let nav = ferbrowser::webhost::web_page_take_nav_url(
@@ -4281,6 +4284,18 @@ fn sh_on_key(
         }
         return true;
     }
+    if vk == VK_RETURN && !sh.find_open && !sh.menu_open && page.focus >= 0 {
+        // Enter in a page text input: implicit form submission.
+        let fnode = page.focus;
+        ferbrowser::webhost::web_page_enter(&mut page.wp, fnode);
+        let nav = ferbrowser::webhost::web_page_take_nav_url(&mut page.wp);
+        if nav.len() > 0 {
+            sh_navigate(&mut *sh, &mut *page, font, &nav, true);
+        } else {
+            sh_render_active(&mut *sh, &mut *page, font);
+        }
+        return true;
+    }
     if sh.find_open {
         if vk == VK_ESCAPE {
             sh_find_close(&mut *sh);
@@ -4378,6 +4393,12 @@ fn sh_on_char(sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, ch
     if !sh.addr_focus {
         if sh.find_open && !sh.menu_open {
             sh_find_char(&mut *sh, &mut *page, font, ch);
+        } else if page.focus >= 0 && !sh.menu_open && ((ch >= 32 && ch != 127 && (ch < 55296 || ch > 57343)) || ch == 8) {
+            // Typing into a page <input> (surrogate halves unsupported, like the address bar).
+            let cp = if ch == 8 { -1 } else { ch as i32 };
+            let fnode = page.focus;
+            ferbrowser::webhost::web_page_input_edit(&mut page.wp, fnode, cp);
+            sh_render_active(&mut *sh, &mut *page, font);
         }
         return;
     }

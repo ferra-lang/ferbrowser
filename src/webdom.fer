@@ -1310,7 +1310,7 @@ pub fn web_click(vm: &mut JsVm, node: i32) {
     if is_submit {
         let form = web_ancestor_tag(&*vm, node, "form");
         if form >= 0 {
-            web_submit_form(&mut *vm, form);
+            web_form_submit(&mut *vm, form, node, true);
         }
     }
     if tag == "input" && input_type == "reset" {
@@ -1335,14 +1335,25 @@ pub fn web_ancestor_tag(vm: &JsVm, node: i32, tag: &str) -> i32 {
     return -1;
 }
 
-// Form submission: fire submit; when not prevented, record a
-// navigation to the action URL with the form data set encoded
-// (GET) — no actual navigation in this stage, the host reads
-// nav_url and decides.
+// Form submission (web_form_submit): `fire` runs the submit event first
+// (button click, requestSubmit, Enter); form.submit() skips it. When not
+// prevented, a navigation to the action URL (nav_url) is recorded: GET
+// replaces the action's query with the urlencoded form data set
+// (application/x-www-form-urlencoded: space -> +, UTF-8 percent-encoded),
+// POST only navigates (body not sent). The embedder performs it.
+// ponytail: no form="" association from outside the form, no fieldset
+// disabled, no formaction/formmethod, no CRLF normalisation; add when a
+// real page needs them.
 pub fn web_submit_form(vm: &mut JsVm, form: i32) {
-    let proceeded = web_fire(&mut *vm, form, "submit", true, true);
-    if !proceeded {
-        return;
+    web_form_submit(&mut *vm, form, -1, true);
+}
+
+pub fn web_form_submit(vm: &mut JsVm, form: i32, submitter: i32, fire: bool) {
+    if fire {
+        let proceeded = web_fire(&mut *vm, form, "submit", true, true);
+        if !proceeded {
+            return;
+        }
     }
     let action = dom_get_attr(&vm.host.doc, form, "action");
     let method = css_lower(&dom_get_attr(&vm.host.doc, form, "method"));
@@ -1355,22 +1366,38 @@ pub fn web_submit_form(vm: &mut JsVm, form: i32) {
         web_host_set_string(&mut vm.host, 3, target.clone());
         return;
     }
-    // Build the query from successful controls.
+    // Split target into base / #fragment; the old query is dropped.
+    let mut base = target.clone();
+    let mut frag = String::from("");
+    let hash = css_find(&base, "#", 0);
+    if hash >= 0 {
+        frag = byt_substr(&base, hash, base.len());
+        base = byt_substr(&base, 0, hash);
+    }
+    let q = css_find(&base, "?", 0);
+    if q >= 0 {
+        base = byt_substr(&base, 0, q);
+    }
     let mut buf: Vec<u8> = Vec::new();
-    byt_push_str(&mut buf, &target);
-    let mut first = css_find(&target, "?", 0) < 0;
+    byt_push_str(&mut buf, &base);
+    let mut first = true;
     let controls = web_descendant_elements(&*vm, form);
     let mut i = 0;
     while i < controls.len() {
         let node = controls[i];
         let tag = vm.host.doc.names[node].clone();
-        if tag == "input" || tag == "select" || tag == "textarea" {
+        if tag == "input" || tag == "select" || tag == "textarea" ||
+           (tag == "button" && node == submitter) {
             let name = dom_get_attr(&vm.host.doc, node, "name");
             let t = css_lower(&dom_get_attr(&vm.host.doc, node, "type"));
+            let is_button = tag == "button" || t == "submit" ||
+                t == "image" || t == "button" || t == "reset";
             let skip = name.len() == 0 ||
                 dom_has_attr(&vm.host.doc, node, "disabled") ||
-                t == "submit" || t == "button" || t == "reset" ||
                 t == "file" ||
+                (is_button && node != submitter) ||
+                (t == "image" && node == submitter) ||
+                (t == "reset") ||
                 ((t == "checkbox" || t == "radio") &&
                  !web_control_checked(&*vm, node));
             if !skip {
@@ -1385,7 +1412,63 @@ pub fn web_submit_form(vm: &mut JsVm, form: i32) {
         }
         i += 1;
     }
+    byt_push_str(&mut buf, &frag);
     web_host_set_string(&mut vm.host, 3, byt_to_string(&buf));
+}
+
+// Text-like <input> (not checkbox/radio/button/hidden/...): focusable
+// for typing and counted by implicit submission.
+pub fn web_is_text_input(vm: &JsVm, node: i32) -> bool {
+    if vm.host.doc.kinds[node] != 2 || vm.host.doc.names[node] != "input" {
+        return false;
+    }
+    let t = css_lower(&dom_get_attr(&vm.host.doc, node, "type"));
+    return t == "" || t == "text" || t == "search" || t == "url" ||
+        t == "tel" || t == "email" || t == "password" || t == "number";
+}
+
+// First submit button of the form in tree order (-1 when none).
+pub fn web_form_default_button(vm: &JsVm, form: i32) -> i32 {
+    let controls = web_descendant_elements(&*vm, form);
+    let mut i = 0;
+    while i < controls.len() {
+        let node = controls[i];
+        let tag = vm.host.doc.names[node].clone();
+        let t = css_lower(&dom_get_attr(&vm.host.doc, node, "type"));
+        if (tag == "input" && (t == "submit" || t == "image")) ||
+           (tag == "button" && (t == "" || t == "submit")) {
+            return node;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Enter in a text input: implicit submission. Default button present:
+// click it (a disabled one blocks submission); none: submit only when
+// the form has at most one text field.
+pub fn web_implicit_submit(vm: &mut JsVm, input: i32) {
+    let form = web_ancestor_tag(&*vm, input, "form");
+    if form < 0 {
+        return;
+    }
+    let btn = web_form_default_button(&*vm, form);
+    if btn >= 0 {
+        web_click(&mut *vm, btn);
+        return;
+    }
+    let controls = web_descendant_elements(&*vm, form);
+    let mut fields = 0;
+    let mut i = 0;
+    while i < controls.len() {
+        if web_is_text_input(&*vm, controls[i]) {
+            fields += 1;
+        }
+        i += 1;
+    }
+    if fields <= 1 {
+        web_submit_form(&mut *vm, form);
+    }
 }
 
 pub fn web_url_encode(s: &str) -> String {
@@ -3223,7 +3306,8 @@ pub fn web_dom_method(vm: &mut JsVm, code: i32, this_v: &JsVal,
         return web_document_method(&mut *vm, code, base, argc);
     }
     if code == 63 {
-        web_submit_form(&mut *vm, node);
+        // form.submit(): navigates without firing the submit event.
+        web_form_submit(&mut *vm, node, -1, false);
         return js_undef();
     }
     if code == 64 {
