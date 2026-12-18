@@ -6,7 +6,9 @@
 // BMP (8/24/32 bpp uncompressed), JPEG (src/jpeg.fer:
 // baseline + progressive, subsampling, restart markers,
 // CMYK/YCCK) and SVG (src/svg.fer subset rasterizer at its
-// intrinsic size). Not supported yet: WebP, AVIF — those
+// intrinsic size) and WebP lossy (src/vp8.fer, VP8 key
+// frames; lossless VP8L and alpha are not decoded yet). Not
+// supported yet: AVIF — those
 // decode to an error and the page keeps the alt-text
 // placeholder (honest gap, README). Output is always RGBA8.
 
@@ -100,7 +102,14 @@ pub fn img_decode(data: &Vec<u8>) -> DecodedImage {
     }
     if data.len() >= 12 && (data[0] as i32) == 82 &&
        (data[8] as i32) == 87 && (data[9] as i32) == 69 {
-        return img_fail("webp not supported yet");
+        let wp = webp_decode(data);
+        if wp.error.len() > 0 {
+            return img_fail(&wp.error.clone());
+        }
+        return DecodedImage {
+            w: wp.w, h: wp.h, rgba: wp.rgba,
+            format: String::from("webp"), error: String::from(""),
+        };
     }
     // SVG (text) sniff.
     let head = net_bytes_to_string(data, 0,

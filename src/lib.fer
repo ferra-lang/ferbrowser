@@ -40,6 +40,8 @@
 //                challenge detection (cmp_*)
 //   jpeg       — JPEG decoding, baseline + progressive (jpg_*)
 //   svg        — SVG subset rasterizer (svg_*)
+//   vp8data    — VP8 constant tables (RFC 6386, hex)
+//   vp8        — WebP lossy (VP8 key frame) decoder (vp8_*/webp_*)
 //   image      — PNG/GIF/BMP/JPEG/SVG decoding to RGBA (img_*)
 //   loader     — page + subresource loading (lod_*)
 //   js         — JS VM arenas, values, conversions, GC (js_*)
@@ -99,6 +101,8 @@ mod net;
 mod compat;
 mod jpeg;
 mod svg;
+mod vp8data;
+mod vp8;
 mod image;
 mod paint;
 mod loader;

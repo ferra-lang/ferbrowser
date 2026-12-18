@@ -1,0 +1,1481 @@
+// vp8 — WebP lossy (VP8 key frame) decoding in pure Ferra.
+//
+// RFC 6386 key frames only (WebP stills): bool decoder, frame
+// header, segmentation, all 16x16 / 8x8 / 4x4 intra modes, token
+// partitions, dequant, inverse DCT/WHT, normal + simple loop
+// filter, RIFF/VP8X container. Output RGBA8.
+//
+// ponytail: chroma upsampling is a 9/3/3/1 bilinear blend (what
+// libwebp's "fancy" upsampler approximates, not bit-exact in the
+// last rounding bit). Not supported (honest errors): VP8L
+// lossless; ALPH alpha plane is ignored (image renders opaque) —
+// add VP8L + ALPH when a page needs transparent WebP.
+
+pub struct Vp8Img {
+    w: i32,
+    h: i32,
+    rgba: Vec<u8>,
+    error: String, // "" on success
+}
+
+fn vp8_fail(msg: &str) -> Vp8Img {
+    let rgba: Vec<u8> = Vec::new();
+    return Vp8Img { w: 0, h: 0, rgba: rgba, error: String::from(msg) };
+}
+
+struct Vp8 {
+    w: i32,
+    h: i32,
+    mbw: i32,
+    mbh: i32,
+    d: Vec<u8>,
+    bd: Vec<i32>,      // 9 bool decoders x [pos,end,value,range,bits]
+    seg_on: i32,
+    seg_map: i32,
+    seg_abs: i32,
+    seg_q: Vec<i32>,
+    seg_lf: Vec<i32>,
+    seg_p: Vec<i32>,
+    lf_simple: i32,
+    lf_level: i32,
+    lf_sharp: i32,
+    lf_delta: i32,
+    ref_d0: i32,
+    mode_d0: i32,
+    nparts: i32,
+    dq: Vec<i32>,      // [4 segments][y1dc,y1ac,y2dc,y2ac,uvdc,uvac]
+    prob: Vec<i32>,    // [4][8][3][11]
+    bmp: Vec<i32>,     // [10][10][9]
+    skip_on: i32,
+    skip_p: i32,
+    mb_ymode: Vec<i32>,
+    mb_seg: Vec<i32>,
+    mb_inner: Vec<i32>,
+    above_b: Vec<i32>,
+    left_b: Vec<i32>,
+    above_nz: Vec<i32>,
+    left_nz: Vec<i32>,
+    coef: Vec<i32>,    // 25 blocks x 16, raster order
+    bm: Vec<i32>,      // 16 sub-block modes of the current MB
+    pb: Vec<i32>,      // 4x4 prediction scratch
+    et: Vec<i32>,      // 13-entry edge scratch
+    tm: Vec<i32>,      // 16 idct scratch
+    zz: Vec<i32>,
+    bands: Vec<i32>,
+    pix: Vec<u8>,      // Y, U, V planes with 1px top/left border
+    ys: i32,
+    cs: i32,
+    u_off: i32,
+    v_off: i32,
+}
+
+fn vp8_list(s: &str) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut cur = 0;
+    let mut have = false;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c >= 48 && c <= 57 {
+            cur = cur * 10 + (c - 48);
+            have = true;
+        } else if have {
+            out.push(cur);
+            cur = 0;
+            have = false;
+        }
+        i += 1;
+    }
+    if have {
+        out.push(cur);
+    }
+    return out;
+}
+
+fn vp8_hexv(c: i32) -> i32 {
+    if c >= 97 {
+        return c - 87;
+    }
+    return c - 48;
+}
+
+// digits = hex digits per value (2 or 4).
+fn vp8_hex_tab(s: &str, digits: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i + digits <= s.len() {
+        let mut v = 0;
+        let mut k = 0;
+        while k < digits {
+            v = v * 16 + vp8_hexv(s[i + k] as i32);
+            k += 1;
+        }
+        out.push(v);
+        i += digits;
+    }
+    return out;
+}
+
+fn vp8_zeros(n: i32) -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        v.push(0);
+        i += 1;
+    }
+    return v;
+}
+
+fn vp8_clamp255(v: i32) -> i32 {
+    if v < 0 {
+        return 0;
+    }
+    if v > 255 {
+        return 255;
+    }
+    return v;
+}
+
+fn vp8_abs(v: i32) -> i32 {
+    if v < 0 {
+        return 0 - v;
+    }
+    return v;
+}
+
+// ---- bool decoder (RFC 6386 section 7) ----
+
+fn vp8_bd_init(st: &mut Vp8, id: i32, start: i32, end: i32) {
+    let b = id * 5;
+    let mut v = 0;
+    if start < end {
+        v = (st.d[start] as i32) << 8;
+    }
+    if start + 1 < end {
+        v = v | (st.d[start + 1] as i32);
+    }
+    st.bd[b] = start + 2;
+    st.bd[b + 1] = end;
+    st.bd[b + 2] = v;
+    st.bd[b + 3] = 255;
+    st.bd[b + 4] = 0;
+}
+
+fn vp8_bool(st: &mut Vp8, id: i32, prob: i32) -> i32 {
+    let b = id * 5;
+    let mut range = st.bd[b + 3];
+    let mut value = st.bd[b + 2];
+    let split = 1 + (((range - 1) * prob) >> 8);
+    let big = split << 8;
+    let mut r = 0;
+    if value >= big {
+        r = 1;
+        range = range - split;
+        value = value - big;
+    } else {
+        range = split;
+    }
+    while range < 128 {
+        value = value << 1;
+        range = range << 1;
+        let bits = st.bd[b + 4] + 1;
+        if bits == 8 {
+            st.bd[b + 4] = 0;
+            let pos = st.bd[b];
+            if pos < st.bd[b + 1] {
+                value = value | (st.d[pos] as i32);
+                st.bd[b] = pos + 1;
+            }
+        } else {
+            st.bd[b + 4] = bits;
+        }
+    }
+    st.bd[b + 3] = range;
+    st.bd[b + 2] = value;
+    return r;
+}
+
+fn vp8_pbool(st: &mut Vp8, id: i32, i: i32) -> i32 {
+    let p = st.prob[i];
+    return vp8_bool(&mut *st, id, p);
+}
+
+fn vp8_bbool(st: &mut Vp8, id: i32, i: i32) -> i32 {
+    let p = st.bmp[i];
+    return vp8_bool(&mut *st, id, p);
+}
+
+fn vp8_lit(st: &mut Vp8, n: i32) -> i32 {
+    let mut v = 0;
+    let mut i = 0;
+    while i < n {
+        v = (v << 1) | vp8_bool(&mut *st, 0, 128);
+        i += 1;
+    }
+    return v;
+}
+
+// flag, then n-bit magnitude and sign; 0 when the flag is clear.
+fn vp8_opt_signed(st: &mut Vp8, n: i32) -> i32 {
+    if vp8_lit(&mut *st, 1) == 0 {
+        return 0;
+    }
+    let v = vp8_lit(&mut *st, n);
+    if vp8_lit(&mut *st, 1) == 1 {
+        return 0 - v;
+    }
+    return v;
+}
+
+// ---- header ----
+
+fn vp8_q_clamp(q: i32) -> i32 {
+    if q < 0 {
+        return 0;
+    }
+    if q > 127 {
+        return 127;
+    }
+    return q;
+}
+
+fn vp8_header(st: &mut Vp8) -> String {
+    vp8_lit(&mut *st, 1); // color space
+    vp8_lit(&mut *st, 1); // clamping type (we always clamp)
+    st.seg_on = vp8_lit(&mut *st, 1);
+    if st.seg_on == 1 {
+        st.seg_map = vp8_lit(&mut *st, 1);
+        let upd = vp8_lit(&mut *st, 1);
+        if upd == 1 {
+            st.seg_abs = vp8_lit(&mut *st, 1);
+            let mut i = 0;
+            while i < 4 {
+                let tv = vp8_opt_signed(&mut *st, 7);
+                st.seg_q[i] = tv;
+                i += 1;
+            }
+            i = 0;
+            while i < 4 {
+                let tv = vp8_opt_signed(&mut *st, 6);
+                st.seg_lf[i] = tv;
+                i += 1;
+            }
+        }
+        if st.seg_map == 1 {
+            let mut i = 0;
+            while i < 3 {
+                st.seg_p[i] = 255;
+                if vp8_lit(&mut *st, 1) == 1 {
+                    let tv = vp8_lit(&mut *st, 8);
+                    st.seg_p[i] = tv;
+                }
+                i += 1;
+            }
+        }
+    }
+    st.lf_simple = vp8_lit(&mut *st, 1);
+    st.lf_level = vp8_lit(&mut *st, 6);
+    st.lf_sharp = vp8_lit(&mut *st, 3);
+    st.lf_delta = vp8_lit(&mut *st, 1);
+    if st.lf_delta == 1 {
+        if vp8_lit(&mut *st, 1) == 1 {
+            let mut i = 0;
+            while i < 4 {
+                if vp8_lit(&mut *st, 1) == 1 {
+                    let v = vp8_lit(&mut *st, 6);
+                    let s = vp8_lit(&mut *st, 1);
+                    if i == 0 {
+                        st.ref_d0 = if s == 1 { 0 - v } else { v };
+                    }
+                }
+                i += 1;
+            }
+            i = 0;
+            while i < 4 {
+                if vp8_lit(&mut *st, 1) == 1 {
+                    let v = vp8_lit(&mut *st, 6);
+                    let s = vp8_lit(&mut *st, 1);
+                    if i == 0 {
+                        st.mode_d0 = if s == 1 { 0 - v } else { v };
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    let lp = vp8_lit(&mut *st, 2);
+    st.nparts = 1 << lp;
+    let qi = vp8_lit(&mut *st, 7);
+    let y1dc = vp8_opt_signed(&mut *st, 4);
+    let y2dc = vp8_opt_signed(&mut *st, 4);
+    let y2ac = vp8_opt_signed(&mut *st, 4);
+    let uvdc = vp8_opt_signed(&mut *st, 4);
+    let uvac = vp8_opt_signed(&mut *st, 4);
+    vp8_lit(&mut *st, 1); // refresh_entropy_probs
+    // Coefficient probability updates.
+    let upd = vp8_hex_tab(vp8d_coeff_update(), 2);
+    let mut i = 0;
+    while i < 1056 {
+        let ui = upd[i];
+        if vp8_bool(&mut *st, 0, ui) == 1 {
+            let tv = vp8_lit(&mut *st, 8);
+            st.prob[i] = tv;
+        }
+        i += 1;
+    }
+    st.skip_on = vp8_lit(&mut *st, 1);
+    if st.skip_on == 1 {
+        st.skip_p = vp8_lit(&mut *st, 8);
+    }
+    // Per-segment dequantisation factors.
+    let dcq = vp8_hex_tab(vp8d_dcq(), 4);
+    let acq = vp8_hex_tab(vp8d_acq(), 4);
+    let mut s = 0;
+    while s < 4 {
+        let mut q = qi;
+        if st.seg_on == 1 {
+            if st.seg_abs == 1 {
+                q = st.seg_q[s];
+            } else {
+                q = qi + st.seg_q[s];
+            }
+        }
+        q = vp8_q_clamp(q);
+        st.dq[s * 6] = dcq[vp8_q_clamp(q + y1dc)];
+        st.dq[s * 6 + 1] = acq[q];
+        st.dq[s * 6 + 2] = dcq[vp8_q_clamp(q + y2dc)] * 2;
+        let mut a2 = acq[vp8_q_clamp(q + y2ac)] * 155 / 100;
+        if a2 < 8 {
+            a2 = 8;
+        }
+        st.dq[s * 6 + 3] = a2;
+        let mut d3 = dcq[vp8_q_clamp(q + uvdc)];
+        if d3 > 132 {
+            d3 = 132;
+        }
+        st.dq[s * 6 + 4] = d3;
+        st.dq[s * 6 + 5] = acq[vp8_q_clamp(q + uvac)];
+        s += 1;
+    }
+    return String::from("");
+}
+
+// ---- transforms ----
+
+// `>>` may be logical on signed values in Ferra: floor shift by hand.
+fn vp8_sar(v: i32, n: i32) -> i32 {
+    if v >= 0 {
+        return v >> n;
+    }
+    return 0 - (((0 - v) + (1 << n) - 1) >> n);
+}
+
+fn vp8_mulsh(a: i32, c: i64) -> i32 {
+    let p = (a as i64) * c;
+    if p >= 0 {
+        return (p >> 16) as i32;
+    }
+    let np = (0 as i64) - p;
+    return 0 - (((np + 65535) >> 16) as i32);
+}
+
+fn vp8_mul1(a: i32) -> i32 {
+    return a + vp8_mulsh(a, 20091);
+}
+
+fn vp8_mul2(a: i32) -> i32 {
+    return vp8_mulsh(a, 35468);
+}
+
+// Inverse WHT of block 24 into the DC slot of Y blocks 0..15.
+fn vp8_walsh(st: &mut Vp8) {
+    let o = 24 * 16;
+    let mut i = 0;
+    while i < 4 {
+        let a1 = st.coef[o + i] + st.coef[o + 12 + i];
+        let b1 = st.coef[o + 4 + i] + st.coef[o + 8 + i];
+        let c1 = st.coef[o + 4 + i] - st.coef[o + 8 + i];
+        let d1 = st.coef[o + i] - st.coef[o + 12 + i];
+        st.tm[i] = a1 + b1;
+        st.tm[4 + i] = c1 + d1;
+        st.tm[8 + i] = a1 - b1;
+        st.tm[12 + i] = d1 - c1;
+        i += 1;
+    }
+    i = 0;
+    while i < 4 {
+        let a1 = st.tm[i * 4] + st.tm[i * 4 + 3];
+        let b1 = st.tm[i * 4 + 1] + st.tm[i * 4 + 2];
+        let c1 = st.tm[i * 4 + 1] - st.tm[i * 4 + 2];
+        let d1 = st.tm[i * 4] - st.tm[i * 4 + 3];
+        st.coef[(i * 4) * 16] = vp8_sar(a1 + b1 + 3, 3);
+        st.coef[(i * 4 + 1) * 16] = vp8_sar(c1 + d1 + 3, 3);
+        st.coef[(i * 4 + 2) * 16] = vp8_sar(a1 - b1 + 3, 3);
+        st.coef[(i * 4 + 3) * 16] = vp8_sar(d1 - c1 + 3, 3);
+        i += 1;
+    }
+    i = 0;
+    while i < 16 {
+        st.coef[o + i] = 0;
+        i += 1;
+    }
+}
+
+// Add the inverse DCT of coef[co..co+16] to the 4x4 at pix[base].
+// Clears the coefficients.
+fn vp8_idct_add(st: &mut Vp8, base: i32, stride: i32, co: i32) {
+    let mut nzc = 0;
+    let mut i = 1;
+    while i < 16 {
+        if st.coef[co + i] != 0 {
+            nzc = 1;
+        }
+        i += 1;
+    }
+    if nzc == 0 {
+        let dc = st.coef[co];
+        if dc == 0 {
+            return;
+        }
+        st.coef[co] = 0;
+        let v = vp8_sar(dc + 4, 3);
+        let mut r = 0;
+        while r < 4 {
+            let mut c = 0;
+            while c < 4 {
+                let ix = base + r * stride + c;
+                st.pix[ix] = vp8_clamp255((st.pix[ix] as i32) + v) as u8;
+                c += 1;
+            }
+            r += 1;
+        }
+        return;
+    }
+    i = 0;
+    while i < 4 {
+        let i0 = st.coef[co + i];
+        let i4 = st.coef[co + 4 + i];
+        let i8 = st.coef[co + 8 + i];
+        let i12 = st.coef[co + 12 + i];
+        let a1 = i0 + i8;
+        let b1 = i0 - i8;
+        let c1 = vp8_mul2(i4) - vp8_mul1(i12);
+        let d1 = vp8_mul1(i4) + vp8_mul2(i12);
+        st.tm[i] = a1 + d1;
+        st.tm[12 + i] = a1 - d1;
+        st.tm[4 + i] = b1 + c1;
+        st.tm[8 + i] = b1 - c1;
+        i += 1;
+    }
+    i = 0;
+    while i < 4 {
+        let t0 = st.tm[i * 4];
+        let t1 = st.tm[i * 4 + 1];
+        let t2 = st.tm[i * 4 + 2];
+        let t3 = st.tm[i * 4 + 3];
+        let a1 = t0 + t2;
+        let b1 = t0 - t2;
+        let c1 = vp8_mul2(t1) - vp8_mul1(t3);
+        let d1 = vp8_mul1(t1) + vp8_mul2(t3);
+        let ix = base + i * stride;
+        st.pix[ix] = vp8_clamp255((st.pix[ix] as i32) + vp8_sar(a1 + d1 + 4, 3)) as u8;
+        st.pix[ix + 3] = vp8_clamp255((st.pix[ix + 3] as i32) + vp8_sar(a1 - d1 + 4, 3)) as u8;
+        st.pix[ix + 1] = vp8_clamp255((st.pix[ix + 1] as i32) + vp8_sar(b1 + c1 + 4, 3)) as u8;
+        st.pix[ix + 2] = vp8_clamp255((st.pix[ix + 2] as i32) + vp8_sar(b1 - c1 + 4, 3)) as u8;
+        i += 1;
+    }
+    i = 0;
+    while i < 16 {
+        st.coef[co + i] = 0;
+        i += 1;
+    }
+}
+
+// ---- intra prediction ----
+
+// 16x16 luma (n=16) or 8x8 chroma (n=8). mode: 0 DC, 1 V, 2 H, 3 TM.
+fn vp8_pred_mb(st: &mut Vp8, base: i32, stride: i32, n: i32, mode: i32,
+               has_above: bool, has_left: bool) {
+    if mode == 0 {
+        let mut sum = 0;
+        let mut i = 0;
+        if has_above {
+            while i < n {
+                sum += st.pix[base - stride + i] as i32;
+                i += 1;
+            }
+        }
+        i = 0;
+        if has_left {
+            while i < n {
+                sum += st.pix[base + i * stride - 1] as i32;
+                i += 1;
+            }
+        }
+        let lg = if n == 16 { 4 } else { 3 };
+        let mut v = 128;
+        if has_above && has_left {
+            v = (sum + n) >> (lg + 1);
+        } else if has_above || has_left {
+            v = (sum + (n >> 1)) >> lg;
+        }
+        let mut r = 0;
+        while r < n {
+            let mut c = 0;
+            while c < n {
+                st.pix[base + r * stride + c] = v as u8;
+                c += 1;
+            }
+            r += 1;
+        }
+        return;
+    }
+    let p = st.pix[base - stride - 1] as i32;
+    let mut r = 0;
+    while r < n {
+        let l = st.pix[base + r * stride - 1] as i32;
+        let mut c = 0;
+        while c < n {
+            let a = st.pix[base - stride + c] as i32;
+            let mut v = a;
+            if mode == 2 {
+                v = l;
+            } else if mode == 3 {
+                v = vp8_clamp255(l + a - p);
+            }
+            st.pix[base + r * stride + c] = v as u8;
+            c += 1;
+        }
+        r += 1;
+    }
+}
+
+fn vp8_a3(st: &Vp8, k: i32) -> i32 {
+    return (st.et[k - 1] + 2 * st.et[k] + st.et[k + 1] + 2) >> 2;
+}
+
+fn vp8_a2(st: &Vp8, k: i32) -> i32 {
+    return (st.et[k] + st.et[k + 1] + 1) >> 1;
+}
+
+// 4x4 sub-block prediction (RFC 6386 section 12.3). et layout:
+// [0..3]=left bottom-to-top, [4]=corner, [5..12]=above 0..7.
+// Sub-block modes: 0 DC,1 TM,2 VE,3 HE,4 LD,5 RD,6 VR,7 VL,8 HD,9 HU.
+fn vp8_pred_sub(st: &mut Vp8, base: i32, stride: i32, ar: i32, mode: i32) {
+    let mut i = 0;
+    while i < 4 {
+        st.et[i] = st.pix[base + (3 - i) * stride - 1] as i32;
+        st.et[5 + i] = st.pix[base - stride + i] as i32;
+        st.et[9 + i] = st.pix[ar + i] as i32;
+        i += 1;
+    }
+    st.et[4] = st.pix[base - stride - 1] as i32;
+    // pb[r*4+c]
+    if mode == 0 {
+        let mut v = 4;
+        i = 0;
+        while i < 4 {
+            v += st.et[i] + st.et[5 + i];
+            i += 1;
+        }
+        v = v >> 3;
+        i = 0;
+        while i < 16 {
+            st.pb[i] = v;
+            i += 1;
+        }
+    } else if mode == 1 {
+        let mut r = 0;
+        while r < 4 {
+            let mut c = 0;
+            while c < 4 {
+                st.pb[r * 4 + c] = vp8_clamp255(st.et[3 - r] + st.et[5 + c] - st.et[4]);
+                c += 1;
+            }
+            r += 1;
+        }
+    } else if mode == 2 {
+        let mut c = 0;
+        while c < 4 {
+            let v = vp8_a3(&*st, 5 + c);
+            st.pb[c] = v;
+            st.pb[4 + c] = v;
+            st.pb[8 + c] = v;
+            st.pb[12 + c] = v;
+            c += 1;
+        }
+    } else if mode == 3 {
+        // rows use L[r-1],L[r],L[r+1] with L[-1]=P; row 3 repeats L[3]
+        let l0 = st.et[3];
+        let l1 = st.et[2];
+        let l2 = st.et[1];
+        let l3 = st.et[0];
+        let p = st.et[4];
+        let v0 = (p + 2 * l0 + l1 + 2) >> 2;
+        let v1 = (l0 + 2 * l1 + l2 + 2) >> 2;
+        let v2 = (l1 + 2 * l2 + l3 + 2) >> 2;
+        let v3 = (l2 + 2 * l3 + l3 + 2) >> 2;
+        i = 0;
+        while i < 4 {
+            st.pb[i] = v0;
+            st.pb[4 + i] = v1;
+            st.pb[8 + i] = v2;
+            st.pb[12 + i] = v3;
+            i += 1;
+        }
+    } else if mode == 4 {
+        // LD: B[r][c] = avg3p(A + r + c + 1)
+        let mut r = 0;
+        while r < 4 {
+            let mut c = 0;
+            while c < 4 {
+                if r == 3 && c == 3 {
+                    st.pb[15] = (st.et[11] + 2 * st.et[12] + st.et[12] + 2) >> 2;
+                } else {
+                    st.pb[r * 4 + c] = vp8_a3(&*st, 5 + r + c + 1);
+                }
+                c += 1;
+            }
+            r += 1;
+        }
+    } else if mode == 5 {
+        // RD: B[r][c] = avg3p(E + 4 - r + c)
+        let mut r = 0;
+        while r < 4 {
+            let mut c = 0;
+            while c < 4 {
+                st.pb[r * 4 + c] = vp8_a3(&*st, 4 - r + c);
+                c += 1;
+            }
+            r += 1;
+        }
+    } else if mode == 6 {
+        let v = vp8_a3(&*st, 2);
+        st.pb[12] = v;
+        let v = vp8_a3(&*st, 3);
+        st.pb[8] = v;
+        let v = vp8_a3(&*st, 4);
+        st.pb[13] = v;
+        st.pb[4] = v;
+        let v = vp8_a2(&*st, 4);
+        st.pb[9] = v;
+        st.pb[0] = v;
+        let v = vp8_a3(&*st, 5);
+        st.pb[14] = v;
+        st.pb[5] = v;
+        let v = vp8_a2(&*st, 5);
+        st.pb[10] = v;
+        st.pb[1] = v;
+        let v = vp8_a3(&*st, 6);
+        st.pb[15] = v;
+        st.pb[6] = v;
+        let v = vp8_a2(&*st, 6);
+        st.pb[11] = v;
+        st.pb[2] = v;
+        let v = vp8_a3(&*st, 7);
+        st.pb[7] = v;
+        let v = vp8_a2(&*st, 7);
+        st.pb[3] = v;
+    } else if mode == 7 {
+        // A + j is et index 5 + j
+        let v = vp8_a2(&*st, 5);
+        st.pb[0] = v;
+        let v = vp8_a3(&*st, 6);
+        st.pb[4] = v;
+        let v = vp8_a2(&*st, 6);
+        st.pb[8] = v;
+        st.pb[1] = v;
+        let v = vp8_a3(&*st, 7);
+        st.pb[5] = v;
+        st.pb[12] = v;
+        let v = vp8_a2(&*st, 7);
+        st.pb[9] = v;
+        st.pb[2] = v;
+        let v = vp8_a3(&*st, 8);
+        st.pb[13] = v;
+        st.pb[6] = v;
+        let v = vp8_a2(&*st, 8);
+        st.pb[10] = v;
+        st.pb[3] = v;
+        let v = vp8_a3(&*st, 9);
+        st.pb[14] = v;
+        st.pb[7] = v;
+        let v = vp8_a3(&*st, 10);
+        st.pb[11] = v;
+        let v = vp8_a3(&*st, 11);
+        st.pb[15] = v;
+    } else if mode == 8 {
+        let v = vp8_a2(&*st, 0);
+        st.pb[12] = v;
+        let v = vp8_a3(&*st, 1);
+        st.pb[13] = v;
+        let v = vp8_a2(&*st, 1);
+        st.pb[8] = v;
+        st.pb[14] = v;
+        let v = vp8_a3(&*st, 2);
+        st.pb[9] = v;
+        st.pb[15] = v;
+        let v = vp8_a2(&*st, 2);
+        st.pb[10] = v;
+        st.pb[4] = v;
+        let v = vp8_a3(&*st, 3);
+        st.pb[11] = v;
+        st.pb[5] = v;
+        let v = vp8_a2(&*st, 3);
+        st.pb[6] = v;
+        st.pb[0] = v;
+        let v = vp8_a3(&*st, 4);
+        st.pb[7] = v;
+        st.pb[1] = v;
+        let v = vp8_a3(&*st, 5);
+        st.pb[2] = v;
+        let v = vp8_a3(&*st, 6);
+        st.pb[3] = v;
+    } else {
+        // HU; L[j] = et[3 - j]
+        let l0 = st.et[3];
+        let l1 = st.et[2];
+        let l2 = st.et[1];
+        let l3 = st.et[0];
+        st.pb[0] = (l0 + l1 + 1) >> 1;
+        st.pb[1] = (l0 + 2 * l1 + l2 + 2) >> 2;
+        let v = (l1 + l2 + 1) >> 1;
+        st.pb[2] = v;
+        st.pb[4] = v;
+        let v = (l1 + 2 * l2 + l3 + 2) >> 2;
+        st.pb[3] = v;
+        st.pb[5] = v;
+        let v = (l2 + l3 + 1) >> 1;
+        st.pb[6] = v;
+        st.pb[8] = v;
+        let v = (l2 + 2 * l3 + l3 + 2) >> 2;
+        st.pb[7] = v;
+        st.pb[9] = v;
+        st.pb[10] = l3;
+        st.pb[11] = l3;
+        st.pb[12] = l3;
+        st.pb[13] = l3;
+        st.pb[14] = l3;
+        st.pb[15] = l3;
+    }
+    let mut r = 0;
+    while r < 4 {
+        let mut c = 0;
+        while c < 4 {
+            st.pix[base + r * stride + c] = st.pb[r * 4 + c] as u8;
+            c += 1;
+        }
+        r += 1;
+    }
+}
+
+// ---- modes + tokens ----
+
+fn vp8_bmode(st: &mut Vp8, a: i32, l: i32) -> i32 {
+    let o = (a * 10 + l) * 9;
+    if vp8_bbool(&mut *st, 0, o) == 0 {
+        return 0;
+    }
+    if vp8_bbool(&mut *st, 0, o + 1) == 0 {
+        return 1;
+    }
+    if vp8_bbool(&mut *st, 0, o + 2) == 0 {
+        return 2;
+    }
+    if vp8_bbool(&mut *st, 0, o + 3) == 0 {
+        if vp8_bbool(&mut *st, 0, o + 4) == 0 {
+            return 3;
+        }
+        if vp8_bbool(&mut *st, 0, o + 5) == 0 {
+            return 5;
+        }
+        return 6;
+    }
+    if vp8_bbool(&mut *st, 0, o + 6) == 0 {
+        return 4;
+    }
+    if vp8_bbool(&mut *st, 0, o + 7) == 0 {
+        return 7;
+    }
+    if vp8_bbool(&mut *st, 0, o + 8) == 0 {
+        return 8;
+    }
+    return 9;
+}
+
+fn vp8_cat(st: &mut Vp8, id: i32, probs: &str, n: i32) -> i32 {
+    let mut v = 0;
+    let mut i = 0;
+    while i < n {
+        v = v + v + vp8_bool(&mut *st, id, vp8_hexv(probs[i * 2] as i32) * 16 + vp8_hexv(probs[i * 2 + 1] as i32));
+        i += 1;
+    }
+    return v;
+}
+
+// One block of tokens (libwebp GetCoeffs). Returns the position
+// where decoding stopped (> first means "has coefficients").
+fn vp8_block(st: &mut Vp8, id: i32, typ: i32, ctx0: i32, first: i32,
+             dcq: i32, acq: i32, co: i32) -> i32 {
+    let mut n = first;
+    let mut p = ((typ * 8 + st.bands[n]) * 3 + ctx0) * 11;
+    while n < 16 {
+        if vp8_pbool(&mut *st, id, p) == 0 {
+            return n;
+        }
+        while vp8_pbool(&mut *st, id, p + 1) == 0 {
+            n += 1;
+            if n == 16 {
+                return 16;
+            }
+            p = ((typ * 8 + st.bands[n]) * 3) * 11;
+        }
+        let pn = (typ * 8 + st.bands[n + 1]) * 3 * 11;
+        let mut v = 1;
+        let mut nctx = 1;
+        if vp8_pbool(&mut *st, id, p + 2) == 1 {
+            nctx = 2;
+            let big = vp8_pbool(&mut *st, id, p + 3);
+            let mut t6 = 0;
+            if big == 1 {
+                t6 = vp8_pbool(&mut *st, id, p + 6);
+            }
+            if big == 0 {
+                if vp8_pbool(&mut *st, id, p + 4) == 0 {
+                    v = 2;
+                } else {
+                    v = 3 + vp8_pbool(&mut *st, id, p + 5);
+                }
+            }
+            if big == 1 && t6 == 0 {
+                if vp8_pbool(&mut *st, id, p + 7) == 0 {
+                    v = 5 + vp8_bool(&mut *st, id, 159);
+                } else {
+                    v = 7 + 2 * vp8_bool(&mut *st, id, 165);
+                    v += vp8_bool(&mut *st, id, 145);
+                }
+            }
+            if big == 1 && t6 == 1 {
+                let b1 = vp8_pbool(&mut *st, id, p + 8);
+                let b0 = vp8_pbool(&mut *st, id, p + 9 + b1);
+                let cat = 2 * b1 + b0;
+                if cat == 0 {
+                    v = 11 + vp8_cat(&mut *st, id, "ad948c", 3);
+                }
+                if cat == 1 {
+                    v = 19 + vp8_cat(&mut *st, id, "b09b8c87", 4);
+                }
+                if cat == 2 {
+                    v = 35 + vp8_cat(&mut *st, id, "b49d8d8682", 5);
+                }
+                if cat == 3 {
+                    v = 67 + vp8_cat(&mut *st, id, "fefef3e6c4b1998c858281", 11);
+                }
+            }
+        }
+        if vp8_bool(&mut *st, id, 128) == 1 {
+            v = 0 - v;
+        }
+        st.coef[co + st.zz[n]] = v * (if n > 0 { acq } else { dcq });
+        p = pn + nctx * 11;
+        n += 1;
+    }
+    return 16;
+}
+
+fn vp8_mb(st: &mut Vp8, mx: i32, my: i32, tid: i32) {
+    let mbi = my * st.mbw + mx;
+    let mut seg = 0;
+    if st.seg_map == 1 {
+        let p0 = st.seg_p[0];
+        if vp8_bool(&mut *st, 0, p0) == 1 {
+            let p2 = st.seg_p[2];
+            seg = 2 + vp8_bool(&mut *st, 0, p2);
+        } else {
+            let p1 = st.seg_p[1];
+            seg = vp8_bool(&mut *st, 0, p1);
+        }
+    }
+    st.mb_seg[mbi] = seg;
+    let mut skip = 0;
+    if st.skip_on == 1 {
+        let sp = st.skip_p;
+        skip = vp8_bool(&mut *st, 0, sp);
+    }
+    // 0 DC, 1 V, 2 H, 3 TM, 4 B_PRED
+    let mut ymode = 4;
+    if vp8_bool(&mut *st, 0, 145) == 1 {
+        if vp8_bool(&mut *st, 0, 156) == 0 {
+            ymode = vp8_bool(&mut *st, 0, 163);
+        } else {
+            ymode = 2 + vp8_bool(&mut *st, 0, 128);
+        }
+    }
+    st.mb_ymode[mbi] = ymode;
+    if ymode == 4 {
+        let mut i = 0;
+        while i < 16 {
+            let a = if i < 4 { st.above_b[mx * 4 + i] } else { st.bm[i - 4] };
+            let l = if (i & 3) == 0 { st.left_b[i >> 2] } else { st.bm[i - 1] };
+            let m = vp8_bmode(&mut *st, a, l);
+            st.bm[i] = m;
+            i += 1;
+        }
+        i = 0;
+        while i < 4 {
+            st.above_b[mx * 4 + i] = st.bm[12 + i];
+            st.left_b[i] = st.bm[i * 4 + 3];
+            i += 1;
+        }
+    } else {
+        let sub = if ymode == 0 { 0 } else if ymode == 1 { 2 } else if ymode == 2 { 3 } else { 1 };
+        let mut i = 0;
+        while i < 4 {
+            st.above_b[mx * 4 + i] = sub;
+            st.left_b[i] = sub;
+            i += 1;
+        }
+    }
+    let mut uvm = 0;
+    if vp8_bool(&mut *st, 0, 142) == 1 {
+        if vp8_bool(&mut *st, 0, 114) == 0 {
+            uvm = 1;
+        } else {
+            uvm = 2 + vp8_bool(&mut *st, 0, 183);
+        }
+    }
+    // Tokens.
+    let ab = mx * 9;
+    let mut any = 0;
+    if skip == 1 {
+        let mut i = 0;
+        while i < 8 {
+            st.above_nz[ab + i] = 0;
+            st.left_nz[i] = 0;
+            i += 1;
+        }
+        if ymode != 4 {
+            st.above_nz[ab + 8] = 0;
+            st.left_nz[8] = 0;
+        }
+    } else {
+        let dqb = seg * 6;
+        let y1dc = st.dq[dqb];
+        let y1ac = st.dq[dqb + 1];
+        let y2dc = st.dq[dqb + 2];
+        let y2ac = st.dq[dqb + 3];
+        let uvdc = st.dq[dqb + 4];
+        let uvac = st.dq[dqb + 5];
+        let mut first = 0;
+        let mut yt = 3;
+        if ymode != 4 {
+            let ctx = st.above_nz[ab + 8] + st.left_nz[8];
+            let nz = vp8_block(&mut *st, tid, 1, ctx, 0, y2dc, y2ac, 24 * 16);
+            let f = if nz > 0 { 1 } else { 0 };
+            st.above_nz[ab + 8] = f;
+            st.left_nz[8] = f;
+            any = any | f;
+            first = 1;
+            yt = 0;
+        }
+        let mut i = 0;
+        while i < 16 {
+            let ctx = st.above_nz[ab + (i & 3)] + st.left_nz[i >> 2];
+            let nz = vp8_block(&mut *st, tid, yt, ctx, first, y1dc, y1ac, i * 16);
+            let f = if nz > first { 1 } else { 0 };
+            st.above_nz[ab + (i & 3)] = f;
+            st.left_nz[i >> 2] = f;
+            any = any | f;
+            i += 1;
+        }
+        let mut pl = 0;
+        while pl < 2 {
+            let mut j = 0;
+            while j < 4 {
+                let ai = ab + 4 + pl * 2 + (j & 1);
+                let li = 4 + pl * 2 + (j >> 1);
+                let ctx = st.above_nz[ai] + st.left_nz[li];
+                let nz = vp8_block(&mut *st, tid, 2, ctx, 0, uvdc, uvac, (16 + pl * 4 + j) * 16);
+                let f = if nz > 0 { 1 } else { 0 };
+                st.above_nz[ai] = f;
+                st.left_nz[li] = f;
+                any = any | f;
+                j += 1;
+            }
+            pl += 1;
+        }
+        if ymode != 4 {
+            vp8_walsh(&mut *st);
+        }
+    }
+    st.mb_inner[mbi] = if any == 1 || ymode == 4 { 1 } else { 0 };
+    // Reconstruction.
+    let ys = st.ys;
+    let cs = st.cs;
+    let yb = (my * 16 + 1) * ys + mx * 16 + 1;
+    if ymode != 4 {
+        vp8_pred_mb(&mut *st, yb, ys, 16, ymode, my > 0, mx > 0);
+        if skip == 0 {
+            let mut i = 0;
+            while i < 16 {
+                vp8_idct_add(&mut *st, yb + (i >> 2) * 4 * ys + (i & 3) * 4, ys, i * 16);
+                i += 1;
+            }
+        }
+    } else {
+        let mut i = 0;
+        while i < 16 {
+            let bx = i & 3;
+            let b = yb + (i >> 2) * 4 * ys + bx * 4;
+            let ar = if bx == 3 { yb - ys + 16 } else { b - ys + 4 };
+            let m = st.bm[i];
+            vp8_pred_sub(&mut *st, b, ys, ar, m);
+            if skip == 0 {
+                vp8_idct_add(&mut *st, b, ys, i * 16);
+            }
+            i += 1;
+        }
+    }
+    let mut pl = 0;
+    while pl < 2 {
+        let off = if pl == 0 { st.u_off } else { st.v_off };
+        let cb = off + (my * 8 + 1) * cs + mx * 8 + 1;
+        vp8_pred_mb(&mut *st, cb, cs, 8, uvm, my > 0, mx > 0);
+        if skip == 0 {
+            let mut j = 0;
+            while j < 4 {
+                vp8_idct_add(&mut *st, cb + (j >> 1) * 4 * cs + (j & 1) * 4, cs, (16 + pl * 4 + j) * 16);
+                j += 1;
+            }
+        }
+        pl += 1;
+    }
+}
+
+// ---- loop filter (RFC 6386 section 15) ----
+
+fn vp8_c8(v: i32) -> i32 {
+    if v < -128 {
+        return -128;
+    }
+    if v > 127 {
+        return 127;
+    }
+    return v;
+}
+
+fn vp8_adjust(st: &mut Vp8, outer: i32, q: i32, a: i32) -> i32 {
+    let p1 = (st.pix[q - 2 * a] as i32) - 128;
+    let p0 = (st.pix[q - a] as i32) - 128;
+    let q0 = (st.pix[q] as i32) - 128;
+    let q1 = (st.pix[q + a] as i32) - 128;
+    let mut x = 3 * (q0 - p0);
+    if outer == 1 {
+        x += vp8_c8(p1 - q1);
+    }
+    x = vp8_c8(x);
+    let b = vp8_sar(vp8_c8(x + 3), 3);
+    let aa = vp8_sar(vp8_c8(x + 4), 3);
+    st.pix[q] = (vp8_c8(q0 - aa) + 128) as u8;
+    st.pix[q - a] = (vp8_c8(p0 + b) + 128) as u8;
+    return aa;
+}
+
+// kind: 0 sub-block edge, 1 macroblock edge, 2 simple filter.
+fn vp8_lf_pos(st: &mut Vp8, q: i32, a: i32, kind: i32, e: i32, il: i32, hvt: i32) {
+    let p1 = st.pix[q - 2 * a] as i32;
+    let p0 = st.pix[q - a] as i32;
+    let q0 = st.pix[q] as i32;
+    let q1 = st.pix[q + a] as i32;
+    if vp8_abs(p0 - q0) * 2 + (vp8_abs(p1 - q1) >> 1) > e {
+        return;
+    }
+    if kind == 2 {
+        vp8_adjust(&mut *st, 1, q, a);
+        return;
+    }
+    let p3 = st.pix[q - 4 * a] as i32;
+    let p2 = st.pix[q - 3 * a] as i32;
+    let q2 = st.pix[q + 2 * a] as i32;
+    let q3 = st.pix[q + 3 * a] as i32;
+    if vp8_abs(p3 - p2) > il || vp8_abs(p2 - p1) > il || vp8_abs(p1 - p0) > il ||
+       vp8_abs(q3 - q2) > il || vp8_abs(q2 - q1) > il || vp8_abs(q1 - q0) > il {
+        return;
+    }
+    let hev = vp8_abs(p1 - p0) > hvt || vp8_abs(q1 - q0) > hvt;
+    if kind == 0 {
+        let adj = vp8_adjust(&mut *st, if hev { 1 } else { 0 }, q, a);
+    let aa = vp8_sar(adj + 1, 1);
+        if !hev {
+            st.pix[q + a] = (vp8_c8(q1 - 128 - aa) + 128) as u8;
+            st.pix[q - 2 * a] = (vp8_c8(p1 - 128 + aa) + 128) as u8;
+        }
+        return;
+    }
+    if hev {
+        vp8_adjust(&mut *st, 1, q, a);
+        return;
+    }
+    let w = vp8_c8(vp8_c8(p1 - q1) + 3 * (q0 - p0));
+    let a0 = vp8_c8(vp8_sar(27 * w + 63, 7));
+    st.pix[q] = (vp8_c8(q0 - 128 - a0) + 128) as u8;
+    st.pix[q - a] = (vp8_c8(p0 - 128 + a0) + 128) as u8;
+    let a1 = vp8_c8(vp8_sar(18 * w + 63, 7));
+    st.pix[q + a] = (vp8_c8(q1 - 128 - a1) + 128) as u8;
+    st.pix[q - 2 * a] = (vp8_c8(p1 - 128 + a1) + 128) as u8;
+    let a2 = vp8_c8(vp8_sar(9 * w + 63, 7));
+    st.pix[q + 2 * a] = (vp8_c8(q2 - 128 - a2) + 128) as u8;
+    st.pix[q - 3 * a] = (vp8_c8(p2 - 128 + a2) + 128) as u8;
+}
+
+fn vp8_lf_edge(st: &mut Vp8, q: i32, across: i32, along: i32, n: i32,
+               kind: i32, e: i32, il: i32, hvt: i32) {
+    let mut k = 0;
+    while k < n {
+        vp8_lf_pos(&mut *st, q + k * along, across, kind, e, il, hvt);
+        k += 1;
+    }
+}
+
+fn vp8_loop_filter(st: &mut Vp8) {
+    if st.lf_level == 0 {
+        return;
+    }
+    let mut my = 0;
+    while my < st.mbh {
+        let mut mx = 0;
+        while mx < st.mbw {
+            let mbi = my * st.mbw + mx;
+            let ymode = st.mb_ymode[mbi];
+            let seg = st.mb_seg[mbi];
+            let mut level = st.lf_level;
+            if st.seg_on == 1 {
+                if st.seg_abs == 1 {
+                    level = st.seg_lf[seg];
+                } else {
+                    level = level + st.seg_lf[seg];
+                }
+                level = if level < 0 { 0 } else if level > 63 { 63 } else { level };
+            }
+            if st.lf_delta == 1 {
+                level = level + st.ref_d0;
+                if ymode == 4 {
+                    level = level + st.mode_d0;
+                }
+                level = if level < 0 { 0 } else if level > 63 { 63 } else { level };
+            }
+            if level > 0 {
+                let sh = st.lf_sharp;
+                let mut il = level;
+                if sh > 0 {
+                    il = il >> 1;
+                }
+                if sh > 4 {
+                    il = il >> 1;
+                }
+                if sh > 0 && il > 9 - sh {
+                    il = 9 - sh;
+                }
+                if il < 1 {
+                    il = 1;
+                }
+                let hvt = if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 };
+                let mbe = (level + 2) * 2 + il;
+                let sbe = level * 2 + il;
+                let inner = st.mb_inner[mbi] == 1;
+                let simple = st.lf_simple == 1;
+                let mut pl = 0;
+                while pl < 3 {
+                    if pl == 0 || !simple {
+                        let n = if pl == 0 { 16 } else { 8 };
+                        let stride = if pl == 0 { st.ys } else { st.cs };
+                        let off = if pl == 0 { 0 } else if pl == 1 { st.u_off } else { st.v_off };
+                        let b = off + (my * n + 1) * stride + mx * n + 1;
+                        let k0 = if simple { 2 } else { 1 };
+                        let k1 = if simple { 2 } else { 0 };
+                        if mx > 0 {
+                            vp8_lf_edge(&mut *st, b, 1, stride, n, k0, mbe, il, hvt);
+                        }
+                        if inner {
+                            let mut x = 4;
+                            while x < n {
+                                vp8_lf_edge(&mut *st, b + x, 1, stride, n, k1, sbe, il, hvt);
+                                x += 4;
+                            }
+                        }
+                        if my > 0 {
+                            vp8_lf_edge(&mut *st, b, stride, 1, n, k0, mbe, il, hvt);
+                        }
+                        if inner {
+                            let mut y = 4;
+                            while y < n {
+                                vp8_lf_edge(&mut *st, b + y * stride, stride, 1, n, k1, sbe, il, hvt);
+                                y += 4;
+                            }
+                        }
+                    }
+                    pl += 1;
+                }
+            }
+            mx += 1;
+        }
+        my += 1;
+    }
+}
+
+// ---- YUV -> RGBA ----
+
+fn vp8_clip8(v: i32) -> u8 {
+    let t = vp8_sar(v, 6);
+    if t < 0 {
+        return 0 as u8;
+    }
+    if t > 255 {
+        return 255 as u8;
+    }
+    return t as u8;
+}
+
+fn vp8_to_rgba(st: &Vp8) -> Vec<u8> {
+    let w = st.w;
+    let h = st.h;
+    let cw = (w + 1) >> 1;
+    let chh = (h + 1) >> 1;
+    let mut out: Vec<u8> = Vec::new();
+    let mut y = 0;
+    while y < h {
+        let cy = y >> 1;
+        let mut cy2 = if (y & 1) == 1 { cy + 1 } else { cy - 1 };
+        if cy2 < 0 {
+            cy2 = 0;
+        }
+        if cy2 >= chh {
+            cy2 = chh - 1;
+        }
+        let r0 = (cy + 1) * st.cs;
+        let r1 = (cy2 + 1) * st.cs;
+        let mut x = 0;
+        while x < w {
+            let cx = x >> 1;
+            let mut cx2 = if (x & 1) == 1 { cx + 1 } else { cx - 1 };
+            if cx2 < 0 {
+                cx2 = 0;
+            }
+            if cx2 >= cw {
+                cx2 = cw - 1;
+            }
+            let uo = st.u_off;
+            let vo = st.v_off;
+            let u = (9 * (st.pix[uo + r0 + cx + 1] as i32) + 3 * (st.pix[uo + r0 + cx2 + 1] as i32) +
+                     3 * (st.pix[uo + r1 + cx + 1] as i32) + (st.pix[uo + r1 + cx2 + 1] as i32) + 8) >> 4;
+            let v = (9 * (st.pix[vo + r0 + cx + 1] as i32) + 3 * (st.pix[vo + r0 + cx2 + 1] as i32) +
+                     3 * (st.pix[vo + r1 + cx + 1] as i32) + (st.pix[vo + r1 + cx2 + 1] as i32) + 8) >> 4;
+            let yy = (((st.pix[(y + 1) * st.ys + x + 1] as i32) * 19077) >> 8);
+            out.push(vp8_clip8(yy + ((v * 26149) >> 8) - 14234));
+            out.push(vp8_clip8(yy - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708));
+            out.push(vp8_clip8(yy + ((u * 33050) >> 8) - 17685));
+            out.push(255 as u8);
+            x += 1;
+        }
+        y += 1;
+    }
+    return out;
+}
+
+// ---- frame ----
+
+// Decodes the VP8 key frame at data[off..off+len].
+pub fn vp8_decode(data: &Vec<u8>, off: i32, len: i32) -> Vp8Img {
+    if len < 10 || off + len > data.len() {
+        return vp8_fail("webp: truncated VP8 chunk");
+    }
+    let tag = (data[off] as i32) | ((data[off + 1] as i32) << 8) | ((data[off + 2] as i32) << 16);
+    if (tag & 1) != 0 {
+        return vp8_fail("webp: not a key frame");
+    }
+    let p0 = tag >> 5;
+    if (data[off + 3] as i32) != 157 || (data[off + 4] as i32) != 1 || (data[off + 5] as i32) != 42 {
+        return vp8_fail("webp: bad VP8 start code");
+    }
+    let w = (((data[off + 6] as i32) | ((data[off + 7] as i32) << 8))) & 16383;
+    let h = (((data[off + 8] as i32) | ((data[off + 9] as i32) << 8))) & 16383;
+    if w == 0 || h == 0 || w * h > 50000000 {
+        return vp8_fail("webp: bad dimensions");
+    }
+    if 10 + p0 > len {
+        return vp8_fail("webp: truncated first partition");
+    }
+    let mbw = (w + 15) >> 4;
+    let mbh = (h + 15) >> 4;
+    let ys = mbw * 16 + 5;
+    let cs = mbw * 8 + 1;
+    let ysz = ys * (mbh * 16 + 1);
+    let csz = cs * (mbh * 8 + 1);
+    let mut d: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < len {
+        d.push(data[off + i]);
+        i += 1;
+    }
+    let mut pix: Vec<u8> = Vec::new();
+    i = 0;
+    while i < ysz + csz * 2 {
+        pix.push(0 as u8);
+        i += 1;
+    }
+    let mut st = Vp8 {
+        w: w, h: h, mbw: mbw, mbh: mbh, d: d, bd: vp8_zeros(45),
+        seg_on: 0, seg_map: 0, seg_abs: 0, seg_q: vp8_zeros(4),
+        seg_lf: vp8_zeros(4), seg_p: vp8_zeros(3),
+        lf_simple: 0, lf_level: 0, lf_sharp: 0, lf_delta: 0,
+        ref_d0: 0, mode_d0: 0, nparts: 1, dq: vp8_zeros(24),
+        prob: vp8_hex_tab(vp8d_coeff_default(), 2),
+        bmp: vp8_hex_tab(vp8d_bmode(), 2),
+        skip_on: 0, skip_p: 0,
+        mb_ymode: vp8_zeros(mbw * mbh), mb_seg: vp8_zeros(mbw * mbh),
+        mb_inner: vp8_zeros(mbw * mbh),
+        above_b: vp8_zeros(mbw * 4), left_b: vp8_zeros(4),
+        above_nz: vp8_zeros(mbw * 9), left_nz: vp8_zeros(9),
+        coef: vp8_zeros(400), bm: vp8_zeros(16), pb: vp8_zeros(16),
+        et: vp8_zeros(13), tm: vp8_zeros(16),
+        zz: vp8_list("0 1 4 8 5 2 3 6 9 12 13 10 7 11 14 15"),
+        bands: vp8_list("0 1 2 3 6 4 5 6 6 6 6 6 6 6 6 7 0"),
+        pix: pix, ys: ys, cs: cs, u_off: ysz, v_off: ysz + csz,
+    };
+    // Borders: 127 above the frame, 129 left of it.
+    i = 0;
+    while i < 3 {
+        let off2 = if i == 0 { 0 } else if i == 1 { st.u_off } else { st.v_off };
+        let stride = if i == 0 { ys } else { cs };
+        let rows = if i == 0 { mbh * 16 } else { mbh * 8 };
+        let mut x = 0;
+        while x < stride {
+            st.pix[off2 + x] = 127 as u8;
+            x += 1;
+        }
+        let mut y = 0;
+        while y < rows {
+            st.pix[off2 + (y + 1) * stride] = 129 as u8;
+            y += 1;
+        }
+        i += 1;
+    }
+    vp8_bd_init(&mut st, 0, 10, 10 + p0);
+    vp8_header(&mut st);
+    // Token partitions.
+    let tp = 10 + p0;
+    let mut ps = tp + 3 * (st.nparts - 1);
+    if ps > len {
+        return vp8_fail("webp: truncated partition table");
+    }
+    i = 0;
+    while i < st.nparts {
+        let mut sz = len - ps;
+        if i < st.nparts - 1 {
+            let t = tp + 3 * i;
+            sz = (st.d[t] as i32) | ((st.d[t + 1] as i32) << 8) | ((st.d[t + 2] as i32) << 16);
+        }
+        let mut end = ps + sz;
+        if end > len {
+            end = len;
+        }
+        vp8_bd_init(&mut st, 1 + i, ps, end);
+        ps = end;
+        i += 1;
+    }
+    let mut my = 0;
+    while my < mbh {
+        i = 0;
+        while i < 4 {
+            st.left_b[i] = 0;
+            i += 1;
+        }
+        i = 0;
+        while i < 9 {
+            st.left_nz[i] = 0;
+            i += 1;
+        }
+        let tid = 1 + (my & (st.nparts - 1));
+        let mut mx = 0;
+        while mx < mbw {
+            vp8_mb(&mut st, mx, my, tid);
+            mx += 1;
+        }
+        // Replicate the last pixel of the row's bottom line into the
+        // 4 pad columns (above-right of the last MB in the next row).
+        let ry = (my * 16 + 16) * ys;
+        let last = st.pix[ry + mbw * 16];
+        let mut k = 1;
+        while k <= 4 {
+            st.pix[ry + mbw * 16 + k] = last;
+            k += 1;
+        }
+        my += 1;
+    }
+    vp8_loop_filter(&mut st);
+    let rgba = vp8_to_rgba(&st);
+    return Vp8Img { w: w, h: h, rgba: rgba, error: String::from("") };
+}
+
+fn vp8_tag(data: &Vec<u8>, p: i32, a: i32, b: i32, c: i32, d: i32) -> bool {
+    return (data[p] as i32) == a && (data[p + 1] as i32) == b &&
+           (data[p + 2] as i32) == c && (data[p + 3] as i32) == d;
+}
+
+// RIFF/WebP container: simple (VP8 ) and extended (VP8X) files.
+pub fn webp_decode(data: &Vec<u8>) -> Vp8Img {
+    if data.len() < 20 {
+        return vp8_fail("webp: truncated file");
+    }
+    let mut pos = 12;
+    let mut lossless = false;
+    while pos + 8 <= data.len() {
+        let mut size = (data[pos + 4] as i32) | ((data[pos + 5] as i32) << 8) |
+                       ((data[pos + 6] as i32) << 16) | ((data[pos + 7] as i32) << 24);
+        let body = pos + 8;
+        if size < 0 || body + size > data.len() {
+            size = data.len() - body;
+        }
+        if vp8_tag(data, pos, 86, 80, 56, 32) {
+            return vp8_decode(data, body, size);
+        }
+        if vp8_tag(data, pos, 86, 80, 56, 76) {
+            lossless = true;
+        }
+        pos = body + size + (size & 1);
+    }
+    if lossless {
+        return vp8_fail("webp: lossless (VP8L) not supported yet");
+    }
+    return vp8_fail("webp: no image data");
+}
+
+#[test]
+fn vp8_real_webp_fixture() {
+    // avatar-4.webp from the github landing page (1234 B, 96x96 lossy). Pixels cross-checked vs ffmpeg.
+    let hex = "52494646ca0400005745425056503820be040000b018009d012a600060003e6d2c9145a422a4187a8e944006c4b280642a36423380d3b1509773a2ca5be4c6e2f74a8c29acb24cba1978ea137538b53005cd7f741d5b34e5d8b5d7375008df2dc6512451f71a3b6268a7b50de3a52f2eebf4827fc9a8757a4f1ad91f1d387f28189984bbf0bb847b33b2b84dc42af1c9f3741a43cf5bde92cf42d7048e1561cb49500abe7676d94f2a942bfff378c63ba5e75605525e5c23ee1a8abdeb3098501aabcfd36caf4e8381d6e9d4fd86bc15c5581f6f75a575952e541b294906d1e1958000fef8c8a7dc0551db5ea264a09e34bf3ff85f5d2d7b92256a097c4b3d621abe6bed064177b43dc0599f52d63b5ce1772e19e13b21eead13d93a0b7fe100616b94c80c4ebe449f5d669b40d89a07e18a087d35ed2423daa40b1a8f162f8ed4581a4c731f6f578178fa92b79fb7520282fab03504e69bd81cd3adfd93d0bdd33a091b38bbb1a164176509bd7f8c648d6023003ebe1f9832eb5cd9308dc4b22517cac26cbcd34f5b5dae40c96a97da4191b002fd8eb33acb29ee21a27dede4598bcf2d09f4b0521b56fa2cdf739e856fa3c832934ccc4851e1e6c09d0f7cd865cab2f947c7992f2d58cd2fb5fcf3fbeb745a57afa8afd0091f208ebfee8463fff107ae6545513719a1e7cc482f1a2e39a124e6338d93c23b28e8455ceac26588808b7691d4e096fc26166b2d3af94b876343091cc47f05f79211971518c39bbbc57b964b2475fb1f1ed978d077dce68e43a7600421b21288a23b6e25ee76192cd7699eeea469b26bc6867522c7a4530d46a0173c3e128d0facf637b6d51fc695ea3e6569630bcc1ee908286b110dea29934fc01a3507556cb65893984eb4db5bb610e0d55886b32a06827b7f3009443c106dab7c3e3994d165b79511a7f3dc1b3e821740b96544144072308cd1a103f77b1682f67245cc4adabd1d2da06fe01d32cd3c13f3fc4ed10f925f72aed607ce4da7f65cfa48633eb9dc6ae3f6fe29de95a1046a87519c41e9b535554efe6af5efad3a50a226045ccd75cfac47c77739ba54158cb7e1fd5c066045a6dfd79aa14e205ad130015fda5796aee0e66fd8b06eb7a2db3558be2e6b032d9fed56b09f0f1d97d0a93383099e849a4e13af2036db77883ae8b49a0a71251a9f2c42ad7d390c56d90e3ab8c8fd5c6ad0df5b04f8a03917435bfc35b8025dcd71f76bfebb6a033cffc26d3521626272b073d85d0dca140f4333c3054c7dcb31bc94d25e4de436c2b3b08b17ef26f5406b6f45d51e0d8fc968920798c937a201ef661494681276d371c7bd91a60276669b0b3a950714a09a2294f4d6338f2691c2510c7e23f9bd50c2b843243056b7ed8c8e179ace2e3c72fbd6e18f358958be7cec7821fa17e13916246dbbe5ca58638b0a297c7e5e98cca3d8cff65c9a2d9684bd6593d73714aa6e7c3a2b3cc8f07730f7c276892115ae870479be4f9bf6a1a5d7dfa6dd86a56526ada4129bcc10d5bc3c68583333c12183c324c3e20f48f929d63d5e51872cb95dd4b7f4acc9c0524307834edb385a2193d5fc8323506406d94d19678f9a6da558d3affd43907713d806dcb9c9313c5fd2dce847029c0ffb86ecef9835c8d0f3de63982d62de32927aac70930e15303f35fc09505f5cf3a4a7557daf0b4b9823a54de204950eb463804c1dd51e34b0d7c91de5be28842311be6c238a0800";
+    let tab = vp8_hex_tab(hex, 2);
+    let mut data: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < tab.len() {
+        data.push(tab[i] as u8);
+        i += 1;
+    }
+    let img = webp_decode(&data);
+    assert_eq!(img.error, "");
+    assert_eq!(img.w, 96);
+    assert_eq!(img.h, 96);
+    // (x,y) -> expected r,g,b with +-3 slack for chroma-upsampling differences
+    let pts = [0, 0, 206, 206, 206, 48, 48, 151, 97, 78, 95, 95, 86, 81, 83, 24, 24, 73, 72, 63];
+    let mut p = 0;
+    while p < 20 {
+        let o = ((pts[p + 1] * 96 + pts[p]) * 4) as i32;
+        let mut c = 0;
+        while c < 3 {
+            let d = (img.rgba[o + c] as i32) - pts[p + 2 + c];
+            assert!(d >= -3 && d <= 3);
+            c += 1;
+        }
+        p += 5;
+    }
+}

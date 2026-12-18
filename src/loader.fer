@@ -351,6 +351,19 @@ pub fn lod_base_url(doc: &Document, final_url: &str) -> Url {
     return base;
 }
 
+fn lod_magic_hex(b: &Vec<u8>) -> String {
+    let digits = "0123456789abcdef";
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < 16 && i < b.len() {
+        let v = b[i] as i32;
+        out.push_str(&byt_substr(digits, v / 16, v / 16 + 1));
+        out.push_str(&byt_substr(digits, v % 16, v % 16 + 1));
+        i += 1;
+    }
+    return out;
+}
+
 // Fetch + decode one <img> into images. stats = [fetched, decoded,
 // failed, bytes, mixed-blocked]; the caller enforces the caps.
 fn lod_pick_src(src_in: &str, srcset: &str) -> String {
@@ -400,6 +413,7 @@ pub fn lod_image_one(client: &mut HttpClient, base: &Url,
     }
     let mut bytes: Vec<u8> = Vec::new();
     let mut fetched = false;
+    let mut img_ct = String::from("");
     if css_starts_with(&css_lower(&src), "data:") {
         bytes = lod_data_url_bytes(&src);
         fetched = bytes.len() > 0;
@@ -416,7 +430,12 @@ pub fn lod_image_one(client: &mut HttpClient, base: &Url,
                                    "image", "no-cors", 0, 1);
             let iresp = net_fetch_url(&mut *client, &img_url);
             net_client_clear_context(&mut *client);
+            if iresp.status != 200 {
+                net_trace(&format!("img-fetch status={} err={} {}",
+                    iresp.status, iresp.error, src));
+            }
             if iresp.status == 200 {
+                img_ct = net_header(&iresp, "content-type");
                 bytes = iresp.body;
                 fetched = true;
             }
@@ -426,6 +445,9 @@ pub fn lod_image_one(client: &mut HttpClient, base: &Url,
         stats[0] += 1;
         stats[3] += bytes.len();
         let decoded = img_decode(&bytes);
+        net_trace(&format!("img len={} ct={} magic={} fmt={} err={} {}",
+            bytes.len(), img_ct, lod_magic_hex(&bytes), decoded.format,
+            decoded.error, src));
         if decoded.error.len() == 0 {
             img_arena_add(&mut *images, node, &decoded);
             stats[1] += 1;
