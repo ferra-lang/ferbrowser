@@ -65,6 +65,9 @@ pub const JS_O_WEAKMAP: i32 = 11;
 pub const JS_O_WEAKSET: i32 = 12;
 pub const JS_O_PROXY: i32 = 13;  // o_fn = target, o_env = handler, o_flags 256 = revoked
 pub const JS_O_MODNS: i32 = 14;  // module namespace, o_fn = module index
+pub const JS_O_ABUF: i32 = 15;   // ArrayBuffer: o_fn = slot in ab_base/ab_cap, o_len = byteLength
+pub const JS_O_TYPED: i32 = 16;  // typed array: o_env = buffer obj, o_box_k = element type, o_num = byteOffset, o_len = length
+pub const JS_O_DVIEW: i32 = 17;  // DataView: o_env = buffer obj, o_num = byteOffset, o_len = byteLength
 
 // Property flags.
 pub const JS_P_W: i32 = 1;   // writable
@@ -210,6 +213,14 @@ pub struct JsVm {
     o_str2: Vec<i32>,      // regexp flags string id
     o_mark: Vec<i32>,
     o_free: Vec<i32>,
+    // ArrayBuffer bytes live in one arena; a buffer is a slot (base, cap).
+    // Swept buffers free their slot for reuse; the arena never shrinks.
+    // Constructors: typed arrays 0..6, ArrayBuffer 7, DataView 8.
+    ab_data: Vec<u8>,
+    ab_base: Vec<i32>,
+    ab_cap: Vec<i32>,
+    ab_free: Vec<i32>,
+    ta_ctor: Vec<i32>,
     // Property arena.
     p_name: Vec<i32>,
     p_k: Vec<i32>,
@@ -483,6 +494,11 @@ pub fn js_vm_new() -> JsVm {
         o_str2: o_str2,
         o_mark: o_mark,
         o_free: o_free,
+        ab_data: Vec::new(),
+        ab_base: Vec::new(),
+        ab_cap: Vec::new(),
+        ab_free: Vec::new(),
+        ta_ctor: Vec::new(),
         p_name: p_name,
         p_k: p_k,
         p_o: p_o,
@@ -1408,6 +1424,10 @@ pub fn js_get_recv(vm: &mut JsVm, obj: i32, name: i32, recv: &JsVal) -> JsVal {
         // Virtual properties.
         if cur == obj {
             let ok = vm.o_kind[cur];
+            if ok >= JS_O_ABUF {
+                let tv = js_typed_get(&mut *vm, cur, name);
+                if tv.k >= 0 { return tv; }
+            }
             if ok == JS_O_ARRAY && name == vm.nm_length {
                 return js_num(vm.o_len[cur] as f64);
             }
@@ -1508,6 +1528,11 @@ pub fn js_has(vm: &mut JsVm, obj: i32, name: i32) -> bool {
     let mut depth = 0;
     while cur >= 0 && depth < 1000 {
         if cur == obj {
+            if vm.o_kind[cur] == JS_O_TYPED {
+                let ti = js_array_index(&vm.strings[name]);
+                if ti >= 0 { return ti < vm.o_len[cur]; }
+                if name == vm.nm_length { return true; }
+            }
             if vm.o_kind[cur] == JS_O_ARRAY && name == vm.nm_length { return true; }
             if vm.o_kind[cur] == JS_O_BOXED && vm.o_box_k[cur] == 4 {
                 if name == vm.nm_length { return true; }
@@ -1538,6 +1563,10 @@ pub fn js_has_own(vm: &mut JsVm, obj: i32, name: i32) -> bool {
     if vm.o_kind[obj] == JS_O_MODNS {
         return js_modns_has(&mut *vm, obj, name);
     }
+    if vm.o_kind[obj] == JS_O_TYPED {
+        let ti = js_array_index(&vm.strings[name]);
+        if ti >= 0 { return ti < vm.o_len[obj]; }
+    }
     if vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length { return true; }
     if vm.o_kind[obj] == JS_O_BOXED && vm.o_box_k[obj] == 4 {
         if name == vm.nm_length { return true; }
@@ -1565,6 +1594,13 @@ pub fn js_set_recv(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, recv: &JsVal, 
                 "Cannot assign to read only property of module namespace object");
         }
         return false;
+    }
+    if vm.o_kind[obj] == JS_O_TYPED {
+        let ti = js_array_index(&vm.strings[name]);
+        if ti >= 0 {
+            js_typed_set_index(&mut *vm, obj, ti, v);
+            return vm.flow != JS_F_THROW;
+        }
     }
     if recv.k == 5 && recv.o != obj &&
        vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length {
@@ -2028,6 +2064,8 @@ pub fn js_collect(vm: &mut JsVm) {
         } else if ok == JS_O_PROXY {
             if vm.o_fn[obj] >= 0 { stack.push(vm.o_fn[obj]); }
             if vm.o_env[obj] >= 0 { stack.push(vm.o_env[obj]); }
+        } else if ok == JS_O_TYPED || ok == JS_O_DVIEW {
+            if vm.o_env[obj] >= 0 { stack.push(vm.o_env[obj]); }
         } else if ok == JS_O_PROMISE || ok == JS_O_BOXED {
             js_gc_root_val(&*vm, &mut stack, vm.o_box_k[obj], vm.o_box_o[obj]);
         }
@@ -2072,6 +2110,9 @@ pub fn js_collect(vm: &mut JsVm) {
                 let nx = vm.e_next[e];
                 vm.e_free.push(e);
                 e = nx;
+            }
+            if vm.o_kind[i] == JS_O_ABUF && vm.o_fn[i] >= 0 {
+                vm.ab_free.push(vm.o_fn[i]);
             }
             vm.o_kind[i] = -1;
             vm.o_first_prop[i] = -1;

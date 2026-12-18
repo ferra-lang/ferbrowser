@@ -116,6 +116,7 @@ mod jsregexp;
 mod jsproxy;
 mod jsmodule;
 mod jsclone;
+mod jstyped;
 mod jshost;
 mod webhost;
 mod webdom;

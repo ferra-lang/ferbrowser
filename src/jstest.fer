@@ -562,3 +562,49 @@ fn jst_accessor_flag_and_callee_name() {
     let pass = jst_run(&s, &e);
     assert_eq!(pass, s.len() as i32);
 }
+
+// dot4a: ArrayBuffer, integer typed arrays, DataView (src/jstyped.fer).
+#[test]
+fn jst_typed_arrays() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "new Uint8Array(3).length + '|' + typeof Uint8Array + '|' + Uint8Array.BYTES_PER_ELEMENT", "3|function|1");
+    jst_add(&mut s, &mut e, "let a = new Uint8Array(4); a[0] = 257; a[1] = -1; a[2] = 3.7; a[3] = 300; a.join()", "1,255,3,44");
+    jst_add(&mut s, &mut e, "let a = new Int8Array(2); a[0] = 200; a[1] = -129; a.join()", "-56,127");
+    jst_add(&mut s, &mut e, "new Uint8ClampedArray([300, -5, 1.5, 2.5]).join()", "255,0,2,2");
+    jst_add(&mut s, &mut e, "let a = new Int16Array([40000, -1]); let b = new Uint16Array([70000, -1]); a.join() + '|' + b.join()", "-25536,-1|4464,65535");
+    jst_add(&mut s, &mut e, "new Int32Array([2147483648, -1]).join() + '|' + new Uint32Array([-1, 4294967296]).join()", "-2147483648,-1|4294967295,0");
+    jst_add(&mut s, &mut e, "let b = new ArrayBuffer(8); let u = new Uint8Array(b); let w = new Uint32Array(b); w[0] = 0x01020304; u[0] + ',' + u[3] + ',' + b.byteLength + ',' + w.byteLength + ',' + (w.buffer === b)", "4,1,8,8,true");
+    jst_add(&mut s, &mut e, "let u = new Uint8Array([1, 2, 3, 4]); let s = u.subarray(1, 3); s[0] = 9; u.join() + '|' + s.length + '|' + s.byteOffset", "1,9,3,4|2|1");
+    jst_add(&mut s, &mut e, "let u = new Uint8Array([1, 2, 3]); let s = u.slice(1); s[0] = 9; u.join() + '|' + s.join()", "1,2,3|9,3");
+    jst_add(&mut s, &mut e, "let u = new Uint8Array(4); u.set([1, 2], 1); u.set(new Uint8Array([7]), 3); u.join()", "0,1,2,7");
+    jst_add(&mut s, &mut e, "new Uint8Array(3).fill(7).join() + '|' + new Uint8Array(4).fill(1, 1, 3).join()", "7,7,7|0,1,1,0");
+    jst_add(&mut s, &mut e, "let u = new Uint8Array([5, 6]); let t = 0; for (const x of u) t += x; [u instanceof Uint8Array, Array.from(u).join(), t, ArrayBuffer.isView(u), ArrayBuffer.isView([]), Array.isArray(u)].join('|')", "true|5,6|11|true|false|false");
+    jst_add(&mut s, &mut e, "let u = new Uint8Array(2); u[5] = 1; [u[5], 5 in u, 1 in u, u.length].join()", ",false,true,2");
+    jst_add(&mut s, &mut e, "let u = new Uint8Array([3, 1, 2]); u.sort(); u.join() + '|' + u.indexOf(2) + '|' + u.reduce((a, b) => a + b, 0)", "1,2,3|1|6");
+    jst_add(&mut s, &mut e, "let d = new DataView(new ArrayBuffer(8)); d.setUint16(0, 0x1234); d.setUint16(2, 0x1234, true); [d.getUint8(0), d.getUint8(2), d.getUint16(0), d.getInt16(2, true), d.getInt8(0), d.byteLength].join()", "18,52,4660,4660,18,8");
+    jst_add(&mut s, &mut e, "let d = new DataView(new ArrayBuffer(8), 2, 4); d.setInt32(0, -2); [d.getUint32(0), d.byteOffset, d.byteLength].join()", "4294967294,2,4");
+    jst_add(&mut s, &mut e, "try { new Uint8Array(-1); } catch (err) { err.name }", "RangeError");
+    jst_add(&mut s, &mut e, "try { Uint8Array(1); } catch (err) { err.name }", "TypeError");
+    jst_add(&mut s, &mut e, "try { new DataView(new ArrayBuffer(2)).getUint32(0); } catch (err) { err.name }", "RangeError");
+    jst_add(&mut s, &mut e, "try { new Uint16Array(new ArrayBuffer(3)); } catch (err) { err.name }", "RangeError");
+    jst_add(&mut s, &mut e, "let b = new ArrayBuffer(6); new Uint8Array(b).set([1, 2, 3, 4, 5, 6]); let c = b.slice(2, 5); new Uint8Array(c).join() + '|' + c.byteLength", "3,4,5|3");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
+
+// Buffers are freed when unreachable and reused; live views keep theirs.
+#[test]
+fn jst_typed_array_gc() {
+    let mut vm = js_new();
+    let r = js_run(&mut vm, "globalThis.keep = new Uint8Array([1, 2, 3]); globalThis.sub = new Uint8Array(1000).subarray(5, 8); sub[0] = 42;");
+    assert!(r.ok);
+    let r2 = js_run(&mut vm, "for (let i = 0; i < 200; i++) { new Uint8Array(4096); }");
+    assert!(r2.ok);
+    js_collect(&mut vm);
+    assert!(vm.ab_free.len() > 100);
+    assert_eq!(js_eval_describe(&mut vm, "keep.join() + '|' + sub[0] + '|' + sub.length"), "1,2,3|42|3");
+    let r3 = js_run(&mut vm, "globalThis.again = new Uint8Array(4096); again[4095] = 7;");
+    assert!(r3.ok);
+    assert_eq!(js_eval_describe(&mut vm, "again[4095] + '|' + keep[2]"), "7|3");
+}

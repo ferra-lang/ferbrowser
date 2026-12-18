@@ -16,6 +16,7 @@ pub fn js_native_dispatch(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, arg
     if id < 500 { return js_nat_string(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
     if id < 1400 { return js_nat_misc(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
     if id < 1500 { return js_nat_regexp(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
+    if id >= 2000 && id < 2200 { return js_nat_typed(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
     if id >= 1800 && id < 1830 { return js_nat_proxy_reflect(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
     if id >= 1830 && id < 1840 { return js_nat_module(&mut *vm, id, this_v, base, argc, new_target, fn_obj); }
     return js_nat_misc2(&mut *vm, id, this_v, base, argc, new_target, fn_obj);
@@ -474,6 +475,7 @@ pub fn js_install_members2(vm: &mut JsVm) {
     js_set_tag(&mut *vm, vm.proto_set, "Set");
     js_set_tag(&mut *vm, vm.proto_weakmap, "WeakMap");
     js_set_tag(&mut *vm, vm.proto_weakset, "WeakSet");
+    js_install_typed(&mut *vm);
     // Date.
     let cd = vm.ctor_date;
     js_define_native(&mut *vm, cd, "now", 1301, 0);
