@@ -802,31 +802,44 @@ fn sh_text(
             let y0 = dy as i32;
             let x1 = (dx + dw) as i32 + 1;
             let y1 = (dy + dh) as i32 + 1;
+            // Box filter: each destination pixel averages the
+            // atlas texels it covers. Nearest-neighbour dropped
+            // whole stem columns at 12px (scale 0.92), so "1"
+            // lost its stem and "6" went faint.
             let mut py = y0;
             while py < y1 {
-                let sy = (((py as f64) + 0.5 - dy) / scale) as i32;
-                if sy >= 0 && sy < gh {
-                    let mut px = x0;
-                    while px < x1 {
-                        let sx = (((px as f64) + 0.5 - dx) / scale) as i32;
-                        if sx >= 0 && sx < gw {
-                            let a = if bold {
-                                font.semi_alpha[off + sy * gw + sx] as i32
-                            } else {
-                                font.reg_alpha[off + sy * gw + sx] as i32
-                            };
-                            if a > 0 {
-                                sh_blend_px(
-                                    &mut *sh,
-                                    px,
-                                    py,
-                                    colour,
-                                    a,
-                                );
+                let fy0 = ((py as f64) - dy) / scale;
+                let fy1 = ((py as f64) + 1.0 - dy) / scale;
+                let mut px = x0;
+                while px < x1 {
+                    let fx0 = ((px as f64) - dx) / scale;
+                    let fx1 = ((px as f64) + 1.0 - dx) / scale;
+                    let mut acc = 0.0;
+                    let mut ty = (fy0.floor() as i32);
+                    while (ty as f64) < fy1 {
+                        let hy = ferbrowser::layout::lay_min((ty as f64) + 1.0, fy1) - ferbrowser::layout::lay_max(ty as f64, fy0);
+                        if ty >= 0 && ty < gh && hy > 0.0 {
+                            let mut tx = (fx0.floor() as i32);
+                            while (tx as f64) < fx1 {
+                                let hx = ferbrowser::layout::lay_min((tx as f64) + 1.0, fx1) - ferbrowser::layout::lay_max(tx as f64, fx0);
+                                if tx >= 0 && tx < gw && hx > 0.0 {
+                                    let av = if bold {
+                                        font.semi_alpha[off + ty * gw + tx] as i32
+                                    } else {
+                                        font.reg_alpha[off + ty * gw + tx] as i32
+                                    };
+                                    acc += (av as f64) * hx * hy;
+                                }
+                                tx += 1;
                             }
                         }
-                        px += 1;
+                        ty += 1;
                     }
+                    let a = (acc / ((fx1 - fx0) * (fy1 - fy0))) as i32;
+                    if a > 0 {
+                        sh_blend_px(&mut *sh, px, py, colour, a);
+                    }
+                    px += 1;
                 }
                 py += 1;
             }
