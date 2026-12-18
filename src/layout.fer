@@ -917,6 +917,28 @@ fn lay_pref_table_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, f
     return sum;
 }
 
+// Vertical placement of a table cell's content: 1 top, 2 middle,
+// 3 bottom. Author CSS (cell, then row, then row group) wins, then the
+// valign attribute on the same chain, then the UA default (middle).
+// ponytail: baseline counts as top; no per-row baseline alignment yet.
+fn lay_cell_valign(doc: &Document, cs: &ComputedStyles, cell: i32) -> i32 {
+    let mut n = cell;
+    let mut hops = 0;
+    while n >= 0 && hops < 3 {
+        let c = cs.vertical_align[n];
+        if c >= 1 && c <= 3 {
+            return c;
+        }
+        let a = css_lower(&dom_get_attr(doc, n, "valign"));
+        if a == "top" || a == "baseline" { return 1; }
+        if a == "middle" { return 2; }
+        if a == "bottom" { return 3; }
+        n = dom_parent(doc, n);
+        hops += 1;
+    }
+    return 2;
+}
+
 fn lay_colspan(doc: &Document, cell: i32) -> i32 {
     let v = lay_attr_num(doc, cell, "colspan");
     if v >= 1.0 && v <= 100.0 {
@@ -4201,8 +4223,8 @@ fn lay_table(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
             col += span;
             c += 1;
         }
-        // Place cells, stretch to row height, middle-align
-        // content (UA vertical-align for cells).
+        // Place cells, stretch to row height, align content
+        // vertically (lay_cell_valign; UA default middle).
         let mut c2 = 0;
         while c2 < cell_boxes.len() {
             let cbox = cell_boxes[c2];
@@ -4214,7 +4236,8 @@ fn lay_table(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
                 cc += 1;
             }
             let content_h = lay.h[cbox];
-            let dy_content = (row_h - content_h) / 2.0;
+            let va = lay_cell_valign(doc, cs, lay.node[cbox]);
+            let dy_content = if va == 1 { 0.0 } else if va == 3 { row_h - content_h } else { (row_h - content_h) / 2.0 };
             let dx = cell_x - lay.x[cbox];
             let dy = y - lay.y[cbox];
             lay_shift_box(&mut *lay, cbox, dx, dy);
@@ -4565,6 +4588,33 @@ fn lay_positioning() {
     let shift_box = lay_box_for_node(&lay, divs[3]);
     assert!(lay_near(lay.x[shift_box], 15.0));
     assert!(lay_near(lay.y[shift_box], 203.0)); // flow y 200 + offset 3
+}
+
+#[test]
+fn lay_table_cell_valign() {
+    let doc = html_parse("<html><head><style>body{margin:0} td{padding:0;font-size:10px}</style></head><body><table><tr valign=top><td><div style=\"height:60px\"></div></td><td id=t>x</td></tr><tr><td><div style=\"height:60px\"></div></td><td id=m>x</td><td id=b valign=bottom>x</td></tr></table></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let tb = lay_box_for_node(&lay, dom_by_id(&doc, "t"));
+    let mb = lay_box_for_node(&lay, dom_by_id(&doc, "m"));
+    let bb = lay_box_for_node(&lay, dom_by_id(&doc, "b"));
+    let mut top = -1.0;
+    let mut mid = -1.0;
+    let mut bot = -1.0;
+    let mut r = 0;
+    while r < lay.run_node.len() {
+        let p = dom_parent(&doc, lay.run_node[r]);
+        if p == dom_by_id(&doc, "t") { top = lay.run_y[r]; }
+        if p == dom_by_id(&doc, "m") { mid = lay.run_y[r]; }
+        if p == dom_by_id(&doc, "b") { bot = lay.run_y[r]; }
+        r += 1;
+    }
+    assert!(top >= 0.0 && mid >= 0.0 && bot >= 0.0);
+    // run_y is the baseline (~9px below the line top). tr valign=top: line at the cell top; default: middle of the 60px row; valign=bottom: line at the bottom
+    assert!(top - lay.y[tb] < 12.0);
+    assert!(mid - lay.y[mb] > 28.0 && mid - lay.y[mb] < 38.0);
+    assert!(bot - lay.y[bb] > 50.0);
 }
 
 #[test]
