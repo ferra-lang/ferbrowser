@@ -3335,9 +3335,33 @@ pub fn web_document_method(vm: &mut JsVm, code: i32,
                              "createElement: empty tag name");
         }
         let el = web_dom_add_node(&mut vm.host, 2, &tag, "");
-        // Custom element constructor recorded but not upgraded
-        // (documented): the element is a plain HTMLElement.
-        return web_wrap_node(&mut *vm, el);
+        // Defined custom element: run its constructor on the new
+        // node (super() -> HTMLElement() adopts it). Callbacks
+        // (connected/attributeChanged) and define-time upgrade of
+        // existing nodes are not implemented (documented).
+        let w = web_wrap_node(&mut *vm, el);
+        let mut ci = 0;
+        while ci < vm.host.ce_names.len() {
+            if vm.host.ce_names[ci].clone() == tag && vm.host.ce_ctors[ci] >= 0 {
+                let ctor = vm.host.ce_ctors[ci];
+                let pn = vm.nm_prototype;
+                let proto = js_get(&mut *vm, ctor, pn);
+                if proto.k == 5 && w.k == 5 {
+                    vm.o_proto[w.o] = proto.o;
+                }
+                vm.host.ce_pending = el;
+                let cv = js_objv(ctor);
+                let abase = vm.arg_k.len();
+                js_construct(&mut *vm, &cv, abase, 0);
+                vm.host.ce_pending = -1;
+                if vm.flow == JS_F_THROW {
+                    web_report_error(&mut *vm, "custom element constructor");
+                }
+                break;
+            }
+            ci += 1;
+        }
+        return w;
     }
     if code == 42 {
         let text = if argc > 0 {

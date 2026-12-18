@@ -40,6 +40,7 @@ pub struct WebHost {
     errors: Vec<String>,     // uncaught script/listener errors
     nav_url: String,         // pending navigation request, "" none
     current_script: i32,     // node id or -1
+    ce_pending: i32,         // node HTMLElement() adopts while a custom-element ctor runs, or -1
     active_element: i32,     // node id or -1 (body fallback)
     scripts_run: i32,
     scripts_failed: i32,
@@ -326,7 +327,7 @@ pub fn web_host_new() -> WebHost {
         url: String::from("about:blank"),
         base_url: String::from("about:blank"),
         vw: 1280.0, vh: 800.0, ready_state: 0,
-        nav_url: String::from(""), current_script: -1,
+        nav_url: String::from(""), current_script: -1, ce_pending: -1,
         active_element: -1, scripts_run: 0,
         scripts_failed: 0, scripts_skipped: 0,
         fetch_count: 0, mutation_count: 0, lay_valid: -1,
@@ -1869,6 +1870,41 @@ fn web_install_globals(vm: &mut JsVm) {
 
 pub fn web_construct(vm: &mut JsVm, index: i32, base: i32,
                      argc: i32, new_target: i32) -> JsVal {
+    if index == 43 && new_target >= 0 {
+        // HTMLElement() reached via super() of a registered custom
+        // element: adopt the node being created/upgraded, or build
+        // one when new.target is a registered ctor (Reflect.construct).
+        // ponytail: plain `new Foo()` passes HTMLElement as new.target
+        // (no new.target tracking in super calls); add when needed.
+        let adopt = vm.host.ce_pending;
+        if adopt >= 0 {
+            vm.host.ce_pending = -1;
+            return web_wrap_node(&mut *vm, adopt);
+        }
+        let mut ci = 0;
+        while ci < vm.host.ce_ctors.len() {
+            let cc = vm.host.ce_ctors[ci];
+            let mut hit = cc == new_target;
+            if !hit && cc >= 0 {
+                let pn0 = vm.nm_prototype;
+                let p0 = js_get(&mut *vm, cc, pn0);
+                hit = p0.k == 5 && p0.o == new_target;
+            }
+            if hit {
+                let tagname = vm.host.ce_names[ci].clone();
+                let el = web_dom_add_node(&mut vm.host, 2,
+                                          &tagname, "");
+                let w = web_wrap_node(&mut *vm, el);
+                let pn = vm.nm_prototype;
+                let proto = js_get(&mut *vm, cc, pn);
+                if proto.k == 5 && w.k == 5 {
+                    vm.o_proto[w.o] = proto.o;
+                }
+                return w;
+            }
+            ci += 1;
+        }
+    }
     if index >= 40 {
         return web_throw(&mut *vm, "TypeError",
                          "Illegal constructor");
@@ -6230,6 +6266,14 @@ fn web_url_undefined_base_and_cssstylesheet_stub() {
     let got = web_test_eval(&mut page,
         "const a = new URL('https://x.test/p?q=1', undefined); let bad = 'no'; try { new URL('/rel', undefined); } catch (e) { bad = e.name; } const s = new CSSStyleSheet(); s.insertRule('a{}', 0); s.insertRule('b{}', 1); s.deleteRule(0); s.replaceSync('c{}'); [a.href, a.search, bad, s.cssRules.length, s.cssRules[0], typeof s.replace].join('|')");
     assert_eq!(got, "https://x.test/p?q=1|?q=1|TypeError|1|b{}|function");
+}
+
+#[test]
+fn web_custom_element_constructed_on_create() {
+    let mut page = web_test_page("<body></body>");
+    let got = web_test_eval(&mut page,
+        "class A extends HTMLElement { constructor() { super(); this.delegate = new Foo(this); } } class Foo { constructor(e) { this.element = e; } } customElements.define('x-a', A); const a = document.createElement('x-a'); const b = Reflect.construct(HTMLElement, [], A); class B extends HTMLElement { constructor() { super(); this.v = 7; } } customElements.define('x-b', B); const c = document.createElement('x-b'); const plain = document.createElement('x-none'); [a instanceof A, a.tagName, a.delegate.element === a, Object.getPrototypeOf(a.delegate) === Foo.prototype, b.tagName, b instanceof A, c.v, plain.delegate === undefined, plain instanceof A].join('|')");
+    assert_eq!(got, "true|X-A|true|true|X-A|true|7|true|false");
 }
 
 #[test]
