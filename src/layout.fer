@@ -454,14 +454,19 @@ fn lay_spec_ch(cs: &ComputedStyles, node: i32, cb_h: f64, e: &Edges) -> f64 {
     return lay_max(0.0, h);
 }
 
+// cb_w < 0: intrinsic-size pass, the containing block width is not known yet, so a
+// percentage max/min-width is ignored (it must not collapse the max-content width to 0:
+// google's logo <svg width=auto; max-width:100%> inside a grid item vanished).
 fn lay_clamp_cw(cs: &ComputedStyles, node: i32, cb_w: f64, e: &Edges, cw: f64) -> f64 {
     let mut out = cw;
     let extra = if cs.box_sizing[node] == 1 { e.pl + e.pr + e.bl + e.br } else { 0.0 };
-    if cs.max_width[node] >= 0.0 || cs.max_width_pct[node] != 0.0 {
-        let mx = lay_res(cs.max_width[node], cs.max_width_pct[node], cb_w) - extra;
+    let base = lay_max(0.0, cb_w);
+    let no_pct = cb_w < 0.0;
+    if (cs.max_width[node] >= 0.0 && !(no_pct && cs.max_width_pct[node] != 0.0)) || (cs.max_width_pct[node] != 0.0 && !no_pct) {
+        let mx = lay_res(cs.max_width[node], if no_pct { 0.0 } else { cs.max_width_pct[node] }, base) - extra;
         out = lay_min(out, lay_max(0.0, mx));
     }
-    let mn = lay_res(cs.min_width[node], cs.min_width_pct[node], cb_w) - extra;
+    let mn = lay_res(cs.min_width[node], if no_pct { 0.0 } else { cs.min_width_pct[node] }, base) - extra;
     out = lay_max(out, lay_max(0.0, mn));
     return lay_max(0.0, out);
 }
@@ -829,7 +834,7 @@ fn lay_pref_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &
             result = best;
         }
     }
-    result = lay_clamp_cw(cs, node, 0.0, &e, result);
+    result = lay_clamp_cw(cs, node, -1.0, &e, result);
     if node >= 0 && node < lay.pref_cache.len() {
         lay.pref_cache[node] = result;
     }
