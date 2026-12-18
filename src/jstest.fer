@@ -701,6 +701,23 @@ fn jst_typed_arrays() {
     assert_eq!(pass, s.len() as i32);
 }
 
+// dot5l: a 'use strict' directive (script or function) makes the functions inside strict.
+#[test]
+fn jst_use_strict_inherited() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "'use strict'; let r; try { (function h() { h = 2; })(); } catch (x) { r = x.name; } r", "TypeError");
+    jst_add(&mut s, &mut e, "let r; try { (function h() { h = 2; })(); r = 'sloppy'; } catch (x) { r = x.name; } r", "sloppy");
+    jst_add(&mut s, &mut e, "function o() { 'use strict'; let r; try { (function h() { h = 2; })(); } catch (x) { r = x.name; } return r; } o()", "TypeError");
+    jst_add(&mut s, &mut e, "'use strict'; let r; try { (() => { (function h() { h = 2; })(); })(); } catch (x) { r = x.name; } r", "TypeError");
+    jst_add(&mut s, &mut e, "'use strict'; (function () { return typeof this; })()", "undefined");
+    jst_add(&mut s, &mut e, "(function () { return typeof this; })()", "object");
+    jst_add(&mut s, &mut e, "'use strict'; let r; try { undeclared1 = 1; } catch (x) { r = x.name; } r", "ReferenceError");
+    jst_add(&mut s, &mut e, "let r; try { (function () { 'use strict'; undeclared2 = 1; })(); } catch (x) { r = x.name; } r", "ReferenceError");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
+
 // Buffers are freed when unreachable and reused; live views keep theirs.
 #[test]
 fn jst_typed_array_gc() {

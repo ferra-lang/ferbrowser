@@ -828,23 +828,41 @@ pub fn jsp_is_ident_like(p: &JsParser, name: &str) -> bool {
 pub fn jsp_parse_script(vm: &mut JsVm, p: &mut JsParser) -> i32 {
     jsp_advance(&mut *p);
     let mut stmts: Vec<i32> = Vec::new();
+    let mut prologue = true;
     while p.tok != TK_EOF && p.error.len() == 0 {
         let s = jsp_stmt(&mut *vm, &mut *p);
         if s >= 0 { stmts.push(s); }
+        if prologue { prologue = jsp_directive(&mut *vm, &mut *p, s); }
         if p.error.len() > 0 { break; }
     }
     return jsp_link(&mut *vm, &stmts);
 }
+// A "use strict" directive-prologue statement turns p.strict on for the rest of the
+// enclosing script / function body, so nested functions inherit it. true = still in the prologue.
+pub fn jsp_directive(vm: &mut JsVm, p: &mut JsParser, s: i32) -> bool {
+    if s < 0 || vm.a_kind[s] != JS_A_EXPRSTMT { return false; }
+    let e = vm.a_a[s];
+    if e < 0 || vm.a_kind[e] != JS_A_STR { return false; }
+    if vm.strings[vm.a_str[e]] == "use strict" { p.strict = 1; }
+    return true;
+}
 pub fn jsp_block(vm: &mut JsVm, p: &mut JsParser) -> i32 {
+    return jsp_block_dir(&mut *vm, &mut *p, false);
+}
+pub fn jsp_block_dir(vm: &mut JsVm, p: &mut JsParser, directives: bool) -> i32 {
     let saved_mod_decl = p.allow_module_decl;
+    let saved_strict = p.strict;
     p.allow_module_decl = 0;
     jsp_expect(&mut *p, TK_LBRACE, "'{'");
     let mut stmts: Vec<i32> = Vec::new();
+    let mut prologue = directives;
     while p.tok != TK_RBRACE && p.tok != TK_EOF && p.error.len() == 0 {
         let s = jsp_stmt(&mut *vm, &mut *p);
         if s >= 0 { stmts.push(s); }
+        if prologue { prologue = jsp_directive(&mut *vm, &mut *p, s); }
     }
     jsp_expect(&mut *p, TK_RBRACE, "'}'");
+    p.strict = saved_strict;
     p.allow_module_decl = saved_mod_decl;
     let first = jsp_link(&mut *vm, &stmts);
     return js_ast(&mut *vm, JS_A_BLOCK, first, -1, -1, -1, -1, 0.0, 0);
@@ -861,7 +879,7 @@ pub fn jsp_block(vm: &mut JsVm, p: &mut JsParser) -> i32 {
 // once per nesting level that is actually called.
 pub fn jsp_func_block(vm: &mut JsVm, p: &mut JsParser) -> i32 {
     if p.lazy == 0 || p.tok != TK_LBRACE || p.error.len() > 0 {
-        return jsp_block(&mut *vm, &mut *p);
+        return jsp_block_dir(&mut *vm, &mut *p, true);
     }
     // A leading string (directive prologue) stays eager so
     // "use strict" is seen at parse time.
@@ -872,7 +890,7 @@ pub fn jsp_func_block(vm: &mut JsVm, p: &mut JsParser) -> i32 {
     }
     if q < p.src.len() {
         let c = p.src[q] as i32;
-        if c == 34 || c == 39 { return jsp_block(&mut *vm, &mut *p); }
+        if c == 34 || c == 39 { return jsp_block_dir(&mut *vm, &mut *p, true); }
     }
     let start = p.pos;
     let line0 = p.line;
@@ -2626,7 +2644,7 @@ pub fn jsp_object_prop(vm: &mut JsVm, p: &mut JsParser) -> i32 {
         if is_gen { fflags += 4; }
         if (flags & 2) != 0 { fflags += 16; }
         if (flags & 4) != 0 { fflags += 32; }
-        if p.strict > 0 { fflags += 64; }
+        if p.strict > 0 || jsp_body_is_strict(&mut *vm, body) { fflags += 64; }
         let f = js_ast(&mut *vm, JS_A_FUNC, params, body, -1, -1, key_name, 0.0, fflags);
         return js_ast(&mut *vm, JS_A_PROP, key_expr, f, -1, -1, key_name, 0.0, flags + 16);
     }
