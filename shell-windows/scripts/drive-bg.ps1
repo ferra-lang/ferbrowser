@@ -1,6 +1,9 @@
-# drive.ps1 -Exe <dir> -Url <url> -Out <prefix> -Steps "click:x,y;char:ferra lang;key:13;wait:8000;dump:name"
+# drive-bg.ps1 -Work <dir> [-Exe <dir holding ferbrowser.exe>] -Url <url> -Steps "click:x,y;char:ferra lang;key:13;wait:8000;dump:name"
+# -Exe defaults to %LOCALAPPDATA%\FerBrowser. -Work (required, may contain spaces, may differ from -Exe) gets cur.bmp, <name>.png, run.log, run.err.
 # Hidden: --bg window (no focus), PostMessage only, no real mouse/keyboard.
-param([string]$Dir="C:\fb-g8t",[string]$Url,[string]$Steps,[int]$Boot=20000)
+param([Parameter(Mandatory=$true)][string]$Work,[string]$Exe="$env:LOCALAPPDATA\FerBrowser",[string]$Url,[string]$Steps,[int]$Boot=20000)
+if(-not (Test-Path "$Exe\ferbrowser.exe")){throw "no ferbrowser.exe in $Exe"}
+[void](New-Item -ItemType Directory -Force $Work)
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System; using System.Runtime.InteropServices; using System.Text;
@@ -16,8 +19,9 @@ public class D8 {
   public static string Title(IntPtr h){var sb=new StringBuilder(512);GetWindowTextW(h,sb,512);return sb.ToString();}
 }
 "@
-Remove-Item "$Dir\cur.bmp","$Dir\run.log" -ErrorAction SilentlyContinue
-$p = Start-Process -FilePath "$Dir\ferbrowser.exe" -ArgumentList "--bg","--dump=$Dir\cur.bmp",$Url -WorkingDirectory $Dir -WindowStyle Hidden -RedirectStandardOutput "$Dir\run.log" -RedirectStandardError "$Dir\run.err" -PassThru
+Remove-Item "$Work\cur.bmp","$Work\run.log" -ErrorAction SilentlyContinue
+# one string: Start-Process does not quote array items, and --dump=<path> may contain spaces
+$p = Start-Process -FilePath "$Exe\ferbrowser.exe" -ArgumentList "--bg `"--dump=$Work\cur.bmp`" $Url" -WorkingDirectory $Exe -WindowStyle Hidden -RedirectStandardOutput "$Work\run.log" -RedirectStandardError "$Work\run.err" -PassThru
 try {
   $h=[IntPtr]::Zero; $sw=[Diagnostics.Stopwatch]::StartNew()
   while($h -eq [IntPtr]::Zero -and $sw.ElapsedMilliseconds -lt 10000){Start-Sleep -Milliseconds 50;$h=[D8]::FindFor([uint32]$p.Id)}
@@ -31,7 +35,7 @@ try {
     elseif($k -eq "key"){ [void][D8]::PostMessageW($h,0x100,[IntPtr][int]$v,[IntPtr]1); [void][D8]::PostMessageW($h,0x101,[IntPtr][int]$v,[IntPtr]1) }
     elseif($k -eq "wait"){ Start-Sleep -Milliseconds ([int]$v) }
     elseif($k -eq "dump"){ Start-Sleep -Milliseconds 1500
-      $b=[System.Drawing.Image]::FromFile("$Dir\cur.bmp"); $b.Save("$Dir\$v.png",[System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose(); "dumped $v title=[$([D8]::Title($h))]" }
+      $b=[System.Drawing.Image]::FromFile("$Work\cur.bmp"); $b.Save("$Work\$v.png",[System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose(); "dumped $v title=[$([D8]::Title($h))]" }
   }
-  Get-Content "$Dir\run.log" | Select-String "navigate|nav " | ForEach-Object { $_.Line }
+  Get-Content "$Work\run.log" | Select-String "navigate|nav " | ForEach-Object { $_.Line }
 } finally { try{$p.Kill()}catch{} }
