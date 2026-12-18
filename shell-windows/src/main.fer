@@ -1058,6 +1058,64 @@ fn sh_newtab_html(sh: &Shell) -> String {
     return pages::pg_newtab(&mut k, &mut v, &urls, &titles, &ago);
 }
 
+// 48px Lucide icon as an RGB PNG data: URL (the engine does not draw
+// stroked inline SVG): alpha bitmap tinted fg over a flat bg.
+fn sh_icon_data_url(sh: &Shell, key: &str, fg: i64, bg: i64) -> String {
+    let mut found = -1;
+    let mut k = 0;
+    while k < sh.ico_key.len() {
+        if sh.ico_px[k] == 48 && sh.ico_sc[k] == 100 && sh.ico_key[k] == key {
+            found = k;
+            k = sh.ico_key.len();
+        }
+        k += 1;
+    }
+    if found < 0 {
+        return String::from("");
+    }
+    let off = sh.ico_off[found];
+    let mut px: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 48 * 48 {
+        let a = sh.ico_alpha[off + i] as i64;
+        let mut sft = 16;
+        while sft >= 0 {
+            let f = (fg >> sft) & 255;
+            let b = (bg >> sft) & 255;
+            let inv: i64 = (255 as i64) - a;
+            px.push(((b * inv + f * a) / (255 as i64)) as u8);
+            sft -= 8;
+        }
+        i += 1;
+    }
+    let png = ferbrowser::png::png_encode_rgb(48, 48, &px);
+    let digits = "0123456789ABCDEF";
+    let mut out = String::from("data:image/png,");
+    i = 0;
+    while i < png.len() {
+        let c = png[i] as i32;
+        out.push_str("%");
+        out.push_str(&ferbrowser::bytes::byt_substr(digits, c / 16, c / 16 + 1));
+        out.push_str(&ferbrowser::bytes::byt_substr(digits, c % 16, c % 16 + 1));
+        i += 1;
+    }
+    return out;
+}
+
+// Load-error page (spec screen 07) for a loader error string.
+fn sh_error_page(sh: &Shell, url: &str, detail: &str) -> String {
+    let kind = pages::pg_err_kind(detail);
+    let bg = if kind == 2 { sh.th.error_soft } else { sh.th.page };
+    let fg = if kind == 2 { sh.th.error } else { sh.th.text2 };
+    let icon = sh_icon_data_url(&*sh, pages::pg_err_icon(kind), fg, bg);
+    let mut k: Vec<String> = Vec::new();
+    let mut v: Vec<String> = Vec::new();
+    sh_page_vars(&sh.th, &mut k, &mut v);
+    k.push(String::from("bg"));
+    v.push(pages::pg_hex(bg));
+    return pages::pg_error(&mut k, &mut v, kind, url, detail, &icon);
+}
+
 fn sh_fetch_local(sh: &Shell, url: &str) -> FetchRes {
     if sh_is_newtab(url) {
         return FetchRes {
@@ -1523,7 +1581,7 @@ fn sh_navigate_inner(
                 page.wp.error.clone(),
             );
             let detail = page.wp.error.clone();
-            let html = sh_error_html("Could not load page", &detail);
+            let html = sh_error_page(&*sh, &url, &detail);
             page.wp = ferbrowser::webhost::web_page_from_html(
                 &html,
                 &url,
@@ -1531,7 +1589,9 @@ fn sh_navigate_inner(
                 sh_lh(&*sh) as f64,
                 0,
             );
-            base_status = detail;
+            // the icon is a data: image; from_html does not fetch images
+            ferbrowser::webhost::web_page_load_finish(&mut page.wp, 0);
+            base_status = String::from(pages::pg_err_status(pages::pg_err_kind(&detail)));
             sh.load_err = true;
         } else {
             early = true;

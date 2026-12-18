@@ -201,3 +201,95 @@ pub fn pg_newtab(k: &mut Vec<String>, v: &mut Vec<String>, urls: &Vec<String>, t
     v.push(rec);
     return pg_fill(pagedata::pg_tpl_newtab(), &*k, &*v);
 }
+
+fn pg_has(s: &str, needle: &str) -> bool {
+    return ferbrowser::css::css_find(s, needle, 0) >= 0;
+}
+
+// Classify a loader error: 0 dns, 1 timeout, 2 cert, 3 offline, 4 other.
+pub fn pg_err_kind(detail: &str) -> i32 {
+    let d = ferbrowser::css::css_lower(detail);
+    if pg_has(&d, "dns") {
+        return 0;
+    }
+    if pg_has(&d, "time") || pg_has(&d, "10060") || pg_has(&d, "would block") {
+        return 1;
+    }
+    if pg_has(&d, "tls") || pg_has(&d, "cert") {
+        return 2;
+    }
+    if pg_has(&d, "unreachable") || pg_has(&d, "10051") || pg_has(&d, "10050") || pg_has(&d, "network is down") {
+        return 3;
+    }
+    return 4;
+}
+
+pub fn pg_err_code(kind: i32) -> &str {
+    if kind == 0 { return "ERR_NAME_NOT_RESOLVED"; }
+    if kind == 1 { return "ERR_TIMED_OUT"; }
+    if kind == 2 { return "ERR_CERT_INVALID"; }
+    if kind == 3 { return "ERR_INTERNET_DISCONNECTED"; }
+    return "ERR_CONNECTION_FAILED";
+}
+
+// Short status-bar text for the error kind.
+pub fn pg_err_status(kind: i32) -> &str {
+    if kind == 0 { return "Lỗi: không phân giải được tên miền"; }
+    if kind == 1 { return "Lỗi: hết thời gian chờ"; }
+    if kind == 2 { return "Lỗi: chứng chỉ không hợp lệ"; }
+    if kind == 3 { return "Lỗi: không có kết nối Internet"; }
+    return "Lỗi: không kết nối được tới máy chủ";
+}
+
+// Icon key (48px) for the error kind.
+pub fn pg_err_icon(kind: i32) -> &str {
+    if kind == 0 { return "globe-off"; }
+    if kind == 1 { return "clock"; }
+    if kind == 2 { return "shield-alert"; }
+    return "wifi-off";
+}
+
+fn pg_li(s: &str) -> String {
+    return format!("<li>{}</li>", s);
+}
+
+// Error page (spec screen 07). icon = data: URL made by the shell.
+pub fn pg_error(k: &mut Vec<String>, v: &mut Vec<String>, kind: i32, url: &str, detail: &str, icon: &str) -> String {
+    let host = pg_host(url);
+    let mut title = String::from("Không thể truy cập trang này");
+    let mut desc = format!("Không tìm thấy địa chỉ máy chủ của {}.", pg_esc(&host));
+    let mut tries = pg_li("Kiểm tra kết nối mạng");
+    if kind == 0 {
+        tries.push_str(&pg_li("Kiểm tra lại địa chỉ đã nhập"));
+        tries.push_str(&pg_li("Tắt proxy hoặc VPN nếu có"));
+    } else if kind == 1 {
+        title = String::from("Trang này phản hồi quá lâu");
+        desc = format!("{} mất quá nhiều thời gian để phản hồi.", pg_esc(&host));
+        tries.push_str(&pg_li("Thử tải lại sau ít phút"));
+        tries.push_str(&pg_li("Tắt proxy hoặc VPN nếu có"));
+    } else if kind == 2 {
+        title = String::from("Kết nối của bạn không an toàn");
+        desc = format!("Chứng chỉ bảo mật của {} không hợp lệ nên FerBrowser đã chặn trang này.", pg_esc(&host));
+        tries = pg_li("Kiểm tra ngày giờ của máy");
+        tries.push_str(&pg_li("Thử lại sau ít phút"));
+        tries.push_str(&pg_li("Liên hệ chủ trang nếu lỗi vẫn còn"));
+    } else if kind == 3 {
+        title = String::from("Không có kết nối Internet");
+        desc = String::from("Máy của bạn đang không kết nối được Internet.");
+        tries = pg_li("Kiểm tra cáp mạng, modem hoặc Wi-Fi");
+        tries.push_str(&pg_li("Kết nối lại mạng rồi tải lại trang"));
+    } else {
+        title = String::from("Không kết nối được tới máy chủ");
+        desc = format!("{} từ chối hoặc không nhận kết nối.", pg_esc(&host));
+        tries.push_str(&pg_li("Thử tải lại sau ít phút"));
+        tries.push_str(&pg_li("Tắt proxy hoặc VPN nếu có"));
+    }
+    k.push(String::from("title")); v.push(title);
+    k.push(String::from("desc")); v.push(desc);
+    k.push(String::from("tries")); v.push(tries);
+    k.push(String::from("code")); v.push(String::from(pg_err_code(kind)));
+    k.push(String::from("detail")); v.push(pg_esc(detail));
+    k.push(String::from("url")); v.push(pg_esc(url));
+    k.push(String::from("icon")); v.push(String::from(icon));
+    return pg_fill(pagedata::pg_tpl_error(), &*k, &*v);
+}
