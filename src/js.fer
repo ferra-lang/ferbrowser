@@ -77,6 +77,7 @@ pub const JS_P_GET: i32 = 8;
 pub const JS_P_SET: i32 = 16;
 pub const JS_P_CONST: i32 = 32; // env binding: const
 pub const JS_P_TDZ: i32 = 64;   // env binding: uninitialized
+pub const JS_P_FNAME: i32 = 128; // env binding: named function expression own name (const, but shadowed by params/var/let)
 pub const JS_P_DEF: i32 = 7;    // default data property flags
 
 // Completion flow kinds (vm.flow).

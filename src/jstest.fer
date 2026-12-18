@@ -599,6 +599,25 @@ fn jst_class_static_after_methods() {
     assert_eq!(pass, s.len() as i32);
 }
 
+// dot5g: a named function expression's own name binding is shadowed by a
+// param/var/let of the same name (github landing-pages: "Assignment to constant variable").
+#[test]
+fn jst_fn_expr_name_shadowed() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "'use strict'; '' + (function a(a) { a = 2; return a; })(5)", "2");
+    jst_add(&mut s, &mut e, "'use strict'; '' + (function a() { var a; a = 3; return a; })()", "3");
+    jst_add(&mut s, &mut e, "'use strict'; '' + (function a() { let a = 1; a = 4; return a; })()", "4");
+    jst_add(&mut s, &mut e, "'use strict'; '' + (function a({ a }) { a = 5; return a; })({ a: 1 })", "5");
+    jst_add(&mut s, &mut e, "'use strict'; '' + (function a(a = 1) { a = 6; return a; })()", "6");
+    jst_add(&mut s, &mut e, "'use strict'; let a = function a() { var a; a = 7; return a; }; '' + a()", "7");
+    jst_add(&mut s, &mut e, "(function a() { var a; return typeof a; })()", "undefined");
+    jst_add(&mut s, &mut e, "(function a() { a = 2; return typeof a; })()", "function");
+    jst_add(&mut s, &mut e, "let r; try { (function a() { 'use strict'; a = 2; })(); } catch (x) { r = x.name; } r", "TypeError");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
+
 // dot4a: ArrayBuffer, integer typed arrays, DataView (src/jstyped.fer).
 #[test]
 fn jst_typed_arrays() {

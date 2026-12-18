@@ -81,6 +81,7 @@ pub fn js_set_var(vm: &mut JsVm, env: i32, name: i32, v: &JsVal, strict: bool) -
             js_throw_ref(&mut *vm, "Cannot access binding before initialization");
             return false;
         }
+        if (vm.p_flags[p] & JS_P_FNAME) != 0 && !strict { return true; }
         if (vm.p_flags[p] & JS_P_CONST) != 0 {
             js_throw_type(&mut *vm, "Assignment to constant variable");
             return false;
@@ -164,7 +165,8 @@ pub fn js_var_env(vm: &mut JsVm, env: i32) -> i32 {
 pub fn js_declare_var(vm: &mut JsVm, env: i32, name: i32) {
     let ve = js_var_env(&mut *vm, env);
     let obj = vm.en_obj[ve];
-    if js_prop_find(&*vm, obj, name) < 0 {
+    let fp = js_prop_find(&*vm, obj, name);
+    if fp < 0 || (vm.p_flags[fp] & JS_P_FNAME) != 0 {
         let undef = js_undef();
         let flags = if js_is_global_env(&*vm, ve) { JS_P_W | JS_P_E } else { JS_P_DEF };
         js_prop_define(&mut *vm, obj, name, &undef, flags);
@@ -172,7 +174,9 @@ pub fn js_declare_var(vm: &mut JsVm, env: i32, name: i32) {
 }
 pub fn js_declare_lexical(vm: &mut JsVm, env: i32, name: i32, is_const: bool) {
     let obj = vm.en_obj[env];
-    if js_prop_find(&*vm, obj, name) < 0 {
+    let fp = js_prop_find(&*vm, obj, name);
+    // A named function expression's own-name binding (JS_P_FNAME) lives in the same env row set as params/locals; a declaration of the same name shadows it.
+    if fp < 0 || (vm.p_flags[fp] & JS_P_FNAME) != 0 {
         let undef = js_undef();
         let mut flags = JS_P_W | JS_P_TDZ;
         if is_const { flags += JS_P_CONST; }
@@ -1010,7 +1014,7 @@ pub fn js_call_user(vm: &mut JsVm, fn_obj: i32, this_v: &JsVal, base: i32, argc:
         // Named function expression name binding.
         if vm.a_str[node] >= 0 && (vm.a_flags[node] & 8) == 0 {
             let fv = js_objv(fn_obj);
-            js_prop_define(&mut *vm, env_obj, vm.a_str[node], &fv, JS_P_CONST);
+            js_prop_define(&mut *vm, env_obj, vm.a_str[node], &fv, JS_P_CONST + JS_P_FNAME);
         }
         js_bind_params(&mut *vm, vm.a_a[node], env, base, argc, is_arrow);
         if vm.flow != JS_F_THROW {
