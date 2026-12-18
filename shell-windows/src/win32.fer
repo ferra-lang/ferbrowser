@@ -812,6 +812,8 @@ pub struct WinApi {
     set_focus: i64,
     get_key_state: i64,
     set_process_dpi_aware: i64, // optional, may be 0
+    set_dpi_context: i64, // SetProcessDpiAwarenessContext, optional
+    get_dpi_for_window: i64, // optional
     track_mouse_event: i64, // optional (WM_MOUSELEAVE)
     reg_get_value: i64, // optional, advapi32 RegGetValueA (system theme)
     // gdi32
@@ -862,6 +864,8 @@ fn win_api_blank() -> WinApi {
         set_focus: 0,
         get_key_state: 0,
         set_process_dpi_aware: 0,
+        set_dpi_context: 0,
+        get_dpi_for_window: 0,
         track_mouse_event: 0,
         reg_get_value: 0,
         set_dibits_to_device: 0,
@@ -914,6 +918,8 @@ fn win_api_copy(api: &WinApi) -> WinApi {
         set_focus: api.set_focus,
         get_key_state: api.get_key_state,
         set_process_dpi_aware: api.set_process_dpi_aware,
+        set_dpi_context: api.set_dpi_context,
+        get_dpi_for_window: api.get_dpi_for_window,
         track_mouse_event: api.track_mouse_event,
         reg_get_value: api.reg_get_value,
         set_dibits_to_device: api.set_dibits_to_device,
@@ -1314,6 +1320,19 @@ pub fn win_bootstrap() -> WinApi {
         &mut scratch,
         user32,
         "SetProcessDPIAware",
+    );
+
+    api.set_dpi_context = win_resolve(
+        &api,
+        &mut scratch,
+        user32,
+        "SetProcessDpiAwarenessContext",
+    );
+    api.get_dpi_for_window = win_resolve(
+        &api,
+        &mut scratch,
+        user32,
+        "GetDpiForWindow",
     );
 
     api.track_mouse_event = win_resolve(

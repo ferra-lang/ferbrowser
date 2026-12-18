@@ -192,6 +192,10 @@ struct Shell {
     dump_due: i64, // tick when the idle dump is due (0 = none)
     dump: String, // --dump=<path> (tests only): write the presented framebuffer as BMP
     bg: bool, // --bg (tests only): off-screen window, never takes focus
+    sc: i32, // DPI scale percent: 100 / 125 / 150
+    sc_force: bool, // --scale=N given: do not follow the window DPI
+    cw: i32, // client size in physical pixels (win_w/win_h are logical)
+    ch: i32,
     fb_w: i32,
     fb_h: i32,
     scratch: Vec<i64>,
@@ -349,6 +353,10 @@ fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
         dump_due: 0,
         dump: String::from(""),
         bg: false,
+        sc: 100,
+        sc_force: false,
+        cw: 1280,
+        ch: 860,
         fb_w: 0,
         fb_h: 0,
         scratch: win32::win_words_new(4096),
@@ -415,6 +423,24 @@ fn sh_i32_string(v: i32) -> String {
     return format!("{}", v);
 }
 
+fn sh_sx(sh: &Shell, v: i32) -> i32 {
+    return v * sh.sc / 100;
+}
+
+// Effective page zoom: user zoom times the DPI scale.
+fn sh_ez(sh: &Shell) -> i32 {
+    return sh.zoom * sh.sc / 100;
+}
+
+// Logical (spec px) size of the page area.
+fn sh_lvw(sh: &Shell) -> i32 {
+    return sh.win_w - theme::SCROLL_W;
+}
+
+fn sh_lvh(sh: &Shell) -> i32 {
+    return sh.win_h - theme::CHROME_H - theme::STATUS_H;
+}
+
 fn sh_clamp(v: i32, lo: i32, hi: i32) -> i32 {
     if v < lo {
         return lo;
@@ -479,7 +505,7 @@ fn sh_blend_px(
     sh_px(&mut *sh, x, y, (r << 16) | (g << 8) | b);
 }
 
-fn sh_fill_rect(
+fn sh_fill_rect_p(
     sh: &mut Shell,
     x: i32,
     y: i32,
@@ -512,6 +538,21 @@ fn sh_fill_rect(
     }
 }
 
+// Logical (spec px at 100%) rect; edges are scaled, 1px lines stay 1px
+// at 125% and become 2px at 150% (spec section 7).
+fn sh_fill_rect(sh: &mut Shell, x: i32, y: i32, w: i32, h: i32, colour: i64) {
+    if sh.sc == 100 {
+        sh_fill_rect_p(&mut *sh, x, y, w, h, colour);
+        return;
+    }
+    let thin = if sh.sc >= 150 { 2 } else { 1 };
+    let x0 = x * sh.sc / 100;
+    let y0 = y * sh.sc / 100;
+    let x1 = if w == 1 { x0 + thin } else { (x + w) * sh.sc / 100 };
+    let y1 = if h == 1 { y0 + thin } else { (y + h) * sh.sc / 100 };
+    sh_fill_rect_p(&mut *sh, x0, y0, x1 - x0, y1 - y0, colour);
+}
+
 fn sh_rect(
     sh: &mut Shell,
     x: i32,
@@ -526,7 +567,7 @@ fn sh_rect(
     sh_fill_rect(&mut *sh, x + w - 1, y, 1, h, colour);
 }
 
-fn sh_line(
+fn sh_line_p(
     sh: &mut Shell,
     x0: i32,
     y0: i32,
@@ -559,6 +600,11 @@ fn sh_line(
         sh_px(&mut *sh, x, y + 1, colour);
         i += 1;
     }
+}
+
+fn sh_line(sh: &mut Shell, x0: i32, y0: i32, x1: i32, y1: i32, colour: i64) {
+    let sc = sh.sc;
+    sh_line_p(&mut *sh, x0 * sc / 100, y0 * sc / 100, x1 * sc / 100, y1 * sc / 100, colour);
 }
 
 // ---- chrome drawing primitives (spec sections 3, 5, 6) ---------------
@@ -600,7 +646,7 @@ fn sh_corner(sh: &mut Shell, bx: i32, by: i32, r: i32, which: i32, colour: i64) 
 
 // Filled rounded rect with antialiased corners; top_only keeps the
 // bottom corners square (tabs).
-fn sh_rrect(sh: &mut Shell, x: i32, y: i32, w: i32, h: i32, r: i32, colour: i64, top_only: bool) {
+fn sh_rrect_p(sh: &mut Shell, x: i32, y: i32, w: i32, h: i32, r: i32, colour: i64, top_only: bool) {
     let mut rr = r;
     if rr * 2 > w {
         rr = w / 2;
@@ -609,15 +655,24 @@ fn sh_rrect(sh: &mut Shell, x: i32, y: i32, w: i32, h: i32, r: i32, colour: i64,
         rr = h / 2;
     }
     let rb = if top_only { 0 } else { rr };
-    sh_fill_rect(&mut *sh, x, y + rr, w, h - rr - rb, colour);
-    sh_fill_rect(&mut *sh, x + rr, y, w - 2 * rr, rr, colour);
+    sh_fill_rect_p(&mut *sh, x, y + rr, w, h - rr - rb, colour);
+    sh_fill_rect_p(&mut *sh, x + rr, y, w - 2 * rr, rr, colour);
     sh_corner(&mut *sh, x, y, rr, 0, colour);
     sh_corner(&mut *sh, x + w - rr, y, rr, 1, colour);
     if rb > 0 {
-        sh_fill_rect(&mut *sh, x + rr, y + h - rb, w - 2 * rr, rb, colour);
+        sh_fill_rect_p(&mut *sh, x + rr, y + h - rb, w - 2 * rr, rb, colour);
         sh_corner(&mut *sh, x, y + h - rr, rr, 2, colour);
         sh_corner(&mut *sh, x + w - rr, y + h - rr, rr, 3, colour);
     }
+}
+
+fn sh_rrect(sh: &mut Shell, x: i32, y: i32, w: i32, h: i32, r: i32, colour: i64, top_only: bool) {
+    let x0 = sh_sx(&*sh, x);
+    let y0 = sh_sx(&*sh, y);
+    let x1 = sh_sx(&*sh, x + w);
+    let y1 = sh_sx(&*sh, y + h);
+    let rp = sh_sx(&*sh, r);
+    sh_rrect_p(&mut *sh, x0, y0, x1 - x0, y1 - y0, rp, colour, top_only);
 }
 
 // Rounded border of thickness t over a solid inner colour.
@@ -682,10 +737,13 @@ fn sh_icons_load(sh: &mut Shell) {
 // Draw a Lucide icon (spec size px at 100%) tinted with colour;
 // mul is opacity 0..255 (102 = the 40% disabled look).
 fn sh_icon(sh: &mut Shell, key: &str, size: i32, x: i32, y: i32, colour: i64, mul: i32) {
+    let psz = size * sh.sc / 100;
+    let xp = x * sh.sc / 100;
+    let yp = y * sh.sc / 100;
     let mut k = 0;
     let mut found = -1;
     while k < sh.ico_key.len() {
-        if sh.ico_px[k] == size && sh.ico_sc[k] == 100 && sh.ico_key[k] == key {
+        if sh.ico_px[k] == psz && sh.ico_sc[k] == sh.sc && sh.ico_key[k] == key {
             found = k;
             k = sh.ico_key.len();
         }
@@ -696,12 +754,12 @@ fn sh_icon(sh: &mut Shell, key: &str, size: i32, x: i32, y: i32, colour: i64, mu
     }
     let off = sh.ico_off[found];
     let mut j = 0;
-    while j < size {
+    while j < psz {
         let mut i = 0;
-        while i < size {
-            let a = (sh.ico_alpha[off + j * size + i] as i32) * mul / 255;
+        while i < psz {
+            let a = (sh.ico_alpha[off + j * psz + i] as i32) * mul / 255;
             if a > 0 {
-                sh_blend_px(&mut *sh, x + i, y + j, colour, a);
+                sh_blend_px(&mut *sh, xp + i, yp + j, colour, a);
             }
             i += 1;
         }
@@ -711,19 +769,23 @@ fn sh_icon(sh: &mut Shell, key: &str, size: i32, x: i32, y: i32, colour: i64, mu
 
 // Loading spinner, 16px box at (x, y): 270 degree arc, 8 frames.
 fn sh_spinner(sh: &mut Shell, x: i32, y: i32, frame: i32, colour: i64) {
+    let f = (sh.sc as f64) / 100.0;
+    let n = sh.sc * 16 / 100;
+    let x = x * sh.sc / 100;
+    let y = y * sh.sc / 100;
     let gap = ((frame % 8) as f64) * 0.7853981633974483;
     let gx = gap.cos();
     let gy = gap.sin();
     let mut j = 0;
-    while j < 16 {
+    while j < n {
         let mut i = 0;
-        while i < 16 {
-            let dx = (i as f64) + 0.5 - 8.0;
-            let dy = (j as f64) + 0.5 - 8.0;
+        while i < n {
+            let dx = (i as f64) + 0.5 - (n as f64) / 2.0;
+            let dy = (j as f64) + 0.5 - (n as f64) / 2.0;
             let dist = (dx * dx + dy * dy).sqrt();
             // Skip the 90 degree gap centred on (gx, gy).
             if dist > 0.5 && (dx * gx + dy * gy) / dist < 0.7071 {
-                let a = sh_cov((dist - 6.25).abs() - 0.85);
+                let a = sh_cov((dist - 6.25 * f).abs() - 0.85 * f);
                 if a > 0 {
                     sh_blend_px(&mut *sh, x + i, y + j, colour, a);
                 }
@@ -764,7 +826,7 @@ fn sh_metric(
 // Glyph bitmaps come from the FerBrowser Inter atlas
 // (13px em, metrics layout as in paint.fer pai_glyph),
 // nearest-neighbour scaled.
-fn sh_text(
+fn sh_text_p(
     sh: &mut Shell,
     font: &ferbrowser::font::Font,
     x: i32,
@@ -788,11 +850,11 @@ fn sh_text(
             let th = if size >= 14.0 { 2 } else { 1 };
             if cp == 183 {
                 let dx = (pen + adv / 2.0 - (th as f64) / 2.0) as i32;
-                sh_fill_rect(&mut *sh, dx, baseline - (size * 0.38) as i32, th, th, colour);
+                sh_fill_rect_p(&mut *sh, dx, baseline - (size * 0.38) as i32, th, th, colour);
             } else {
                 let dw = (adv * 0.8) as i32;
                 let dx = (pen + adv * 0.1) as i32;
-                sh_fill_rect(&mut *sh, dx, baseline - (size * 0.33) as i32, dw, th, colour);
+                sh_fill_rect_p(&mut *sh, dx, baseline - (size * 0.33) as i32, dw, th, colour);
             }
             pen += adv;
             continue;
@@ -871,6 +933,29 @@ fn sh_text(
         );
     }
     return (pen as i32) - x;
+}
+
+// Logical x / baseline / size; glyphs are box-filtered from the 13px atlas at
+// size * scale (ponytail: no per-size Inter bitmaps, so 125/150% are resampled).
+// Returns the logical pen width.
+fn sh_text(
+    sh: &mut Shell,
+    font: &ferbrowser::font::Font,
+    x: i32,
+    baseline: i32,
+    s: &str,
+    size: f64,
+    weight: i32,
+    colour: i64,
+) -> i32 {
+    if sh.sc == 100 {
+        return sh_text_p(&mut *sh, font, x, baseline, s, size, weight, colour);
+    }
+    let xp = x * sh.sc / 100;
+    let bp = baseline * sh.sc / 100;
+    let sc = sh.sc;
+    let wp = sh_text_p(&mut *sh, font, xp, bp, s, size * (sc as f64) / 100.0, weight, colour);
+    return wp * 100 / sc;
 }
 
 // Truncate s with ".." to fit max_w pixels.
@@ -1272,11 +1357,11 @@ fn sh_fetch_local(sh: &Shell, url: &str) -> FetchRes {
 // and the raster is resampled to the screen. tab_scroll / page_h / find_* are
 // all in virtual (layout) pixels.
 fn sh_lw(sh: &Shell) -> i32 {
-    return (sh.vp_w * 100 + sh.zoom - 1) / sh.zoom;
+    return (sh.vp_w * 100 + sh_ez(sh) - 1) / sh_ez(sh);
 }
 
 fn sh_lh(sh: &Shell) -> i32 {
-    return (sh.vp_h * 100 + sh.zoom - 1) / sh.zoom;
+    return (sh.vp_h * 100 + sh_ez(sh) - 1) / sh_ez(sh);
 }
 
 // Bilinear resample of an sw x sh XRGB raster to dw x dh at scale zoom/100
@@ -1358,7 +1443,7 @@ fn sh_raster(
 ) {
     let empty: Vec<u32> = Vec::new();
     page.px = empty;
-    if sh.zoom == 100 {
+    if sh_ez(sh) == 100 {
         page.px = ferbrowser::paint::pai_raster_packed_images(
             &page.wp.vm.host.doc,
             &page.cs,
@@ -1384,7 +1469,7 @@ fn sh_raster(
             page.canvas,
             &page.wp.images,
         );
-        page.px = sh_scale(&big, lw, lh, sh.vp_w, sh.vp_h, sh.zoom);
+        page.px = sh_scale(&big, lw, lh, sh.vp_w, sh.vp_h, sh_ez(sh));
     }
     page.px_scroll = scroll;
 }
@@ -1405,7 +1490,7 @@ fn sh_raster_scroll(
     let h = sh.vp_h;
     let d = scroll - page.px_scroll;
     let adel = if d < 0 { 0 - d } else { d };
-    if sh.zoom != 100 || page.px.len() != w * h || adel == 0 || adel >= h {
+    if sh_ez(sh) != 100 || page.px.len() != w * h || adel == 0 || adel >= h {
         sh_raster(sh, &mut *page, font, scroll);
         return;
     }
@@ -2267,7 +2352,7 @@ fn sh_mix(fg: i64, bg: i64, alpha: i64) -> i64 {
 // 110/111/112 (Sáng, Tối, Hệ thống); -1 outside, -2 on padding.
 // Soft shadow stand-in: 4 blended 1px outlines below/around the box,
 // offset 4px down (no blur; spec allows one simple layer).
-fn sh_shadow(sh: &mut Shell, x: i32, y: i32, w: i32, h: i32, alpha: i32) {
+fn sh_shadow_p(sh: &mut Shell, x: i32, y: i32, w: i32, h: i32, alpha: i32) {
     let mut k = 1;
     while k <= 4 {
         let a = alpha * (5 - k) / 4;
@@ -2289,6 +2374,14 @@ fn sh_shadow(sh: &mut Shell, x: i32, y: i32, w: i32, h: i32, alpha: i32) {
         }
         k += 1;
     }
+}
+
+fn sh_shadow(sh: &mut Shell, x: i32, y: i32, w: i32, h: i32, alpha: i32) {
+    let x0 = sh_sx(&*sh, x);
+    let y0 = sh_sx(&*sh, y);
+    let x1 = sh_sx(&*sh, x + w);
+    let y1 = sh_sx(&*sh, y + h);
+    sh_shadow_p(&mut *sh, x0, y0, x1 - x0, y1 - y0, alpha);
 }
 
 fn sh_menu_div(d: i32) -> i32 {
@@ -2682,21 +2775,24 @@ fn sh_compose(
     page: &Page,
     font: &ferbrowser::font::Font,
 ) {
-    sh_fb_resize(&mut *sh, sh.win_w, sh.win_h);
+    sh_fb_resize(&mut *sh, sh.cw, sh.ch);
     sh_compose_chrome(&mut *sh, font);
     let t = sh.active;
-    // Page raster.
+    // Page raster (physical pixels).
+    let cy0 = sh_sx(&*sh, theme::CHROME_H);
+    let lvw = sh_lvw(&*sh);
+    let lvh = sh_lvh(&*sh);
     if page.px.len() >= sh.vp_w * sh.vp_h {
         let mut y = 0;
         while y < sh.vp_h {
-            let row_start = (theme::CHROME_H + y) * sh.fb_w;
+            let row_start = (cy0 + y) * sh.fb_w;
             let src_row = y * sh.vp_w;
             let mut x = 0;
             if (row_start + x) % 2 == 1 && x < sh.vp_w {
                 sh_px(
                     &mut *sh,
                     x,
-                    theme::CHROME_H + y,
+                    cy0 + y,
                     page.px[src_row + x] as i64,
                 );
                 x += 1;
@@ -2711,7 +2807,7 @@ fn sh_compose(
                 sh_px(
                     &mut *sh,
                     x,
-                    theme::CHROME_H + y,
+                    cy0 + y,
                     page.px[src_row + x] as i64,
                 );
             }
@@ -2722,8 +2818,8 @@ fn sh_compose(
             &mut *sh,
             0,
             theme::CHROME_H,
-            sh.vp_w,
-            sh.vp_h,
+            lvw,
+            lvh,
             16777215,
         );
     }
@@ -2733,15 +2829,15 @@ fn sh_compose(
     // Scrollbar.
     let sb_x = sh.win_w - theme::SCROLL_W;
     let c_track = sh.th.frame;
-    sh_fill_rect(&mut *sh, sb_x, theme::CHROME_H, theme::SCROLL_W, sh.vp_h, c_track);
+    sh_fill_rect(&mut *sh, sb_x, theme::CHROME_H, theme::SCROLL_W, lvh, c_track);
     let lh = sh_lh(&*sh);
     if page.page_h > lh {
-        let mut thumb_h = sh.vp_h * lh / page.page_h;
+        let mut thumb_h = lvh * lh / page.page_h;
         if thumb_h < 24 {
             thumb_h = 24;
         }
         let max_scroll = page.page_h - lh;
-        let thumb_y = theme::CHROME_H + (sh.vp_h - thumb_h) * sh.tab_scroll[t] / max_scroll;
+        let thumb_y = theme::CHROME_H + (lvh - thumb_h) * sh.tab_scroll[t] / max_scroll;
         let c_thumb = sh.th.scroll_thumb;
         sh_rrect(&mut *sh, sb_x + 2, thumb_y, theme::SCROLL_W - 4, thumb_h, 4, c_thumb, false);
     }
@@ -2973,7 +3069,10 @@ fn sh_arg_bg() -> bool {
 }
 
 fn sh_create_window(sh: &mut Shell) -> bool {
-    if sh.api.set_process_dpi_aware != 0 {
+    if sh.api.set_dpi_context != 0 {
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        let _dpi = win32::win_call1(sh.api.set_dpi_context, -4);
+    } else if sh.api.set_process_dpi_aware != 0 {
         let _dpi = win32::win_call0(sh.api.set_process_dpi_aware);
     }
     let hinstance = win32::win_call1(sh.api.get_module_handle, 0);
@@ -3073,6 +3172,52 @@ fn sh_create_window(sh: &mut Shell) -> bool {
 }
 
 // Actual client size (frame metrics vary).
+// Logical window size, physical page size from sh.cw/ch and sh.sc.
+fn sh_set_dims(sh: &mut Shell) {
+    sh.win_w = sh.cw * 100 / sh.sc;
+    sh.win_h = sh.ch * 100 / sh.sc;
+    sh.vp_w = sh.cw - sh_sx(&*sh, theme::SCROLL_W);
+    sh.vp_h = sh.ch - sh_sx(&*sh, theme::CHROME_H) - sh_sx(&*sh, theme::STATUS_H);
+    if sh.vp_w < 50 {
+        sh.vp_w = 50;
+    }
+    if sh.vp_h < 50 {
+        sh.vp_h = 50;
+    }
+}
+
+// Follow the window DPI (poll; ponytail: no WM_DPICHANGED thunk). 100/125/150 only.
+// Window DPI snapped to 100/125/150 (0 = unknown).
+fn sh_dpi_scale(sh: &Shell) -> i32 {
+    if sh.api.get_dpi_for_window == 0 {
+        return 0;
+    }
+    let dpi = win32::win_call1(sh.api.get_dpi_for_window, sh.hwnd) as i32;
+    if dpi <= 0 {
+        return 0;
+    }
+    let pct = dpi * 100 / 96;
+    return if pct < 113 { 100 } else if pct < 138 { 125 } else { 150 };
+}
+
+// Follow the window DPI (poll; ponytail: no WM_DPICHANGED thunk).
+fn sh_dpi_poll(sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font) {
+    if sh.sc_force {
+        return;
+    }
+    let sc = sh_dpi_scale(&*sh);
+    if sc == 0 || sc == sh.sc {
+        return;
+    }
+    sh.sc = sc;
+    sh_set_dims(&mut *sh);
+    sh_render_active(&mut *sh, &mut *page, font);
+    if sh.find_open {
+        sh_find_run(&mut *sh, &*page, font);
+    }
+    sh.dirty = true;
+}
+
 fn sh_read_client(sh: &mut Shell) {
     let rect_addr = win32::win_words_addr(&mut sh.scratch) + 2200;
     let ok = win32::win_call2(
@@ -3084,18 +3229,11 @@ fn sh_read_client(sh: &mut Shell) {
         let right = win32::win_words_peek32(&mut sh.scratch, 2208);
         let bottom = win32::win_words_peek32(&mut sh.scratch, 2212);
         if right > 200 && bottom > 200 {
-            sh.win_w = right as i32;
-            sh.win_h = bottom as i32;
+            sh.cw = right as i32;
+            sh.ch = bottom as i32;
         }
     }
-    sh.vp_w = sh.win_w - theme::SCROLL_W;
-    sh.vp_h = sh.win_h - theme::CHROME_H - theme::STATUS_H;
-    if sh.vp_w < 50 {
-        sh.vp_w = 50;
-    }
-    if sh.vp_h < 50 {
-        sh.vp_h = 50;
-    }
+    sh_set_dims(&mut *sh);
 }
 
 fn sh_apply_resize(
@@ -3105,19 +3243,12 @@ fn sh_apply_resize(
     w: i32,
     h: i32,
 ) {
-    if w <= 0 || h <= 0 || (w == sh.win_w && h == sh.win_h) {
+    if w <= 0 || h <= 0 || (w == sh.cw && h == sh.ch) {
         return;
     }
-    sh.win_w = w;
-    sh.win_h = h;
-    sh.vp_w = w - theme::SCROLL_W;
-    sh.vp_h = h - theme::CHROME_H - theme::STATUS_H;
-    if sh.vp_w < 50 {
-        sh.vp_w = 50;
-    }
-    if sh.vp_h < 50 {
-        sh.vp_h = 50;
-    }
+    sh.cw = w;
+    sh.ch = h;
+    sh_set_dims(&mut *sh);
     sh_render_active(&mut *sh, &mut *page, font);
     if sh.find_open {
         sh_find_run(&mut *sh, &*page, font);
@@ -3238,7 +3369,7 @@ fn sh_find_click(sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font,
 }
 
 fn sh_find_bx(sh: &Shell) -> i32 {
-    return sh.vp_w - 8 - FIND_W;
+    return sh_lvw(sh) - 8 - FIND_W;
 }
 
 fn sh_find_by() -> i32 {
@@ -3290,7 +3421,8 @@ fn sh_mul_px(sh: &mut Shell, x: i32, y: i32, colour: i64) {
 
 fn sh_draw_find_marks(sh: &mut Shell) {
     let scroll = sh.tab_scroll[sh.active];
-    let z = sh.zoom;
+    let z = sh_ez(&*sh);
+    let cy0 = sh_sx(&*sh, theme::CHROME_H);
     let mut i = 0;
     while i < sh.find_x.len() {
         let top = ((sh.find_y[i] - scroll as f64) * z as f64 / 100.0) as i32;
@@ -3304,7 +3436,7 @@ fn sh_draw_find_marks(sh: &mut Shell) {
             while yy < ye {
                 let mut xx = if x0 < 0 { 0 } else { x0 };
                 while xx < x1 && xx < sh.vp_w {
-                    sh_mul_px(&mut *sh, xx, theme::CHROME_H + yy, col);
+                    sh_mul_px(&mut *sh, xx, cy0 + yy, col);
                     xx += 1;
                 }
                 yy += 1;
@@ -3588,7 +3720,10 @@ fn sh_dl_activate(sh: &mut Shell, id: i32) {
 
 // Progress ring around the toolbar download button: pct of a 2px circle
 // (radius 14) starting at 12 o'clock, clockwise, over a faint track.
-fn sh_dl_ring(sh: &mut Shell, cx: i32, cy: i32, pct: i32) {
+fn sh_dl_ring(sh: &mut Shell, cx0: i32, cy0: i32, pct: i32) {
+    let cx = cx0 * sh.sc / 100;
+    let cy = cy0 * sh.sc / 100;
+    let f = (sh.sc as f64) / 100.0;
     let steps = 120;
     let lit = steps * pct / 100;
     let c_acc = sh.th.accent;
@@ -3596,8 +3731,8 @@ fn sh_dl_ring(sh: &mut Shell, cx: i32, cy: i32, pct: i32) {
     let mut s = 0;
     while s < steps {
         let ang = (s as f64) * 6.283185307179586 / (steps as f64);
-        let fx = (cx as f64) + 14.0 * ang.sin();
-        let fy = (cy as f64) - 14.0 * ang.cos();
+        let fx = (cx as f64) + 14.0 * f * ang.sin();
+        let fy = (cy as f64) - 14.0 * f * ang.cos();
         let col = if s < lit { c_acc } else { c_track };
         let x0 = fx as i32 - 1;
         let y0 = fy as i32 - 1;
@@ -3607,7 +3742,7 @@ fn sh_dl_ring(sh: &mut Shell, cx: i32, cy: i32, pct: i32) {
             while i < 4 {
                 let dx = ((x0 + i) as f64) + 0.5 - fx;
                 let dy = ((y0 + j) as f64) + 0.5 - fy;
-                let a = sh_cov((dx * dx + dy * dy).sqrt() - 1.0);
+                let a = sh_cov((dx * dx + dy * dy).sqrt() - f);
                 if a > 0 {
                     sh_blend_px(&mut *sh, x0 + i, y0 + j, col, a);
                 }
@@ -4225,7 +4360,7 @@ fn sh_handle_message(
     if message == WM_SIZE {
         let w = win32::win_lo_word(lparam);
         let h = win32::win_hi_word(lparam);
-        if w > 0 && h > 0 && (w != sh.win_w || h != sh.win_h) {
+        if w > 0 && h > 0 && (w != sh.cw || h != sh.ch) {
             // Debounce: relayout once the drag settles
             // (applied in the main loop).
             sh.pending_w = w;
@@ -4237,8 +4372,8 @@ fn sh_handle_message(
         return true;
     }
     if message == WM_LBUTTONDOWN {
-        let x = win32::win_lo_word(lparam);
-        let y = win32::win_hi_word(lparam);
+        let x = win32::win_lo_word(lparam) * 100 / sh.sc;
+        let y = win32::win_hi_word(lparam) * 100 / sh.sc;
         if sh.menu_open {
             let mc = sh_menu_hit(&*sh, x, y);
             if mc >= 0 {
@@ -4295,8 +4430,8 @@ fn sh_handle_message(
         return true;
     }
     if message == WM_LBUTTONUP {
-        let x = win32::win_lo_word(lparam);
-        let y = win32::win_hi_word(lparam);
+        let x = win32::win_lo_word(lparam) * 100 / sh.sc;
+        let y = win32::win_hi_word(lparam) * 100 / sh.sc;
         let id = sh.press_ui;
         sh.press_ui = 0;
         sh.dirty = true;
@@ -4334,13 +4469,13 @@ fn sh_handle_message(
         return true;
     }
     if message == WM_MOUSEMOVE {
-        let x = win32::win_lo_word(lparam);
-        let y = win32::win_hi_word(lparam);
+        let x = win32::win_lo_word(lparam) * 100 / sh.sc;
+        let y = win32::win_hi_word(lparam) * 100 / sh.sc;
         let tick = win32::win_call0(sh.api.get_tick_count64);
         if tick - sh.last_hover_tick >= 40 {
             sh.last_hover_tick = tick;
             let mut href = String::from("");
-            if y >= theme::CHROME_H && y < sh.win_h - theme::STATUS_H && x >= 0 && x < sh.vp_w {
+            if y >= theme::CHROME_H && y < sh.win_h - theme::STATUS_H && x >= 0 && x < sh_lvw(&*sh) {
                 href = sh_link_at(
                     &*sh,
                     &*page,
@@ -4466,6 +4601,9 @@ fn sh_app_main(shared: i64) -> i32 {
             sh.dump = ferbrowser::bytes::byt_substr(&args[ai], 7, args[ai].len());
         } else if args[ai] == "--bg" {
             sh.bg = true;
+        } else if args[ai] == "--scale=125" || args[ai] == "--scale=150" {
+            sh.sc_force = true;
+            sh.sc = if args[ai] == "--scale=125" { 125 } else { 150 };
         } else if args[ai] == "--demo-downloads" {
             // Sample rows for screenshots / manual checks (no download engine yet).
             sh_dl_add(&mut sh, "logo.svg", 1048576, 419430, 1, 0);
@@ -4477,6 +4615,13 @@ fn sh_app_main(shared: i64) -> i32 {
         }
         ai += 1;
     }
+    if !sh.sc_force {
+        let s = sh_dpi_scale(&sh);
+        if s > 0 {
+            sh.sc = s;
+        }
+    }
+    sh_set_dims(&mut sh);
     sh_apply_theme(&mut sh);
     let mut page = sh_page_blank(sh.vp_w, sh.vp_h);
     sh_frame(&mut sh, &page, &font);
@@ -4526,6 +4671,7 @@ fn sh_app_main(shared: i64) -> i32 {
             sh.dump_due = 0;
             sh_dump(&mut sh);
         }
+        sh_dpi_poll(&mut sh, &mut page, &font);
         if sh.pending_w > 0 && tick - sh.pending_since >= 90 {
             let w = sh.pending_w;
             let h = sh.pending_h;
