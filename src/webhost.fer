@@ -5544,6 +5544,33 @@ pub fn web_gc_point(vm: &mut JsVm) {
     }
 }
 
+// True when the body holds only script/style/noscript (and nothing outside a <noscript>).
+pub fn web_body_is_script_shell(vm: &JsVm) -> bool {
+    let n = vm.host.doc.kinds.len();
+    let mut i = 0;
+    while i < n {
+        if vm.host.doc.kinds[i] == 2 && web_ancestor_tag(&*vm, i, "body") >= 0 {
+            let t = vm.host.doc.names[i].clone();
+            if t != "script" && t != "style" && t != "noscript" && t != "link" && t != "meta" &&
+               web_ancestor_tag(&*vm, i, "noscript") < 0 {
+                // an inline display:none on the element or an ancestor hides it (google's SG_REL note)
+                let mut hidden = false;
+                let mut p = i;
+                while p >= 0 && !hidden {
+                    let st = css_lower(&dom_get_attr(&vm.host.doc, p, "style"));
+                    hidden = st.contains("display:none") || st.contains("display: none");
+                    p = dom_parent(&vm.host.doc, p);
+                }
+                if !hidden {
+                    return false;
+                }
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
 pub fn web_exec_traced(vm: &mut JsVm, node: i32, label: &str) {
     let src = dom_get_attr(&vm.host.doc, node, "src");
     net_trace(&format!("script-start {} k={} {}", label, web_script_kind(&*vm, node), src.clone()));
@@ -5558,7 +5585,10 @@ pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
     // ponytail: 5 s cap, not a fix: google.com/xjs main bundle still burns the whole budget in its
     // PNa/Zma string-table decoder (O(n) string ops per call; ASCII fast paths cut but not remove it).
     // Upgrade: per-string metadata (cp length, ascii flag) so every string method is O(1), then raise.
-    vm.deadline_ns = std::time::monotonic_nanos() + 5000000000;
+    // A page whose body has no visible element yet is a script-only shell (google /search serves a
+    // BotGuard challenge that ends in location.replace; it needs ~15-20 s here): give it 60 s.
+    let cap_secs: i64 = if web_body_is_script_shell(&*vm) { 60 } else { 5 };
+    vm.deadline_ns = std::time::monotonic_nanos() + cap_secs * 1000000000;
     let scripts = dom_by_tag(&vm.host.doc, "script");
     let mut pf_classic: Vec<String> = Vec::new();
     let mut pf_module: Vec<String> = Vec::new();
@@ -7728,9 +7758,19 @@ fn web_weakref_stub_and_script_deadline() {
 }
 
 #[test]
+fn web_body_script_shell_detection() {
+    let shell = web_test_page("<html><head><title>x</title></head><body><noscript><div>enable js</div></noscript><script>1</script></body></html>");
+    assert!(web_body_is_script_shell(&shell.vm));
+    let hid = web_test_page("<html><body><script>1</script><div style='display: none'>a <a href=/x>b</a></div></body></html>");
+    assert!(web_body_is_script_shell(&hid.vm));
+    let real = web_test_page("<html><body><script>1</script><p>hi</p></body></html>");
+    assert!(!web_body_is_script_shell(&real.vm));
+}
+
+#[test]
 fn web_run_page_restores_step_limit_after_deadline() {
     // page construction runs web_run_page: the runaway script trips the 5 s cap (~5 s test)
-    let mut page = web_test_page("<body><script>for (;;) {}</script></body>");
+    let mut page = web_test_page("<body><p>x</p><script>for (;;) {}</script></body>");
     assert_eq!(page.vm.step_limit, 200000000);
     assert_eq!(web_test_eval(&mut page, "[1, 2].join('+')"), "1+2");
 }
