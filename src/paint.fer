@@ -138,6 +138,10 @@ fn pai_walk(doc: &Document, cs: &ComputedStyles, lay: &Layout, dl: &mut DisplayL
             pai_push(&mut *dl, 0, x, y, w, h, bg, node, "", clip, box_alpha,
                      cs.border_radius[node], 0);
         }
+        if cs.bg_image[node].len() > 0 && w > 0.0 && h > 0.0 {
+            pai_push(&mut *dl, 5, x, y, w, h, 0, node, "", clip, box_alpha,
+                     0.0, 0);
+        }
         pai_borders(cs, lay, &mut *dl, box_id, node, clip, box_alpha);
     }
     // Clip for descendants.
@@ -854,6 +858,12 @@ pub fn pai_raster_packed_images(doc: &Document, cs: &ComputedStyles,
             pai_text(&mut fb, cs, font, dl.node[item], &dl.text[item].clone(),
                      x, y, dl.color[item], dl.alpha[item],
                      clip_x, clip_y, clip_w, clip_h);
+        } else if kind == 5 {
+            let bi = img_arena_find(images, dl.node[item]);
+            if bi >= 0 {
+                pai_bg_image(&mut fb, cs, dl, item, x, y, images, bi,
+                             clip_x, clip_y, clip_w, clip_h);
+            }
         } else if kind == 3 {
             pai_marker_shape(&mut fb, x, y, h, dl.color[item], dl.alpha[item],
                              dl.extra[item], clip_x, clip_y, clip_w, clip_h);
@@ -1044,6 +1054,83 @@ fn pai_placeholder(fb: &mut Framebuffer, doc: &Document, cs: &ComputedStyles,
         pai_fill_rect(&mut *fb, x + w - 16.0, y + h / 2.0 - 3.0, 8.0, 6.0,
                       css_pack_color(90, 90, 90, 255), dl.alpha[item], 0.0, 0,
                       clip_x, clip_y, clip_w, clip_h);
+    }
+}
+
+// background-image: scaled to fit (contain), centred, no-repeat, inside the
+// padding box. ponytail: ignores background-size/position/repeat; add when a
+// page needs tiling or cover.
+fn pai_bg_image(fb: &mut Framebuffer, cs: &ComputedStyles, dl: &DisplayList,
+                item: i32, x: f64, y: f64, images: &Images, img_idx: i32,
+                clip_x: f64, clip_y: f64, clip_w: f64, clip_h: f64) {
+    let node = dl.node[item];
+    let bx = x + cs.border_left_width[node];
+    let by = y + cs.border_top_width[node];
+    let bw = dl.w[item] - cs.border_left_width[node] - cs.border_right_width[node];
+    let bh = dl.h[item] - cs.border_top_width[node] - cs.border_bottom_width[node];
+    let iw = images.w[img_idx];
+    let ih = images.h[img_idx];
+    if bw <= 0.0 || bh <= 0.0 || iw <= 0 || ih <= 0 {
+        return;
+    }
+    let sc = lay_min(bw / (iw as f64), bh / (ih as f64));
+    let cw = (iw as f64) * sc;
+    let ch = (ih as f64) * sc;
+    let cx = bx + (bw - cw) / 2.0;
+    let cy = by + (bh - ch) / 2.0;
+    let off = images.off[img_idx];
+    let alpha = dl.alpha[item];
+    let x0 = lay_max(lay_max(cx, bx), clip_x).floor() as i32;
+    let y0 = lay_max(lay_max(cy, by), clip_y).floor() as i32;
+    let x1 = lay_min(lay_min(cx + cw, bx + bw), clip_x + clip_w).ceil() as i32;
+    let y1 = lay_min(lay_min(cy + ch, by + bh), clip_y + clip_h).ceil() as i32;
+    // Box-average over the source footprint of each pixel when shrinking.
+    let step = lay_max(1.0, 1.0 / sc);
+    let mut py = y0;
+    while py < y1 {
+        let mut px = x0;
+        while px < x1 {
+            let fx = ((px as f64) + 0.5 - cx) / sc;
+            let fy = ((py as f64) + 0.5 - cy) / sc;
+            let sx0 = lay_max(0.0, fx - step / 2.0).floor() as i32;
+            let sy0 = lay_max(0.0, fy - step / 2.0).floor() as i32;
+            let mut sx1 = (fx + step / 2.0).ceil() as i32;
+            let mut sy1 = (fy + step / 2.0).ceil() as i32;
+            if sx1 > iw { sx1 = iw; }
+            if sy1 > ih { sy1 = ih; }
+            if sx1 <= sx0 { sx1 = sx0 + 1; }
+            if sy1 <= sy0 { sy1 = sy0 + 1; }
+            if sx0 < iw && sy0 < ih {
+                let mut sr = 0;
+                let mut sg = 0;
+                let mut sb = 0;
+                let mut sa = 0;
+                let mut cnt = 0;
+                let mut yy = sy0;
+                while yy < sy1 {
+                    let mut xx = sx0;
+                    while xx < sx1 {
+                        let p = images.pixels[off + yy * iw + xx];
+                        let a = p & 255;
+                        sr += ((p >> 24) & 255) * a;
+                        sg += ((p >> 16) & 255) * a;
+                        sb += ((p >> 8) & 255) * a;
+                        sa += a;
+                        cnt += 1;
+                        xx += 1;
+                    }
+                    yy += 1;
+                }
+                if sa > 0 && cnt > 0 {
+                    let a = (((sa / cnt) as f64) * alpha) as i32;
+                    if a > 0 {
+                        pai_blend(&mut *fb, px, py, sr / sa, sg / sa, sb / sa, a);
+                    }
+                }
+            }
+            px += 1;
+        }
+        py += 1;
     }
 }
 

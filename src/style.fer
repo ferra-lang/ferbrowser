@@ -165,6 +165,7 @@ pub struct ComputedStyles {
     grid_area: Vec<String>,
     grid_auto_flow: Vec<String>,
     box_shadow: Vec<String>,
+    bg_image: Vec<String>, // raw url(...) token or ""
     justify_items: Vec<i32>, // align-items codes
     justify_self: Vec<i32>,  // align-self codes
     // Custom properties: one scope per element that declares any
@@ -301,13 +302,14 @@ fn sty_prop_id(prop: &str) -> i32 {
     if prop == "grid-area" { return 76; }
     if prop == "grid-auto-flow" { return 77; }
     if prop == "box-shadow" { return 80; }
+    if prop == "background-image" { return 81; }
     if prop == "justify-items" { return 78; }
     if prop == "justify-self" { return 79; }
     return -1;
 }
 
 fn sty_prop_count() -> i32 {
-    return 81;
+    return 82;
 }
 
 fn sty_is_inherited(pid: i32) -> bool {
@@ -659,7 +661,7 @@ fn sty_value_ok(pid: i32, value: &str) -> bool {
         let l = css_parse_length(&v, 16.0, 16.0, 0.0, 0.0);
         return l.kind == 1 || l.kind == 2;
     }
-    if (pid >= 67 && pid <= 77) || pid == 80 {
+    if (pid >= 67 && pid <= 77) || pid == 80 || pid == 81 {
         return true; // grid track/placement strings; layout parses
     }
     if pid == 62 || pid == 63 {
@@ -1402,6 +1404,9 @@ fn sty_new(n: i32, vw: f64, vh: f64) -> ComputedStyles {
     let mut c_grid_auto_flow: Vec<String> = Vec::new();
     let mut i_gaf = 0;
     while i_gaf < n { c_grid_auto_flow.push(String::from("")); i_gaf += 1; }
+    let mut c_bg_image: Vec<String> = Vec::new();
+    let mut i_bgi = 0;
+    while i_bgi < n { c_bg_image.push(String::from("")); i_bgi += 1; }
     let mut c_box_shadow: Vec<String> = Vec::new();
     let mut i_bsh = 0;
     while i_bsh < n { c_box_shadow.push(String::from("")); i_bsh += 1; }
@@ -1528,6 +1533,7 @@ fn sty_new(n: i32, vw: f64, vh: f64) -> ComputedStyles {
         grid_area: c_grid_area,
         grid_auto_flow: c_grid_auto_flow,
         box_shadow: c_box_shadow,
+        bg_image: c_bg_image,
         justify_items: c_justify_items,
         justify_self: c_justify_self,
         cust_scope: c_cust_scope,
@@ -1690,6 +1696,7 @@ pub fn sty_grow(cs: &mut ComputedStyles, n: i32) {
     while cs.grid_area.len() < n { cs.grid_area.push(String::from("")); }
     while cs.grid_auto_flow.len() < n { cs.grid_auto_flow.push(String::from("")); }
     while cs.box_shadow.len() < n { cs.box_shadow.push(String::from("")); }
+    while cs.bg_image.len() < n { cs.bg_image.push(String::from("")); }
     while cs.justify_items.len() < n { cs.justify_items.push(0); }
     while cs.justify_self.len() < n { cs.justify_self.push(0); }
     while cs.cust_scope.len() < n { cs.cust_scope.push(-1); }
@@ -2981,6 +2988,7 @@ fn sty_resolve_element(
     cs.grid_auto_flow[node] =
         sty_string_or(&vals, &has, 77, &p_grid_auto_flow);
     cs.box_shadow[node] = sty_string_or(&vals, &has, 80, "");
+    cs.bg_image[node] = sty_string_or(&vals, &has, 81, "");
     cs.justify_items[node] =
         sty_enum_or(&vals, &has, 78, 0, p_justify_items, 0);
     cs.justify_self[node] =
@@ -3120,6 +3128,7 @@ fn sty_copy_parent(cs: &mut ComputedStyles, node: i32, parent: i32) {
     cs.grid_area[node] = cs.grid_area[parent].clone();
     cs.grid_auto_flow[node] = cs.grid_auto_flow[parent].clone();
     cs.box_shadow[node] = String::from("");
+    cs.bg_image[node] = String::from("");
     cs.justify_items[node] = cs.justify_items[parent];
     cs.justify_self[node] = cs.justify_self[parent];
     cs.display[node] = 0;
@@ -3238,6 +3247,7 @@ fn sty_copy_node(cs: &mut ComputedStyles, node: i32, donor: i32) {
     cs.grid_area[node] = cs.grid_area[donor].clone();
     cs.grid_auto_flow[node] = cs.grid_auto_flow[donor].clone();
     cs.box_shadow[node] = cs.box_shadow[donor].clone();
+    cs.bg_image[node] = cs.bg_image[donor].clone();
     cs.justify_items[node] = cs.justify_items[donor];
     cs.justify_self[node] = cs.justify_self[donor];
     cs.cust_scope[node] = cs.cust_scope[donor];
@@ -4201,4 +4211,15 @@ fn sty_logical_properties_map_to_physical_ltr() {
     assert!(sty_near(cs.margin_left[a], 20.0));
     assert!(sty_near(cs.padding_right[a], 7.0));
     assert!(sty_near(cs.margin_bottom[a], 3.0));
+}
+
+#[test]
+fn sty_background_url_is_kept_and_parsed() {
+    let doc = html_parse("<html><body><span id=a>x</span><i id=b>y</i></body></html>");
+    let cs = sty_compute_css(&doc, "#a{background:url('/x.png') 50%/contain no-repeat}#b{background-image:url(y.png)}", 800.0, 600.0);
+    let a = dom_by_id(&doc, "a");
+    let b = dom_by_id(&doc, "b");
+    assert!(css_url_arg(&cs.bg_image[a].clone()) == "/x.png");
+    assert!(css_url_arg(&cs.bg_image[b].clone()) == "y.png");
+    assert!(css_url_arg("none") == "");
 }

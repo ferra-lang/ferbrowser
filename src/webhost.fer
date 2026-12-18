@@ -6000,6 +6000,22 @@ pub fn web_page_load_images(page: &mut WebPage) {
                         &mut stats);
         k += 1;
     }
+    // CSS background-image on non-<img> elements (see lod_load_full_into).
+    let bvw = page.vm.host.vw;
+    let bvh = page.vm.host.vh;
+    let bcs = web_host_compute_style(&mut page.vm.host, bvw, bvh);
+    let mut bgn = 0;
+    let mut bn = 0;
+    while bn < bcs.bg_image.len() && bgn < 8 &&
+          stats[3] < lod_img_cap(&page.vm.host.client) {
+        let u = css_url_arg(&bcs.bg_image[bn].clone());
+        if u.len() > 0 && page.vm.host.doc.names[bn].clone() != "img" {
+            web_image_fetch(&mut page.vm, &base, &page_url, bn, &u, "",
+                            &mut page.images, &mut stats);
+            bgn += 1;
+        }
+        bn += 1;
+    }
     page.img_fetched = stats[0];
     page.img_decoded = stats[1];
     page.img_failed = stats[2];

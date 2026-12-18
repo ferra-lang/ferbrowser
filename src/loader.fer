@@ -757,6 +757,22 @@ pub fn lod_load_full_into(client: &mut HttpClient, raw_url: &str,
                               &srcset, &mut *images, &mut istats);
                 ii += 1;
             }
+            // CSS background-image: url(...) on non-<img> elements, fetched
+            // like an <img> (arena keyed by the element; painted contain-fit).
+            // ponytail: first 8 elements only; no image-set()/gradients.
+            let mut bgn = 0;
+            let mut bn = 0;
+            while bn < cs.bg_image.len() && bgn < 8 &&
+                  istats[3] < lod_img_cap(&*client) {
+                let u = css_url_arg(&cs.bg_image[bn].clone());
+                if u.len() > 0 && doc.names[bn].clone() != "img" {
+                    lod_image_one(&mut *client, &base,
+                                  &resp.final_url.clone(), bn, &u, "",
+                                  &mut *images, &mut istats);
+                    bgn += 1;
+                }
+                bn += 1;
+            }
             page.img_fetched = istats[0];
             page.img_decoded = istats[1];
             page.img_failed = istats[2];

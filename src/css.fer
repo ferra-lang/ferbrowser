@@ -1413,6 +1413,30 @@ fn css_expand_background(sheet: &mut Stylesheet, value: &str, important: i32) {
         i += 1;
     }
     css_push_decl(&mut *sheet, "background-color", &found, important);
+    let mut img = String::from("none");
+    let mut j = 0;
+    while j < parts.len() {
+        if css_starts_with(&css_lower(&parts[j].clone()), "url(") {
+            img = parts[j].clone();
+            break;
+        }
+        j += 1;
+    }
+    css_push_decl(&mut *sheet, "background-image", &img, important);
+}
+
+// The target of a CSS url(...) token ("" when not a url token).
+pub fn css_url_arg(tok: &str) -> String {
+    let t = css_trim(tok);
+    if !css_starts_with(&css_lower(&t), "url(") || t.len() < 5 {
+        return String::from("");
+    }
+    let end = css_find(&t, ")", 4);
+    let inner = css_trim(&byt_substr(&t, 4, if end >= 0 { end } else { t.len() }));
+    if inner.len() >= 2 && (inner[0] as i32 == 34 || inner[0] as i32 == 39) {
+        return byt_substr(&inner, 1, inner.len() - 1);
+    }
+    return inner;
 }
 
 fn css_is_font_size_tok(tok: &str) -> bool {
@@ -2625,7 +2649,7 @@ fn css_supports_ok(prelude: &str) -> bool {
 }
 
 pub fn css_known_property(prop: &str) -> bool {
-    let known = "display visibility color background-color font-size font-weight font-family font-style line-height text-align white-space list-style-type direction width height max-width max-height min-width min-height box-sizing position float clear overflow overflow-x overflow-y opacity text-decoration text-decoration-line vertical-align margin margin-top margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom padding-left border border-width border-style border-color background font flex grid gap transform transition animation content cursor top right bottom left flex-direction flex-wrap justify-content align-items align-self align-content flex-grow flex-shrink flex-basis row-gap column-gap order z-index border-radius text-indent inset flex-flow place-items place-content place-self justify-items justify-self grid-template-columns grid-template-rows grid-template-areas grid-auto-columns grid-auto-rows grid-auto-flow grid-column grid-column-start grid-column-end grid-row grid-row-start grid-row-end grid-area grid-template box-shadow margin-inline-start margin-inline-end margin-block-start margin-block-end padding-inline-start padding-inline-end padding-block-start padding-block-end inset-inline-start inset-inline-end inset-block-start inset-block-end";
+    let known = "display visibility color background-color font-size font-weight font-family font-style line-height text-align white-space list-style-type direction width height max-width max-height min-width min-height box-sizing position float clear overflow overflow-x overflow-y opacity text-decoration text-decoration-line vertical-align margin margin-top margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom padding-left border border-width border-style border-color background font flex grid gap transform transition animation content cursor top right bottom left flex-direction flex-wrap justify-content align-items align-self align-content flex-grow flex-shrink flex-basis row-gap column-gap order z-index border-radius text-indent inset flex-flow place-items place-content place-self justify-items justify-self grid-template-columns grid-template-rows grid-template-areas grid-auto-columns grid-auto-rows grid-auto-flow grid-column grid-column-start grid-column-end grid-row grid-row-start grid-row-end grid-area grid-template box-shadow background-image margin-inline-start margin-inline-end margin-block-start margin-block-end padding-inline-start padding-inline-end padding-block-start padding-block-end inset-inline-start inset-inline-end inset-block-start inset-block-end";
     return css_token_contains(known, prop);
 }
 
