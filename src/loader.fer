@@ -239,10 +239,7 @@ fn lod_sheet_candidate(doc: &Document, node: i32) -> bool {
     let type_attr = css_lower(&dom_get_attr(doc, node, "type"));
     let media_attr = css_lower(&dom_get_attr(doc, node, "media"));
     let type_ok = type_attr.len() == 0 || type_attr == "text/css";
-    let media_ok = media_attr.len() == 0 ||
-        css_token_contains(&media_attr, "screen") ||
-        css_token_contains(&media_attr, "all") ||
-        css_find(&media_attr, "print", 0) < 0;
+    let media_ok = !css_media_print_only(&media_attr);
     return css_token_contains(&rel, "stylesheet") &&
            !css_token_contains(&rel, "alternate") &&
            href.len() > 0 && type_ok && media_ok;

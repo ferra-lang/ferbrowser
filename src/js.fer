@@ -278,6 +278,8 @@ pub struct JsVm {
     rng_state: i64,
     step_limit: i64,
     deadline_ns: i64, // 0 = none; host-set wall-clock cap on script execution
+    deadline_page_ns: i64, // 0 = none; page-wide ceiling over the per-script caps
+    script_cap_ns: i64, // per-script wall-clock cap (web_exec_traced)
     alloc_since_gc: i32,
     ascii_id: i32,   // one-entry cache: string id last scanned for charAt/charCodeAt fast path
     ascii_ok: i32,
@@ -553,7 +555,7 @@ pub fn js_vm_new() -> JsVm {
         a_num: a_num,
         arg_n: arg_n,
         strings: strings, intern: intern, console_buf: console_buf,
-        flow: 0, comp_k: 0, comp_n: 0.0, steps: 0, rng_state: 0, step_limit: 200000000, deadline_ns: 0,
+        flow: 0, comp_k: 0, comp_n: 0.0, steps: 0, rng_state: 0, step_limit: 200000000, deadline_ns: 0, deadline_page_ns: 0, script_cap_ns: 0,
         parse_error: String::from(""), last_result_k: 0, last_result_n: 0.0,
         console_print: false,
         global_obj: -1,

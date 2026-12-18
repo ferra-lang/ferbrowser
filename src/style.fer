@@ -3555,7 +3555,8 @@ pub fn sty_compute_cached(doc: &Document, sheet_nodes: &Vec<i32>,
         }
         if doc.names[i].clone() == "link" {
             let rel = css_lower(&dom_get_attr(doc, i, "rel"));
-            if css_token_contains(&rel, "stylesheet") {
+            if css_token_contains(&rel, "stylesheet") &&
+               !css_media_print_only(&css_lower(&dom_get_attr(doc, i, "media"))) {
                 external += 1;
                 let mut si = 0;
                 while si < sheet_nodes.len() {

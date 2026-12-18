@@ -1114,7 +1114,8 @@ pub fn web_bump_mutation(vm: &mut JsVm) {
 
 pub fn web_host_dirty(host: &mut WebHost, node: i32) {
     let n = host.dirty_log.len();
-    if n > 0 && host.dirty_log[n - 1] == node {
+    // node < 0 (full restyle) is never deduped: the log may already have been synced past it.
+    if n > 0 && node >= 0 && host.dirty_log[n - 1] == node {
         return;
     }
     if n >= 4096 {
@@ -1474,7 +1475,7 @@ pub fn web_install(vm: &mut JsVm, url: &str, vw: f64, vh: f64) {
     // HTMLElement (form-ish reflected properties are permissive:
     // they live here rather than on per-tag interfaces).
     web_define_accessors(&mut *vm, html_p,
-        "hidden=29+ title=30+ value=31+ checked=32+ disabled=33+ name=34+ type=35+ href=36+ src=37+ alt=38+ placeholder=39+ selectedIndex=40+ offsetWidth=41 offsetHeight=42 offsetTop=43 offsetLeft=44 clientWidth=45 clientHeight=46 scrollWidth=47 scrollHeight=48 options=183 form=218 elements=217 length=224 action=221+ method=222+ target=223+ htmlFor=220+ control=219 rel=199+ async=197 defer=198 naturalWidth=193 naturalHeight=194 complete=195 currentSrc=196 defaultValue=201 files=181 protocol=186 host=187 hostname=188 pathname=189 search=190 hash=191 origin=192 content=225+ readOnly=226 required=227 min=228 max=229 selectionStart=180 lang=230+ dir=231+ tabIndex=232+ contentEditable=233+ draggable=234+ spellcheck=235+ offsetParent=236");
+        "hidden=29+ title=30+ value=31+ checked=32+ disabled=33+ name=34+ type=35+ href=36+ src=37+ alt=38+ placeholder=39+ selectedIndex=40+ offsetWidth=41 offsetHeight=42 offsetTop=43 offsetLeft=44 clientWidth=45 clientHeight=46 scrollWidth=47 scrollHeight=48 options=183 form=218 elements=217 length=224 action=221+ method=222+ target=223+ htmlFor=220+ control=219 rel=199+ async=197 defer=198 naturalWidth=193 naturalHeight=194 complete=195 currentSrc=196 defaultValue=201 files=181 protocol=186 host=187 hostname=188 pathname=189 search=190 hash=191 origin=192 content=225+ readOnly=226 required=227 min=228 max=229 selectionStart=180 lang=230+ dir=231+ tabIndex=232+ contentEditable=233+ draggable=234+ spellcheck=235+ offsetParent=236 media=237+");
     web_define_methods(&mut *vm, html_p,
         "click=31=0 focus=32=0 blur=33=0 submit=63=0 reset=64=0 requestSubmit=65=0 select=66=0 setSelectionRange=67=2 stepUp=68=0 stepDown=68=0 reportValidity=69=0 checkValidity=70=0 setCustomValidity=71=1 showModal=902=0 show=902=0 close=902=0 play=902=0 pause=902=0 load=902=0");
     // DocumentFragment: ParentNode query/mutation subset.
@@ -5581,8 +5582,27 @@ pub fn web_body_is_script_shell(vm: &JsVm) -> bool {
 pub fn web_exec_traced(vm: &mut JsVm, node: i32, label: &str) {
     let src = dom_get_attr(&vm.host.doc, node, "src");
     net_trace(&format!("script-start {} k={} {}", label, web_script_kind(&*vm, node), src.clone()));
+    // Per-script cap inside the page-wide ceiling: one runaway script (google xjs) no longer kills the
+    // scripts after it (og.asy shows Gmail/Images). js_step zeroes step_limit on expiry; restore it here.
+    let page_dl = vm.deadline_page_ns;
+    if page_dl > 0 {
+        let mut dl = std::time::monotonic_nanos() + vm.script_cap_ns;
+        if dl > page_dl {
+            dl = page_dl;
+        }
+        vm.deadline_ns = dl;
+    }
     web_execute_script(&mut *vm, node);
     web_gc_point(&mut *vm);
+    if page_dl > 0 {
+        if std::time::monotonic_nanos() < page_dl {
+            vm.deadline_ns = page_dl;
+            if vm.step_limit == 0 {
+                vm.step_limit = 200000000;
+                vm.steps = 0;
+            }
+        }
+    }
     net_trace(&format!("script-end {} {}", label, src.clone()));
 }
 
@@ -5633,19 +5653,23 @@ fn web_trace_summary(vm: &mut JsVm, shell: bool) {
 }
 
 pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
-    // ponytail: 5 s cap, not a fix: google.com/xjs main bundle still burns the whole budget in its
+    // ponytail: 5 s per-script cap (10 s per page), not a fix: google.com/xjs main bundle still burns the whole budget in its
     // PNa/Zma string-table decoder (O(n) string ops per call; ASCII fast paths cut but not remove it).
     // Upgrade: per-string metadata (cp length, ascii flag) so every string method is O(1), then raise.
     // A page whose body has no visible element yet is a script-only shell (google /search serves a
     // BotGuard challenge that ends in location.replace; it needs ~15-20 s here): give it 60 s.
     let shell = web_body_is_script_shell(&*vm);
-    let cap_secs: i64 = if shell { 60 } else { 5 };
     // The challenge's last step is a timer (google: setTimeout ~2 s -> location.replace sg_ss). The
     // shell's 1.5 s pump window ended before it was due, so the real run never navigated (g8e).
     // ponytail: the whole script phase blocks the UI thread (WM_CLOSE waits up to the 60 s cap).
     // Upgrade: pump window messages between scripts, or run the VM off the UI thread.
     let pump_budget_ms = if shell && pump_budget_ms < 10000 { 10000 } else { pump_budget_ms };
-    vm.deadline_ns = std::time::monotonic_nanos() + cap_secs * 1000000000;
+    // Per script 5 s; whole page 10 s (script-only shells: 60 s each and in total).
+    let script_secs: i64 = if shell { 60 } else { 5 };
+    let page_secs: i64 = if shell { 60 } else { 10 };
+    vm.script_cap_ns = script_secs * 1000000000;
+    vm.deadline_page_ns = std::time::monotonic_nanos() + page_secs * 1000000000;
+    vm.deadline_ns = vm.deadline_page_ns;
     let scripts = dom_by_tag(&vm.host.doc, "script");
     let mut pf_classic: Vec<String> = Vec::new();
     let mut pf_module: Vec<String> = Vec::new();
@@ -5709,6 +5733,7 @@ pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
         executed += 1;
         a += 1;
     }
+    web_load_print_sheets(&mut *vm);
     web_host_set_i32(&mut vm.host, 1, 2);
     web_fire(&mut *vm, 0, "readystatechange", false, false);
     net_trace("load-fire-start");
@@ -5724,6 +5749,7 @@ pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
     // The load-time cap must not outlive the load: it zeroes step_limit, which made every later
     // click/input/submit listener throw "Script step limit exceeded" (google search never submitted).
     vm.deadline_ns = 0;
+    vm.deadline_page_ns = 0;
     vm.step_limit = 200000000;
     vm.steps = 0;
     net_trace("pump-done");
@@ -5732,6 +5758,72 @@ pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
 // Dynamically inserted <script> executes on insertion (when
 // connected); inserted stylesheet <link> is fetched and added
 // to the cascade. Called from web_insert_node.
+// Fetch a <link rel=stylesheet>, add it to the cascade and fire load/error.
+pub fn web_load_link_sheet(vm: &mut JsVm, node: i32) {
+    let rel = css_lower(&dom_get_attr(&vm.host.doc, node, "rel"));
+    let href = dom_get_attr(&vm.host.doc, node, "href");
+    if !(css_token_contains(&rel, "stylesheet") && href.len() > 0) {
+        return;
+    }
+    let resolved = web_resolve(&*vm, &href);
+    let parsed = url_parse(&resolved);
+    if parsed.valid == 1 &&
+       (parsed.scheme.clone() == "http" ||
+        parsed.scheme.clone() == "https") &&
+       !cmp_is_mixed_content(&vm.host.url.clone(), &resolved) {
+        let page_url = vm.host.url.clone();
+        web_client_context(&mut vm.host, &page_url,
+                           &cmp_origin(&page_url),
+                           "style", "no-cors", 0, 1);
+        web_host_inc_i32(&mut vm.host, 8);
+        let resp = web_net_fetch_url(&mut vm.host, &parsed);
+        web_client_clear_context(&mut vm.host);
+        if resp.status == 200 {
+            web_host_push_i32(&mut vm.host, 1, node);
+            web_host_push_string(&mut vm.host, 2, net_body_text(&resp));
+            web_bump_mutation(&mut *vm);
+            web_fire(&mut *vm, node, "load", false, false);
+        } else {
+            web_fire(&mut *vm, node, "error", false, false);
+        }
+    }
+}
+
+// Print-only <link rel=stylesheet> the loader skipped, whose page script
+// listens for load (the async-CSS trick: onload => media='all', used by
+// google.com's og.asy sheet that shows Gmail/Images). Fetch it and fire load.
+pub fn web_load_print_sheets(vm: &mut JsVm) {
+    let links = dom_by_tag(&vm.host.doc, "link");
+    let mut i = 0;
+    while i < links.len() {
+        let node = links[i];
+        i += 1;
+        let media = css_lower(&dom_get_attr(&vm.host.doc, node, "media"));
+        if !css_media_print_only(&media) {
+            continue;
+        }
+        let mut have = false;
+        let mut s = 0;
+        while s < vm.host.sheet_nodes.len() {
+            if vm.host.sheet_nodes[s] == node { have = true; }
+            s += 1;
+        }
+        let mut listens = false;
+        let mut e = 0;
+        while e < vm.host.ev_target.len() {
+            if vm.host.ev_target[e] == node &&
+               vm.host.ev_type[e].clone() == "load" &&
+               (vm.host.ev_flags[e] & 8) == 0 {
+                listens = true;
+            }
+            e += 1;
+        }
+        if !have && listens {
+            web_load_link_sheet(&mut *vm, node);
+        }
+    }
+}
+
 pub fn web_on_inserted(vm: &mut JsVm, node: i32) {
     if vm.host.installed == 0 {
         return;
@@ -5756,38 +5848,7 @@ pub fn web_on_inserted(vm: &mut JsVm, node: i32) {
         return;
     }
     if tag == "link" {
-        let rel = css_lower(&dom_get_attr(&vm.host.doc, node,
-                                          "rel"));
-        let href = dom_get_attr(&vm.host.doc, node, "href");
-        if css_token_contains(&rel, "stylesheet") &&
-           href.len() > 0 {
-            let resolved = web_resolve(&*vm, &href);
-            let parsed = url_parse(&resolved);
-            if parsed.valid == 1 &&
-               (parsed.scheme.clone() == "http" ||
-                parsed.scheme.clone() == "https") &&
-               !cmp_is_mixed_content(&vm.host.url.clone(),
-                                     &resolved) {
-                let page_url = vm.host.url.clone();
-                web_client_context(&mut vm.host, &page_url,
-                                   &cmp_origin(&page_url),
-                                   "style", "no-cors", 0, 1);
-                web_host_inc_i32(&mut vm.host, 8);
-                let resp = web_net_fetch_url(&mut vm.host,
-                                         &parsed);
-                web_client_clear_context(&mut vm.host);
-                if resp.status == 200 {
-                    web_host_push_i32(&mut vm.host, 1, node);
-                    web_host_push_string(&mut vm.host, 2, net_body_text(&resp));
-                    web_bump_mutation(&mut *vm);
-                    web_fire(&mut *vm, node, "load", false,
-                             false);
-                } else {
-                    web_fire(&mut *vm, node, "error", false,
-                             false);
-                }
-            }
-        }
+        web_load_link_sheet(&mut *vm, node);
         return;
     }
     // Scripts inside an inserted subtree execute too.
@@ -7823,6 +7884,28 @@ fn web_body_script_shell_detection() {
     assert!(web_body_is_script_shell(&hid.vm));
     let real = web_test_page("<html><body><script>1</script><p>hi</p></body></html>");
     assert!(!web_body_is_script_shell(&real.vm));
+}
+
+#[test]
+fn web_script_cap_is_per_script() {
+    // the runaway first script burns its own 5 s cap; the next script still runs (google og.asy after xjs)
+    let mut page = web_test_page("<body><p>x</p><script>for (;;) {}</script><script>document.title = 'second ran'</script></body>");
+    assert_eq!(web_page_title(&page), "second ran");
+}
+
+#[test]
+fn web_link_media_switch_applies_print_sheet() {
+    // async-CSS trick (google og.asy): a media=print sheet applies only once script sets media='all'
+    let mut page = web_test_page("<body><link id=l rel=stylesheet href=x.css media=print><div id=d>x</div></body>");
+    let l = web_test_eval(&mut page, "document.getElementById('l').media");
+    assert_eq!(l, "print");
+    let node = dom_by_tag(&page.vm.host.doc, "link")[0];
+    web_host_push_i32(&mut page.vm.host, 1, node);
+    web_host_push_string(&mut page.vm.host, 2, String::from("#d{display:none}"));
+    assert_eq!(web_test_eval(&mut page, "getComputedStyle(document.getElementById('d')).display"), "block");
+    web_test_eval(&mut page, "document.getElementById('l').media = 'all'");
+    assert_eq!(web_test_eval(&mut page, "document.getElementById('l').getAttribute('media')"), "all");
+    assert_eq!(web_test_eval(&mut page, "getComputedStyle(document.getElementById('d')).display"), "none");
 }
 
 #[test]

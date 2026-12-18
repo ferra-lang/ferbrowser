@@ -324,6 +324,13 @@ pub fn css_split_top(s: &str, sep: i32) -> Vec<String> {
     return out;
 }
 
+// Lowercased media list that applies to print only (not screen/all).
+pub fn css_media_print_only(media: &str) -> bool {
+    return media.len() > 0 && !css_token_contains(media, "screen") &&
+           !css_token_contains(media, "all") &&
+           css_find(media, "print", 0) >= 0;
+}
+
 // Whitespace-separated token membership (class lists, rel, ~="").
 pub fn css_token_contains(list: &str, token: &str) -> bool {
     if token.len() == 0 {

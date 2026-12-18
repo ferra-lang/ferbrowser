@@ -13,12 +13,12 @@
 pub fn js_step(vm: &mut JsVm) {
     vm.steps += 1;
     // ponytail: wall-clock cap checked every 4096 steps; on expiry the step limit drops to 0 so
-    // every later step throws (scripts and timers all die). Upgrade: per-script budgets.
+    // every later step throws until the host (web_exec_traced) restores it after the script unwinds.
     if vm.deadline_ns > 0 && (vm.steps & 4095) == 0 &&
        std::time::monotonic_nanos() > vm.deadline_ns {
         vm.deadline_ns = 0;
         vm.step_limit = 0;
-        vm.console_buf.push(String::from("warning: script time limit exceeded; remaining scripts stopped"));
+        vm.console_buf.push(String::from("warning: script time limit exceeded"));
     }
     if vm.steps > vm.step_limit && vm.flow != JS_F_THROW {
         js_throw_range(&mut *vm, "Script step limit exceeded");

@@ -2305,6 +2305,10 @@ pub fn web_node_getter(vm: &mut JsVm, code: i32, node: i32) -> JsVal {
     if code == 236 {
         return js_null();
     }
+    if code == 237 {
+        let v = dom_get_attr(&vm.host.doc, node, "media");
+        return web_str(&mut *vm, &v);
+    }
     if code == 217 {
         // form element's elements / fieldset etc.
         let controls = web_descendant_elements(&*vm, node);
@@ -2866,6 +2870,13 @@ pub fn web_setter(vm: &mut JsVm, code: i32, this_v: &JsVal,
     if code == 199 {
         let text = js_to_string(&mut *vm, value);
         web_set_attr_recorded(&mut *vm, node, "rel", &text);
+        return js_clone(value);
+    }
+    if code == 237 {
+        let text = js_to_string(&mut *vm, value);
+        web_set_attr_recorded(&mut *vm, node, "media", &text);
+        web_host_dirty(&mut vm.host, -1);
+        web_bump_mutation(&mut *vm);
         return js_clone(value);
     }
     if code == 220 {

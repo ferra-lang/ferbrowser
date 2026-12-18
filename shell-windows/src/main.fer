@@ -1979,6 +1979,11 @@ fn sh_navigate_inner(
         sh_frame(&mut *sh, &*page, font);
         ferbrowser::webhost::web_page_load_scripts(&mut page.wp, PUMP_MS);
         sh_log_t(&*sh, "load-done");
+        // Debug (tests only): --dump=<path> also writes the live DOM to <path>.html.
+        if sh.dump.len() > 0 {
+            let dd = format!("{}.html", sh.dump.clone());
+            let _w = std::fs::write(&dd, &ferbrowser::webhost::web_page_serialize(&page.wp));
+        }
         sh_render_active(&mut *sh, &mut *page, font);
     }
     sh.status = sh_load_status(&*page, &base_status);
