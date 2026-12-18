@@ -248,6 +248,61 @@ pub fn win_words_put_cstr(
     return base + (off as i64);
 }
 
+// Write s as NUL-terminated UTF-16LE at byte offset off
+// (UTF-8 in; bad bytes become U+FFFD). Returns the address.
+pub fn win_words_put_wstr(
+    words: &mut Vec<i64>,
+    off: i32,
+    s: &str,
+) -> i64 {
+    let base = win_words_addr(&mut *words);
+    let mut p = base + (off as i64);
+    let mut i = 0;
+    while i < s.len() {
+        let b = s[i] as i32;
+        let mut cp = 65533;
+        let mut n = 0;
+        if b < 128 {
+            cp = b;
+        } else if b >= 240 && b < 248 {
+            cp = b & 7;
+            n = 3;
+        } else if b >= 224 && b < 240 {
+            cp = b & 15;
+            n = 2;
+        } else if b >= 192 && b < 224 {
+            cp = b & 31;
+            n = 1;
+        }
+        i += 1;
+        let mut ok = true;
+        let mut k = 0;
+        while k < n {
+            if i < s.len() && ((s[i] as i32) & 192) == 128 {
+                cp = (cp << 6) | ((s[i] as i32) & 63);
+                i += 1;
+            } else {
+                ok = false;
+            }
+            k += 1;
+        }
+        if !ok || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+            cp = 65533;
+        }
+        if cp >= 65536 {
+            let v = cp - 65536;
+            win_poke_u16(p, 55296 + (v >> 10));
+            win_poke_u16(p + 2, 56320 + (v & 1023));
+            p += 4;
+        } else {
+            win_poke_u16(p, cp);
+            p += 2;
+        }
+    }
+    win_poke_u16(p, 0);
+    return base + (off as i64);
+}
+
 // Signed 16-bit halves of an lParam/wParam value.
 pub fn win_lo_word(v: i64) -> i32 {
     let w = (v & 65535) as i32;
@@ -1017,25 +1072,25 @@ pub fn win_bootstrap() -> WinApi {
         &mut api,
         &mut scratch,
         user32,
-        "RegisterClassExA",
+        "RegisterClassExW",
     );
     api.create_window_ex = win_require(
         &mut api,
         &mut scratch,
         user32,
-        "CreateWindowExA",
+        "CreateWindowExW",
     );
     api.def_window_proc = win_require(
         &mut api,
         &mut scratch,
         user32,
-        "DefWindowProcA",
+        "DefWindowProcW",
     );
     api.peek_message = win_require(
         &mut api,
         &mut scratch,
         user32,
-        "PeekMessageA",
+        "PeekMessageW",
     );
     api.translate_message = win_require(
         &mut api,
@@ -1047,7 +1102,7 @@ pub fn win_bootstrap() -> WinApi {
         &mut api,
         &mut scratch,
         user32,
-        "DispatchMessageA",
+        "DispatchMessageW",
     );
     api.show_window = win_require(
         &mut api,
@@ -1077,7 +1132,7 @@ pub fn win_bootstrap() -> WinApi {
         &mut api,
         &mut scratch,
         user32,
-        "SetWindowTextA",
+        "SetWindowTextW",
     );
     api.destroy_window = win_require(
         &mut api,

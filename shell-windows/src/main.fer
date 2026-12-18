@@ -3,13 +3,13 @@
 // the Win32 API is bootstrapped from the PE import
 // directory and called through one asm! block).
 //
-// The window procedure is DefWindowProcA itself: no
+// The window procedure is DefWindowProcW itself: no
 // callback ever enters Ferra code (a Ferra fn expects
 // the internal SysV-ish register assignment, Win64
 // would pass rcx/rdx/r8/r9). Instead the shell polls
-// PeekMessageA, handles the messages it cares about
+// PeekMessageW, handles the messages it cares about
 // (paint, mouse, wheel, keys, chars, size, close)
-// itself, and dispatches the rest to DefWindowProcA.
+// itself, and dispatches the rest to DefWindowProcW.
 // Painting blits a software XRGB framebuffer with
 // SetDIBitsToDevice, outside WM_PAINT when content
 // changes and inside it (after ValidateRect) when
@@ -1863,14 +1863,14 @@ fn sh_update_window_title(sh: &mut Shell) {
     if title.len() == 0 {
         title = String::from("FerBrowser");
     } else {
-        title.push_str(" - FerBrowser");
+        title.push_str(" – FerBrowser");
     }
     if title == sh.last_title {
         return;
     }
     sh.last_title = title.clone();
-    // SetWindowTextA takes an ANSI string; non-ASCII
-    // bytes pass through as-is (documented limit).
+    // SetWindowTextW: UTF-8 title is converted to UTF-16;
+    // cut at 400 bytes on a char boundary.
     if title.len() > 400 {
         let mut cut = 400;
         while cut > 0 && (title[cut] as i32) >= 128 && (title[cut] as i32) < 192 {
@@ -1878,7 +1878,7 @@ fn sh_update_window_title(sh: &mut Shell) {
         }
         title = ferbrowser::bytes::byt_substr(&title, 0, cut);
     }
-    let addr = win32::win_words_put_cstr(
+    let addr = win32::win_words_put_wstr(
         &mut sh.scratch,
         1024,
         &title,
@@ -1909,17 +1909,17 @@ fn sh_create_window(sh: &mut Shell) -> bool {
     );
     // Class name lives at scratch+0 for the class
     // lifetime; window title at scratch+512.
-    let class_name = win32::win_words_put_cstr(
+    let class_name = win32::win_words_put_wstr(
         &mut sh.scratch,
         0,
         "FerBrowserWindowClass",
     );
-    let title = win32::win_words_put_cstr(
+    let title = win32::win_words_put_wstr(
         &mut sh.scratch,
         512,
         "FerBrowser",
     );
-    // WNDCLASSEXA at scratch+2048 (80 bytes).
+    // WNDCLASSEXW at scratch+2048 (80 bytes).
     let wc = 2048;
     let mut i = 0;
     while i < 80 {
@@ -1953,7 +1953,7 @@ fn sh_create_window(sh: &mut Shell) -> bool {
     let wc_addr = win32::win_words_addr(&mut sh.scratch) + (wc as i64);
     let atom = win32::win_call1(sh.api.register_class_ex, wc_addr);
     if atom == 0 {
-        println!("ferbrowser: RegisterClassExA failed");
+        println!("ferbrowser: RegisterClassExW failed");
         return false;
     }
     let mut args: Vec<i64> = Vec::new();
@@ -1971,7 +1971,7 @@ fn sh_create_window(sh: &mut Shell) -> bool {
     args.push(0); // lpParam
     sh.hwnd = win32::win_call(sh.api.create_window_ex, &args);
     if sh.hwnd == 0 {
-        println!("ferbrowser: CreateWindowExA failed");
+        println!("ferbrowser: CreateWindowExW failed");
         return false;
     }
     let _show = win32::win_call2(
@@ -2307,7 +2307,7 @@ fn sh_on_char(sh: &mut Shell, ch: i64) {
 }
 
 // Handle one message; returns true when handled (do
-// not dispatch to DefWindowProcA). Returns false from
+// not dispatch to DefWindowProcW). Returns false from
 // the app's perspective via sh.quit for close paths.
 fn sh_handle_message(
     sh: &mut Shell,
