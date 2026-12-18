@@ -1,0 +1,201 @@
+// sysfont — glyph fallback from the OS fonts for the Windows shell.
+//
+// The Inter atlas only has ASCII and precomposed Vietnamese. For every
+// other codepoint on a page (ç, ©, CJK, symbols ...) the shell asks GDI
+// to draw it: a "Segoe UI" font at the atlas's 13px em, drawn with
+// ExtTextOutW, so Windows font linking picks the fallback face exactly as
+// it does for any native app (Segoe UI -> Symbol/Emoji/YaHei/Meiryo ...).
+// The grayscale result is stored once per codepoint in the font's system
+// glyph table (ferbrowser::font::fnt_ext_*); layout and paint find it by
+// hash afterwards, so each codepoint costs one GDI draw per process.
+// ponytail: GDI font linking, one face/weight, no per-run script
+// itemization, no colour emoji. Upgrade: IDWriteFontFallback::MapCharacters
+// through COM vtables when per-script font choice or colour glyphs matter.
+
+const SF_W: i32 = 96; // scratch bitmap, px
+const SF_H: i32 = 64;
+const SF_X: i32 = 16; // pen origin in the bitmap
+const SF_BASE: i32 = 40; // baseline row in the bitmap
+
+fn sf_zero_width(cp: i32) -> bool {
+    return cp == 173 || (cp >= 127 && cp <= 159) || cp == 847
+        || (cp >= 8203 && cp <= 8207) || (cp >= 8232 && cp <= 8238)
+        || (cp >= 8288 && cp <= 8292) || (cp >= 65024 && cp <= 65039)
+        || cp == 65279 || cp == 1564;
+}
+
+fn sf_proc(api: &win32::WinApi, m: i64, name: &str) -> i64 {
+    let mut s = win32::win_words_new(64);
+    let a = win32::win_words_put_cstr(&mut s, 0, name);
+    return win32::win_call2(api.get_proc, m, a);
+}
+
+// Zeroed, never-freed block for the table: VirtualAlloc, 0 on failure
+// (the font then simply has no system glyphs).
+pub fn sf_alloc(api: &win32::WinApi, alpha_cap: i32) -> i64 {
+    let mut s = win32::win_words_new(64);
+    let k = win32::win_call1(api.load_library, win32::win_words_put_cstr(&mut s, 0, "kernel32.dll"));
+    let f = sf_proc(api, k, "VirtualAlloc");
+    if f == 0 {
+        return 0;
+    }
+    let bytes = (ferbrowser::font::fnt_ext_words(alpha_cap) as i64) * 8;
+    return win32::win_call4(f, 0, bytes, 12288, 4);
+}
+
+// Rasterize each codepoint in cps into the font's system table.
+// Safe to call with codepoints already stored (they are skipped).
+pub fn sf_fill(api: &win32::WinApi, font: &ferbrowser::font::Font, cps: &Vec<i32>) {
+    if cps.len() == 0 || api.get_proc == 0 {
+        return;
+    }
+    let mut s = win32::win_words_new(64);
+    let gdi = win32::win_call1(api.load_library, win32::win_words_put_cstr(&mut s, 0, "gdi32.dll"));
+    let f_dc = sf_proc(api, gdi, "CreateCompatibleDC");
+    let f_dib = sf_proc(api, gdi, "CreateDIBSection");
+    let f_font = sf_proc(api, gdi, "CreateFontIndirectW");
+    let f_sel = sf_proc(api, gdi, "SelectObject");
+    let f_del = sf_proc(api, gdi, "DeleteObject");
+    let f_deldc = sf_proc(api, gdi, "DeleteDC");
+    let f_col = sf_proc(api, gdi, "SetTextColor");
+    let f_bk = sf_proc(api, gdi, "SetBkColor");
+    let f_mode = sf_proc(api, gdi, "SetBkMode");
+    let f_align = sf_proc(api, gdi, "SetTextAlign");
+    let f_out = sf_proc(api, gdi, "ExtTextOutW");
+    let f_ext = sf_proc(api, gdi, "GetTextExtentPoint32W");
+    let f_flush = sf_proc(api, gdi, "GdiFlush");
+    if f_dc == 0 || f_dib == 0 || f_font == 0 || f_sel == 0 || f_out == 0 || f_ext == 0 {
+        return;
+    }
+    let dc = win32::win_call1(f_dc, 0);
+    if dc == 0 {
+        return;
+    }
+    // BITMAPINFOHEADER: 32bpp top-down SF_W x SF_H; PPVOID bits at +64.
+    let mut bmi = win32::win_words_new(128);
+    win32::win_words_poke32(&mut bmi, 0, 40);
+    win32::win_words_poke32(&mut bmi, 4, SF_W);
+    win32::win_words_poke32(&mut bmi, 8, 0 - SF_H);
+    win32::win_words_poke16(&mut bmi, 12, 1);
+    win32::win_words_poke16(&mut bmi, 14, 32);
+    let bmi_addr = win32::win_words_addr(&mut bmi);
+    let bits_slot = bmi_addr + 64;
+    win32::win_poke_u64(bits_slot, 0 as i64);
+    let bmp = win32::win_call(f_dib, &vec![dc, bmi_addr, 0 as i64, bits_slot, 0 as i64, 0 as i64]);
+    let bits = win32::win_peek_u64(bits_slot);
+    // LOGFONTW: height -13 (13px em), weight 400, DEFAULT_CHARSET,
+    // ANTIALIASED_QUALITY (grayscale, so channels are equal), "Segoe UI".
+    let mut lf = win32::win_words_new(128);
+    win32::win_words_poke32(&mut lf, 0, -13);
+    win32::win_words_poke32(&mut lf, 16, 400);
+    win32::win_poke_u8(win32::win_words_addr(&mut lf) + 23, 1);
+    win32::win_poke_u8(win32::win_words_addr(&mut lf) + 26, 4);
+    win32::win_words_put_wstr(&mut lf, 28, "Segoe UI");
+    let hfont = win32::win_call1(f_font, win32::win_words_addr(&mut lf));
+    if bmp == 0 || bits == 0 || hfont == 0 {
+        if bmp != 0 { let _d = win32::win_call1(f_del, bmp); }
+        if hfont != 0 { let _d = win32::win_call1(f_del, hfont); }
+        let _d = win32::win_call1(f_deldc, dc);
+        return;
+    }
+    let old_bmp = win32::win_call2(f_sel, dc, bmp);
+    let old_font = win32::win_call2(f_sel, dc, hfont);
+    let _a = win32::win_call2(f_col, dc, 16777215 as i64); // white
+    let _b = win32::win_call2(f_bk, dc, 0 as i64); // black
+    let _c = win32::win_call2(f_mode, dc, 2 as i64); // OPAQUE
+    let _e = win32::win_call2(f_align, dc, 24 as i64); // TA_BASELINE | TA_LEFT
+    // RECT (whole bitmap) at +72 for clearing; text buffer at +96.
+    win32::win_poke_u32(bmi_addr + 72, 0);
+    win32::win_poke_u32(bmi_addr + 76, 0);
+    win32::win_poke_u32(bmi_addr + 80, SF_W);
+    win32::win_poke_u32(bmi_addr + 84, SF_H);
+    let mut txt = win32::win_words_new(32);
+    let taddr = win32::win_words_addr(&mut txt);
+    let mut size = win32::win_words_new(16);
+    let saddr = win32::win_words_addr(&mut size);
+    let mut n = 0;
+    while n < cps.len() {
+        let cp = cps[n];
+        n += 1;
+        if !ferbrowser::font::fnt_needs_system_glyph(font, cp) {
+            continue;
+        }
+        let none: Vec<u8> = Vec::new();
+        if sf_zero_width(cp) {
+            let _z = ferbrowser::font::fnt_ext_add(font, cp, 0, 0, 0, 0, 0, &none);
+            continue;
+        }
+        // UTF-16 of cp.
+        let mut units = 1;
+        if cp >= 65536 {
+            let v = cp - 65536;
+            win32::win_poke_u16(taddr, 55296 + (v >> 10));
+            win32::win_poke_u16(taddr + 2, 56320 + (v & 1023));
+            units = 2;
+        } else {
+            win32::win_poke_u16(taddr, cp);
+        }
+        // Clear, then draw at (SF_X, SF_BASE).
+        let _r = win32::win_call(f_out, &vec![dc, 0 as i64, 0 as i64, 2 as i64, bmi_addr + 72, 0 as i64, 0 as i64, 0 as i64]);
+        let _t = win32::win_call(f_out, &vec![dc, SF_X as i64, SF_BASE as i64, 0 as i64, 0 as i64, taddr, units as i64, 0 as i64]);
+        if f_flush != 0 {
+            let _g = win32::win_call0(f_flush);
+        }
+        let _x = win32::win_call4(f_ext, dc, taddr, units as i64, saddr);
+        let cx = win32::win_peek_u32(saddr) as i32;
+        // Bounding box of lit pixels (green channel = coverage).
+        let mut minx = SF_W;
+        let mut miny = SF_H;
+        let mut maxx = -1;
+        let mut maxy = -1;
+        let mut y = 0;
+        while y < SF_H {
+            let mut x = 0;
+            while x < SF_W {
+                let px = win32::win_peek_u32(bits + ((y * SF_W + x) as i64) * 4);
+                if ((px >> 8) & 255) > 0 {
+                    if x < minx { minx = x; }
+                    if x > maxx { maxx = x; }
+                    if y < miny { miny = y; }
+                    if y > maxy { maxy = y; }
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        let mut w = 0;
+        let mut h = 0;
+        let mut alpha: Vec<u8> = Vec::new();
+        if maxx >= minx && maxy >= miny {
+            w = maxx - minx + 1;
+            h = maxy - miny + 1;
+            let mut yy = miny;
+            while yy <= maxy {
+                let mut xx = minx;
+                while xx <= maxx {
+                    let px = win32::win_peek_u32(bits + ((yy * SF_W + xx) as i64) * 4);
+                    alpha.push(((px >> 8) & 255) as u8);
+                    xx += 1;
+                }
+                yy += 1;
+            }
+        }
+        let bx = minx - SF_X;
+        let by = miny - SF_BASE;
+        // Advance: GDI's width, widened to cover the ink; combining marks
+        // (U+0300..U+036F) take no space and overlay the previous glyph.
+        let mut adv = cx;
+        if w > 0 && bx + w > adv {
+            adv = bx + w;
+        }
+        if cp >= 768 && cp <= 879 {
+            adv = 0;
+        }
+        let _ok = ferbrowser::font::fnt_ext_add(font, cp, adv * 64, bx, by, w, h, &alpha);
+    }
+    let _s1 = win32::win_call2(f_sel, dc, old_font);
+    let _s2 = win32::win_call2(f_sel, dc, old_bmp);
+    let _d1 = win32::win_call1(f_del, hfont);
+    let _d2 = win32::win_call1(f_del, bmp);
+    let _d3 = win32::win_call1(f_deldc, dc);
+}

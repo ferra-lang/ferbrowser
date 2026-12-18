@@ -31,6 +31,7 @@ mod icondata;
 mod theme;
 mod pagedata;
 mod pages;
+mod sysfont;
 
 
 const MAX_TABS: i32 = 8;
@@ -1545,6 +1546,9 @@ fn sh_render_active(
     font: &ferbrowser::font::Font,
 ) {
     let t = sh.active;
+    // Glyphs outside the atlas come from the OS fonts (src/sysfont.fer).
+    let missing = ferbrowser::webhost::web_page_missing_cps(&page.wp, font, 128);
+    sysfont::sf_fill(&sh.api, font, &missing);
     let (canvas, page_h) = ferbrowser::webhost::web_page_render_parts(
         &mut page.wp,
         font,
@@ -4573,7 +4577,8 @@ fn sh_app_main(shared: i64) -> i32 {
     sh.hwnd = win32::win_peek_u64(shared + SH_HWND);
     sh_read_client(&mut sh);
     println!("ferbrowser: load font");
-    let font = ferbrowser::font::fnt_load();
+    // System-glyph table for codepoints the atlas lacks (see sysfont.fer).
+    let font = ferbrowser::font::fnt_load_ext(sysfont::sf_alloc(&sh.api, 2097152), 2097152);
     sh_icons_load(&mut sh);
     // First PeekMessage creates this thread's message queue;
     // only then may the UI thread PostThreadMessage to us.

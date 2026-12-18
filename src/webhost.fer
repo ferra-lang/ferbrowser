@@ -6062,6 +6062,45 @@ pub fn web_page_node_attr(page: &WebPage, node: i32,
     return dom_get_attr(&page.vm.host.doc, node, name);
 }
 
+// Codepoints in the page's rendered text (not <script>/<style>) that
+// neither font table has, at most `limit`. The embedder rasterizes them
+// from the OS fonts (fnt_ext_add) before the next layout.
+pub fn web_page_missing_cps(page: &WebPage, font: &Font, limit: i32) -> Vec<i32> {
+    let doc = &page.vm.host.doc;
+    let mut out: Vec<i32> = Vec::new();
+    let mut n = 0;
+    while n < doc.kinds.len() && (out.len() as i32) < limit {
+        if doc.kinds[n] == 3 && doc.texts[n].len() > 0 {
+            let p = doc.parents[n];
+            let pn = if p >= 0 { doc.names[p].clone() } else { String::from("") };
+            if pn != "script" && pn != "style" && pn != "noscript" && pn != "template" {
+                let text = fnt_nfc(&doc.texts[n]);
+                let mut i = 0;
+                while i < text.len() {
+                    let packed = fnt_utf8_at(&text, i);
+                    let cp = packed / 8;
+                    i += packed % 8;
+                    if fnt_needs_system_glyph(font, cp) {
+                        let mut seen = false;
+                        let mut k = 0;
+                        while k < out.len() {
+                            if out[k] == cp {
+                                seen = true;
+                            }
+                            k += 1;
+                        }
+                        if !seen && (out.len() as i32) < limit {
+                            out.push(cp);
+                        }
+                    }
+                }
+            }
+        }
+        n += 1;
+    }
+    return out;
+}
+
 pub fn web_page_console_drain(page: &mut WebPage) -> Vec<String> {
     return js_console_drain(&mut page.vm);
 }

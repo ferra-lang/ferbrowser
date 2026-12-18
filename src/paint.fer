@@ -445,14 +445,29 @@ fn pai_metric(font: &Font, bold: bool, idx: i32) -> i32 {
 fn pai_glyph(fb: &mut Framebuffer, font: &Font, cp: i32, pen_x: f64, baseline: f64,
              font_size: f64, weight: i32, italic: bool, color: i64, alpha: f64,
              clip_x: f64, clip_y: f64, clip_w: f64, clip_h: f64) {
-    let g = fnt_glyph(font, if cp == 160 { 32 } else { cp });
+    let g = fnt_glyph_x(font, if cp == 160 { 32 } else { cp });
+    let sys = g >= fnt_ext_g(); // host-rasterized system glyph, see font.fer
     let bold = fnt_is_bold(weight);
     let base = g * 7;
-    let bx = pai_metric(font, bold, base + 1) - 8;
-    let by = pai_metric(font, bold, base + 2) - 32;
-    let gw = pai_metric(font, bold, base + 3);
-    let gh = pai_metric(font, bold, base + 4);
-    let off = pai_metric(font, bold, base + 5) + pai_metric(font, bold, base + 6) * 256;
+    let mut bx = 0;
+    let mut by = 0;
+    let mut gw = 0;
+    let mut gh = 0;
+    let mut off = 0;
+    if sys {
+        let e = g - fnt_ext_g();
+        bx = fnt_ext_field(font, e, 2);
+        by = fnt_ext_field(font, e, 3);
+        gw = fnt_ext_field(font, e, 4);
+        gh = fnt_ext_field(font, e, 5);
+        off = fnt_ext_field(font, e, 6);
+    } else {
+        bx = pai_metric(font, bold, base + 1) - 8;
+        by = pai_metric(font, bold, base + 2) - 32;
+        gw = pai_metric(font, bold, base + 3);
+        gh = pai_metric(font, bold, base + 4);
+        off = pai_metric(font, bold, base + 5) + pai_metric(font, bold, base + 6) * 256;
+    }
     if gw <= 0 || gh <= 0 {
         return;
     }
@@ -468,7 +483,8 @@ fn pai_glyph(fb: &mut Framebuffer, font: &Font, cp: i32, pen_x: f64, baseline: f
     let r = css_color_r(color);
     let gg = css_color_g(color);
     let b = css_color_b(color);
-    let embolden = if weight >= 700 { lay_min(0.8, scale * 0.35) } else { 0.0 };
+    // System glyphs have one face, so semi-bold weights embolden too.
+    let embolden = if weight >= 700 || (sys && bold) { lay_min(0.8, scale * 0.35) } else { 0.0 };
     let mut pass = 0;
     let passes = if embolden > 0.3 { 2 } else { 1 };
     while pass < passes {
@@ -501,7 +517,9 @@ fn pai_glyph(fb: &mut Framebuffer, font: &Font, cp: i32, pen_x: f64, baseline: f
                         let gx = ix + dx;
                         let gy = iy + dy;
                         if gx >= 0 && gx < gw && gy >= 0 && gy < gh {
-                            let av = if bold {
+                            let av = if sys {
+                                fnt_ext_alpha(font, off + gy * gw + gx)
+                            } else if bold {
                                 font.semi_alpha[off + gy * gw + gx] as i32
                             } else {
                                 font.reg_alpha[off + gy * gw + gx] as i32

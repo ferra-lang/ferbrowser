@@ -91,6 +91,7 @@ mod serialize;
 mod css;
 mod style;
 mod fontdata;
+mod fontnfc;
 mod font;
 mod layout;
 mod png;

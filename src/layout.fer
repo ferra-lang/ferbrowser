@@ -830,7 +830,7 @@ fn lay_pref_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &
 }
 
 fn lay_pref_text_width(doc: &Document, cs: &ComputedStyles, font: &Font, node: i32) -> f64 {
-    let text = doc.texts[node].clone();
+    let text = fnt_nfc(&doc.texts[node]);
     let mono = fnt_is_mono(&cs.font_family[node].clone());
     // Collapse whitespace runs to single spaces for the estimate.
     let mut buf: Vec<u8> = Vec::new();
@@ -1109,7 +1109,7 @@ fn lay_flatten(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Fon
 // Split a text node into word items per its white-space mode.
 fn lay_flatten_text(doc: &Document, cs: &ComputedStyles, font: &Font, node: i32,
                     items: &mut Items, state: &mut FlatState) {
-    let text = doc.texts[node].clone();
+    let text = fnt_nfc(&doc.texts[node]);
     let ws = cs.white_space[node]; // 0 normal 1 pre 2 nowrap 3 pre-wrap 4 pre-line 5 break-spaces
     let preserve = ws == 1 || ws == 3 || ws == 5;
     let no_wrap = ws == 1 || ws == 2;

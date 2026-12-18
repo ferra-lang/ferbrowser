@@ -24,6 +24,10 @@ pub struct Font {
     reg_alpha: Vec<u8>,
     semi_metrics: Vec<u8>,
     semi_alpha: Vec<u8>,
+    // Address of the host-owned system-glyph table (see "System glyph
+    // table" below), 0 = none. Raw memory because Ferra has no globals
+    // or callbacks and every layout/paint path only holds &Font.
+    ext: i64,
 }
 
 fn fnt_hex_val(c: i32) -> i32 {
@@ -60,7 +64,7 @@ pub fn fnt_blank() -> Font {
     let d: Vec<u8> = Vec::new();
     return Font {
         codepoints: cp, reg_metrics: a, reg_alpha: b,
-        semi_metrics: c, semi_alpha: d,
+        semi_metrics: c, semi_alpha: d, ext: 0,
     };
 }
 
@@ -82,6 +86,7 @@ pub fn fnt_load() -> Font {
         reg_alpha: reg_alpha,
         semi_metrics: semi_metrics,
         semi_alpha: semi_alpha,
+        ext: 0,
     };
 }
 
@@ -157,7 +162,10 @@ pub fn fnt_advance(font: &Font, cp: i32, font_size: f64, weight: i32, mono: i32)
     if mono == 1 {
         return font_size * 0.6;
     }
-    let g = fnt_glyph(font, if cp == 160 { 32 } else { cp });
+    let g = fnt_glyph_x(font, if cp == 160 { 32 } else { cp });
+    if g >= fnt_ext_g() {
+        return (fnt_ext_field(font, g - fnt_ext_g(), 1) as f64) * font_size / 832.0;
+    }
     let adv = if fnt_is_bold(weight) {
         font.semi_metrics[g * 7] as i32
     } else {
@@ -178,6 +186,253 @@ pub fn fnt_measure(font: &Font, text: &str, font_size: f64, weight: i32, mono: i
         i += len;
     }
     return w;
+}
+
+
+// ---- System glyph table -------------------------------------------
+// Glyphs the Inter atlas lacks (Latin-1, symbols, CJK, ...) are
+// rasterized by the host from the OS fonts (the Windows shell uses GDI
+// font linking, the same fallback list Windows apps get) and stored in
+// a flat memory block the host allocates once and never moves. Layout:
+//   word 0 entries used | word 1 alpha bytes used | word 2 alpha cap
+//   words 16..16+8192   hash slots (entry index + 1, 0 = empty)
+//   then 4096 entries x 8 words:
+//     0 cp+1 | 1 advance (1/64 px at 13px em) | 2 bx | 3 by (from baseline)
+//     4 w | 5 h | 6 alpha offset | 7 unused
+//   then the alpha pool (w*h bytes per glyph, 13px em like the atlas).
+// Lookups are cached by construction: a codepoint is rasterized once
+// and found by hash afterwards. Glyph index fnt_ext_g() + entry marks
+// these in fnt_glyph_x; fnt_glyph itself stays atlas-only.
+// Table geometry as functions: this codebase has no consts, and a lib
+// const used across crates read as 0 in the Windows build.
+pub fn fnt_ext_g() -> i32 { return 1000000; }
+// slots = 8192; probing masks with 8191 (power of two, no integer division)
+fn fnt_ext_slots() -> i32 { return 8192; }
+fn fnt_ext_maxe() -> i32 { return 4096; }
+fn fnt_ext_ent() -> i32 { return 16 + 8192; }
+fn fnt_ext_pool() -> i32 { return 16 + 8192 + 4096 * 8; }
+
+// i64 words a host must reserve for an alpha pool of alpha_cap bytes.
+pub fn fnt_ext_words(alpha_cap: i32) -> i32 {
+    return fnt_ext_pool() + (alpha_cap + 7) / 8;
+}
+
+fn fnt_ext_rd(base: i64, word: i32) -> i64 {
+    let p = (base + (word as i64) * 8) as *mut i64;
+    unsafe {
+        return p.read_volatile();
+    }
+}
+
+fn fnt_ext_wr(base: i64, word: i32, v: i64) {
+    let p = (base + (word as i64) * 8) as *mut i64;
+    unsafe {
+        p.write_volatile(v);
+    }
+}
+
+// Attach a zeroed block of fnt_ext_words(alpha_cap) words at base.
+pub fn fnt_ext_attach(font: &mut Font, base: i64, alpha_cap: i32) {
+    fnt_ext_wr(base, 0, 0);
+    fnt_ext_wr(base, 1, 0);
+    fnt_ext_wr(base, 2, alpha_cap as i64);
+    font.ext = base;
+}
+
+// fnt_load plus a system-glyph table at base (see fnt_ext_attach).
+pub fn fnt_load_ext(base: i64, alpha_cap: i32) -> Font {
+    let mut f = fnt_load();
+    fnt_ext_attach(&mut f, base, alpha_cap);
+    return f;
+}
+
+// Entry index of cp in the table, -1 when absent.
+pub fn fnt_ext_find(font: &Font, cp: i32) -> i32 {
+    if font.ext == 0 {
+        return -1;
+    }
+    let mut slot = cp & 8191;
+    let mut n = 0;
+    while n < fnt_ext_slots() {
+        let e = fnt_ext_rd(font.ext, 16 + slot) as i32;
+        if e == 0 {
+            return -1;
+        }
+        if fnt_ext_rd(font.ext, fnt_ext_ent() + (e - 1) * 8) == (cp + 1) as i64 {
+            return e - 1;
+        }
+        slot = (slot + 1) & 8191;
+        n += 1;
+    }
+    return -1;
+}
+
+pub fn fnt_ext_field(font: &Font, e: i32, k: i32) -> i32 {
+    return fnt_ext_rd(font.ext, fnt_ext_ent() + e * 8 + k) as i32;
+}
+
+pub fn fnt_ext_alpha(font: &Font, off: i32) -> i32 {
+    let p = (font.ext + (fnt_ext_pool() as i64) * 8 + (off as i64)) as *mut u8;
+    unsafe {
+        return p.read_volatile() as i32;
+    }
+}
+
+// Store a rasterized glyph (alpha: w*h bytes). Returns false when the
+// table or pool is full; the codepoint then keeps painting as .notdef.
+// w == 0 or h == 0 stores an advance-only (blank) glyph.
+pub fn fnt_ext_add(font: &Font, cp: i32, adv64: i32, bx: i32, by: i32,
+                   w: i32, h: i32, alpha: &Vec<u8>) -> bool {
+    if font.ext == 0 || fnt_ext_find(font, cp) >= 0 {
+        return font.ext != 0;
+    }
+    let count = fnt_ext_rd(font.ext, 0) as i32;
+    let used = fnt_ext_rd(font.ext, 1) as i32;
+    let cap = fnt_ext_rd(font.ext, 2) as i32;
+    let n = w * h;
+    if count >= fnt_ext_maxe() || used + n > cap || n < 0 || alpha.len() < n {
+        return false;
+    }
+    let mut i = 0;
+    while i < n {
+        let p = (font.ext + (fnt_ext_pool() as i64) * 8 + ((used + i) as i64)) as *mut u8;
+        unsafe {
+            p.write_volatile(alpha[i]);
+        }
+        i += 1;
+    }
+    let eb = fnt_ext_ent() + count * 8;
+    fnt_ext_wr(font.ext, eb, (cp + 1) as i64);
+    fnt_ext_wr(font.ext, eb + 1, adv64 as i64);
+    fnt_ext_wr(font.ext, eb + 2, bx as i64);
+    fnt_ext_wr(font.ext, eb + 3, by as i64);
+    fnt_ext_wr(font.ext, eb + 4, w as i64);
+    fnt_ext_wr(font.ext, eb + 5, h as i64);
+    fnt_ext_wr(font.ext, eb + 6, used as i64);
+    let mut slot = cp & 8191;
+    while fnt_ext_rd(font.ext, 16 + slot) != 0 {
+        slot = (slot + 1) & 8191;
+    }
+    fnt_ext_wr(font.ext, 16 + slot, (count + 1) as i64);
+    fnt_ext_wr(font.ext, 1, (used + n) as i64);
+    fnt_ext_wr(font.ext, 0, (count + 1) as i64);
+    return true;
+}
+
+// Atlas glyph first, then the system table (fnt_ext_g() + entry), else 0.
+pub fn fnt_glyph_x(font: &Font, cp: i32) -> i32 {
+    let g = fnt_glyph(font, cp);
+    if g > 0 || font.ext == 0 {
+        return g;
+    }
+    let e = fnt_ext_find(font, cp);
+    if e >= 0 {
+        return fnt_ext_g() + e;
+    }
+    return 0;
+}
+
+// Codepoint the host should rasterize: drawable range, not in either table.
+pub fn fnt_needs_system_glyph(font: &Font, cp: i32) -> bool {
+    if cp < 33 || cp == 160 || cp > 1114111 {
+        return false;
+    }
+    return fnt_glyph_x(font, cp) == 0;
+}
+
+// ---- Unicode composition (NFD -> NFC) ------------------------------
+// Pages (google.com among them) send Vietnamese as base letter + combining
+// mark. The atlas only has precomposed glyphs, so layout composes
+// base + U+0300..U+036F pairs it knows (Latin/Greek/Cyrillic, table in
+// fontnfc.fer) before measuring and painting. The DOM text is untouched.
+
+// Composed codepoint for base + mark, 0 when there is none.
+pub fn fnt_compose(base: i32, mark: i32) -> i32 {
+    if mark < 768 || mark > 879 {
+        return 0;
+    }
+    let key = (base as i64) * 65536 + (mark as i64);
+    let hex = fnt_nfc_hex();
+    let mut lo = 0;
+    let mut hi = fnt_nfc_count() - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let o = mid * 12;
+        let b = fnt_hex_val(hex[o] as i32) * 4096 + fnt_hex_val(hex[o + 1] as i32) * 256 + fnt_hex_val(hex[o + 2] as i32) * 16 + fnt_hex_val(hex[o + 3] as i32);
+        let m = fnt_hex_val(hex[o + 4] as i32) * 4096 + fnt_hex_val(hex[o + 5] as i32) * 256 + fnt_hex_val(hex[o + 6] as i32) * 16 + fnt_hex_val(hex[o + 7] as i32);
+        let k = (b as i64) * 65536 + (m as i64);
+        if k == key {
+            return fnt_hex_val(hex[o + 8] as i32) * 4096 + fnt_hex_val(hex[o + 9] as i32) * 256 + fnt_hex_val(hex[o + 10] as i32) * 16 + fnt_hex_val(hex[o + 11] as i32);
+        }
+        if k < key {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return 0;
+}
+
+fn fnt_push_utf8(buf: &mut Vec<u8>, cp: i32) {
+    if cp < 128 {
+        buf.push(cp as u8);
+    } else if cp < 2048 {
+        buf.push((192 + cp / 64) as u8);
+        buf.push((128 + cp % 64) as u8);
+    } else if cp < 65536 {
+        buf.push((224 + cp / 4096) as u8);
+        buf.push((128 + (cp / 64) % 64) as u8);
+        buf.push((128 + cp % 64) as u8);
+    } else {
+        buf.push((240 + cp / 262144) as u8);
+        buf.push((128 + (cp / 4096) % 64) as u8);
+        buf.push((128 + (cp / 64) % 64) as u8);
+        buf.push((128 + cp % 64) as u8);
+    }
+}
+
+// NFC for the pairs fnt_compose knows; text without a combining mark
+// (U+0300..U+036F is UTF-8 0xCC/0xCD lead) is returned as is.
+pub fn fnt_nfc(s: &str) -> String {
+    let mut any = false;
+    let mut k = 0;
+    while k < s.len() {
+        let b = s[k] as i32;
+        if b == 204 || b == 205 {
+            any = true;
+            break;
+        }
+        k += 1;
+    }
+    if !any {
+        return String::from(s);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut last = 0; // codepoint at the end of out, 0 = none
+    let mut last_len = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let packed = fnt_utf8_at(s, i);
+        let cp = packed / 8;
+        let len = packed % 8;
+        let c = if last > 0 { fnt_compose(last, cp) } else { 0 };
+        if c > 0 {
+            let mut n = 0;
+            while n < last_len {
+                out.pop();
+                n += 1;
+            }
+            fnt_push_utf8(&mut out, c);
+            last = c;
+            last_len = if c < 128 { 1 } else if c < 2048 { 2 } else { 3 };
+        } else {
+            fnt_push_utf8(&mut out, cp);
+            last = cp;
+            last_len = if cp < 128 { 1 } else if cp < 2048 { 2 } else if cp < 65536 { 3 } else { 4 };
+        }
+        i += len;
+    }
+    return byt_to_string(&out);
 }
 
 // Is this family list monospace-ish? (first generic wins, roughly)
@@ -226,6 +481,72 @@ fn fnt_measure_ascii_and_vietnamese() {
     assert!(vw > 50.0 && vw < 110.0);
     // Monospace advance is fixed.
     assert!(css_abs_f64(fnt_measure(&font, "abcd", 10.0, 400, 1) - 24.0) < 0.01);
+}
+
+fn fnt_test_str(cps: &Vec<i32>) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < cps.len() {
+        fnt_push_utf8(&mut buf, cps[i]);
+        i += 1;
+    }
+    return byt_to_string(&buf);
+}
+
+#[test]
+fn fnt_nfc_composes_vietnamese() {
+    // "Gia" + U+0309 + "i" -> "Giải" (U+1EA3).
+    let nfd = fnt_test_str(&vec![71, 105, 97, 777, 105]);
+    let nfc = fnt_nfc(&nfd);
+    assert_eq!(nfc, fnt_test_str(&vec![71, 105, 7843, 105]));
+    // a + circumflex + tilde -> U+1EAB (two composition steps).
+    assert_eq!(fnt_nfc(&fnt_test_str(&vec![97, 770, 771])), fnt_test_str(&vec![7851]));
+    // No mark: unchanged. Unknown pair (lone mark): kept as is.
+    assert_eq!(fnt_nfc("plain text"), "plain text");
+    let lone = fnt_test_str(&vec![769, 120]);
+    assert_eq!(fnt_nfc(&lone), lone);
+    let font = fnt_load();
+    assert!(fnt_glyph(&font, 7843) > 0); // composed a-hook is in the atlas
+    assert_eq!(fnt_compose(97, 777), 7843);
+    assert_eq!(fnt_compose(97, 120), 0);
+}
+
+#[test]
+fn fnt_system_glyph_table() {
+    let mut font = fnt_load();
+    // ç (231) and © (169) are not in the atlas.
+    assert_eq!(fnt_glyph_x(&font, 231), 0);
+    assert!(fnt_needs_system_glyph(&font, 231));
+    assert!(!fnt_needs_system_glyph(&font, 65)); // 'A' is
+    assert!(!fnt_needs_system_glyph(&font, 32));
+    let mut words: Vec<i64> = Vec::new();
+    let n = fnt_ext_words(4096);
+    let mut i = 0;
+    while i < n {
+        words.push(0 as i64);
+        i += 1;
+    }
+    let mut base: i64 = 0;
+    unsafe {
+        let rp = &raw const words[0];
+        base = rp as i64;
+    }
+    fnt_ext_attach(&mut font, base, 4096);
+    let alpha: Vec<u8> = vec![255, 128, 0, 64, 32, 16];
+    assert!(fnt_ext_add(&font, 231, 6 * 64, 1, -8, 3, 2, &alpha));
+    let g = fnt_glyph_x(&font, 231);
+    assert_eq!(g, fnt_ext_g());
+    assert!(!fnt_needs_system_glyph(&font, 231));
+    assert_eq!(fnt_ext_field(&font, 0, 2), 1);
+    assert_eq!(fnt_ext_alpha(&font, 1), 128);
+    // 6 px advance at 13px em -> 12 px at 26px.
+    assert!(css_abs_f64(fnt_advance(&font, 231, 26.0, 400, 0) - 12.0) < 0.01);
+    // Re-adding is a no-op; a colliding hash slot (231 + 8192) probes on.
+    assert!(fnt_ext_add(&font, 231, 1, 0, 0, 0, 0, &alpha));
+    assert!(fnt_ext_add(&font, 231 + 8192, 5 * 64, 0, 0, 0, 0, &alpha));
+    assert_eq!(fnt_ext_find(&font, 231 + 8192), 1);
+    assert_eq!(fnt_ext_find(&font, 231), 0);
+    assert_eq!(fnt_ext_find(&font, 5000), -1);
 }
 
 #[test]

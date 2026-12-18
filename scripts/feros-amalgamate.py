@@ -51,7 +51,7 @@ are recorded in the generated header when git can read them.
 import re, sys, os, subprocess
 
 MODS = ("bytes entities dom tokenizer parser serialize css "
-        "style fontdata font layout png url hpack http2 net "
+        "style fontdata fontnfc font layout png url hpack http2 net "
         "compat jpeg svg image paint loader js jsparse "
         "jsinterp jsbuiltins jsbuiltin2 jsbuiltin3 jsregexp "
         "jsproxy jsmodule jsclone jshost webhost webdom").split()
