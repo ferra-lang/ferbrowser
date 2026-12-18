@@ -93,6 +93,13 @@ const VK_RIGHT: i64 = 39; // 0x27
 const VK_DOWN: i64 = 40; // 0x28
 const VK_F5: i64 = 116; // 0x74
 const VK_CONTROL: i64 = 17; // 0x11
+const WM_LBUTTONUP: i64 = 514; // 0x202
+const WM_MOUSELEAVE: i64 = 675; // 0x2A3
+const VK_F: i64 = 70;
+
+const MENU_W: i32 = 320; // spec section 4
+const MENU_ROW: i32 = 32;
+const MENU_ROWS: i32 = 12;
 
 
 struct Page {
@@ -141,6 +148,12 @@ struct Shell {
     ico_off: Vec<i32>,
     ico_alpha: Vec<u8>,
     hover_ui: i32, // sh_hit id under the mouse (0 = none)
+    press_ui: i32, // id held down (1000 + code for menu rows), 0 = none
+    tracking: bool, // UI thread: TrackMouseEvent(TME_LEAVE) armed
+    menu_open: bool,
+    menu_sel: i32, // highlighted menu row, -1 = none
+    zoom: i32, // percent
+    bookmarks: Vec<String>,
     loading: bool,
     load_pct: i32,
     load_t0: i64, // GetTickCount64 at load start
@@ -271,6 +284,12 @@ fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
         ico_off: Vec::new(),
         ico_alpha: Vec::new(),
         hover_ui: 0,
+        press_ui: 0,
+        tracking: false,
+        menu_open: false,
+        menu_sel: -1,
+        zoom: 100,
+        bookmarks: Vec::new(),
         loading: false,
         load_pct: 0,
         load_t0: 0,
@@ -1245,6 +1264,7 @@ fn sh_navigate_inner(
     depth: i32,
 ) {
     let url = sh_normalize_input(raw_url);
+    sh.menu_open = false;
     println!("ferbrowser: load {}", url);
     sh.status = String::from("Loading ");
     sh.status.push_str(&url);
@@ -1801,11 +1821,320 @@ fn sh_draw_url(
 }
 
 fn sh_tool_btn(sh: &mut Shell, id: i32, key: &str, x: i32, y: i32, colour: i64, enabled: bool) {
-    if enabled && sh.hover_ui == id {
+    if enabled && sh.hover_ui == id && sh.press_ui == id {
+        let pv = sh.th.pressed;
+        sh_rrect(&mut *sh, x, y, theme::BTN, theme::BTN, theme::R_BTN, pv, false);
+    } else if enabled && (sh.hover_ui == id || (id == 36 && sh.menu_open)) {
         let hv = sh.th.hover;
         sh_rrect(&mut *sh, x, y, theme::BTN, theme::BTN, theme::R_BTN, hv, false);
     }
     sh_icon(&mut *sh, key, 20, x + 6, y + 6, colour, if enabled { 255 } else { 102 });
+}
+
+fn sh_is_bookmarked(sh: &Shell, url: &str) -> bool {
+    let mut i = 0;
+    while i < sh.bookmarks.len() {
+        if sh.bookmarks[i] == url {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sh_toggle_bookmark(sh: &mut Shell) {
+    let url = sh.tab_url[sh.active].clone();
+    let mut i = 0;
+    while i < sh.bookmarks.len() {
+        if sh.bookmarks[i] == url {
+            sh.bookmarks.remove(i);
+            sh.status = String::from("Đã bỏ dấu trang");
+            sh.dirty = true;
+            return;
+        }
+        i += 1;
+    }
+    sh.bookmarks.push(url);
+    sh.status = String::from("Đã lưu dấu trang");
+    sh.dirty = true;
+}
+
+// fg over bg at alpha 0..255 (disabled text / 40% look).
+fn sh_mix(fg: i64, bg: i64, alpha: i64) -> i64 {
+    let full: i64 = 255;
+    let inv = full - alpha;
+    let r = (((fg >> 16) & full) * alpha + ((bg >> 16) & full) * inv) / full;
+    let g = (((fg >> 8) & full) * alpha + ((bg >> 8) & full) * inv) / full;
+    let b = ((fg & full) * alpha + (bg & full) * inv) / full;
+    return (r << 16) | (g << 8) | b;
+}
+
+// ---- menu ⋮ (spec section 4/5, screen 03) --------------------------
+// Rows: 0 Tab mới, 1 Cửa sổ mới | 2 Lịch sử, 3 Tải xuống, 4 Dấu trang |
+// 5 Thu phóng | 6 Tìm trong trang, 7 In | 8 Giao diện, 9 Cài đặt,
+// 10 Giới thiệu | 11 Thoát. Dividers after rows 1, 4, 5, 7, 10.
+// Hit codes: row index, or 101/102/103 (zoom -, +, full screen),
+// 110/111/112 (Sáng, Tối, Hệ thống); -1 outside, -2 on padding.
+// Soft shadow stand-in: 4 blended 1px outlines below/around the box,
+// offset 4px down (no blur; spec allows one simple layer).
+fn sh_shadow(sh: &mut Shell, x: i32, y: i32, w: i32, h: i32, alpha: i32) {
+    let mut k = 1;
+    while k <= 4 {
+        let a = alpha * (5 - k) / 4;
+        let x0 = x - k + 1;
+        let y0 = y + 4 - k;
+        let x1 = x + w + k - 1;
+        let y1 = y + h + 4 + k - 1;
+        let mut px = x0;
+        while px < x1 {
+            sh_blend_px(&mut *sh, px, y0, 0, a);
+            sh_blend_px(&mut *sh, px, y1 - 1, 0, a);
+            px += 1;
+        }
+        let mut py = y0 + 1;
+        while py < y1 - 1 {
+            sh_blend_px(&mut *sh, x0, py, 0, a);
+            sh_blend_px(&mut *sh, x1 - 1, py, 0, a);
+            py += 1;
+        }
+        k += 1;
+    }
+}
+
+fn sh_menu_div(d: i32) -> i32 {
+    if d == 0 { return 1; }
+    if d == 1 { return 4; }
+    if d == 2 { return 5; }
+    if d == 3 { return 7; }
+    return 10;
+}
+
+fn sh_menu_y(i: i32) -> i32 {
+    let mut d = 0;
+    if i > 1 {
+        d += 1;
+    }
+    if i > 4 {
+        d += 1;
+    }
+    if i > 5 {
+        d += 1;
+    }
+    if i > 7 {
+        d += 1;
+    }
+    if i > 10 {
+        d += 1;
+    }
+    return 4 + i * MENU_ROW + d * 9;
+}
+
+fn sh_menu_h() -> i32 {
+    return 4 + MENU_ROWS * MENU_ROW + 5 * 9 + 4;
+}
+
+fn sh_menu_x(sh: &Shell) -> i32 {
+    return sh.win_w - 8 - MENU_W;
+}
+
+fn sh_menu_top() -> i32 {
+    return theme::CHROME_H + 4;
+}
+
+fn sh_menu_enabled(code: i32) -> bool {
+    return code == 0 || code == 8 || code == 10 || code == 11 || code >= 110;
+}
+
+fn sh_menu_row_on(i: i32) -> bool {
+    return sh_menu_enabled(i) || (i == 5 && sh_menu_enabled(101));
+}
+
+fn sh_menu_row_of(code: i32) -> i32 {
+    if code >= 110 {
+        return 8;
+    }
+    if code >= 100 {
+        return 5;
+    }
+    return code;
+}
+
+fn sh_menu_hit(sh: &Shell, x: i32, y: i32) -> i32 {
+    let mx = sh_menu_x(sh);
+    let my = sh_menu_top();
+    if x < mx || x >= mx + MENU_W || y < my || y >= my + sh_menu_h() {
+        return -1;
+    }
+    let mut i = 0;
+    while i < MENU_ROWS {
+        let ry = my + sh_menu_y(i);
+        if y >= ry && y < ry + MENU_ROW {
+            let r = mx + MENU_W - 12;
+            if i == 5 {
+                if x >= r - 28 {
+                    return 103;
+                }
+                if x >= r - 60 && x < r - 32 {
+                    return 102;
+                }
+                if x >= r - 140 && x < r - 112 {
+                    return 101;
+                }
+            }
+            if i == 8 {
+                let sx = r - 152;
+                if x >= sx && x < sx + 46 {
+                    return 110;
+                }
+                if x >= sx + 46 && x < sx + 84 {
+                    return 111;
+                }
+                if x >= sx + 84 && x < r {
+                    return 112;
+                }
+            }
+            return i;
+        }
+        i += 1;
+    }
+    return -2;
+}
+
+fn sh_menu_label(i: i32) -> String {
+    if i == 0 { return String::from("Tab mới"); }
+    if i == 1 { return String::from("Cửa sổ mới"); }
+    if i == 2 { return String::from("Lịch sử"); }
+    if i == 3 { return String::from("Tải xuống"); }
+    if i == 4 { return String::from("Dấu trang"); }
+    if i == 5 { return String::from("Thu phóng"); }
+    if i == 6 { return String::from("Tìm trong trang..."); }
+    if i == 7 { return String::from("In..."); }
+    if i == 8 { return String::from("Giao diện"); }
+    if i == 9 { return String::from("Cài đặt"); }
+    if i == 10 { return String::from("Giới thiệu FerBrowser"); }
+    return String::from("Thoát");
+}
+
+fn sh_menu_key(i: i32) -> String {
+    if i == 0 { return String::from("Ctrl+T"); }
+    if i == 1 { return String::from("Ctrl+N"); }
+    if i == 2 { return String::from("Ctrl+H"); }
+    if i == 3 { return String::from("Ctrl+J"); }
+    if i == 4 { return String::from("Ctrl+Shift+O"); }
+    if i == 6 { return String::from("Ctrl+F"); }
+    if i == 7 { return String::from("Ctrl+P"); }
+    return String::from("");
+}
+
+fn sh_menu_icon(i: i32) -> String {
+    if i == 0 { return String::from("tab-new"); }
+    if i == 1 { return String::from("window-new"); }
+    if i == 2 { return String::from("history"); }
+    if i == 3 { return String::from("download"); }
+    if i == 4 { return String::from("bookmark"); }
+    if i == 5 { return String::from("search"); }
+    if i == 6 { return String::from("search"); }
+    if i == 7 { return String::from("print"); }
+    if i == 8 { return String::from("palette"); }
+    if i == 9 { return String::from("settings"); }
+    if i == 10 { return String::from("info"); }
+    return String::from("exit");
+}
+
+fn sh_draw_menu(sh: &mut Shell, font: &ferbrowser::font::Font) {
+    let mx = sh_menu_x(&*sh);
+    let my = sh_menu_top();
+    let mh = sh_menu_h();
+    let c_raised = sh.th.raised;
+    let c_border = sh.th.border;
+    let c_text = sh.th.text;
+    let c_text2 = sh.th.text2;
+    let c_hover = sh.th.hover;
+    let c_pressed = sh.th.pressed;
+    let c_err = sh.th.error;
+    // One-layer shadow: offset 4px, 12% black light / 40% dark
+    // (a 1px border stands in for the blur, spec section 1).
+    let sh_a = if sh.th.dark { 70 } else { 24 };
+    sh_shadow(&mut *sh, mx, my, MENU_W, mh, sh_a);
+    sh_rring(&mut *sh, mx, my, MENU_W, mh, theme::R_MENU, 1, c_border, c_raised);
+    let mut i = 0;
+    while i < MENU_ROWS {
+        let ry = my + sh_menu_y(i);
+        let on = sh_menu_row_on(i);
+        let rowon = on;
+        if rowon && sh.menu_sel == i {
+            let bg = if sh.press_ui == 1000 + i { c_pressed } else { c_hover };
+            sh_rrect(&mut *sh, mx + 4, ry, MENU_W - 8, MENU_ROW, theme::R_BTN, bg, false);
+        }
+        let fg = if i == 11 { c_err } else { c_text };
+        let tcol = if on { fg } else { sh_mix(fg, c_raised, 102) };
+        let key = sh_menu_icon(i);
+        if i == 3 {
+            sh_icon(&mut *sh, &key, 20, mx + 10, ry + 6, tcol, if on { 255 } else { 102 });
+        } else {
+            sh_icon(&mut *sh, &key, 16, mx + 12, ry + 8, tcol, if on { 255 } else { 102 });
+        }
+        let label = sh_menu_label(i);
+        let _l = sh_text(&mut *sh, font, mx + 40, ry + 21, &label, theme::fs_body(), theme::W_REG, tcol);
+        let sk = sh_menu_key(i);
+        if sk.len() > 0 {
+            let kw = sh_text_w(font, &sk, theme::fs_small(), theme::W_REG);
+            let kc = if on { c_text2 } else { sh_mix(c_text2, c_raised, 102) };
+            let _k = sh_text(&mut *sh, font, mx + MENU_W - 12 - kw, ry + 20, &sk, theme::fs_small(), theme::W_REG, kc);
+        }
+        i += 1;
+    }
+    // Dividers.
+    let mut d = 0;
+    while d < 5 {
+        let ry = my + sh_menu_y(sh_menu_div(d)) + MENU_ROW + 4;
+        sh_fill_rect(&mut *sh, mx + 1, ry, MENU_W - 2, 1, c_border);
+        d += 1;
+    }
+    // Thu phóng: [-] 100% [+] [full screen].
+    let zr = my + sh_menu_y(5);
+    let r = mx + MENU_W - 12;
+    let zb = zr + 2;
+    let mut zi = 0;
+    while zi < 3 {
+        let bx = if zi == 0 { r - 140 } else if zi == 1 { r - 60 } else { r - 28 };
+        let bon = sh_menu_enabled(101 + zi);
+        sh_rrect(&mut *sh, bx, zb, 28, 28, theme::R_BTN, c_hover, false);
+        let ic = if bon { c_text } else { sh_mix(c_text, c_hover, 102) };
+        if zi == 0 {
+            sh_fill_rect(&mut *sh, bx + 9, zb + 13, 10, 2, ic);
+        } else if zi == 1 {
+            sh_fill_rect(&mut *sh, bx + 9, zb + 13, 10, 2, ic);
+            sh_fill_rect(&mut *sh, bx + 13, zb + 9, 2, 10, ic);
+        } else {
+            sh_icon(&mut *sh, "fullscreen", 16, bx + 6, zb + 6, ic, if bon { 255 } else { 102 });
+        }
+        zi += 1;
+    }
+    let mut zs = sh_i32_string(sh.zoom);
+    zs.push_str("%");
+    let zw = sh_text_w(font, &zs, theme::fs_body(), theme::W_REG);
+    let zc = if sh_menu_enabled(101) { c_text } else { sh_mix(c_text, c_raised, 102) };
+    let _z = sh_text(&mut *sh, font, r - 112 + (52 - zw) / 2, zb + 19, &zs, theme::fs_body(), theme::W_REG, zc);
+    // Giao diện: segmented Sáng / Tối / Hệ thống.
+    let gr = my + sh_menu_y(8);
+    let sx = r - 152;
+    sh_rrect(&mut *sh, sx, gr + 2, 152, 28, theme::R_BTN, c_hover, false);
+    let mut si = 0;
+    while si < 3 {
+        let segx = if si == 0 { sx } else if si == 1 { sx + 46 } else { sx + 84 };
+        let segw = if si == 0 { 46 } else if si == 1 { 38 } else { 68 };
+        let name = if si == 0 { String::from("Sáng") } else if si == 1 { String::from("Tối") } else { String::from("Hệ thống") };
+        let sel = sh.theme_mode == si;
+        if sel {
+            let soft = sh.th.accent_soft;
+            sh_rrect(&mut *sh, segx + 2, gr + 4, segw - 4, 24, 4, soft, false);
+        }
+        let nw = sh_text_w(font, &name, theme::fs_body(), theme::W_MED);
+        let nc = if sel { sh.th.accent } else { c_text };
+        let _n = sh_text(&mut *sh, font, segx + (segw - nw) / 2, gr + 21, &name, theme::fs_body(), theme::W_MED, nc);
+        si += 1;
+    }
 }
 
 fn sh_compose_chrome(sh: &mut Shell, font: &ferbrowser::font::Font) {
@@ -1853,7 +2182,8 @@ fn sh_compose_chrome(sh: &mut Shell, font: &ferbrowser::font::Font) {
         let cy = theme::TAB_TOP + 6;
         let chov = sh.hover_ui == 11 + i;
         if chov {
-            sh_rrect(&mut *sh, cx, cy, theme::TAB_CLOSE, theme::TAB_CLOSE, theme::R_CHIP, c_hover, false);
+            let cc = if sh.press_ui == 11 + i { sh.th.pressed } else { c_hover };
+            sh_rrect(&mut *sh, cx, cy, theme::TAB_CLOSE, theme::TAB_CLOSE, theme::R_CHIP, cc, false);
         }
         sh_icon(&mut *sh, "close", 12, cx + 4, cy + 4, if chov { c_text } else { c_text2 }, 255);
         i += 1;
@@ -1861,7 +2191,8 @@ fn sh_compose_chrome(sh: &mut Shell, font: &ferbrowser::font::Font) {
     if sh.tab_count < MAX_TABS {
         let x = 8 + sh.tab_count * tab_w + 4;
         if sh.hover_ui == 20 {
-            sh_rrect(&mut *sh, x, theme::TAB_TOP, 32, 32, theme::R_BTN, c_hover, false);
+            let cc = if sh.press_ui == 20 { sh.th.pressed } else { c_hover };
+            sh_rrect(&mut *sh, x, theme::TAB_TOP, 32, 32, theme::R_BTN, cc, false);
         }
         sh_icon(&mut *sh, "plus", 16, x + 8, theme::TAB_TOP + 8, c_text2, 255);
     }
@@ -1876,8 +2207,8 @@ fn sh_compose_chrome(sh: &mut Shell, font: &ferbrowser::font::Font) {
     sh_tool_btn(&mut *sh, 30, "back", 8, by, c_text, can_back);
     sh_tool_btn(&mut *sh, 31, "forward", 44, by, c_text, can_fwd);
     sh_tool_btn(&mut *sh, 32, if sh.loading { "stop" } else { "reload" }, 80, by, c_text, true);
-    sh_tool_btn(&mut *sh, 35, "download", sh.win_w - 76, by, c_text, false);
-    sh_tool_btn(&mut *sh, 36, "menu", sh.win_w - 40, by, c_text, false);
+    sh_tool_btn(&mut *sh, 35, "download", sh.win_w - 76, by, c_text, true);
+    sh_tool_btn(&mut *sh, 36, "menu", sh.win_w - 40, by, c_text, true);
     // Address bar.
     let ax = 120;
     let aw = sh.win_w - 204;
@@ -1936,7 +2267,11 @@ fn sh_compose_chrome(sh: &mut Shell, font: &ferbrowser::font::Font) {
             let pw = (aw - 8) * sh.load_pct / 100;
             sh_fill_rect(&mut *sh, ax + 4, by + 30, pw, 2, c_accent);
         } else {
-            sh_icon(&mut *sh, "star", 16, ax + aw - 28, by + 8, c_text2, 102);
+            if sh_is_bookmarked(&*sh, &url_now) {
+                sh_icon(&mut *sh, "star-fill", 16, ax + aw - 28, by + 8, c_accent, 255);
+            } else {
+                sh_icon(&mut *sh, "star", 16, ax + aw - 28, by + 8, if sh.hover_ui == 34 { c_text } else { c_text2 }, 255);
+            }
         }
     }
 }
@@ -2029,6 +2364,9 @@ fn sh_compose(
     let fitted = sh_fit(font, &status_text, theme::fs_small(), theme::W_REG, sh.win_w - 2 * theme::STATUS_PAD - zw - 16);
     let _s = sh_text(&mut *sh, font, theme::STATUS_PAD, status_y + 16, &fitted, theme::fs_small(), theme::W_REG, c_text2);
     let _z = sh_text(&mut *sh, font, sh.win_w - theme::STATUS_PAD - zw, status_y + 16, zoom, theme::fs_small(), theme::W_REG, c_text2);
+    if sh.menu_open {
+        sh_draw_menu(&mut *sh, font);
+    }
 }
 
 // UI thread: blit the app thread's last published framebuffer
@@ -2304,6 +2642,26 @@ fn sh_focus_addr(sh: &mut Shell) {
     sh.dirty = true;
 }
 
+// Run a menu row / sub-control. Returns false to quit the app.
+fn sh_menu_activate(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    code: i32,
+) -> bool {
+    if code == 0 {
+        sh_new_tab(&mut *sh, &mut *page, font, "about:home");
+    } else if code == 10 {
+        sh_navigate(&mut *sh, &mut *page, font, "about:about", true);
+    } else if code == 11 {
+        return false;
+    } else if code >= 110 {
+        sh.theme_mode = code - 110;
+        sh_apply_theme(&mut *sh);
+    }
+    return true;
+}
+
 // Returns false when the app should exit (last tab
 // closed from the tab strip).
 fn sh_on_click(
@@ -2330,8 +2688,14 @@ fn sh_on_click(
         } else if id == 32 {
             let url = sh.tab_url[sh.active].clone();
             sh_navigate(&mut *sh, &mut *page, font, &url, false);
-        } else if id == 33 || id == 34 {
+        } else if id == 33 {
             sh_focus_addr(&mut *sh);
+        } else if id == 34 {
+            sh_toggle_bookmark(&mut *sh);
+        } else if id == 36 {
+            sh.menu_open = !sh.menu_open;
+            sh.menu_sel = -1;
+            sh.dirty = true;
         }
         return true;
     }
@@ -2429,6 +2793,43 @@ fn sh_on_key(
     }
     if sys && vk == VK_RIGHT {
         sh_go_forward(&mut *sh, &mut *page, font);
+        return true;
+    }
+    if sys && vk == VK_F {
+        sh.menu_open = !sh.menu_open;
+        sh.menu_sel = if sh.menu_open { 0 } else { -1 };
+        sh.dirty = true;
+        return true;
+    }
+    if sh.menu_open {
+        if vk == VK_ESCAPE {
+            sh.menu_open = false;
+            sh.dirty = true;
+        } else if vk == VK_DOWN || vk == VK_UP {
+            let step = if vk == VK_DOWN { 1 } else { MENU_ROWS - 1 };
+            let mut n = sh.menu_sel;
+            let mut tries = 0;
+            while tries < MENU_ROWS {
+                n = (n + step + MENU_ROWS) % MENU_ROWS;
+                if sh_menu_row_on(n) {
+                    sh.menu_sel = n;
+                    tries = MENU_ROWS;
+                }
+                tries += 1;
+            }
+            sh.dirty = true;
+        } else if vk == VK_RETURN && sh.menu_sel >= 0 {
+            let row = sh.menu_sel;
+            if row != 5 && row != 8 {
+                return sh_menu_activate(&mut *sh, &mut *page, font, row);
+            }
+        } else if (vk == VK_LEFT || vk == VK_RIGHT) && sh.menu_sel == 8 {
+            let m = sh.theme_mode + if vk == VK_LEFT { -1 } else { 1 };
+            if m >= 0 && m <= 2 {
+                sh.theme_mode = m;
+                sh_apply_theme(&mut *sh);
+            }
+        }
         return true;
     }
     if sh.addr_focus {
@@ -2585,9 +2986,63 @@ fn sh_handle_message(
     if message == WM_LBUTTONDOWN {
         let x = win32::win_lo_word(lparam);
         let y = win32::win_hi_word(lparam);
+        if sh.menu_open {
+            let mc = sh_menu_hit(&*sh, x, y);
+            if mc >= 0 {
+                if sh_menu_enabled(mc) {
+                    sh.press_ui = 1000 + mc;
+                    sh.dirty = true;
+                }
+            } else if mc == -1 && y < theme::CHROME_H && sh_hit(&*sh, x, y) == 36 {
+                sh.press_ui = 36;
+                sh.dirty = true;
+            } else if mc == -1 {
+                sh.menu_open = false;
+                sh.dirty = true;
+            }
+            return true;
+        }
+        if y < theme::CHROME_H {
+            let id = sh_hit(&*sh, x, y);
+            if id != 0 {
+                sh.press_ui = id;
+                sh.dirty = true;
+            }
+            return true;
+        }
         if !sh_on_click(&mut *sh, &mut *page, font, x, y) {
             sh.quit = true;
         }
+        return true;
+    }
+    if message == WM_LBUTTONUP {
+        let x = win32::win_lo_word(lparam);
+        let y = win32::win_hi_word(lparam);
+        let id = sh.press_ui;
+        sh.press_ui = 0;
+        sh.dirty = true;
+        if id >= 1000 {
+            if sh.menu_open && sh_menu_hit(&*sh, x, y) == id - 1000 {
+                if !sh_menu_activate(&mut *sh, &mut *page, font, id - 1000) {
+                    sh.quit = true;
+                }
+            }
+        } else if id != 0 && y < theme::CHROME_H && sh_hit(&*sh, x, y) == id {
+            if !sh_on_click(&mut *sh, &mut *page, font, x, y) {
+                sh.quit = true;
+            }
+        }
+        return true;
+    }
+    if message == WM_MOUSELEAVE {
+        sh.hover_ui = 0;
+        sh.press_ui = 0;
+        sh.hover_href = String::from("");
+        if sh.menu_open {
+            sh.menu_sel = -1;
+        }
+        win32::win_poke_u64(sh.shared + SH_HAND, 0);
+        sh.dirty = true;
         return true;
     }
     if message == WM_MOUSEMOVE {
@@ -2604,6 +3059,14 @@ fn sh_handle_message(
                     x,
                     y - theme::CHROME_H,
                 );
+            }
+            if sh.menu_open {
+                let mc = sh_menu_hit(&*sh, x, y);
+                let row = if mc >= 0 { sh_menu_row_of(mc) } else { -1 };
+                if row != sh.menu_sel {
+                    sh.menu_sel = row;
+                    sh.dirty = true;
+                }
             }
             let hid = sh_hit(&*sh, x, y);
             if hid != sh.hover_ui {
@@ -2828,6 +3291,8 @@ fn sh_app_main(shared: i64) -> i32 {
 // Messages worth forwarding to the app thread.
 fn sh_forwarded(message: i64) -> bool {
     return message == WM_LBUTTONDOWN
+        || message == WM_LBUTTONUP
+        || message == WM_MOUSELEAVE
         || message == WM_MOUSEMOVE
         || message == WM_MOUSEWHEEL
         || message == WM_KEYDOWN
@@ -2928,6 +3393,20 @@ fn main() {
                         wparam,
                         lparam,
                     );
+                }
+                if message == WM_MOUSELEAVE {
+                    sh.tracking = false;
+                }
+                if message == WM_MOUSEMOVE && !sh.tracking && sh.api.track_mouse_event != 0 {
+                    // TRACKMOUSEEVENT {cbSize 24, TME_LEAVE, hwnd, hover 0}.
+                    win32::win_words_poke32(&mut sh.scratch, 2400, 24);
+                    win32::win_words_poke32(&mut sh.scratch, 2404, 2);
+                    let hw = sh.hwnd;
+                    win32::win_words_poke64(&mut sh.scratch, 2408, hw);
+                    win32::win_words_poke32(&mut sh.scratch, 2416, 0);
+                    let tme = win32::win_words_addr(&mut sh.scratch) + 2400;
+                    let _t = win32::win_call1(sh.api.track_mouse_event, tme);
+                    sh.tracking = true;
                 }
                 if message == WM_MOUSEMOVE {
                     let hand = win32::win_peek_u64(shared_addr + SH_HAND);
