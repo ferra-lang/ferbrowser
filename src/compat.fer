@@ -4,7 +4,7 @@
 // response bodies, so every rule is unit-testable offline.
 //
 // Principle (PLAN.md): no registration, no disguise. The
-// browser declares itself honestly (net::NET_USER_AGENT),
+// UA carries Chrome tokens plus our own name (net_user_agent),
 // implements the open standards, and shows challenge pages
 // to the human user exactly as served. Nothing here solves,
 // bypasses or evades a challenge, and nothing spoofs a

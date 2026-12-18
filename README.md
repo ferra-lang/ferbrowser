@@ -72,7 +72,7 @@ Stage 6 vendors this core into FerOS as a generated single-file amalgamation (`s
 
 ### Compatibility and security basics
 
-- One honest identity everywhere: `Mozilla/5.0 (compatible; FerBrowser/0.6.0; Linux x86_64) FerBrowser/0.6.0`. There is no browser impersonation, and pages cannot override identity headers.
+- One identity everywhere: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 FerBrowser/0.7.0` (Linux build: `X11; Linux x86_64`). Chrome tokens first, our name last, as Edge appends `Edg/`; google.com serves a legacy page to an unknown agent. Pages cannot override identity headers.
 - A complete standard request header set, including per-destination `Accept`, a strict-origin-when-cross-origin `Referer`, `Origin` and Fetch Metadata.
 - Opt-in persistent cookies and cache through `FERBROWSER_PROFILE=<dir>`.
 - Mixed-content blocking for subresources, with loopback exempt.

@@ -1521,7 +1521,7 @@ pub fn web_install(vm: &mut JsVm, url: &str, vw: f64, vh: f64) {
         "back=134=0 forward=135=0 go=136=1 pushState=137=3 replaceState=138=3");
     let navigator_p = vm.host.proto_navigator;
     web_define_accessors(&mut *vm, navigator_p,
-        "userAgent=110 language=111 languages=112 platform=113 onLine=114 cookieEnabled=115 vendor=116 maxTouchPoints=118");
+        "userAgent=110 language=111 languages=112 platform=113 onLine=114 cookieEnabled=115 vendor=116 maxTouchPoints=118 appVersion=119");
     web_define_methods(&mut *vm, navigator_p,
         "sendBeacon=139=2 vibrate=140=1");
     // XHR / Headers / Response / URL / params / FormData / Blob.
@@ -1712,7 +1712,7 @@ fn web_install_globals(vm: &mut JsVm) {
     let brands_arr = web_array(&mut *vm, brands);
     web_value(&mut *vm, ua_data, "brands", &brands_arr);
     web_value(&mut *vm, ua_data, "mobile", &js_bool(false));
-    web_set_str(&mut *vm, ua_data, "platform", "Linux");
+    web_set_str(&mut *vm, ua_data, "platform", if net_is_linux() { "Linux" } else { "Windows" });
     web_value(&mut *vm, nav, "userAgentData", &js_objv(ua_data));
     // customElements registry.
     let registry = js_plain(&mut *vm);
@@ -6514,11 +6514,16 @@ fn web_stage7_mixed_content_and_identity() {
     assert_eq!(got, "wc:true|blocked:true");
     assert_eq!(page.vm.host.scripts_failed, 1);
     let ua = web_test_eval(&mut page, "navigator.userAgent");
-    assert_eq!(ua,
-        "Mozilla/5.0 (compatible; FerBrowser/0.7.0; Linux x86_64) FerBrowser/0.7.0");
+    assert_eq!(ua, net_user_agent());
+    assert!(css_find(&ua, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/", 0) == 0
+            || css_find(&ua, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", 0) == 0);
+    assert!(css_find(&ua, " Safari/537.36 FerBrowser/0.7.0", 0) == ua.len() - 31);
+    let av = web_test_eval(&mut page, "navigator.appVersion");
+    assert_eq!(av, byt_substr(&ua, 8, ua.len()));
+    assert_eq!(web_test_eval(&mut page, "navigator.platform"), net_nav_platform());
     let brands = web_test_eval(&mut page,
         "navigator.userAgentData.brands[0].brand + '/' + navigator.userAgentData.brands[0].version + '/' + navigator.userAgentData.platform");
-    assert_eq!(brands, "FerBrowser/0.7/Linux");
+    assert_eq!(brands, if net_is_linux() { "FerBrowser/0.7/Linux" } else { "FerBrowser/0.7/Windows" });
 }
 
 // ---- ES modules + Web Workers host layer ----------------------

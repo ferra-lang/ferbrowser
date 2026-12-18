@@ -1,9 +1,12 @@
 // net — Stage 4: HTTP/1.1 client with HTTPS (ecosystem tls),
 // redirects, cookies, gzip, in-memory cache, proxy support.
 //
-// Honest identity: User-Agent names FerBrowser and its real
-// platform; no browser impersonation (PLAN.md compatibility
-// section). Stage 7 adds the complete standard header set
+// Identity: User-Agent is the Chrome token set for the real
+// platform (Windows build: Windows NT 10.0; Linux build: X11)
+// with " FerBrowser/<ver>" appended, the way Edge appends
+// "Edg/". Sites such as google.com serve a legacy page to an
+// unknown "compatible;" agent (PLAN.md compatibility section,
+// changed 2026-12-19). Stage 7 adds the complete standard header set
 // (Accept per destination, Referer under
 // strict-origin-when-cross-origin, Origin, Sec-Fetch-*),
 // request context for mixed-content/CORS enforcement in the
@@ -36,10 +39,34 @@
 // from transport so tests run offline.
 
 pub const NET_VERSION: &str = "0.7.0";
-// One honest identity everywhere: HTTP header, navigator.
-// userAgent and userAgentData all derive from this string.
-pub const NET_USER_AGENT: &str =
-    "Mozilla/5.0 (compatible; FerBrowser/0.7.0; Linux x86_64) FerBrowser/0.7.0";
+// One identity everywhere: HTTP header, navigator.userAgent,
+// appVersion and platform all derive from these.
+pub const NET_CHROME_VER: &str = "159.0.0.0";
+const NET_UA_TAIL: &str = " AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 FerBrowser/0.7.0";
+
+// The core has no compile-time OS switch; /proc/self/environ exists
+// only on the Linux build (same probe as net_env).
+pub fn net_is_linux() -> bool {
+    return match std::fs::read_bytes("/proc/self/environ") {
+        Ok(_) => true,
+        Err(_) => false,
+    };
+}
+
+pub fn net_user_agent() -> String {
+    let mut ua = String::from(if net_is_linux() {
+        "Mozilla/5.0 (X11; Linux x86_64)"
+    } else {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    });
+    ua.push_str(NET_UA_TAIL);
+    return ua;
+}
+
+// navigator.platform (Chrome values).
+pub fn net_nav_platform() -> String {
+    return String::from(if net_is_linux() { "Linux x86_64" } else { "Win32" });
+}
 const NET_MAX_BODY: i32 = 33554432; // 32 MiB
 const NET_MAX_HEADER: i32 = 65536;
 
@@ -995,7 +1022,7 @@ pub fn net_client_new() -> HttpClient {
         jar: net_jar_new(),
         cache: net_cache_new(),
         ca_pem: String::from(""),
-        user_agent: String::from(NET_USER_AGENT),
+        user_agent: net_user_agent(),
         proxy_http: net_env_first("http_proxy", "HTTP_PROXY"),
         proxy_https: net_env_first("https_proxy", "HTTPS_PROXY"),
         no_proxy: net_env_first("no_proxy", "NO_PROXY"),
@@ -1073,7 +1100,7 @@ pub fn net_client_blank() -> HttpClient {
         jar: net_jar_new(),
         cache: net_cache_new(),
         ca_pem: String::from(""),
-        user_agent: String::from(NET_USER_AGENT),
+        user_agent: net_user_agent(),
         proxy_http: String::from(""),
         proxy_https: String::from(""),
         no_proxy: String::from(""),
@@ -3444,7 +3471,9 @@ fn net_headers_standard_set() {
     let mut client = net_client_blank();
     let url = url_parse("https://example.com/page");
     let req = net_build_request(&client, &url, false, "", "", "");
-    assert!(css_find(&req, "User-Agent: Mozilla/5.0 (compatible; FerBrowser/0.7.0; Linux x86_64) FerBrowser/0.7.0", 0) >= 0);
+    assert!(css_find(&req, "User-Agent: Mozilla/5.0 (", 0) >= 0);
+    assert!(css_find(&req, " Chrome/159.0.0.0 Safari/537.36 FerBrowser/0.7.0", 0) >= 0);
+    assert!(css_find(&req, "compatible;", 0) < 0);
     assert!(css_find(&req, "Accept: text/html", 0) >= 0);
     assert!(css_find(&req, "Accept-Language: en", 0) >= 0);
     assert!(css_find(&req, "Accept-Encoding: gzip", 0) >= 0);
@@ -3453,9 +3482,6 @@ fn net_headers_standard_set() {
     assert!(css_find(&req, "Sec-Fetch-Site: none", 0) >= 0);
     assert!(css_find(&req, "Sec-Fetch-User: ?1", 0) >= 0);
     assert!(css_find(&req, "Upgrade-Insecure-Requests: 1", 0) >= 0);
-    // No impersonation anywhere in the head.
-    assert!(css_find(&css_lower(&req), "chrome", 0) < 0);
-    assert!(css_find(&css_lower(&req), "safari", 0) < 0);
     // Subresource context: style accept, cross-site, origin-only
     // referer, no Sec-Fetch-User.
     net_client_set_context(&mut client,

@@ -1867,9 +1867,7 @@ pub fn web_origin(href: &str) -> String {
 
 pub fn web_navigator_getter(vm: &mut JsVm, code: i32) -> JsVal {
     if code == 110 {
-        // Honest identity, per PLAN.md: no Chrome impersonation.
-        return web_str(&mut *vm,
-            NET_USER_AGENT);
+        return web_str(&mut *vm, &net_user_agent());
     }
     if code == 111 {
         return web_str(&mut *vm, "en");
@@ -1880,7 +1878,12 @@ pub fn web_navigator_getter(vm: &mut JsVm, code: i32) -> JsVal {
         return web_array(&mut *vm, items);
     }
     if code == 113 {
-        return web_str(&mut *vm, "Linux x86_64");
+        return web_str(&mut *vm, &net_nav_platform());
+    }
+    if code == 119 {
+        // appVersion = userAgent without the leading "Mozilla/".
+        let ua = net_user_agent();
+        return web_str(&mut *vm, &byt_substr(&ua, 8, ua.len()));
     }
     if code == 114 {
         return js_bool(true);

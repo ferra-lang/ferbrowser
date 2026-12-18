@@ -341,9 +341,15 @@ known gaps, local commit (push only on Dat's order).
    (loads / challenged-but-solvable / blocked); a human user
    can see and solve Turnstile/reCAPTCHA challenge pages in
    FerBrowser. See the dedicated section below.
-   **Stage 7 basics done 2026-12-16 (v0.6.0):** honest UA
-   everywhere (one `NET_USER_AGENT` for HTTP header,
-   `navigator.userAgent`, `userAgentData`; page-supplied
+   **Stage 7 basics done 2026-12-16 (v0.6.0):** one UA
+   everywhere (`net_user_agent()` for HTTP header,
+   `navigator.userAgent`/`appVersion`/`platform`,
+   `userAgentData`). **Changed 2026-12-19:** the UA is the
+   Chrome-on-Windows (or X11 Linux) token set with
+   ` FerBrowser/<ver>` appended, like Edge's `Edg/`, because
+   google.com served its legacy page to the old
+   `compatible;` agent. This is a UA string only: no
+   fingerprint spoofing, no challenge solving. Page-supplied
    identity headers stripped), complete standard header set
    with per-destination Accept, strict-origin-when-cross-
    origin Referer, Origin and truthful Fetch Metadata;
