@@ -635,6 +635,21 @@ fn jst_fn_expr_name_shadowed() {
     let pass = jst_run(&s, &e);
     assert_eq!(pass, s.len() as i32);
 }
+#[test]
+fn jst_bigint_mixed_spec() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "'' + Number(5n) + '|' + Number(-12n) + '|' + Number(9007199254740992n)", "5|-12|9007199254740992");
+    jst_add(&mut s, &mut e, "[1n < 2, 2 > 1n, 1n == 1, 1 == 1n, 1n === 1, 2n >= 2, 1n < 1.5, 1n == '1', '2' > 1n, 0n == false, 1n <= NaN].join()", "true,true,true,true,false,true,true,true,true,true,false");
+    jst_add(&mut s, &mut e, "[String(5n), `${5n}`, 5n + '', Boolean(0n), Boolean(1n), !0n, !!1n, 0n ? 'y' : 'n', typeof 1n, (5n).toString(), 1n + 2n].join()", "5,5,5,false,true,true,true,n,bigint,5,3");
+    jst_add(&mut s, &mut e, "[BigInt(Number.MIN_SAFE_INTEGER) <= -5, BigInt(Number.MAX_SAFE_INTEGER) >= 5, Number.MAX_SAFE_INTEGER >= BigInt(5)].join()", "true,true,true");
+    jst_add(&mut s, &mut e, "[Number.isSafeInteger(1n), Number.isInteger(1n), isNaN === undefined, Object.is(1n, 1n), [1n].includes(1n), [1n].indexOf(1n)].join()", "false,false,false,true,true,0");
+    jst_add(&mut s, &mut e, "let r = []; for (const f of [() => 1n + 1, () => +1n, () => Math.abs(1n), () => 1n * 1.5, () => isNaN(1n)]) { try { f(); r.push('ok'); } catch (x) { r.push(x.name); } } r.join()", "TypeError,TypeError,TypeError,TypeError,TypeError");
+    jst_add(&mut s, &mut e, "[BigInt(' 12 '), BigInt(true), BigInt(-7), typeof BigInt.prototype.toString].join()", "12,1,-7,function");
+    jst_add(&mut s, &mut e, "[JSON.stringify({a: 1}), 1n == 1n, 1n != 2n, 5n > 2n && 2n > 1, -(-3n), 2n * -3n].join()", "{\"a\":1},true,true,true,3,-6");
+    let pass = jst_run(&s, &e);
+    assert_eq!(pass, s.len() as i32);
+}
 
 // dot4a: ArrayBuffer, integer typed arrays, DataView (src/jstyped.fer).
 #[test]

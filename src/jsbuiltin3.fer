@@ -23,7 +23,9 @@ pub fn js_nat_number(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i3
     let _ = fn_obj;
     if id == 500 {
         let arg = js_arg_at(&mut *vm, base, 0, argc);
-        let x = if argc == 0 { 0.0 } else { js_to_number(&mut *vm, &arg) };
+        // Number(bigint) is an explicit conversion (spec 21.1.1.1), unlike implicit ToNumber which throws.
+        let src = if arg.k == 7 { js_strv(arg.o) } else { arg };
+        let x = if argc == 0 { 0.0 } else { js_to_number(&mut *vm, &src) };
         if vm.flow == JS_F_THROW { return js_undef(); }
         if new_target >= 0 {
             let v = js_num(x);
