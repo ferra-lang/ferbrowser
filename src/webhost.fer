@@ -6206,6 +6206,14 @@ fn web_inline_handlers_only_on_on_attrs() {
 }
 
 #[test]
+fn web_bare_event_target_calls_use_global() {
+    let mut page = web_test_page("<body></body>");
+    let got = web_test_eval(&mut page,
+        "let n = 0; (function () { 'use strict'; addEventListener('zz', () => { n += 1; }); const f = addEventListener; f('zz', () => { n += 10; }); dispatchEvent(new Event('zz')); removeEventListener('nope', () => {}); })(); let bad = ''; try { document.addEventListener.call(5, 'x', () => {}); } catch (e) { bad = e.message; } [n, bad].join('|')");
+    assert_eq!(got, "11|Illegal invocation");
+}
+
+#[test]
 fn web_globals_and_queries() {
     let mut page = web_test_page(
         "<title>T</title><body><div id=wrap>          <p id=a class=item>one</p>          <p id=b class='item special'>two</p></div></body>");

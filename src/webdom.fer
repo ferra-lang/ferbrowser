@@ -2861,9 +2861,14 @@ pub fn web_dom_method(vm: &mut JsVm, code: i32, this_v: &JsVal,
     // Window/global methods that also live on document/element
     // prototypes (addEventListener etc.) fall through to the
     // target handling below.
-    let target = web_handler_target(&*vm, this_v);
+    let mut target = web_handler_target(&*vm, this_v);
     let node = web_node_of(&*vm, this_v);
     if code == 36 || code == 37 || code == 38 {
+        // WebIDL: undefined/null this on an EventTarget operation
+        // means the global object (bare addEventListener(...)).
+        if target == -999 && (this_v.k == 0 || this_v.k == 1) {
+            target = -2;
+        }
         if target == -999 {
             return web_throw(&mut *vm, "TypeError",
                              "Illegal invocation");
