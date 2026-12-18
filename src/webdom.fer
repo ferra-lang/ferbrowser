@@ -187,7 +187,7 @@ pub fn web_query_all(vm: &mut JsVm, scope: i32,
             web_dom_remove_attr(&mut vm.host, scope, "data-fer-scope");
         }
         web_throw(&mut *vm, "SyntaxError",
-                  "Failed to execute 'querySelector': invalid selector");
+                  &format!("Failed to execute 'querySelector': '{}' is not a valid selector", sel));
     } else {
         let candidates = web_descendant_elements(&*vm, scope);
         let mut i = 0;
@@ -1153,9 +1153,12 @@ pub fn web_ensure_layout(vm: &mut JsVm) {
     }
     let vw = vm.host.vw;
     let vh = vm.host.vh;
+    net_trace("relayout-start");
     let _restyled = web_host_sync_lay_style(&mut vm.host);
+    net_trace("relayout-style-done");
     let lay = lay_document(&vm.host.doc, &vm.host.lay_cs,
                            &vm.host.font, vw, vh);
+    net_trace("relayout-done");
     web_host_set_lay(&mut vm.host, lay);
     let mutation_count = vm.host.mutation_count;
     web_host_set_i32(&mut vm.host, 10, mutation_count);
@@ -2277,6 +2280,9 @@ pub fn web_node_getter(vm: &mut JsVm, code: i32, node: i32) -> JsVal {
         return js_num(0.0);
     }
     if code == 225 {
+        if dom_is_element(&vm.host.doc, node, "template") {
+            return web_template_content(&mut *vm, node);
+        }
         let v = dom_get_attr(&vm.host.doc, node, "content");
         return web_str(&mut *vm, &v);
     }
@@ -2296,6 +2302,32 @@ pub fn web_node_getter(vm: &mut JsVm, code: i32, node: i32) -> JsVal {
         return web_str(&mut *vm, &v);
     }
     return js_undef();
+}
+
+// <template>.content: a DocumentFragment created on first access.
+// Children the parser put under the template move into it.
+// ponytail: later template.innerHTML / cloneNode(true) of the
+// template do not see the fragment; add when a page needs it.
+pub fn web_template_content(vm: &mut JsVm, node: i32) -> JsVal {
+    let mut i = 0;
+    while i < vm.host.tpl_node.len() {
+        if vm.host.tpl_node[i] == node {
+            let f = vm.host.tpl_frag[i];
+            return web_wrap_node(&mut *vm, f);
+        }
+        i += 1;
+    }
+    let f = web_dom_add_node(&mut vm.host, 5, "", "");
+    let kids = dom_children(&vm.host.doc, node);
+    let mut k = 0;
+    while k < kids.len() {
+        web_dom_detach(&mut vm.host, kids[k]);
+        web_dom_append_child(&mut vm.host, f, kids[k]);
+        k += 1;
+    }
+    vm.host.tpl_node.push(node);
+    vm.host.tpl_frag.push(f);
+    return web_wrap_node(&mut *vm, f);
 }
 
 pub fn web_document_getter(vm: &mut JsVm, code: i32) -> JsVal {
@@ -3024,7 +3056,7 @@ pub fn web_dom_method(vm: &mut JsVm, code: i32, this_v: &JsVal,
         let sheet = web_parse_selector(&sel);
         if !web_selector_valid(&sheet) {
             return web_throw(&mut *vm, "SyntaxError",
-                             "matches: invalid selector");
+                             &format!("Failed to execute 'matches': '{}' is not a valid selector", sel));
         }
         return js_bool(web_matches_sheet(&*vm, &sheet, node));
     }
@@ -3033,7 +3065,7 @@ pub fn web_dom_method(vm: &mut JsVm, code: i32, this_v: &JsVal,
         let sheet = web_parse_selector(&sel);
         if !web_selector_valid(&sheet) {
             return web_throw(&mut *vm, "SyntaxError",
-                             "closest: invalid selector");
+                             &format!("Failed to execute 'closest': '{}' is not a valid selector", sel));
         }
         let mut cur = node;
         let mut guard = 0;

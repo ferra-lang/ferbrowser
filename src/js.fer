@@ -745,8 +745,9 @@ pub fn js_prop_define(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, flags: i32)
 pub fn js_prop_define_accessor(vm: &mut JsVm, obj: i32, name: i32, get: i32, set: i32, flags: i32) {
     let undef = js_undef();
     let mut f = flags;
-    if get >= 0 { f += JS_P_GET; }
-    if set >= 0 { f += JS_P_SET; }
+    // `|`, not `+=`: callers (Object.defineProperty) may already carry the bits; adding 8+8 overflowed GET into SET.
+    if get >= 0 { f = f | JS_P_GET; }
+    if set >= 0 { f = f | JS_P_SET; }
     js_prop_define(&mut *vm, obj, name, &undef, f);
     let p = js_prop_find(&*vm, obj, name);
     vm.p_get[p] = get; vm.p_set[p] = set;

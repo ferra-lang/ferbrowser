@@ -2237,6 +2237,56 @@ pub fn js_eval_args(vm: &mut JsVm, args: i32, env: i32) -> i32 {
     }
     return vm.arg_k.len() - base;
 }
+// Source-ish text of a callee expression, for "x.y is not a function".
+pub fn js_callee_text(vm: &JsVm, node: i32, depth: i32) -> String {
+    if node < 0 || depth > 6 { return String::from("expression"); }
+    let k = vm.a_kind[node];
+    if k == JS_A_IDENT { return vm.strings[vm.a_str[node]].clone(); }
+    if k == JS_A_THIS { return String::from("this"); }
+    if k == JS_A_MEMBER {
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, &js_callee_text(&*vm, vm.a_a[node], depth + 1));
+        if (vm.a_flags[node] & 1) != 0 {
+            byt_push_str(&mut buf, "[...]");
+        } else {
+            byt_push_str(&mut buf, ".");
+            byt_push_str(&mut buf, &vm.strings[vm.a_str[node]]);
+        }
+        return byt_to_string(&buf);
+    }
+    if k == JS_A_CALL {
+        let mut buf: Vec<u8> = Vec::new();
+        byt_push_str(&mut buf, &js_callee_text(&*vm, vm.a_a[node], depth + 1));
+        byt_push_str(&mut buf, "(...)");
+        return byt_to_string(&buf);
+    }
+    return String::from("expression");
+}
+// Same for an optional-chain: base text plus segments up to `upto`.
+pub fn js_chain_text(vm: &JsVm, node: i32, upto: i32) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, &js_callee_text(&*vm, vm.a_a[node], 0));
+    let mut seg = vm.a_b[node];
+    while seg >= 0 && seg != upto {
+        let sk = vm.a_kind[seg];
+        if sk == JS_A_MEMBER {
+            if (vm.a_flags[seg] & 1) != 0 { byt_push_str(&mut buf, "[...]"); }
+            else {
+                byt_push_str(&mut buf, ".");
+                byt_push_str(&mut buf, &vm.strings[vm.a_str[seg]]);
+            }
+        } else if sk == JS_A_CALL { byt_push_str(&mut buf, "(...)"); }
+        seg = vm.a_next[seg];
+    }
+    return byt_to_string(&buf);
+}
+pub fn js_throw_not_fn(vm: &mut JsVm, text: &str) {
+    let mut buf: Vec<u8> = Vec::new();
+    byt_push_str(&mut buf, text);
+    byt_push_str(&mut buf, " is not a function");
+    let msg = byt_to_string(&buf);
+    js_throw_type(&mut *vm, &msg);
+}
 pub fn js_eval_call(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
     let callee_node = vm.a_a[node];
     let mut this_val = js_undef();
@@ -2267,6 +2317,11 @@ pub fn js_eval_call(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
         if vm.flow == JS_F_THROW { return js_undef(); }
     }
     if vm.flow == JS_F_THROW { return js_undef(); }
+    if !js_is_callable(&*vm, &callee) {
+        let t = js_callee_text(&*vm, callee_node, 0);
+        js_throw_not_fn(&mut *vm, &t);
+        return js_undef();
+    }
     let base = vm.arg_k.len();
     let argc = js_eval_args(&mut *vm, vm.a_b[node], env);
     if vm.flow == JS_F_THROW {
@@ -2312,6 +2367,11 @@ pub fn js_eval_chain(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
                 value = js_get_value(&mut *vm, &value, name);
             }
         } else if skind == JS_A_CALL {
+            if !js_is_callable(&*vm, &value) {
+                let t = js_chain_text(&*vm, node, seg);
+                js_throw_not_fn(&mut *vm, &t);
+                return js_undef();
+            }
             let base = vm.arg_k.len();
             let argc = js_eval_args(&mut *vm, vm.a_b[seg], env);
             if vm.flow == JS_F_THROW {

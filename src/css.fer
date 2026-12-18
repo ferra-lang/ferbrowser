@@ -1776,6 +1776,8 @@ fn css_pseudo_kind(name: &str) -> i32 {
     if name == "checked" { return 21; }
     if name == "disabled" { return 22; }
     if name == "enabled" { return 23; }
+    // :defined: static pass has no custom element registry, so every element counts as defined (:not(:defined) never matches).
+    if name == "defined" { return 27; }
     // Dynamic / state pseudos a static pass cannot satisfy. They
     // parse (so a selector list is not dropped) but never match.
     if name == "hover" || name == "focus" || name == "active" || name == "visited" || name == "target" || name == "focus-within" || name == "focus-visible" || name == "placeholder-shown" || name == "valid" || name == "invalid" || name == "required" || name == "optional" || name == "read-only" || name == "read-write" {
@@ -2838,6 +2840,8 @@ fn css_match_simples(sheet: &Stylesheet, arena: i32, first: i32, count: i32, doc
             if css_match_simples(sheet, 1, sa, sb, doc, node) {
                 return false;
             }
+        } else if kind == 27 {
+            // :defined always matches
         } else {
             // kind 24 dynamic pseudo and 26 pseudo-element:
             // never match an element in a static pass

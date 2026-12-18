@@ -59,6 +59,12 @@ pub struct WebHost {
     // (sync_pos/sync_epoch) it is current; a reset bumps the epoch.
     dirty_log: Vec<i32>,
     dirty_epoch: i32,
+    // <template>.content: template node -> its DocumentFragment.
+    tpl_node: Vec<i32>,
+    tpl_frag: Vec<i32>,
+    // customElements.whenDefined: pending promises by tag name.
+    cew_name: Vec<String>,
+    cew_promise: Vec<i32>,
     // Parsed stylesheets + rule index, reused by every cascade of
     // this page (render, getComputedStyle, layout queries).
     style_cache: StyleCache,
@@ -326,6 +332,8 @@ pub fn web_host_new() -> WebHost {
         fetch_count: 0, mutation_count: 0, lay_valid: -1,
         lay_cs: sty_compute(&dom_new(), 1280.0, 800.0),
         dirty_log: Vec::new(), dirty_epoch: 0,
+        tpl_node: Vec::new(), tpl_frag: Vec::new(),
+        cew_name: Vec::new(), cew_promise: Vec::new(),
         style_cache: sty_cache_new(),
         lay: lay_new(1, 1280.0, 800.0),
         font: fnt_blank(), font_loaded: 0,
@@ -3020,6 +3028,17 @@ pub fn web_host_method(vm: &mut JsVm, code: i32, this_v: &JsVal,
             if ctor.k == 5 {
                 web_root(&mut *vm, ctor.o);
             }
+            let mut wi = 0;
+            while wi < vm.host.cew_name.len() {
+                if vm.host.cew_name[wi].clone() == css_lower(&web_arg_str(&mut *vm, base, argc, 0)) {
+                    let wp = vm.host.cew_promise[wi];
+                    vm.host.cew_name.remove(wi);
+                    vm.host.cew_promise.remove(wi);
+                    js_promise_resolve(&mut *vm, wp, &ctor);
+                } else {
+                    wi += 1;
+                }
+            }
             return js_undef();
         }
         if code == 227 {
@@ -3039,9 +3058,25 @@ pub fn web_host_method(vm: &mut JsVm, code: i32, this_v: &JsVal,
             return js_undef();
         }
         if code == 228 {
+            let name = css_lower(&web_arg_str(&mut *vm, base, argc, 0));
             let promise = js_promise_new(&mut *vm);
-            let v = js_undef();
-            js_promise_resolve(&mut *vm, promise, &v);
+            let mut wi = 0;
+            let mut found = -1;
+            while wi < vm.host.ce_names.len() {
+                if vm.host.ce_names[wi].clone() == name {
+                    found = wi;
+                }
+                wi += 1;
+            }
+            if found >= 0 {
+                let c = vm.host.ce_ctors[found];
+                let v = if c >= 0 { js_objv(c) } else { js_undef() };
+                js_promise_resolve(&mut *vm, promise, &v);
+            } else {
+                web_root(&mut *vm, promise);
+                vm.host.cew_name.push(name);
+                vm.host.cew_promise.push(promise);
+            }
             return js_objv(promise);
         }
         return js_undef();
@@ -3854,6 +3889,7 @@ pub fn web_pump(vm: &mut JsVm, budget_ms: i32,
         }
         let kind = vm.host.tm_kind[best];
         let fn_obj = vm.host.tm_fn[best];
+        net_trace(&format!("timer-run id={} kind={}", best, kind));
         let args_arr = vm.host.tm_args[best];
         let src = vm.host.tm_src[best].clone();
         let owner = if best < vm.host.tm_owner.len() {
@@ -5435,6 +5471,13 @@ pub fn web_execute_script(vm: &mut JsVm, node: i32) {
     web_drain_microtasks(&mut *vm);
 }
 
+pub fn web_exec_traced(vm: &mut JsVm, node: i32, label: &str) {
+    let src = dom_get_attr(&vm.host.doc, node, "src");
+    net_trace(&format!("script-start {} k={} {}", label, web_script_kind(&*vm, node), src.clone()));
+    web_execute_script(&mut *vm, node);
+    net_trace(&format!("script-end {} {}", label, src.clone()));
+}
+
 // Run the page lifecycle: scripts, DOMContentLoaded, load,
 // then pump timers for the given budget.
 pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
@@ -5473,7 +5516,7 @@ pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
         } else if kind == 2 || kind == 6 {
             async_list.push(node);
         } else if executed < 128 {
-            web_execute_script(&mut *vm, node);
+            web_exec_traced(&mut *vm, node, "classic");
             executed += 1;
         } else {
             web_host_inc_i32(&mut vm.host, 7);
@@ -5482,30 +5525,37 @@ pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
     }
     let mut d = 0;
     while d < defer_list.len() && executed < 128 {
-        web_execute_script(&mut *vm, defer_list[d]);
+        web_exec_traced(&mut *vm, defer_list[d], "defer");
         executed += 1;
         d += 1;
     }
     web_host_set_i32(&mut vm.host, 1, 1);
+    net_trace("dcl-start");
     web_fire(&mut *vm, 0, "readystatechange", false, false);
     web_fire(&mut *vm, 0, "DOMContentLoaded", true, false);
+    net_trace("dcl-fired");
     web_drain_microtasks(&mut *vm);
     web_mo_deliver(&mut *vm);
     web_drain_microtasks(&mut *vm);
+    net_trace("dcl-done");
     let mut a = 0;
     while a < async_list.len() && executed < 128 {
-        web_execute_script(&mut *vm, async_list[a]);
+        web_exec_traced(&mut *vm, async_list[a], "async");
         executed += 1;
         a += 1;
     }
     web_host_set_i32(&mut vm.host, 1, 2);
     web_fire(&mut *vm, 0, "readystatechange", false, false);
+    net_trace("load-fire-start");
     web_fire(&mut *vm, -2, "load", false, false);
+    net_trace("load-fired");
     web_drain_microtasks(&mut *vm);
     web_mo_deliver(&mut *vm);
     web_drain_microtasks(&mut *vm);
     web_host_prefetch_clear(&mut vm.host);
+    net_trace("pump-start");
     web_pump(&mut *vm, pump_budget_ms, 10000);
+    net_trace("pump-done");
 }
 
 // Dynamically inserted <script> executes on insertion (when
