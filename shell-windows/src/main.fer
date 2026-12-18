@@ -97,6 +97,10 @@ const WM_LBUTTONUP: i64 = 514; // 0x202
 const WM_MOUSELEAVE: i64 = 675; // 0x2A3
 const VK_F: i64 = 70;
 
+const VK_SHIFT: i64 = 16; // 0x10
+const FIND_W: i32 = 360; // spec section 4
+const FIND_H: i32 = 40;
+const FIND_MAX: i32 = 2000;
 const MENU_W: i32 = 320; // spec section 4
 const MENU_ROW: i32 = 32;
 const MENU_ROWS: i32 = 12;
@@ -153,6 +157,13 @@ struct Shell {
     menu_open: bool,
     menu_sel: i32, // highlighted menu row, -1 = none
     zoom: i32, // percent
+    find_open: bool,
+    find_q: String,
+    find_cur: i32,
+    find_x: Vec<f64>, // matches, document coordinates
+    find_y: Vec<f64>,
+    find_w: Vec<f64>,
+    find_h: Vec<f64>,
     bookmarks: Vec<String>,
     loading: bool,
     load_pct: i32,
@@ -289,6 +300,13 @@ fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
         menu_open: false,
         menu_sel: -1,
         zoom: 100,
+        find_open: false,
+        find_q: String::from(""),
+        find_cur: 0,
+        find_x: Vec::new(),
+        find_y: Vec::new(),
+        find_w: Vec::new(),
+        find_h: Vec::new(),
         bookmarks: Vec::new(),
         loading: false,
         load_pct: 0,
@@ -1265,6 +1283,7 @@ fn sh_navigate_inner(
 ) {
     let url = sh_normalize_input(raw_url);
     sh.menu_open = false;
+    sh_find_close(&mut *sh);
     println!("ferbrowser: load {}", url);
     sh.status = String::from("Loading ");
     sh.status.push_str(&url);
@@ -1725,6 +1744,10 @@ fn sh_tab_w(sh: &Shell) -> i32 {
 // 31 forward, 32 reload/stop, 33 address, 34 star,
 // 35 download, 36 menu, 0 nothing.
 fn sh_hit(sh: &Shell, x: i32, y: i32) -> i32 {
+    let fh = sh_find_hit(sh, x, y);
+    if fh != 0 {
+        return fh;
+    }
     if y < theme::TAB_H {
         if y < theme::TAB_TOP {
             return 0;
@@ -1942,7 +1965,7 @@ fn sh_menu_top() -> i32 {
 }
 
 fn sh_menu_enabled(code: i32) -> bool {
-    return code == 0 || code == 8 || code == 10 || code == 11 || code >= 110;
+    return code == 0 || code == 6 || code == 8 || code == 10 || code == 11 || code >= 110;
 }
 
 fn sh_menu_row_on(i: i32) -> bool {
@@ -2326,6 +2349,9 @@ fn sh_compose(
             16777215,
         );
     }
+    if sh.find_open {
+        sh_draw_find_marks(&mut *sh);
+    }
     // Scrollbar.
     let sb_x = sh.win_w - theme::SCROLL_W;
     let c_track = sh.th.frame;
@@ -2364,6 +2390,9 @@ fn sh_compose(
     let fitted = sh_fit(font, &status_text, theme::fs_small(), theme::W_REG, sh.win_w - 2 * theme::STATUS_PAD - zw - 16);
     let _s = sh_text(&mut *sh, font, theme::STATUS_PAD, status_y + 16, &fitted, theme::fs_small(), theme::W_REG, c_text2);
     let _z = sh_text(&mut *sh, font, sh.win_w - theme::STATUS_PAD - zw, status_y + 16, zoom, theme::fs_small(), theme::W_REG, c_text2);
+    if sh.find_open {
+        sh_draw_find(&mut *sh, font);
+    }
     if sh.menu_open {
         sh_draw_menu(&mut *sh, font);
     }
@@ -2631,6 +2660,9 @@ fn sh_apply_resize(
         sh.vp_h = 50;
     }
     sh_render_active(&mut *sh, &mut *page, font);
+    if sh.find_open {
+        sh_find_run(&mut *sh, &*page, font);
+    }
 }
 
 // ---- input ----------------------------------------------------------
@@ -2642,6 +2674,236 @@ fn sh_focus_addr(sh: &mut Shell) {
     sh.dirty = true;
 }
 
+// ---- find in page (spec section 4/5, screen 04) --------------------
+// Search is over the display-list text runs, ASCII case-fold only
+// (ponytail: no Vietnamese/Unicode folding, matches do not span
+// runs; add a fold table + run joining if needed).
+
+fn sh_find_close(sh: &mut Shell) {
+    sh.find_open = false;
+    sh.find_q = String::from("");
+    sh.find_cur = 0;
+    sh.find_x = Vec::new();
+    sh.find_y = Vec::new();
+    sh.find_w = Vec::new();
+    sh.find_h = Vec::new();
+    sh.dirty = true;
+}
+
+fn sh_find_run(sh: &mut Shell, page: &Page, font: &ferbrowser::font::Font) {
+    sh.find_x = Vec::new();
+    sh.find_y = Vec::new();
+    sh.find_w = Vec::new();
+    sh.find_h = Vec::new();
+    sh.find_cur = 0;
+    sh.dirty = true;
+    let ql = sh.find_q.len();
+    if ql == 0 {
+        return;
+    }
+    let q = ferbrowser::bytes::byt_lower_substr(&sh.find_q, 0, ql);
+    let mut i = 0;
+    while i < page.dl.kind.len() && sh.find_x.len() < FIND_MAX {
+        if page.dl.kind[i] == 1 {
+            let t = page.dl.text[i].clone();
+            if t.len() >= ql {
+                let node = page.dl.node[i];
+                let fs = page.cs.font_size[node];
+                let weight = page.cs.font_weight[node];
+                let mono = ferbrowser::font::fnt_is_mono(&page.cs.font_family[node].clone());
+                let mut p = 0;
+                while p + ql <= t.len() && sh.find_x.len() < FIND_MAX {
+                    if ferbrowser::bytes::byt_match_ci(&t, p, &q) {
+                        let pre = ferbrowser::bytes::byt_substr(&t, 0, p);
+                        let mid = ferbrowser::bytes::byt_substr(&t, p, p + ql);
+                        let pw = ferbrowser::font::fnt_measure(font, &pre, fs, weight, mono);
+                        let mw = ferbrowser::font::fnt_measure(font, &mid, fs, weight, mono);
+                        sh.find_x.push(page.dl.x[i] + pw);
+                        sh.find_y.push(page.dl.y[i] - fs * 0.85);
+                        sh.find_w.push(mw);
+                        sh.find_h.push(fs * 1.15);
+                        p += ql;
+                    } else {
+                        p += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn sh_find_open(sh: &mut Shell, page: &Page, font: &ferbrowser::font::Font) {
+    sh.find_open = true;
+    sh.addr_focus = false;
+    sh.addr_select_all = false;
+    sh.caret_on = true;
+    sh_find_run(&mut *sh, page, font);
+}
+
+// Select match idx and scroll it into view when it is off screen.
+fn sh_find_goto(sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, idx: i32) {
+    let n = sh.find_x.len();
+    if n == 0 {
+        return;
+    }
+    let mut k = idx % n;
+    if k < 0 {
+        k += n;
+    }
+    sh.find_cur = k;
+    let y = sh.find_y[k] as i32;
+    let scroll = sh.tab_scroll[sh.active];
+    let vph = sh.vp_h;
+    if y < scroll + 8 || y + 24 > scroll + vph {
+        sh_scroll_to(&mut *sh, &mut *page, font, y - vph / 3);
+    }
+    sh.dirty = true;
+}
+
+fn sh_find_click(sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, id: i32, hid: i32) {
+    if hid != id {
+        return;
+    }
+    let cur = sh.find_cur;
+    if id == 40 {
+        sh_find_goto(&mut *sh, &mut *page, font, cur - 1);
+    } else if id == 41 {
+        sh_find_goto(&mut *sh, &mut *page, font, cur + 1);
+    } else if id == 42 {
+        sh_find_close(&mut *sh);
+    }
+}
+
+fn sh_find_bx(sh: &Shell) -> i32 {
+    return sh.vp_w - 8 - FIND_W;
+}
+
+fn sh_find_by() -> i32 {
+    return theme::CHROME_H + 8;
+}
+
+// 40 up, 41 down, 42 close, 43 rest of the bar, 0 outside.
+fn sh_find_hit(sh: &Shell, x: i32, y: i32) -> i32 {
+    if !sh.find_open {
+        return 0;
+    }
+    let bx = sh_find_bx(sh);
+    let by = sh_find_by();
+    if x < bx || x >= bx + FIND_W || y < by || y >= by + FIND_H {
+        return 0;
+    }
+    if y >= by + 6 && y < by + 34 {
+        if x >= bx + 268 && x < bx + 296 {
+            return 40;
+        }
+        if x >= bx + 296 && x < bx + 324 {
+            return 41;
+        }
+        if x >= bx + 324 && x < bx + 352 {
+            return 42;
+        }
+    }
+    return 43;
+}
+
+// Multiply the page pixel by colour: dark text stays dark under the
+// yellow, so the overlay reads like a highlight behind the text.
+fn sh_mul_px(sh: &mut Shell, x: i32, y: i32, colour: i64) {
+    if x < 0 || y < 0 || x >= sh.fb_w || y >= sh.fb_h {
+        return;
+    }
+    let idx = y * sh.fb_w + x;
+    let word = sh.fb[idx / 2];
+    let cur = if idx % 2 == 0 {
+        word & 4294967295i64
+    } else {
+        (word >> 32) & 4294967295i64
+    };
+    let r = (((cur >> 16) & 255) * ((colour >> 16) & 255)) / 255;
+    let g = (((cur >> 8) & 255) * ((colour >> 8) & 255)) / 255;
+    let b = ((cur & 255) * (colour & 255)) / 255;
+    sh_px(&mut *sh, x, y, (r << 16) | (g << 8) | b);
+}
+
+fn sh_draw_find_marks(sh: &mut Shell) {
+    let scroll = sh.tab_scroll[sh.active];
+    let mut i = 0;
+    while i < sh.find_x.len() {
+        let top = (sh.find_y[i] as i32) - scroll;
+        let h = sh.find_h[i] as i32 + 1;
+        if top + h > 0 && top < sh.vp_h {
+            let col = if i == sh.find_cur { theme::th_light().find_current } else { theme::th_light().find_hit };
+            let x0 = sh.find_x[i] as i32 - 1;
+            let x1 = (sh.find_x[i] + sh.find_w[i]) as i32 + 1;
+            let mut yy = if top < 0 { 0 } else { top };
+            let ye = if top + h > sh.vp_h { sh.vp_h } else { top + h };
+            while yy < ye {
+                let mut xx = if x0 < 0 { 0 } else { x0 };
+                while xx < x1 && xx < sh.vp_w {
+                    sh_mul_px(&mut *sh, xx, theme::CHROME_H + yy, col);
+                    xx += 1;
+                }
+                yy += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn sh_find_btn(sh: &mut Shell, id: i32, x: i32, y: i32, icon: &str, on: bool) {
+    let c_hover = sh.th.hover;
+    let c_pressed = sh.th.pressed;
+    let c_text = sh.th.text;
+    let c_raised = sh.th.toolbar;
+    if on && sh.hover_ui == id {
+        let bg = if sh.press_ui == id { c_pressed } else { c_hover };
+        sh_rrect(&mut *sh, x, y, 28, 28, theme::R_BTN, bg, false);
+    }
+    let ic = if on { c_text } else { sh_mix(c_text, c_raised, 102) };
+    sh_icon(&mut *sh, icon, 16, x + 6, y + 6, ic, if on { 255 } else { 102 });
+}
+
+fn sh_draw_find(sh: &mut Shell, font: &ferbrowser::font::Font) {
+    let bx = sh_find_bx(&*sh);
+    let by = sh_find_by();
+    let c_bar = sh.th.toolbar;
+    let c_border = sh.th.border;
+    let c_text = sh.th.text;
+    let c_text2 = sh.th.text2;
+    let c_err = sh.th.error;
+    let c_err_soft = sh.th.error_soft;
+    let sh_a = if sh.th.dark { 70 } else { 24 };
+    sh_shadow(&mut *sh, bx, by, FIND_W, FIND_H, sh_a);
+    sh_rring(&mut *sh, bx, by, FIND_W, FIND_H, theme::R_MENU, 1, c_border, c_bar);
+    let none = sh.find_q.len() > 0 && sh.find_x.len() == 0;
+    if none {
+        sh_rring(&mut *sh, bx + 8, by + 6, 244, 28, theme::R_BTN, 1, c_err, c_err_soft);
+    }
+    let fg = if none { c_err } else { c_text };
+    sh_icon(&mut *sh, "search", 16, bx + 14, by + 12, fg, 255);
+    let qshow = sh_fit(font, &sh.find_q, theme::fs_body(), theme::W_REG, 140);
+    let qw = sh_text(&mut *sh, font, bx + 38, by + 25, &qshow, theme::fs_body(), theme::W_REG, fg);
+    if sh.caret_on {
+        sh_fill_rect(&mut *sh, bx + 38 + qw + 1, by + 12, 1, 16, fg);
+    }
+    if sh.find_q.len() > 0 {
+        let mut cnt = String::from("");
+        let cur = if sh.find_x.len() > 0 { sh.find_cur + 1 } else { 0 };
+        cnt.push_str(&sh_i32_string(cur));
+        cnt.push_str("/");
+        cnt.push_str(&sh_i32_string(sh.find_x.len()));
+        let cw = sh_text_w(font, &cnt, 12.0, theme::W_REG);
+        let cc = if none { c_err } else { c_text2 };
+        let _c = sh_text(&mut *sh, font, bx + 244 - cw, by + 24, &cnt, 12.0, theme::W_REG, cc);
+    }
+    sh_fill_rect(&mut *sh, bx + 260, by + 10, 1, 20, c_border);
+    let on = sh.find_x.len() > 0;
+    sh_find_btn(&mut *sh, 40, bx + 268, by + 6, "up", on);
+    sh_find_btn(&mut *sh, 41, bx + 296, by + 6, "down", on);
+    sh_find_btn(&mut *sh, 42, bx + 324, by + 6, "close", true);
+}
+
 // Run a menu row / sub-control. Returns false to quit the app.
 fn sh_menu_activate(
     sh: &mut Shell,
@@ -2651,6 +2913,9 @@ fn sh_menu_activate(
 ) -> bool {
     if code == 0 {
         sh_new_tab(&mut *sh, &mut *page, font, "about:home");
+    } else if code == 6 {
+        sh.menu_open = false;
+        sh_find_open(&mut *sh, &*page, font);
     } else if code == 10 {
         sh_navigate(&mut *sh, &mut *page, font, "about:about", true);
     } else if code == 11 {
@@ -2771,6 +3036,12 @@ fn sh_on_key(
             sh.active,
         );
     }
+    if ctrl && vk == 70 {
+        // Ctrl+F
+        sh.menu_open = false;
+        sh_find_open(&mut *sh, &*page, font);
+        return true;
+    }
     if ctrl && vk == 76 {
         // Ctrl+L
         sh_focus_addr(&mut *sh);
@@ -2844,6 +3115,22 @@ fn sh_on_key(
         }
         return true;
     }
+    if sh.find_open {
+        if vk == VK_ESCAPE {
+            sh_find_close(&mut *sh);
+            return true;
+        }
+        if vk == VK_RETURN {
+            let sft = (win32::win_call1(sh.api.get_key_state, VK_SHIFT) & 32768) != 0;
+            let step = if sft { -1 } else { 1 };
+            let cur = sh.find_cur;
+            sh_find_goto(&mut *sh, &mut *page, font, cur + step);
+            return true;
+        }
+        if vk == VK_SPACE {
+            return true;
+        }
+    }
     let scroll = sh.tab_scroll[sh.active];
     if vk == VK_NEXT || vk == VK_SPACE {
         sh_scroll_to(
@@ -2895,8 +3182,36 @@ fn sh_addr_backspace(sh: &mut Shell) {
     sh.addr = ferbrowser::bytes::byt_substr(&sh.addr, 0, n);
 }
 
-fn sh_on_char(sh: &mut Shell, ch: i64) {
+fn sh_find_char(sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, ch: i64) {
+    if ch == 8 {
+        let mut n = sh.find_q.len();
+        while n > 0 {
+            let c = sh.find_q[n - 1] as i32;
+            n -= 1;
+            if c < 128 || c >= 192 {
+                break;
+            }
+        }
+        sh.find_q = ferbrowser::bytes::byt_substr(&sh.find_q, 0, n);
+    } else if ch >= 32 && ch != 127 && !(ch >= 55296 && ch <= 57343) {
+        let mut buf: Vec<u8> = Vec::new();
+        ferbrowser::bytes::byt_push_cp(&mut buf, ch as i32);
+        sh.find_q.push_str(&ferbrowser::bytes::byt_to_string(&buf));
+    } else {
+        return;
+    }
+    sh.caret_on = true;
+    sh_find_run(&mut *sh, &*page, font);
+    if sh.find_x.len() > 0 {
+        sh_find_goto(&mut *sh, &mut *page, font, 0);
+    }
+}
+
+fn sh_on_char(sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, ch: i64) {
     if !sh.addr_focus {
+        if sh.find_open && !sh.menu_open {
+            sh_find_char(&mut *sh, &mut *page, font, ch);
+        }
         return;
     }
     if ch == 1 {
@@ -3002,6 +3317,14 @@ fn sh_handle_message(
             }
             return true;
         }
+        if sh.find_open && sh_find_hit(&*sh, x, y) != 0 {
+            sh.press_ui = sh_find_hit(&*sh, x, y);
+            sh.addr_focus = false;
+            sh.addr_select_all = false;
+            sh.addr = sh.tab_url[sh.active].clone();
+            sh.dirty = true;
+            return true;
+        }
         if y < theme::CHROME_H {
             let id = sh_hit(&*sh, x, y);
             if id != 0 {
@@ -3027,9 +3350,14 @@ fn sh_handle_message(
                     sh.quit = true;
                 }
             }
-        } else if id != 0 && y < theme::CHROME_H && sh_hit(&*sh, x, y) == id {
-            if !sh_on_click(&mut *sh, &mut *page, font, x, y) {
-                sh.quit = true;
+        } else {
+            let hid = sh_hit(&*sh, x, y);
+            if id >= 40 && id <= 43 {
+                sh_find_click(&mut *sh, &mut *page, font, id, hid);
+            } else if id != 0 && y < theme::CHROME_H && hid == id {
+                if !sh_on_click(&mut *sh, &mut *page, font, x, y) {
+                    sh.quit = true;
+                }
             }
         }
         return true;
@@ -3108,7 +3436,7 @@ fn sh_handle_message(
         return true;
     }
     if message == WM_CHAR {
-        sh_on_char(&mut *sh, wparam);
+        sh_on_char(&mut *sh, &mut *page, font, wparam);
         return true;
     }
     return false;
