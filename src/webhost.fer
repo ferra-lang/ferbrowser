@@ -6225,6 +6225,14 @@ fn web_bare_event_target_calls_use_global() {
 }
 
 #[test]
+fn web_url_undefined_base_and_cssstylesheet_stub() {
+    let mut page = web_test_page("<body></body>");
+    let got = web_test_eval(&mut page,
+        "const a = new URL('https://x.test/p?q=1', undefined); let bad = 'no'; try { new URL('/rel', undefined); } catch (e) { bad = e.name; } const s = new CSSStyleSheet(); s.insertRule('a{}', 0); s.insertRule('b{}', 1); s.deleteRule(0); s.replaceSync('c{}'); [a.href, a.search, bad, s.cssRules.length, s.cssRules[0], typeof s.replace].join('|')");
+    assert_eq!(got, "https://x.test/p?q=1|?q=1|TypeError|1|b{}|function");
+}
+
+#[test]
 fn web_globals_and_queries() {
     let mut page = web_test_page(
         "<title>T</title><body><div id=wrap>          <p id=a class=item>one</p>          <p id=b class='item special'>two</p></div></body>");
