@@ -29,6 +29,8 @@
 mod win32;
 mod icondata;
 mod theme;
+mod pagedata;
+mod pages;
 
 
 const MAX_TABS: i32 = 8;
@@ -166,6 +168,9 @@ struct Shell {
     find_w: Vec<f64>,
     find_h: Vec<f64>,
     bookmarks: Vec<String>,
+    hl_url: Vec<String>, // session history log, oldest first
+    hl_title: Vec<String>,
+    hl_tick: Vec<i64>,
     dl_open: bool,
     dl_sel: i32, // keyboard-selected visible row, -1 = none
     dl_top: i32, // first visible row
@@ -317,6 +322,9 @@ fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
         find_w: Vec::new(),
         find_h: Vec::new(),
         bookmarks: Vec::new(),
+        hl_url: Vec::new(),
+        hl_title: Vec::new(),
+        hl_tick: Vec::new(),
         dl_open: false,
         dl_sel: -1,
         dl_top: 0,
@@ -928,10 +936,6 @@ fn sh_escape_html(s: &str) -> String {
     return out;
 }
 
-fn sh_home_html() -> String {
-    return "" + "<!doctype html><html><head><title>FerBrowser Home</title><style>" + "body{font:16px/1.55 sans-serif;margin:0;background:#eef2f7;color:#16283d}" + "main{max-width:640px;margin:48px auto;background:#fff;padding:36px 44px;" + "border:1px solid #c9d4e2;border-radius:10px}" + "h1{font-size:30px;margin:0 0 8px}" + "a{color:#b34a1f}li{margin:8px 0}code{background:#eef2f7;padding:1px 5px}" + "</style></head><body><main>" + "<h1>FerBrowser</h1>" + "<p>A web browser core in pure Ferra, running on Windows " + "with no C and no FFI: the shell resolves the Win32 API " + "from the PE import directory and calls it through " + "inline assembly.</p>" + "<p>Type an address above, for example " + "<code>https://example.com/</code>. Ctrl+T opens a tab, " + "Ctrl+L focuses the address bar, PageUp/PageDown scroll.</p>" + "<ul>" + "<li><a href=\"https://example.com/\">example.com</a></li>" + "<li><a href=\"about:about\">About this build</a></li>" + "</ul>" + "</main></body></html>";
-}
-
 fn sh_about_html() -> String {
     return "" + "<!doctype html><html><head><title>About FerBrowser</title><style>" + "body{font:16px/1.6 sans-serif;margin:0;background:#eef2f7;color:#16283d}" + "main{max-width:640px;margin:40px auto;background:#fff;padding:32px 44px;" + "border:1px solid #c9d4e2;border-radius:10px}" + "a{color:#b34a1f}</style></head><body><main>" + "<h1>About FerBrowser (Windows shell)</h1>" + "<p>Works here: tabs, per-tab history, address bar, " + "link clicks, scrolling, local files, HTTP and HTTPS " + "with external CSS/images, and page JavaScript " + "(DOM, events, timers, fetch/XHR).</p>" + "<p>Honest limits: one live page at a time (switching " + "tabs reloads), page loads block the UI, no downloads, " + "no persistent profile/cookies, no text selection or " + "form typing into pages yet.</p>" + "<p><a href=\"about:home\">Home</a></p>" + "</main></body></html>";
 }
@@ -1005,12 +1009,61 @@ fn sh_normalize_input(input: &str) -> String {
 
 // about:/file:/data: documents (http/https go through
 // the core loader in sh_navigate).
-fn sh_fetch_local(url: &str) -> FetchRes {
-    if url == "about:home" || url == "about:blank" {
+// Page colours as @token@ values for the built-in page templates.
+fn sh_page_vars(th: &theme::Theme, k: &mut Vec<String>, v: &mut Vec<String>) {
+    k.push(String::from("page")); v.push(pages::pg_hex(th.page));
+    k.push(String::from("raised")); v.push(pages::pg_hex(th.raised));
+    k.push(String::from("toolbar")); v.push(pages::pg_hex(th.toolbar));
+    k.push(String::from("text")); v.push(pages::pg_hex(th.text));
+    k.push(String::from("text2")); v.push(pages::pg_hex(th.text2));
+    k.push(String::from("border")); v.push(pages::pg_hex(th.border));
+    k.push(String::from("hover")); v.push(pages::pg_hex(th.hover));
+    k.push(String::from("accent")); v.push(pages::pg_hex(th.accent));
+    k.push(String::from("accent_hover")); v.push(pages::pg_hex(th.accent_hover));
+    k.push(String::from("on_accent")); v.push(pages::pg_hex(th.on_accent));
+    k.push(String::from("accent_soft")); v.push(pages::pg_hex(th.accent_soft));
+    k.push(String::from("error")); v.push(pages::pg_hex(th.error));
+    k.push(String::from("error_soft")); v.push(pages::pg_hex(th.error_soft));
+}
+
+fn sh_is_newtab(url: &str) -> bool {
+    return url == "about:home" || url == "about:blank" || url == "about:newtab" || url == "fer://newtab";
+}
+
+fn sh_newtab_html(sh: &Shell) -> String {
+    let mut k: Vec<String> = Vec::new();
+    let mut v: Vec<String> = Vec::new();
+    sh_page_vars(&sh.th, &mut k, &mut v);
+    let mut urls: Vec<String> = Vec::new();
+    let mut titles: Vec<String> = Vec::new();
+    let mut ago: Vec<i32> = Vec::new();
+    let now = win32::win_call0(sh.api.get_tick_count64);
+    let mut i = sh.hl_url.len() - 1;
+    while i >= 0 && urls.len() < 3 {
+        let mut dup = false;
+        let mut j = 0;
+        while j < urls.len() {
+            if urls[j] == sh.hl_url[i] {
+                dup = true;
+            }
+            j += 1;
+        }
+        if !dup {
+            urls.push(sh.hl_url[i].clone());
+            titles.push(sh.hl_title[i].clone());
+            ago.push(((now - sh.hl_tick[i]) / 60000) as i32);
+        }
+        i -= 1;
+    }
+    return pages::pg_newtab(&mut k, &mut v, &urls, &titles, &ago);
+}
+
+fn sh_fetch_local(sh: &Shell, url: &str) -> FetchRes {
+    if sh_is_newtab(url) {
         return FetchRes {
             ok: true,
             url: url.clone(),
-            html: sh_home_html(),
+            html: sh_newtab_html(&*sh),
             status: String::from("built-in page"),
         };
     }
@@ -1392,6 +1445,22 @@ fn sh_hist_push(sh: &mut Shell, url: &str) {
     sh.hist_pos[t] = at;
 }
 
+// Session history log (what the newtab "Mở gần đây" list shows).
+fn sh_hlog_add(sh: &mut Shell, url: &str) {
+    let n = sh.hl_url.len();
+    if n > 0 && sh.hl_url[n - 1] == url.clone() {
+        return;
+    }
+    if n >= 500 {
+        sh.hl_url.remove(0);
+        sh.hl_title.remove(0);
+        sh.hl_tick.remove(0);
+    }
+    sh.hl_url.push(url.clone());
+    sh.hl_title.push(sh.tab_title[sh.active].clone());
+    sh.hl_tick.push(win32::win_call0(sh.api.get_tick_count64));
+}
+
 fn sh_navigate(
     sh: &mut Shell,
     page: &mut Page,
@@ -1411,6 +1480,11 @@ fn sh_navigate_inner(
     depth: i32,
 ) {
     let url = sh_normalize_input(raw_url);
+    if url == "fer://search" {
+        // newtab search box: focus the address bar, no navigation
+        sh_focus_addr(&mut *sh);
+        return;
+    }
     sh.menu_open = false;
     sh_find_close(&mut *sh);
     println!("ferbrowser: load {}", url);
@@ -1483,7 +1557,7 @@ fn sh_navigate_inner(
             }
         }
     } else {
-        let r = sh_fetch_local(&url);
+        let r = sh_fetch_local(&*sh, &url);
         if r.url.len() > 0 {
             final_url = r.url.clone();
         }
@@ -1509,6 +1583,9 @@ fn sh_navigate_inner(
     sh.addr_select_all = false;
     sh.hover_href = String::from("");
     sh_render_active(&mut *sh, &mut *page, font);
+    if push && !sh.load_err && !sh_starts_with(&final_url, "fer://") && !sh_is_newtab(&final_url) && !sh_starts_with(&final_url, "about:") {
+        sh_hlog_add(&mut *sh, &final_url);
+    }
     if early {
         sh.status = String::from("Loading images and scripts ...");
         sh.load_pct = 70;
@@ -1601,6 +1678,9 @@ fn sh_new_tab(
     sh.hist_pos[t] = -1;
     sh.tab_scroll[t] = 0;
     sh_navigate(&mut *sh, &mut *page, font, url, true);
+    if sh_is_newtab(&sh.tab_url[t]) {
+        sh_focus_addr(&mut *sh);
+    }
 }
 
 // Returns false when the last tab closed (app exits).
@@ -2420,13 +2500,19 @@ fn sh_compose_chrome(sh: &mut Shell, font: &ferbrowser::font::Font) {
             sh_rrect(&mut *sh, ax + 36, by + 6, cw, 20, theme::R_CHIP, es, false);
             let _c = sh_text(&mut *sh, font, ax + 44, by + 20, chip, theme::fs_small(), theme::W_SEMI, ce);
             tx = ax + 36 + cw + 8;
+        } else if sh_is_newtab(&url_now) {
+            sh_icon(&mut *sh, "search", 16, ax + 12, by + 8, c_text2, 255);
         } else if is_https {
             let cs = sh.th.secure;
             sh_icon(&mut *sh, "lock", 16, ax + 12, by + 8, cs, 255);
         } else {
             sh_icon(&mut *sh, "shield", 16, ax + 12, by + 8, c_text2, 255);
         }
-        let shown = sh.addr.clone();
+        let mut shown = sh.addr.clone();
+        if sh_is_newtab(&url_now) {
+            shown = String::from("");
+            let _p = sh_text(&mut *sh, font, tx, base, "Tìm kiếm hoặc nhập địa chỉ", theme::fs_body(), theme::W_REG, c_text2);
+        }
         let _u = sh_draw_url(&mut *sh, font, tx, base, &shown, ax + aw - 36 - tx, c_text, c_text2);
         if sh.loading {
             sh_icon(&mut *sh, "close", 16, ax + aw - 28, by + 8, c_text2, 255);
@@ -2823,6 +2909,9 @@ fn sh_focus_addr(sh: &mut Shell) {
     sh.addr_focus = true;
     sh.addr_select_all = true;
     sh.caret_on = true;
+    if sh_is_newtab(&sh.tab_url[sh.active]) {
+        sh.addr = String::from("");
+    }
     sh.dirty = true;
 }
 

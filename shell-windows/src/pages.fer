@@ -1,0 +1,203 @@
+// pages — built-in internal pages rendered by the core engine from
+// HTML templates (pages/*.html -> pagedata.fer). Colours come from the
+// shell theme as @name@ tokens, so light/dark follow the chrome.
+
+pub fn pg_hex(c: i64) -> String {
+    let digits = "0123456789ABCDEF";
+    let mut out = String::from("#");
+    let mut sh = 20;
+    while sh >= 0 {
+        let d = ((c >> sh) & 15) as i32;
+        out.push_str(&ferbrowser::bytes::byt_substr(digits, d, d + 1));
+        sh -= 4;
+    }
+    return out;
+}
+
+pub fn pg_esc(s: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 38 {
+            out.push_str("&amp;");
+        } else if c == 60 {
+            out.push_str("&lt;");
+        } else if c == 62 {
+            out.push_str("&gt;");
+        } else if c == 34 {
+            out.push_str("&quot;");
+        } else {
+            out.push_str(&ferbrowser::bytes::byt_substr(s, i, i + 1));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Fill @name@ tokens; unknown tokens are dropped.
+pub fn pg_fill(tpl: &str, keys: &Vec<String>, vals: &Vec<String>) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    let mut start = 0;
+    while i < tpl.len() {
+        if (tpl[i] as i32) == 64 {
+            let mut j = i + 1;
+            while j < tpl.len() && (tpl[j] as i32) != 64 && (tpl[j] as i32) != 32 && (tpl[j] as i32) != 60 {
+                j += 1;
+            }
+            if j < tpl.len() && (tpl[j] as i32) == 64 && j > i + 1 {
+                out.push_str(&ferbrowser::bytes::byt_substr(tpl, start, i));
+                let name = ferbrowser::bytes::byt_substr(tpl, i + 1, j);
+                let mut k = 0;
+                while k < keys.len() {
+                    if keys[k] == name {
+                        out.push_str(&vals[k]);
+                        k = keys.len();
+                    }
+                    k += 1;
+                }
+                i = j + 1;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&ferbrowser::bytes::byt_substr(tpl, start, tpl.len()));
+    return out;
+}
+
+// Host part of a URL without scheme, "www." and path.
+pub fn pg_host(url: &str) -> String {
+    let mut s = url.clone();
+    let p = ferbrowser::css::css_find(&s, "://", 0);
+    if p >= 0 {
+        s = ferbrowser::bytes::byt_substr(&s, p + 3, s.len());
+    }
+    let mut i = 0;
+    while i < s.len() && (s[i] as i32) != 47 && (s[i] as i32) != 63 && (s[i] as i32) != 35 {
+        i += 1;
+    }
+    s = ferbrowser::bytes::byt_substr(&s, 0, i);
+    if s.len() > 4 && ferbrowser::bytes::byt_substr(&s, 0, 4) == "www." {
+        s = ferbrowser::bytes::byt_substr(&s, 4, s.len());
+    }
+    return s;
+}
+
+// "docs.ferra.org" -> "DO": first two ASCII letters/digits, upper-cased.
+pub fn pg_initials(host: &str) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < host.len() && out.len() < 2 {
+        let c = host[i] as i32;
+        if c >= 97 && c <= 122 {
+            out.push_str(&ferbrowser::bytes::byt_substr("ABCDEFGHIJKLMNOPQRSTUVWXYZ", c - 97, c - 96));
+        } else if (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+            out.push_str(&ferbrowser::bytes::byt_substr(host, i, i + 1));
+        }
+        i += 1;
+    }
+    if out.len() == 0 {
+        out.push_str("?");
+    }
+    return out;
+}
+
+fn pg_tile(name: &str, url: &str, idx: i32) -> String {
+    let mut h = String::from("<a class=\"t");
+    if idx % 4 == 3 {
+        h.push_str(" e");
+    }
+    h.push_str("\" href=\"");
+    h.push_str(&pg_esc(url));
+    h.push_str("\"><span class=\"ci c");
+    h.push_str(if (idx % 2) == 0 { "0" } else { "1" });
+    h.push_str("\">");
+    h.push_str(&pg_initials(&pg_host(url)));
+    h.push_str("</span><span class=\"tn\">");
+    h.push_str(&pg_esc(name));
+    h.push_str("</span></a>");
+    return h;
+}
+
+pub fn pg_ago(min: i32) -> String {
+    if min < 1 {
+        return String::from("Vừa xong");
+    }
+    if min < 60 {
+        return format!("{} phút trước", min);
+    }
+    if min < 1440 {
+        return format!("{} giờ trước", min / 60);
+    }
+    return format!("{} ngày trước", min / 1440);
+}
+
+fn pg_site_name(i: i32) -> &str {
+    if i == 0 { return "Ferra Docs"; }
+    if i == 1 { return "GitHub"; }
+    if i == 2 { return "VnExpress"; }
+    if i == 3 { return "YouTube"; }
+    if i == 4 { return "Wikipedia"; }
+    if i == 5 { return "Gmail"; }
+    return "Google";
+}
+
+fn pg_site_url(i: i32) -> &str {
+    if i == 0 { return "https://ferra-lang.org/"; }
+    if i == 1 { return "https://github.com/"; }
+    if i == 2 { return "https://vnexpress.net/"; }
+    if i == 3 { return "https://www.youtube.com/"; }
+    if i == 4 { return "https://vi.wikipedia.org/"; }
+    if i == 5 { return "https://mail.google.com/"; }
+    return "https://www.google.com/";
+}
+
+// New tab page: shortcuts + "Mở gần đây" (newest first).
+pub fn pg_newtab(k: &mut Vec<String>, v: &mut Vec<String>, urls: &Vec<String>, titles: &Vec<String>, ago: &Vec<i32>) -> String {
+    let mut tiles = String::from("");
+    let mut i = 0;
+    while i < 7 {
+        if i % 4 == 0 {
+            tiles.push_str("<div class=\"g4\">");
+        }
+        tiles.push_str(&pg_tile(pg_site_name(i), pg_site_url(i), i));
+        if i % 4 == 3 || i == 6 {
+            tiles.push_str("</div>");
+        }
+        i += 1;
+    }
+    let mut rec = String::from("");
+    i = 0;
+    while i < urls.len() {
+        let host = pg_host(&urls[i]);
+        rec.push_str("<a class=\"r\" href=\"");
+        rec.push_str(&pg_esc(&urls[i]));
+        rec.push_str("\"><span class=\"ci c");
+        rec.push_str(if (i % 2) == 0 { "0" } else { "1" });
+        rec.push_str("\">");
+        rec.push_str(&pg_initials(&host));
+        rec.push_str("</span><span class=\"rt\">");
+        let mut t = titles[i].clone();
+        if t.len() == 0 {
+            t = host.clone();
+        }
+        rec.push_str(&pg_esc(&t));
+        rec.push_str("</span><span class=\"rd\">");
+        rec.push_str(&pg_esc(&host));
+        rec.push_str("</span><span class=\"ra\">");
+        rec.push_str(&pg_ago(ago[i]));
+        rec.push_str("</span></a>");
+        i += 1;
+    }
+    if urls.len() == 0 {
+        rec.push_str("<div class=\"em\">Chưa có trang nào mở gần đây</div>");
+    }
+    k.push(String::from("tiles"));
+    v.push(tiles);
+    k.push(String::from("recent"));
+    v.push(rec);
+    return pg_fill(pagedata::pg_tpl_newtab(), &*k, &*v);
+}
