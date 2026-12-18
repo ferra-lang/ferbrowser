@@ -724,6 +724,15 @@ pub fn lod_load_full(client: &mut HttpClient, raw_url: &str,
             istats.push(0);
             istats.push(0);
             let imgs = dom_by_tag(&doc, "img");
+            // One up-front arena reserve (~1.25M elements per image, virtual
+            // until touched): every Vec element is 8 bytes, so doubling-and-
+            // copying as images land cost ~0.35 s on github. Skipped when the
+            // embedder set resource caps (FerOS shell, small heap).
+            // ponytail: average-size guess; exact total needs a header prescan.
+            if imgs.len() >= 4 && client.image_cap == 0 && client.img_cap == 0 {
+                let want = imgs.len() * 1250000;
+                images.pixels.reserve(if want > 40000000 { 40000000 } else { want });
+            }
             let mut ii = 0;
             while ii < imgs.len() &&
                   istats[0] + istats[2] < lod_image_cap(&*client) &&
