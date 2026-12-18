@@ -1972,7 +1972,12 @@ fn sh_navigate_inner(
         sh.load_pct = 70;
         sh_frame(&mut *sh, &*page, font);
         sh_log_t(&*sh, "first-paint");
-        ferbrowser::webhost::web_page_load_finish(&mut page.wp, PUMP_MS);
+        ferbrowser::webhost::web_page_load_images(&mut page.wp);
+        sh_log_t(&*sh, "images-done");
+        // Show images now; scripts can take seconds.
+        sh_render_active(&mut *sh, &mut *page, font);
+        sh_frame(&mut *sh, &*page, font);
+        ferbrowser::webhost::web_page_load_scripts(&mut page.wp, PUMP_MS);
         sh_log_t(&*sh, "load-done");
         sh_render_active(&mut *sh, &mut *page, font);
     }

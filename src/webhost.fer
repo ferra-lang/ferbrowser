@@ -5800,6 +5800,14 @@ fn web_image_fetch(vm: &mut JsVm, base: &Url, page_url: &str,
 // order and caps as the one-shot loader), then run scripts and
 // pump timers. The caller re-renders afterwards.
 pub fn web_page_load_finish(page: &mut WebPage, pump_budget_ms: i32) {
+    web_page_load_images(&mut *page);
+    web_page_load_scripts(page, pump_budget_ms);
+}
+
+// Images only (document order, same caps). The shell repaints between this
+// and web_page_load_scripts: scripts can run for seconds (google.com ~9 s),
+// and before the split the logo stayed a grey alt box for all of it.
+pub fn web_page_load_images(page: &mut WebPage) {
     if page.error.len() > 0 {
         return;
     }
@@ -5834,6 +5842,13 @@ pub fn web_page_load_finish(page: &mut WebPage, pump_budget_ms: i32) {
     page.img_decoded = stats[1];
     page.img_failed = stats[2];
     page.mixed_blocked += stats[4];
+}
+
+// Scripts and timers (second half of web_page_load_finish).
+pub fn web_page_load_scripts(page: &mut WebPage, pump_budget_ms: i32) {
+    if page.error.len() > 0 {
+        return;
+    }
     web_run_page(&mut page.vm, pump_budget_ms);
 }
 
