@@ -28,15 +28,8 @@
 
 mod win32;
 mod icondata;
+mod theme;
 
-const TAB_H: i32 = 34;
-
-const TOOL_H: i32 = 44;
-
-const CHROME_H: i32 = 78; // TAB_H + TOOL_H
-const STATUS_H: i32 = 22;
-
-const SCROLL_W: i32 = 12;
 
 const MAX_TABS: i32 = 8;
 
@@ -101,22 +94,6 @@ const VK_DOWN: i64 = 40; // 0x28
 const VK_F5: i64 = 116; // 0x74
 const VK_CONTROL: i64 = 17; // 0x11
 
-// Chrome colours, packed XRGB.
-const COL_CHROME: i64 = 14607338; // 0xDEE3EA
-const COL_CHROME_EDGE: i64 = 12174031; // 0xB9C2CF
-const COL_TAB: i64 = 13358046; // 0xCBD3DE
-const COL_TAB_ACTIVE: i64 = 16054009; // 0xF4F6F9
-const COL_TOOLBAR: i64 = 16054009; // 0xF4F6F9
-const COL_TEXT: i64 = 1779509; // 0x1B2735
-const COL_DIM: i64 = 7043209; // 0x6B7889
-const COL_ACCENT: i64 = 11749919; // 0xB34A1F
-const COL_FIELD: i64 = 16777215; // 0xFFFFFF
-const COL_FIELD_EDGE: i64 = 11450822; // 0xAEB9C6
-const COL_SELECT: i64 = 12441586; // 0xBDD7F2
-const COL_BUTTON: i64 = 15199474; // 0xE7ECF2
-const COL_SCROLL_TRACK: i64 = 14936303; // 0xE3E8EF
-const COL_SCROLL_THUMB: i64 = 11122374; // 0xA9B6C6
-const COL_STATUS: i64 = 15330803; // 0xE9EDF3
 
 struct Page {
     wp: ferbrowser::webhost::WebPage,
@@ -154,6 +131,18 @@ struct Shell {
     status: String,
     hover_href: String,
     last_title: String,
+    th: theme::Theme,
+    ico_key: Vec<String>, // icondata index: key / px / scale / byte offset
+    ico_px: Vec<i32>,
+    ico_sc: Vec<i32>,
+    ico_off: Vec<i32>,
+    ico_alpha: Vec<u8>,
+    hover_ui: i32, // sh_hit id under the mouse (0 = none)
+    loading: bool,
+    load_pct: i32,
+    load_t0: i64, // GetTickCount64 at load start
+    load_ms: i64, // duration of the last finished load
+    load_err: bool,
     // Packed buffers (see win32.fer header).
     fb: Vec<i64>,
     fb_w: i32,
@@ -269,6 +258,18 @@ fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
         status: String::from("Ready"),
         hover_href: String::from(""),
         last_title: String::from(""),
+        th: theme::th_light(),
+        ico_key: Vec::new(),
+        ico_px: Vec::new(),
+        ico_sc: Vec::new(),
+        ico_off: Vec::new(),
+        ico_alpha: Vec::new(),
+        hover_ui: 0,
+        loading: false,
+        load_pct: 0,
+        load_t0: 0,
+        load_ms: 0,
+        load_err: false,
         fb: win32::win_words_new(8),
         fb_w: 0,
         fb_h: 0,
@@ -463,6 +464,179 @@ fn sh_line(
     }
 }
 
+// ---- chrome drawing primitives (spec sections 3, 5, 6) ---------------
+
+// Pixel coverage 0..255 for signed distance d to a shape edge
+// (negative inside); one pixel wide ramp.
+fn sh_cov(d: f64) -> i32 {
+    let c = 0.5 - d;
+    if c <= 0.0 {
+        return 0;
+    }
+    if c >= 1.0 {
+        return 255;
+    }
+    return (c * 255.0) as i32;
+}
+
+// One r x r corner box at (bx, by); which: 0 tl, 1 tr, 2 bl, 3 br.
+fn sh_corner(sh: &mut Shell, bx: i32, by: i32, r: i32, which: i32, colour: i64) {
+    let ccx = if which == 0 || which == 2 { (bx + r) as f64 } else { bx as f64 };
+    let ccy = if which == 0 || which == 1 { (by + r) as f64 } else { by as f64 };
+    let rf = r as f64;
+    let mut j = 0;
+    while j < r {
+        let mut i = 0;
+        while i < r {
+            let dx = (bx + i) as f64 + 0.5 - ccx;
+            let dy = (by + j) as f64 + 0.5 - ccy;
+            let d = (dx * dx + dy * dy).sqrt() - rf;
+            let a = sh_cov(d);
+            if a > 0 {
+                sh_blend_px(&mut *sh, bx + i, by + j, colour, a);
+            }
+            i += 1;
+        }
+        j += 1;
+    }
+}
+
+// Filled rounded rect with antialiased corners; top_only keeps the
+// bottom corners square (tabs).
+fn sh_rrect(sh: &mut Shell, x: i32, y: i32, w: i32, h: i32, r: i32, colour: i64, top_only: bool) {
+    let mut rr = r;
+    if rr * 2 > w {
+        rr = w / 2;
+    }
+    if rr * 2 > h {
+        rr = h / 2;
+    }
+    let rb = if top_only { 0 } else { rr };
+    sh_fill_rect(&mut *sh, x, y + rr, w, h - rr - rb, colour);
+    sh_fill_rect(&mut *sh, x + rr, y, w - 2 * rr, rr, colour);
+    sh_corner(&mut *sh, x, y, rr, 0, colour);
+    sh_corner(&mut *sh, x + w - rr, y, rr, 1, colour);
+    if rb > 0 {
+        sh_fill_rect(&mut *sh, x + rr, y + h - rb, w - 2 * rr, rb, colour);
+        sh_corner(&mut *sh, x, y + h - rr, rr, 2, colour);
+        sh_corner(&mut *sh, x + w - rr, y + h - rr, rr, 3, colour);
+    }
+}
+
+// Rounded border of thickness t over a solid inner colour.
+fn sh_rring(sh: &mut Shell, x: i32, y: i32, w: i32, h: i32, r: i32, t: i32, ring: i64, inner: i64) {
+    sh_rrect(&mut *sh, x, y, w, h, r, ring, false);
+    sh_rrect(&mut *sh, x + t, y + t, w - 2 * t, h - 2 * t, r - t, inner, false);
+}
+
+fn sh_hex_val(c: i32) -> i32 {
+    if c >= 97 {
+        return c - 87;
+    }
+    if c >= 65 {
+        return c - 55;
+    }
+    return c - 48;
+}
+
+// Decode icondata (Lucide alpha bitmaps) once.
+fn sh_icons_load(sh: &mut Shell) {
+    let hex = icondata::ico_alpha_hex();
+    let mut a: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i + 1 < hex.len() {
+        a.push((sh_hex_val(hex[i] as i32) * 16 + sh_hex_val(hex[i + 1] as i32)) as u8);
+        i += 2;
+    }
+    sh.ico_alpha = a;
+    let idx = icondata::ico_index();
+    let mut start = 0;
+    let mut f = 0;
+    let mut num = 0;
+    let mut key = String::from("");
+    let mut px = 0;
+    let mut sc = 0;
+    i = 0;
+    while i <= idx.len() {
+        let c = if i < idx.len() { idx[i] as i32 } else { 59 };
+        if c == 58 || c == 59 {
+            if f == 0 {
+                key = ferbrowser::bytes::byt_substr(idx, start, i);
+            } else if f == 1 {
+                px = num;
+            } else if f == 2 {
+                sc = num;
+            } else {
+                sh.ico_key.push(key.clone());
+                sh.ico_px.push(px);
+                sh.ico_sc.push(sc);
+                sh.ico_off.push(num);
+            }
+            num = 0;
+            start = i + 1;
+            f = if c == 59 { 0 } else { f + 1 };
+        } else {
+            num = num * 10 + (c - 48);
+        }
+        i += 1;
+    }
+}
+
+// Draw a Lucide icon (spec size px at 100%) tinted with colour;
+// mul is opacity 0..255 (102 = the 40% disabled look).
+fn sh_icon(sh: &mut Shell, key: &str, size: i32, x: i32, y: i32, colour: i64, mul: i32) {
+    let mut k = 0;
+    let mut found = -1;
+    while k < sh.ico_key.len() {
+        if sh.ico_px[k] == size && sh.ico_sc[k] == 100 && sh.ico_key[k] == key {
+            found = k;
+            k = sh.ico_key.len();
+        }
+        k += 1;
+    }
+    if found < 0 {
+        return;
+    }
+    let off = sh.ico_off[found];
+    let mut j = 0;
+    while j < size {
+        let mut i = 0;
+        while i < size {
+            let a = (sh.ico_alpha[off + j * size + i] as i32) * mul / 255;
+            if a > 0 {
+                sh_blend_px(&mut *sh, x + i, y + j, colour, a);
+            }
+            i += 1;
+        }
+        j += 1;
+    }
+}
+
+// Loading spinner, 16px box at (x, y): 270 degree arc, 8 frames.
+fn sh_spinner(sh: &mut Shell, x: i32, y: i32, frame: i32, colour: i64) {
+    let gap = ((frame % 8) as f64) * 0.7853981633974483;
+    let gx = gap.cos();
+    let gy = gap.sin();
+    let mut j = 0;
+    while j < 16 {
+        let mut i = 0;
+        while i < 16 {
+            let dx = (i as f64) + 0.5 - 8.0;
+            let dy = (j as f64) + 0.5 - 8.0;
+            let dist = (dx * dx + dy * dy).sqrt();
+            // Skip the 90 degree gap centred on (gx, gy).
+            if dist > 0.5 && (dx * gx + dy * gy) / dist < 0.7071 {
+                let a = sh_cov((dist - 6.25).abs() - 0.85);
+                if a > 0 {
+                    sh_blend_px(&mut *sh, x + i, y + j, colour, a);
+                }
+            }
+            i += 1;
+        }
+        j += 1;
+    }
+}
+
 fn sh_text_w(
     font: &ferbrowser::font::Font,
     s: &str,
@@ -511,6 +685,21 @@ fn sh_text(
         let packed = ferbrowser::font::fnt_utf8_at(s, i);
         let cp = packed / 8;
         i += packed % 8;
+        // Inter atlas has no middle dot / en dash / em dash: draw them.
+        if cp == 183 || cp == 8211 || cp == 8212 {
+            let adv = ferbrowser::font::fnt_advance(font, cp, size, weight, 0);
+            let th = if size >= 14.0 { 2 } else { 1 };
+            if cp == 183 {
+                let dx = (pen + adv / 2.0 - (th as f64) / 2.0) as i32;
+                sh_fill_rect(&mut *sh, dx, baseline - (size * 0.38) as i32, th, th, colour);
+            } else {
+                let dw = (adv * 0.8) as i32;
+                let dx = (pen + adv * 0.1) as i32;
+                sh_fill_rect(&mut *sh, dx, baseline - (size * 0.33) as i32, dw, th, colour);
+            }
+            pen += adv;
+            continue;
+        }
         let g = ferbrowser::font::fnt_glyph(
             font,
             if cp == 160 {
@@ -1035,6 +1224,13 @@ fn sh_navigate_inner(
     sh.status = String::from("Loading ");
     sh.status.push_str(&url);
     sh.status.push_str(" ...");
+    sh.loading = true;
+    sh.load_err = false;
+    sh.load_pct = 10;
+    sh.load_t0 = win32::win_call0(sh.api.get_tick_count64);
+    sh.addr = url.clone();
+    sh.addr_focus = false;
+    sh.addr_select_all = false;
     sh.dirty = true;
     // Repaint the chrome with the loading status before
     // the synchronous load blocks the message loop.
@@ -1069,6 +1265,7 @@ fn sh_navigate_inner(
                 0,
             );
             base_status = detail;
+            sh.load_err = true;
         } else {
             early = true;
             if page.wp.final_url.len() > 0 {
@@ -1107,6 +1304,7 @@ fn sh_navigate_inner(
         );
     }
     sh_log_t(&*sh, "doc-css-done");
+    sh.load_pct = 45;
     let t = sh.active;
     sh.tab_url[t] = final_url.clone();
     sh.tab_scroll[t] = 0;
@@ -1120,6 +1318,7 @@ fn sh_navigate_inner(
     sh_render_active(&mut *sh, &mut *page, font);
     if early {
         sh.status = String::from("Loading images and scripts ...");
+        sh.load_pct = 70;
         sh_frame(&mut *sh, &*page, font);
         sh_log_t(&*sh, "first-paint");
         ferbrowser::webhost::web_page_load_finish(&mut page.wp, PUMP_MS);
@@ -1127,6 +1326,14 @@ fn sh_navigate_inner(
         sh_render_active(&mut *sh, &mut *page, font);
     }
     sh.status = sh_load_status(&*page, &base_status);
+    sh.loading = false;
+    sh.load_pct = 100;
+    sh.load_ms = win32::win_call0(sh.api.get_tick_count64) - sh.load_t0;
+    println!(
+        "ferbrowser: status {} ({} ms)",
+        sh.status.clone(),
+        sh.load_ms,
+    );
     println!(
         "ferbrowser: navigate {} title={}",
         final_url,
@@ -1465,9 +1672,248 @@ fn sh_viewport_click(
 // ---- chrome composition -------------------------------------------
 
 fn sh_tab_w(sh: &Shell) -> i32 {
-    let avail = sh.win_w - 12 - 36;
-    let w = avail / sh.tab_count - 4;
-    return sh_clamp(w, 84, 190);
+    let avail = sh.win_w - 8 - 4 - theme::NEWTAB_W - 8;
+    return sh_clamp(avail / sh.tab_count, theme::TAB_MIN_W, theme::TAB_MAX_W);
+}
+
+// Hit ids: 1..8 tab, 11..18 tab close, 20 new tab, 30 back,
+// 31 forward, 32 reload/stop, 33 address, 34 star,
+// 35 download, 36 menu, 0 nothing.
+fn sh_hit(sh: &Shell, x: i32, y: i32) -> i32 {
+    if y < theme::TAB_H {
+        if y < theme::TAB_TOP {
+            return 0;
+        }
+        let tw = sh_tab_w(sh);
+        let mut i = 0;
+        while i < sh.tab_count {
+            let tx = 8 + i * tw;
+            if x >= tx && x < tx + tw {
+                let cx = tx + tw - theme::TAB_PAD - theme::TAB_CLOSE;
+                if x >= cx && x < cx + theme::TAB_CLOSE {
+                    return 11 + i;
+                }
+                return 1 + i;
+            }
+            i += 1;
+        }
+        let px = 8 + sh.tab_count * tw + 4;
+        if x >= px && x < px + theme::NEWTAB_W && sh.tab_count < MAX_TABS {
+            return 20;
+        }
+        return 0;
+    }
+    if y < theme::CHROME_H {
+        let by = theme::TAB_H + 6;
+        if y < by || y >= by + theme::BTN {
+            return 0;
+        }
+        if x >= 8 && x < 40 {
+            return 30;
+        }
+        if x >= 44 && x < 76 {
+            return 31;
+        }
+        if x >= 80 && x < 112 {
+            return 32;
+        }
+        let ax = 120;
+        let aw = sh.win_w - 204;
+        if x >= ax && x < ax + aw {
+            if x >= ax + aw - 32 {
+                return 34;
+            }
+            return 33;
+        }
+        if x >= sh.win_w - 76 && x < sh.win_w - 44 {
+            return 35;
+        }
+        if x >= sh.win_w - 40 && x < sh.win_w - 8 {
+            return 36;
+        }
+    }
+    return 0;
+}
+
+// URL in the address bar: scheme and path dim (text2), host
+// in text. Returns the pen width.
+fn sh_draw_url(
+    sh: &mut Shell,
+    font: &ferbrowser::font::Font,
+    x: i32,
+    baseline: i32,
+    url: &str,
+    max_w: i32,
+    c_main: i64,
+    c_dim: i64,
+) -> i32 {
+    let mut se = 0;
+    let mut i = 0;
+    while i + 2 < url.len() {
+        if url[i] as i32 == 58 && url[i + 1] as i32 == 47 && url[i + 2] as i32 == 47 {
+            se = i + 3;
+            i = url.len();
+        }
+        i += 1;
+    }
+    let mut he = se;
+    while he < url.len() {
+        let c = url[he] as i32;
+        if c == 47 || c == 63 || c == 35 {
+            break;
+        }
+        he += 1;
+    }
+    let sch = ferbrowser::bytes::byt_substr(url, 0, se);
+    let host = ferbrowser::bytes::byt_substr(url, se, he);
+    let rest = ferbrowser::bytes::byt_substr(url, he, url.len());
+    let mut pen = x;
+    pen += sh_text(&mut *sh, font, pen, baseline, &sch, theme::fs_body(), theme::W_REG, c_dim);
+    pen += sh_text(&mut *sh, font, pen, baseline, &host, theme::fs_body(), theme::W_REG, c_main);
+    let rest_fit = sh_fit(font, &rest, theme::fs_body(), theme::W_REG, max_w - (pen - x));
+    pen += sh_text(&mut *sh, font, pen, baseline, &rest_fit, theme::fs_body(), theme::W_REG, c_dim);
+    return pen - x;
+}
+
+fn sh_tool_btn(sh: &mut Shell, id: i32, key: &str, x: i32, y: i32, colour: i64, enabled: bool) {
+    if enabled && sh.hover_ui == id {
+        let hv = sh.th.hover;
+        sh_rrect(&mut *sh, x, y, theme::BTN, theme::BTN, theme::R_BTN, hv, false);
+    }
+    sh_icon(&mut *sh, key, 20, x + 6, y + 6, colour, if enabled { 255 } else { 102 });
+}
+
+fn sh_compose_chrome(sh: &mut Shell, font: &ferbrowser::font::Font) {
+    let c_frame = sh.th.frame;
+    let c_text = sh.th.text;
+    let c_text2 = sh.th.text2;
+    let c_accent = sh.th.accent;
+    let c_border = sh.th.border;
+    let c_hover = sh.th.hover;
+    sh_fill_rect(&mut *sh, 0, 0, sh.win_w, theme::TAB_H, c_frame);
+    // Tab strip.
+    let tab_w = sh_tab_w(&*sh);
+    let tick = win32::win_call0(sh.api.get_tick_count64);
+    let mut i = 0;
+    while i < sh.tab_count {
+        let x = 8 + i * tab_w;
+        let active = i == sh.active;
+        let hov = sh.hover_ui == 1 + i || sh.hover_ui == 11 + i;
+        if active {
+            let c = sh.th.tab_active;
+            sh_rrect(&mut *sh, x, theme::TAB_TOP, tab_w, theme::TAB_ITEM_H, theme::R_TAB, c, true);
+        } else if hov {
+            let c = sh.th.tab_hover;
+            sh_rrect(&mut *sh, x, theme::TAB_TOP, tab_w, theme::TAB_ITEM_H, theme::R_TAB, c, true);
+        }
+        let nxt_hot = i + 1 == sh.active || sh.hover_ui == 2 + i || sh.hover_ui == 12 + i;
+        if !active && !hov && !nxt_hot && i + 1 < sh.tab_count {
+            sh_fill_rect(&mut *sh, x + tab_w - 1, theme::TAB_TOP + 8, 1, 16, c_border);
+        }
+        let ty = theme::TAB_TOP + 8;
+        if active && sh.loading {
+            sh_spinner(&mut *sh, x + theme::TAB_PAD, ty, ((tick / 110) % 8) as i32, c_accent);
+        } else {
+            let c = if active { c_accent } else { c_text2 };
+            sh_icon(&mut *sh, "page", 16, x + theme::TAB_PAD, ty, c, 255);
+        }
+        let mut title = sh.tab_title[i].clone();
+        if title.len() == 0 {
+            title = if active && sh.loading { String::from("Đang tải...") } else { String::from("Tab mới") };
+        }
+        let label = sh_fit(font, &title, theme::fs_body(), theme::W_REG, tab_w - 72);
+        let tc = if active { c_text } else { c_text2 };
+        let _w = sh_text(&mut *sh, font, x + 36, theme::TAB_TOP + 21, &label, theme::fs_body(), theme::W_REG, tc);
+        let cx = x + tab_w - theme::TAB_PAD - theme::TAB_CLOSE;
+        let cy = theme::TAB_TOP + 6;
+        let chov = sh.hover_ui == 11 + i;
+        if chov {
+            sh_rrect(&mut *sh, cx, cy, theme::TAB_CLOSE, theme::TAB_CLOSE, theme::R_CHIP, c_hover, false);
+        }
+        sh_icon(&mut *sh, "close", 12, cx + 4, cy + 4, if chov { c_text } else { c_text2 }, 255);
+        i += 1;
+    }
+    if sh.tab_count < MAX_TABS {
+        let x = 8 + sh.tab_count * tab_w + 4;
+        if sh.hover_ui == 20 {
+            sh_rrect(&mut *sh, x, theme::TAB_TOP, 32, 32, theme::R_BTN, c_hover, false);
+        }
+        sh_icon(&mut *sh, "plus", 16, x + 8, theme::TAB_TOP + 8, c_text2, 255);
+    }
+    // Toolbar.
+    let c_toolbar = sh.th.toolbar;
+    sh_fill_rect(&mut *sh, 0, theme::TAB_H, sh.win_w, theme::TOOL_H, c_toolbar);
+    sh_fill_rect(&mut *sh, 0, theme::CHROME_H - 1, sh.win_w, 1, c_border);
+    let t = sh.active;
+    let can_back = sh.hist_pos[t] > 0;
+    let can_fwd = sh.hist_pos[t] < sh.hist_len[t] - 1;
+    let by = theme::TAB_H + 6;
+    sh_tool_btn(&mut *sh, 30, "back", 8, by, c_text, can_back);
+    sh_tool_btn(&mut *sh, 31, "forward", 44, by, c_text, can_fwd);
+    sh_tool_btn(&mut *sh, 32, if sh.loading { "stop" } else { "reload" }, 80, by, c_text, true);
+    sh_tool_btn(&mut *sh, 35, "download", sh.win_w - 76, by, c_text, false);
+    sh_tool_btn(&mut *sh, 36, "menu", sh.win_w - 40, by, c_text, false);
+    // Address bar.
+    let ax = 120;
+    let aw = sh.win_w - 204;
+    let url_now = sh.tab_url[t].clone();
+    let is_https = sh_starts_with(&url_now, "https://");
+    let is_http = sh_starts_with(&url_now, "http://");
+    let bad = sh.load_err || is_http;
+    let focus = sh.addr_focus;
+    let c_field = sh.th.field;
+    if focus {
+        let ff = sh.th.field_focus;
+        sh_rring(&mut *sh, ax, by, aw, theme::ADDR_H, theme::R_FIELD, 2, c_accent, ff);
+    } else if bad {
+        let ce = sh.th.error;
+        sh_rring(&mut *sh, ax, by, aw, theme::ADDR_H, theme::R_FIELD, 1, ce, c_field);
+    } else if sh.hover_ui == 33 || sh.hover_ui == 34 {
+        sh_rring(&mut *sh, ax, by, aw, theme::ADDR_H, theme::R_FIELD, 1, c_border, c_field);
+    } else {
+        sh_rrect(&mut *sh, ax, by, aw, theme::ADDR_H, theme::R_FIELD, c_field, false);
+    }
+    let base = by + 20;
+    if focus {
+        let shown = sh_tail_fit(font, &sh.addr.clone(), theme::fs_body(), theme::W_REG, aw - 24);
+        let tw0 = sh_text_w(font, &shown, theme::fs_body(), theme::W_REG);
+        if sh.addr_select_all {
+            let cs = sh.th.select;
+            sh_fill_rect(&mut *sh, ax + 12, by + 7, tw0, 18, cs);
+        }
+        let tw = sh_text(&mut *sh, font, ax + 12, base, &shown, theme::fs_body(), theme::W_REG, c_text);
+        if !sh.addr_select_all && sh.caret_on {
+            sh_fill_rect(&mut *sh, ax + 12 + tw, by + 8, 1, 16, c_text);
+        }
+    } else {
+        let mut tx = ax + 36;
+        if sh.loading {
+            sh_icon(&mut *sh, "retry", 16, ax + 12, by + 8, c_accent, 255);
+        } else if bad {
+            let ce = sh.th.error;
+            sh_icon(&mut *sh, "warn", 16, ax + 12, by + 8, ce, 255);
+            let chip = "Không an toàn";
+            let cw = sh_text_w(font, chip, theme::fs_small(), theme::W_SEMI) + 16;
+            let es = sh.th.error_soft;
+            sh_rrect(&mut *sh, ax + 36, by + 6, cw, 20, theme::R_CHIP, es, false);
+            let _c = sh_text(&mut *sh, font, ax + 44, by + 20, chip, theme::fs_small(), theme::W_SEMI, ce);
+            tx = ax + 36 + cw + 8;
+        } else if is_https {
+            let cs = sh.th.secure;
+            sh_icon(&mut *sh, "lock", 16, ax + 12, by + 8, cs, 255);
+        } else {
+            sh_icon(&mut *sh, "shield", 16, ax + 12, by + 8, c_text2, 255);
+        }
+        let shown = sh.addr.clone();
+        let _u = sh_draw_url(&mut *sh, font, tx, base, &shown, ax + aw - 36 - tx, c_text, c_text2);
+        if sh.loading {
+            sh_icon(&mut *sh, "close", 16, ax + aw - 28, by + 8, c_text2, 255);
+            let pw = (aw - 8) * sh.load_pct / 100;
+            sh_fill_rect(&mut *sh, ax + 4, by + 30, pw, 2, c_accent);
+        } else {
+            sh_icon(&mut *sh, "star", 16, ax + aw - 28, by + 8, c_text2, 102);
+        }
+    }
 }
 
 fn sh_compose(
@@ -1476,191 +1922,20 @@ fn sh_compose(
     font: &ferbrowser::font::Font,
 ) {
     sh_fb_resize(&mut *sh, sh.win_w, sh.win_h);
-    sh_fill_rect(&mut *sh, 0, 0, sh.win_w, sh.win_h, COL_CHROME);
-    // Tab strip.
-    let tab_w = sh_tab_w(&*sh);
-    let mut i = 0;
-    while i < sh.tab_count {
-        let x = 6 + i * (tab_w + 4);
-        let bg = if i == sh.active {
-            COL_TAB_ACTIVE
-        } else {
-            COL_TAB
-        };
-        sh_fill_rect(&mut *sh, x, 5, tab_w, TAB_H - 5, bg);
-        sh_rect(
-            &mut *sh,
-            x,
-            5,
-            tab_w,
-            TAB_H - 5,
-            COL_CHROME_EDGE,
-        );
-        let label = sh_fit(
-            font,
-            &sh.tab_title[i].clone(),
-            13.0,
-            400,
-            tab_w - 34,
-        );
-        let _w = sh_text(
-            &mut *sh,
-            font,
-            x + 10,
-            24,
-            &label,
-            13.0,
-            400,
-            COL_TEXT,
-        );
-        let _x = sh_text(
-            &mut *sh,
-            font,
-            x + tab_w - 18,
-            24,
-            "x",
-            13.0,
-            400,
-            COL_DIM,
-        );
-        i += 1;
-    }
-    if sh.tab_count < MAX_TABS {
-        let x = 6 + sh.tab_count * (tab_w + 4);
-        sh_fill_rect(&mut *sh, x, 5, 28, TAB_H - 5, COL_TAB);
-        sh_rect(&mut *sh, x, 5, 28, TAB_H - 5, COL_CHROME_EDGE);
-        let _p = sh_text(
-            &mut *sh,
-            font,
-            x + 9,
-            25,
-            "+",
-            16.0,
-            400,
-            COL_TEXT,
-        );
-    }
-    // Toolbar.
-    sh_fill_rect(
-        &mut *sh,
-        0,
-        TAB_H,
-        sh.win_w,
-        TOOL_H,
-        COL_TOOLBAR,
-    );
-    sh_fill_rect(
-        &mut *sh,
-        0,
-        CHROME_H - 1,
-        sh.win_w,
-        1,
-        COL_CHROME_EDGE,
-    );
+    sh_compose_chrome(&mut *sh, font);
     let t = sh.active;
-    let can_back = sh.hist_pos[t] > 0;
-    let can_fwd = sh.hist_pos[t] < sh.hist_len[t] - 1;
-    let by = TAB_H + 6;
-    let mut b = 0;
-    while b < 4 {
-        let x = 8 + b * 40;
-        sh_fill_rect(&mut *sh, x, by, 36, 32, COL_BUTTON);
-        sh_rect(&mut *sh, x, by, 36, 32, COL_FIELD_EDGE);
-        b += 1;
-    }
-    let back_col = if can_back {
-        COL_TEXT
-    } else {
-        COL_DIM
-    };
-    let fwd_col = if can_fwd {
-        COL_TEXT
-    } else {
-        COL_DIM
-    };
-    // Back / forward chevrons.
-    sh_line(&mut *sh, 30, by + 8, 20, by + 16, back_col);
-    sh_line(&mut *sh, 20, by + 16, 30, by + 24, back_col);
-    sh_line(&mut *sh, 58, by + 8, 68, by + 16, fwd_col);
-    sh_line(&mut *sh, 68, by + 16, 58, by + 24, fwd_col);
-    // Reload: octagon arc + arrowhead.
-    let cx = 106;
-    let cy = by + 16;
-    sh_line(&mut *sh, cx - 3, cy - 9, cx + 5, cy - 9, COL_TEXT);
-    sh_line(&mut *sh, cx + 5, cy - 9, cx + 9, cy - 4, COL_TEXT);
-    sh_line(&mut *sh, cx + 9, cy - 4, cx + 9, cy + 5, COL_TEXT);
-    sh_line(&mut *sh, cx + 9, cy + 5, cx + 4, cy + 9, COL_TEXT);
-    sh_line(&mut *sh, cx + 4, cy + 9, cx - 5, cy + 9, COL_TEXT);
-    sh_line(&mut *sh, cx - 5, cy + 9, cx - 9, cy + 4, COL_TEXT);
-    sh_line(&mut *sh, cx - 9, cy + 4, cx - 9, cy - 5, COL_TEXT);
-    sh_line(&mut *sh, cx - 9, cy - 5, cx - 3, cy - 9, COL_TEXT);
-    sh_line(&mut *sh, cx - 3, cy - 13, cx - 3, cy - 5, COL_TEXT);
-    sh_line(&mut *sh, cx - 7, cy - 9, cx + 1, cy - 9, COL_TEXT);
-    // Home: roof + walls.
-    let hx = 146;
-    sh_line(&mut *sh, hx - 10, cy + 1, hx, cy - 9, COL_TEXT);
-    sh_line(&mut *sh, hx, cy - 9, hx + 10, cy + 1, COL_TEXT);
-    sh_rect(&mut *sh, hx - 7, cy, 14, 10, COL_TEXT);
-    // Address bar.
-    let addr_x = 172;
-    let addr_w = sh.win_w - addr_x - 12;
-    sh_fill_rect(&mut *sh, addr_x, by, addr_w, 32, COL_FIELD);
-    let edge = if sh.addr_focus {
-        COL_ACCENT
-    } else {
-        COL_FIELD_EDGE
-    };
-    sh_rect(&mut *sh, addr_x, by, addr_w, 32, edge);
-    let shown = sh_tail_fit(
-        font,
-        &sh.addr.clone(),
-        14.0,
-        400,
-        addr_w - 20,
-    );
-    if sh.addr_focus && sh.addr_select_all {
-        let tw = sh_text_w(font, &shown, 14.0, 400);
-        sh_fill_rect(
-            &mut *sh,
-            addr_x + 8,
-            by + 5,
-            tw + 4,
-            22,
-            COL_SELECT,
-        );
-    }
-    let tw = sh_text(
-        &mut *sh,
-        font,
-        addr_x + 10,
-        by + 21,
-        &shown,
-        14.0,
-        400,
-        COL_TEXT,
-    );
-    if sh.addr_focus && !sh.addr_select_all && sh.caret_on {
-        sh_fill_rect(
-            &mut *sh,
-            addr_x + 11 + tw,
-            by + 6,
-            2,
-            20,
-            COL_TEXT,
-        );
-    }
     // Page raster.
     if page.px.len() >= sh.vp_w * sh.vp_h {
         let mut y = 0;
         while y < sh.vp_h {
-            let row_start = (CHROME_H + y) * sh.fb_w;
+            let row_start = (theme::CHROME_H + y) * sh.fb_w;
             let src_row = y * sh.vp_w;
             let mut x = 0;
             if (row_start + x) % 2 == 1 && x < sh.vp_w {
                 sh_px(
                     &mut *sh,
                     x,
-                    CHROME_H + y,
+                    theme::CHROME_H + y,
                     page.px[src_row + x] as i64,
                 );
                 x += 1;
@@ -1675,7 +1950,7 @@ fn sh_compose(
                 sh_px(
                     &mut *sh,
                     x,
-                    CHROME_H + y,
+                    theme::CHROME_H + y,
                     page.px[src_row + x] as i64,
                 );
             }
@@ -1685,94 +1960,50 @@ fn sh_compose(
         sh_fill_rect(
             &mut *sh,
             0,
-            CHROME_H,
+            theme::CHROME_H,
             sh.vp_w,
             sh.vp_h,
             16777215,
         );
     }
     // Scrollbar.
-    let sb_x = sh.win_w - SCROLL_W;
-    sh_fill_rect(
-        &mut *sh,
-        sb_x,
-        CHROME_H,
-        SCROLL_W,
-        sh.vp_h,
-        COL_SCROLL_TRACK,
-    );
+    let sb_x = sh.win_w - theme::SCROLL_W;
+    let c_track = sh.th.frame;
+    sh_fill_rect(&mut *sh, sb_x, theme::CHROME_H, theme::SCROLL_W, sh.vp_h, c_track);
     if page.page_h > sh.vp_h {
         let mut thumb_h = sh.vp_h * sh.vp_h / page.page_h;
         if thumb_h < 24 {
             thumb_h = 24;
         }
         let max_scroll = page.page_h - sh.vp_h;
-        let thumb_y = CHROME_H + (sh.vp_h - thumb_h) * sh.tab_scroll[t] / max_scroll;
-        sh_fill_rect(
-            &mut *sh,
-            sb_x + 2,
-            thumb_y,
-            SCROLL_W - 4,
-            thumb_h,
-            COL_SCROLL_THUMB,
-        );
+        let thumb_y = theme::CHROME_H + (sh.vp_h - thumb_h) * sh.tab_scroll[t] / max_scroll;
+        let c_thumb = sh.th.scroll_thumb;
+        sh_rrect(&mut *sh, sb_x + 2, thumb_y, theme::SCROLL_W - 4, thumb_h, 4, c_thumb, false);
     }
-    // Status bar.
-    let status_y = sh.win_h - STATUS_H;
-    sh_fill_rect(
-        &mut *sh,
-        0,
-        status_y,
-        sh.win_w,
-        STATUS_H,
-        COL_STATUS,
-    );
-    sh_fill_rect(
-        &mut *sh,
-        0,
-        status_y,
-        sh.win_w,
-        1,
-        COL_CHROME_EDGE,
-    );
-    let status_text = if sh.hover_href.len() > 0 {
-        sh.hover_href.clone()
-    } else {
-        sh.status.clone()
-    };
-    let fitted = sh_fit(
-        font,
-        &status_text,
-        12.0,
-        400,
-        sh.win_w - 140,
-    );
-    let _s = sh_text(
-        &mut *sh,
-        font,
-        10,
-        status_y + 15,
-        &fitted,
-        12.0,
-        400,
-        COL_TEXT,
-    );
-    if page.page_h > sh.vp_h {
-        let pct = sh.tab_scroll[t] * 100 / (page.page_h - sh.vp_h);
-        let mut right = sh_i32_string(pct);
-        right.push_str("%");
-        let rw = sh_text_w(font, &right, 12.0, 400);
-        let _r = sh_text(
-            &mut *sh,
-            font,
-            sh.win_w - 10 - rw,
-            status_y + 15,
-            &right,
-            12.0,
-            400,
-            COL_DIM,
-        );
+    // Status bar: hover URL, else load state + load time; zoom right.
+    let status_y = sh.win_h - theme::STATUS_H;
+    let c_page = sh.th.page;
+    let c_border = sh.th.border;
+    let c_text2 = sh.th.text2;
+    sh_fill_rect(&mut *sh, 0, status_y, sh.win_w, theme::STATUS_H, c_page);
+    sh_fill_rect(&mut *sh, 0, status_y, sh.win_w, 1, c_border);
+    let mut status_text = sh.hover_href.clone();
+    if status_text.len() == 0 {
+        if sh.loading {
+            status_text = String::from("Đang tải...");
+        } else if sh.load_err || sh.load_ms <= 0 {
+            status_text = sh.status.clone();
+        } else {
+            status_text = String::from("Đã tải xong · ");
+            status_text.push_str(&sh_i32_string(sh.load_ms as i32));
+            status_text.push_str(" ms");
+        }
     }
+    let zoom = "100%";
+    let zw = sh_text_w(font, zoom, theme::fs_small(), theme::W_REG);
+    let fitted = sh_fit(font, &status_text, theme::fs_small(), theme::W_REG, sh.win_w - 2 * theme::STATUS_PAD - zw - 16);
+    let _s = sh_text(&mut *sh, font, theme::STATUS_PAD, status_y + 16, &fitted, theme::fs_small(), theme::W_REG, c_text2);
+    let _z = sh_text(&mut *sh, font, sh.win_w - theme::STATUS_PAD - zw, status_y + 16, zoom, theme::fs_small(), theme::W_REG, c_text2);
 }
 
 // UI thread: blit the app thread's last published framebuffer
@@ -2002,8 +2233,8 @@ fn sh_read_client(sh: &mut Shell) {
             sh.win_h = bottom as i32;
         }
     }
-    sh.vp_w = sh.win_w - SCROLL_W;
-    sh.vp_h = sh.win_h - CHROME_H - STATUS_H;
+    sh.vp_w = sh.win_w - theme::SCROLL_W;
+    sh.vp_h = sh.win_h - theme::CHROME_H - theme::STATUS_H;
     if sh.vp_w < 50 {
         sh.vp_w = 50;
     }
@@ -2024,8 +2255,8 @@ fn sh_apply_resize(
     }
     sh.win_w = w;
     sh.win_h = h;
-    sh.vp_w = w - SCROLL_W;
-    sh.vp_h = h - CHROME_H - STATUS_H;
+    sh.vp_w = w - theme::SCROLL_W;
+    sh.vp_h = h - theme::CHROME_H - theme::STATUS_H;
     if sh.vp_w < 50 {
         sh.vp_w = 50;
     }
@@ -2054,67 +2285,24 @@ fn sh_on_click(
     y: i32,
 ) -> bool {
     let _focus = win32::win_call1(sh.api.set_focus, sh.hwnd);
-    if y < TAB_H {
-        let tab_w = sh_tab_w(&*sh);
-        let mut i = 0;
-        while i < sh.tab_count {
-            let tx = 6 + i * (tab_w + 4);
-            if x >= tx && x < tx + tab_w {
-                if x >= tx + tab_w - 22 {
-                    return sh_close_tab(
-                        &mut *sh,
-                        &mut *page,
-                        font,
-                        i,
-                    );
-                }
-                sh_switch_tab(&mut *sh, &mut *page, font, i);
-                return true;
-            }
-            i += 1;
+    if y < theme::CHROME_H {
+        let id = sh_hit(&*sh, x, y);
+        if id >= 11 && id <= 18 {
+            return sh_close_tab(&mut *sh, &mut *page, font, id - 11);
         }
-        let px = 6 + sh.tab_count * (tab_w + 4);
-        if x >= px && x < px + 28 && sh.tab_count < MAX_TABS {
+        if id >= 1 && id <= 8 {
+            sh_switch_tab(&mut *sh, &mut *page, font, id - 1);
+        } else if id == 20 {
             sh_new_tab(&mut *sh, &mut *page, font, "about:home");
-        }
-        return true;
-    }
-    if y < CHROME_H {
-        let by = TAB_H + 6;
-        if y >= by && y < by + 32 {
-            if x >= 8 && x < 44 {
-                sh_go_back(&mut *sh, &mut *page, font);
-                return true;
-            }
-            if x >= 48 && x < 84 {
-                sh_go_forward(&mut *sh, &mut *page, font);
-                return true;
-            }
-            if x >= 88 && x < 124 {
-                let url = sh.tab_url[sh.active].clone();
-                sh_navigate(
-                    &mut *sh,
-                    &mut *page,
-                    font,
-                    &url,
-                    false,
-                );
-                return true;
-            }
-            if x >= 128 && x < 164 {
-                sh_navigate(
-                    &mut *sh,
-                    &mut *page,
-                    font,
-                    "about:home",
-                    true,
-                );
-                return true;
-            }
-            if x >= 172 && x < sh.win_w - 12 {
-                sh_focus_addr(&mut *sh);
-                return true;
-            }
+        } else if id == 30 {
+            sh_go_back(&mut *sh, &mut *page, font);
+        } else if id == 31 {
+            sh_go_forward(&mut *sh, &mut *page, font);
+        } else if id == 32 {
+            let url = sh.tab_url[sh.active].clone();
+            sh_navigate(&mut *sh, &mut *page, font, &url, false);
+        } else if id == 33 || id == 34 {
+            sh_focus_addr(&mut *sh);
         }
         return true;
     }
@@ -2125,8 +2313,8 @@ fn sh_on_click(
         sh.addr = sh.tab_url[sh.active].clone();
         sh.dirty = true;
     }
-    if y >= CHROME_H && y < sh.win_h - STATUS_H {
-        if x >= sh.win_w - SCROLL_W {
+    if y >= theme::CHROME_H && y < sh.win_h - theme::STATUS_H {
+        if x >= sh.win_w - theme::SCROLL_W {
             // Scrollbar: page toward the click.
             if page.page_h > sh.vp_h {
                 let max_scroll = page.page_h - sh.vp_h;
@@ -2134,7 +2322,7 @@ fn sh_on_click(
                 if thumb_h < 24 {
                     thumb_h = 24;
                 }
-                let thumb_y = CHROME_H + (sh.vp_h - thumb_h) * sh.tab_scroll[sh.active] / max_scroll;
+                let thumb_y = theme::CHROME_H + (sh.vp_h - thumb_h) * sh.tab_scroll[sh.active] / max_scroll;
                 if y < thumb_y {
                     sh_scroll_to(
                         &mut *sh,
@@ -2158,7 +2346,7 @@ fn sh_on_click(
             &mut *page,
             font,
             x,
-            y - CHROME_H,
+            y - theme::CHROME_H,
         );
     }
     return true;
@@ -2203,6 +2391,11 @@ fn sh_on_key(
     }
     if sys && vk == VK_LEFT {
         sh_go_back(&mut *sh, &mut *page, font);
+        return true;
+    }
+    if sys && vk == VK_HOME {
+        // Alt+Home: the toolbar Home button is gone (spec); keep the shortcut.
+        sh_navigate(&mut *sh, &mut *page, font, "about:home", true);
         return true;
     }
     if sys && vk == VK_RIGHT {
@@ -2375,13 +2568,18 @@ fn sh_handle_message(
         if tick - sh.last_hover_tick >= 40 {
             sh.last_hover_tick = tick;
             let mut href = String::from("");
-            if y >= CHROME_H && y < sh.win_h - STATUS_H && x >= 0 && x < sh.vp_w {
+            if y >= theme::CHROME_H && y < sh.win_h - theme::STATUS_H && x >= 0 && x < sh.vp_w {
                 href = sh_link_at(
                     &*sh,
                     &*page,
                     x,
-                    y - CHROME_H,
+                    y - theme::CHROME_H,
                 );
+            }
+            let hid = sh_hit(&*sh, x, y);
+            if hid != sh.hover_ui {
+                sh.hover_ui = hid;
+                sh.dirty = true;
             }
             if href != sh.hover_href {
                 sh.hover_href = href;
@@ -2448,6 +2646,7 @@ fn sh_app_main(shared: i64) -> i32 {
     sh_read_client(&mut sh);
     println!("ferbrowser: load font");
     let font = ferbrowser::font::fnt_load();
+    sh_icons_load(&mut sh);
     // First PeekMessage creates this thread's message queue;
     // only then may the UI thread PostThreadMessage to us.
     let _q = win32::win_call5(
@@ -2462,8 +2661,14 @@ fn sh_app_main(shared: i64) -> i32 {
     win32::win_poke_u64(shared + SH_TID, tid);
     let args = std::env::args();
     let mut start_url = String::from("https://example.com/");
-    if args.len() > 1 {
-        start_url = args[1].clone();
+    let mut ai = 1;
+    while ai < args.len() {
+        if args[ai] == "--dark" {
+            sh.th = theme::th_dark();
+        } else {
+            start_url = args[ai].clone();
+        }
+        ai += 1;
     }
     let mut page = sh_page_blank(sh.vp_w, sh.vp_h);
     sh_frame(&mut sh, &page, &font);

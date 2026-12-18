@@ -1,0 +1,141 @@
+// theme — every colour, size, spacing and radius of the shell chrome, in
+// one place. Source: ferbrowser-ui/spec.md sections 1-4 (light / dark).
+// Colours are 0xRRGGBB; sizes are CSS px at 100% (HiDPI scales them later).
+
+// ---- sizes (spec section 4) -----------------------------------------
+pub const TAB_H: i32 = 40; // tab strip
+pub const TAB_ITEM_H: i32 = 32; // one tab; 8px above, 0 below
+pub const TAB_TOP: i32 = 8;
+pub const TAB_MIN_W: i32 = 120;
+pub const TAB_MAX_W: i32 = 240;
+pub const TAB_PAD: i32 = 12;
+pub const TAB_CLOSE: i32 = 20; // hit area; icon is 12
+pub const NEWTAB_W: i32 = 32;
+pub const TOOL_H: i32 = 44;
+pub const CHROME_H: i32 = 84; // TAB_H + TOOL_H
+pub const TOOL_PAD: i32 = 8;
+pub const BTN: i32 = 32; // icon button, icon 20
+pub const ADDR_H: i32 = 32;
+pub const ADDR_PAD: i32 = 12;
+pub const STATUS_H: i32 = 24;
+pub const STATUS_PAD: i32 = 12;
+pub const SCROLL_W: i32 = 12;
+
+// ---- spacing scale (spec section 3) ---------------------------------
+pub const SP_1: i32 = 4;
+pub const SP_2: i32 = 8;
+pub const SP_3: i32 = 12;
+pub const SP_4: i32 = 16;
+pub const SP_5: i32 = 24;
+pub const SP_6: i32 = 32;
+
+// ---- radii ----------------------------------------------------------
+pub const R_TAB: i32 = 8;
+pub const R_BTN: i32 = 6;
+pub const R_FIELD: i32 = 8;
+pub const R_MENU: i32 = 8;
+pub const R_CHIP: i32 = 4;
+
+// ---- type (spec section 2); Inter is scaled from the 13px atlas ------
+pub fn fs_small() -> f64 { return 12.0; } // status bar, shortcuts, chip
+pub fn fs_body() -> f64 { return 13.0; } // tab title, address, menu rows
+pub fn fs_panel() -> f64 { return 14.0; } // panel titles, page buttons
+pub fn fs_title() -> f64 { return 24.0; } // internal page titles
+pub const W_REG: i32 = 400;
+pub const W_MED: i32 = 500;
+pub const W_SEMI: i32 = 600;
+
+pub struct Theme {
+    dark: bool,
+    frame: i64,
+    tab_hover: i64,
+    tab_active: i64,
+    toolbar: i64,
+    page: i64,
+    raised: i64,
+    field: i64,
+    field_focus: i64,
+    hover: i64,
+    pressed: i64,
+    border: i64,
+    text: i64,
+    text2: i64,
+    accent: i64,
+    accent_hover: i64,
+    on_accent: i64,
+    accent_soft: i64,
+    select: i64,
+    secure: i64,
+    error: i64,
+    error_soft: i64,
+    find_hit: i64,
+    find_current: i64,
+    paused: i64,
+    close_hover: i64,
+    // Not in the spec colour table: scrollbar thumb (track is `frame`).
+    scroll_thumb: i64,
+}
+
+pub fn th_light() -> Theme {
+    return Theme {
+        dark: false,
+        frame: 15264751, // #E8EBEF
+        tab_hover: 14541287, // #DDE1E7
+        tab_active: 16777215, // #FFFFFF
+        toolbar: 16777215, // #FFFFFF
+        page: 16251130, // #F7F8FA
+        raised: 16777215, // #FFFFFF
+        field: 15856630, // #F1F3F6
+        field_focus: 16777215, // #FFFFFF
+        hover: 15856630, // #F1F3F6
+        pressed: 14936044, // #E3E7EC
+        border: 14015201, // #D5DAE1
+        text: 1779509, // #1B2735
+        text2: 5990520, // #5B6878
+        accent: 11749919, // #B34A1F
+        accent_hover: 10108698, // #9A3F1A
+        on_accent: 16777215, // #FFFFFF
+        accent_soft: 16510438, // #FBEDE6
+        select: 16177612, // #F6D9CC
+        secure: 3046706, // #2E7D32
+        error: 12986408, // #C62828
+        error_soft: 16641260, // #FDECEC
+        find_hit: 16639913, // #FDE7A9
+        find_current: 15763290, // #F0875A
+        paused: 10134964, // #9AA5B4
+        close_hover: 12856092, // #C42B1C
+        scroll_thumb: 12042186, // #B7BFCA
+    };
+}
+
+pub fn th_dark() -> Theme {
+    return Theme {
+        dark: true,
+        frame: 1382687, // #15191F
+        tab_hover: 2040875, // #1F242B
+        tab_active: 2304305, // #232931
+        toolbar: 2304305, // #232931
+        page: 1777703, // #1B2027
+        raised: 2765114, // #2A313A
+        field: 2765114, // #2A313A
+        field_focus: 1777703, // #1B2027
+        hover: 3291716, // #323A44
+        pressed: 3818318, // #3A434E
+        border: 3686732, // #38414C
+        text: 15133424, // #E6EAF0
+        text2: 10134964, // #9AA5B4
+        accent: 15763290, // #F0875A
+        accent_hover: 16030322, // #F49A72
+        on_accent: 1382687, // #15191F
+        accent_soft: 3811874, // #3A2A22
+        select: 5913130, // #5A3A2A
+        secure: 6078602, // #5CC08A
+        error: 15690603, // #EF6B6B
+        error_soft: 3809830, // #3A2226
+        find_hit: 5917214, // #5A4A1E
+        find_current: 15763290, // #F0875A
+        paused: 10134964, // #9AA5B4
+        close_hover: 12856092, // #C42B1C
+        scroll_thumb: 4871521, // #4A5561
+    };
+}
