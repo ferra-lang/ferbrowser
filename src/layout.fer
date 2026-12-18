@@ -797,6 +797,10 @@ fn lay_pref_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &
                 } else if kind == 2 && cs.display[child] != 2 {
                     if cs.position[child] == 2 || cs.position[child] == 3 {
                         // out of flow: no contribution
+                    } else if doc.names[child] == "br" {
+                        // forced break: the line so far is a finished candidate
+                        if inline_w > best { best = inline_w; }
+                        inline_w = 0.0;
                     } else if lay_block_level(cs, child) && cs.float_kind[child] == 0 {
                         if inline_w > best { best = inline_w; }
                         inline_w = 0.0;
@@ -859,12 +863,16 @@ fn lay_pref_inline_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, 
         return 0.0;
     }
     let mut sum = 0.0;
+    let mut widest = 0.0; // finished lines before a <br>
     let mut child = doc.first_child[node];
     while child >= 0 {
         if doc.kinds[child] == 3 {
             sum += lay_pref_text_width(doc, cs, font, child);
         } else if doc.kinds[child] == 2 && cs.display[child] != 2 {
-            if lay_is_replaced(doc, child) || cs.display[child] == 3 {
+            if doc.names[child] == "br" {
+                if sum > widest { widest = sum; }
+                sum = 0.0;
+            } else if lay_is_replaced(doc, child) || cs.display[child] == 3 {
                 let ce = lay_edges(cs, child, 0.0);
                 sum += lay_pref_width(&mut *lay, doc, cs, font, child, depth + 1)
                     + ce.pl + ce.pr + ce.bl + ce.br + ce.ml + ce.mr;
@@ -876,6 +884,7 @@ fn lay_pref_inline_width(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, 
         }
         child = doc.next_sibling[child];
     }
+    if widest > sum { return widest; }
     return sum;
 }
 
@@ -4927,4 +4936,15 @@ fn lay_table_percent_cols_centered_in_center() {
     assert!(lay_near(lay.w[a], 252.5) && lay_near(lay.w[c], 252.5));
     assert!(lay_near(lay.x[b], 95.0 + 252.5));
     assert!(lay_near(lay.x[c], 95.0 + 252.5 + 505.0));
+}
+
+#[test]
+fn lay_pref_width_stops_at_br() {
+    // max-content is the widest line, not the sum of lines split by <br>
+    let doc = html_parse("<html><head><style>body{margin:0}</style></head><body><div id=d style=\"display:inline-block\"><span style=\"display:inline-block;width:100px\">a</span><br><span style=\"display:inline-block;width:80px\">b</span></div></body></html>");
+    let cs = sty_compute(&doc, 800.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 800.0, 600.0);
+    let d = lay_box_for_node(&lay, dom_by_id(&doc, "d"));
+    assert!(lay_near(lay.w[d], 100.0));
 }
