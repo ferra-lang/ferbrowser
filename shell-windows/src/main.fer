@@ -132,6 +132,9 @@ struct Shell {
     hover_href: String,
     last_title: String,
     th: theme::Theme,
+    theme_mode: i32, // 0 light, 1 dark, 2 follow Windows (AppsUseLightTheme)
+    sys_dark: i32, // last registry reading
+    sys_tick: i64,
     ico_key: Vec<String>, // icondata index: key / px / scale / byte offset
     ico_px: Vec<i32>,
     ico_sc: Vec<i32>,
@@ -259,6 +262,9 @@ fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
         hover_href: String::from(""),
         last_title: String::from(""),
         th: theme::th_light(),
+        theme_mode: 2,
+        sys_dark: 0,
+        sys_tick: 0,
         ico_key: Vec::new(),
         ico_px: Vec::new(),
         ico_sc: Vec::new(),
@@ -312,6 +318,25 @@ fn sh_starts_with(s: &str, prefix: &str) -> bool {
         i += 1;
     }
     return true;
+}
+
+// Pick the palette for sh.theme_mode. System mode reads the registry:
+// the window procedure is DefWindowProcW itself, so WM_SETTINGCHANGE
+// is a sent (not queued) message that never reaches the pump; the app
+// loop polls the value once a second instead.
+fn sh_apply_theme(sh: &mut Shell) {
+    let mut dark = sh.theme_mode == 1;
+    if sh.theme_mode == 2 {
+        let v = win32::win_apps_dark(&sh.api);
+        sh.sys_dark = v;
+        dark = v == 1;
+    }
+    if dark {
+        sh.th = theme::th_dark();
+    } else {
+        sh.th = theme::th_light();
+    }
+    sh.dirty = true;
 }
 
 fn sh_i32_string(v: i32) -> String {
@@ -2663,13 +2688,18 @@ fn sh_app_main(shared: i64) -> i32 {
     let mut start_url = String::from("https://example.com/");
     let mut ai = 1;
     while ai < args.len() {
-        if args[ai] == "--dark" {
-            sh.th = theme::th_dark();
+        if args[ai] == "--theme=dark" {
+            sh.theme_mode = 1;
+        } else if args[ai] == "--theme=light" {
+            sh.theme_mode = 0;
+        } else if args[ai] == "--theme=system" {
+            sh.theme_mode = 2;
         } else {
             start_url = args[ai].clone();
         }
         ai += 1;
     }
+    sh_apply_theme(&mut sh);
     let mut page = sh_page_blank(sh.vp_w, sh.vp_h);
     sh_frame(&mut sh, &page, &font);
     println!("ferbrowser: first navigate");
@@ -2720,6 +2750,12 @@ fn sh_app_main(shared: i64) -> i32 {
             sh.pending_w = 0;
             sh.pending_h = 0;
             sh_apply_resize(&mut sh, &mut page, &font, w, h);
+        }
+        if sh.theme_mode == 2 && tick - sh.sys_tick >= 1000 {
+            sh.sys_tick = tick;
+            if win32::win_apps_dark(&sh.api) != sh.sys_dark {
+                sh_apply_theme(&mut sh);
+            }
         }
         if sh.addr_focus {
             let on = (tick / 530) % 2 == 0;

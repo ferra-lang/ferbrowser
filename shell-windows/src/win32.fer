@@ -757,6 +757,8 @@ pub struct WinApi {
     set_focus: i64,
     get_key_state: i64,
     set_process_dpi_aware: i64, // optional, may be 0
+    track_mouse_event: i64, // optional (WM_MOUSELEAVE)
+    reg_get_value: i64, // optional, advapi32 RegGetValueA (system theme)
     // gdi32
     set_dibits_to_device: i64,
     // Diagnostics: what the bootstrap found / missed.
@@ -800,6 +802,8 @@ fn win_api_blank() -> WinApi {
         set_focus: 0,
         get_key_state: 0,
         set_process_dpi_aware: 0,
+        track_mouse_event: 0,
+        reg_get_value: 0,
         set_dibits_to_device: 0,
         own_base: 0,
         kernel_base: 0,
@@ -845,11 +849,44 @@ fn win_api_copy(api: &WinApi) -> WinApi {
         set_focus: api.set_focus,
         get_key_state: api.get_key_state,
         set_process_dpi_aware: api.set_process_dpi_aware,
+        track_mouse_event: api.track_mouse_event,
+        reg_get_value: api.reg_get_value,
         set_dibits_to_device: api.set_dibits_to_device,
         own_base: api.own_base,
         kernel_base: api.kernel_base,
         error: api.error.clone(),
     };
+}
+
+// Windows app theme: 1 = dark, 0 = light, -1 = unknown. Reads
+// HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize
+// AppsUseLightTheme (REG_DWORD) through RegGetValueA.
+pub fn win_apps_dark(api: &WinApi) -> i32 {
+    if api.reg_get_value == 0 {
+        return -1;
+    }
+    let mut w = win_words_new(512);
+    let sub = win_words_put_cstr(&mut w, 0, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let val = win_words_put_cstr(&mut w, 128, "AppsUseLightTheme");
+    win_words_poke64(&mut w, 256, 77);
+    win_words_poke64(&mut w, 264, 4);
+    let base = win_words_addr(&mut w);
+    let mut args: Vec<i64> = Vec::new();
+    args.push(2147483649i64); // HKEY_CURRENT_USER
+    args.push(sub);
+    args.push(val);
+    args.push(16); // RRF_RT_REG_DWORD
+    args.push(0);
+    args.push(base + 256);
+    args.push(base + 264);
+    let rc = win_call(api.reg_get_value, &args);
+    if rc != 0 {
+        return -1;
+    }
+    if win_words_peek32(&mut w, 256) == 0 {
+        return 1;
+    }
+    return 0;
 }
 
 // GetProcAddress(module, name) with the name packed
@@ -1182,6 +1219,21 @@ pub fn win_bootstrap() -> WinApi {
         &mut scratch,
         user32,
         "SetProcessDPIAware",
+    );
+
+    api.track_mouse_event = win_resolve(
+        &api,
+        &mut scratch,
+        user32,
+        "TrackMouseEvent",
+    );
+    let advapi_name = win_words_put_cstr(&mut scratch, 0, "advapi32.dll");
+    let advapi32 = win_call1(api.load_library, advapi_name);
+    api.reg_get_value = win_resolve(
+        &api,
+        &mut scratch,
+        advapi32,
+        "RegGetValueA",
     );
 
     api.set_dibits_to_device = win_require(
