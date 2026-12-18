@@ -1,0 +1,174 @@
+// persist — theme mode, zoom, bookmarks and history survive a restart.
+// One text file, %LOCALAPPDATA%\FerBrowser\state.txt (no registry), written
+// atomically (state.txt.tmp, then MoveFileExW over state.txt).
+//
+//   FBSTATE 1
+//   theme <0|1|2>
+//   zoom <25..500>
+//   bm <url>
+//   h <TAB> <wall yyyymmddhhmm> <TAB> <url> <TAB> <title>
+//
+// Unknown/malformed lines are skipped, numbers are clamped, lists are capped.
+// ponytail: whole file rewritten per save (<= 1000 bookmarks + 500 history, ~100 KB);
+// switch to an append log only if saves show up in a profile.
+
+pub const PS_MAX_BM: i32 = 1000;
+pub const PS_MAX_HIST: i32 = 500;
+
+pub struct PState {
+    theme: i32, // -1 = absent
+    zoom: i32, // -1 = absent
+    bm: Vec<String>,
+    hu: Vec<String>,
+    ht: Vec<String>,
+    hw: Vec<i64>,
+}
+
+pub fn ps_new() -> PState {
+    return PState { theme: -1, zoom: -1, bm: Vec::new(), hu: Vec::new(), ht: Vec::new(), hw: Vec::new() };
+}
+
+// Tabs/newlines would break the line format.
+fn ps_clean(s: &str) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let b = s[i] as i32;
+        if b == 9 || b == 10 || b == 13 {
+            out.push(32);
+        } else {
+            out.push(b as u8);
+        }
+        i += 1;
+    }
+    return ferbrowser::bytes::byt_to_string(&out);
+}
+
+pub fn ps_encode(st: &PState) -> String {
+    let mut out = String::from("FBSTATE 1\n");
+    out.push_str(&format!("theme {}\n", st.theme));
+    out.push_str(&format!("zoom {}\n", st.zoom));
+    let mut i = 0;
+    while i < st.bm.len() {
+        out.push_str(&format!("bm {}\n", ps_clean(&st.bm[i])));
+        i += 1;
+    }
+    i = 0;
+    while i < st.hu.len() {
+        out.push_str(&format!("h\t{}\t{}\t{}\n", st.hw[i], ps_clean(&st.hu[i]), ps_clean(&st.ht[i])));
+        i += 1;
+    }
+    return out;
+}
+
+fn ps_parse_num(s: &str) -> i64 {
+    if s.len() == 0 || s.len() > 15 {
+        return -1;
+    }
+    let mut v: i64 = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let b = s[i] as i32;
+        if b < 48 || b > 57 {
+            return -1;
+        }
+        v = v * 10 + ((b - 48) as i64);
+        i += 1;
+    }
+    return v;
+}
+
+fn ps_line(st: &mut PState, line: &str) {
+    if line.len() > 5 && ferbrowser::bytes::byt_substr(line, 0, 6) == "theme " {
+        let v = ps_parse_num(&ferbrowser::bytes::byt_substr(line, 6, line.len()));
+        if v >= 0 && v <= 2 { st.theme = v as i32; }
+    } else if line.len() > 4 && ferbrowser::bytes::byt_substr(line, 0, 5) == "zoom " {
+        let v = ps_parse_num(&ferbrowser::bytes::byt_substr(line, 5, line.len()));
+        if v >= 25 && v <= 500 { st.zoom = v as i32; }
+    } else if line.len() > 3 && ferbrowser::bytes::byt_substr(line, 0, 3) == "bm " {
+        if (st.bm.len() as i32) < PS_MAX_BM {
+            st.bm.push(ferbrowser::bytes::byt_substr(line, 3, line.len()));
+        }
+    } else if line.len() > 1 && ferbrowser::bytes::byt_substr(line, 0, 2) == "h\t" {
+        // h \t wall \t url \t title
+        let mut cut: Vec<i32> = Vec::new();
+        let mut i = 2;
+        while i < line.len() {
+            if (line[i] as i32) == 9 && cut.len() < 2 { cut.push(i); }
+            i += 1;
+        }
+        if cut.len() == 2 && (st.hu.len() as i32) < PS_MAX_HIST {
+            let w = ps_parse_num(&ferbrowser::bytes::byt_substr(line, 2, cut[0]));
+            let u = ferbrowser::bytes::byt_substr(line, cut[0] + 1, cut[1]);
+            if w >= 0 && u.len() > 0 {
+                st.hw.push(w);
+                st.hu.push(u);
+                st.ht.push(ferbrowser::bytes::byt_substr(line, cut[1] + 1, line.len()));
+            }
+        }
+    }
+}
+
+pub fn ps_decode(text: &str) -> PState {
+    let mut st = ps_new();
+    // Header must match, otherwise the file is not ours: ignore it all.
+    if text.len() < 10 || ferbrowser::bytes::byt_substr(text, 0, 10) != "FBSTATE 1\n" {
+        return ps_new();
+    }
+    let mut start = 10;
+    let mut i = 10;
+    while i <= text.len() {
+        if i == text.len() || (text[i] as i32) == 10 {
+            let mut end = i;
+            if end > start && (text[end - 1] as i32) == 13 { end -= 1; }
+            if end > start {
+                ps_line(&mut st, &ferbrowser::bytes::byt_substr(text, start, end));
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return st;
+}
+
+// Minutes since 0000-03-01 for a packed local time ((y*100+m)*100+d)*10000+h*100+mi.
+pub fn ps_wall_minutes(w: i64) -> i64 {
+    let mi = w % 100;
+    let h = (w / 100) % 100;
+    let d = (w / 10000) % 100;
+    let mut m = (w / 1000000) % 100;
+    let mut y = w / 100000000;
+    if m <= 2 { y -= 1; m += 12; }
+    let k: i64 = 365;
+    let c: i64 = 153;
+    let days = k * y + y / 4 - y / 100 + y / 400 + (c * (m - 3) + 2) / 5 + d;
+    return days * 1440 + h * 60 + mi;
+}
+
+#[test]
+fn ps_roundtrip() {
+    let mut st = ps_new();
+    st.theme = 1;
+    st.zoom = 125;
+    st.bm.push(String::from("https://a.test/x?y=1"));
+    st.hu.push(String::from("https://b.test/"));
+    st.ht.push(String::from("Tiêu đề\tcó tab"));
+    st.hw.push(202612181530);
+    let back = ps_decode(&ps_encode(&st));
+    assert_eq!(back.theme, 1);
+    assert_eq!(back.zoom, 125);
+    assert_eq!(back.bm.len(), 1);
+    assert_eq!(back.bm[0], "https://a.test/x?y=1");
+    assert_eq!(back.hu[0], "https://b.test/");
+    assert_eq!(back.ht[0], "Tiêu đề có tab");
+    assert_eq!(back.hw[0], 202612181530);
+    // foreign / truncated / hostile input is ignored or clamped
+    assert_eq!(ps_decode("garbage").theme, -1);
+    let bad = ps_decode("FBSTATE 1\ntheme 9\nzoom 7\nzoom 99999\nh\tx\ty\tz\nh\t5\t\tt\nbm \n");
+    assert_eq!(bad.theme, -1);
+    assert_eq!(bad.zoom, -1);
+    assert_eq!(bad.hu.len(), 0);
+    assert_eq!(bad.bm.len(), 0);
+    assert_eq!(ps_wall_minutes(202612181600) - ps_wall_minutes(202612181530), 30);
+    assert_eq!(ps_wall_minutes(202612190000) - ps_wall_minutes(202612182359), 1);
+}

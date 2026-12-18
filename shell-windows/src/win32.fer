@@ -1500,3 +1500,163 @@ fn win_words_helpers() {
     assert_eq!(win_lo_word(65535), -1);
     assert_eq!(win_hi_word(4287102976i64), -120);
 }
+
+// ---- profile files (state persistence) ------------------------------
+
+fn win_k32_fn(api: &WinApi, name: &str) -> i64 {
+    if api.load_library == 0 || api.get_proc == 0 {
+        return 0;
+    }
+    let mut sc = win_words_new(64);
+    let k32 = win_call1(api.load_library, win_words_put_cstr(&mut sc, 0, "kernel32.dll"));
+    return win_resolve(api, &mut sc, k32, name);
+}
+
+// n UTF-16LE code units at addr -> UTF-8 (lone surrogates become U+FFFD).
+fn win_utf16_to_string(addr: i64, n: i32) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let mut cp = win_peek_u16(addr + (2 * i) as i64);
+        i += 1;
+        if cp >= 55296 && cp < 56320 && i < n {
+            let lo = win_peek_u16(addr + (2 * i) as i64);
+            if lo >= 56320 && lo < 57344 {
+                cp = 65536 + ((cp - 55296) << 10) + (lo - 56320);
+                i += 1;
+            } else {
+                cp = 65533;
+            }
+        } else if cp >= 55296 && cp < 57344 {
+            cp = 65533;
+        }
+        if cp < 128 {
+            out.push(cp as u8);
+        } else if cp < 2048 {
+            out.push((192 + (cp >> 6)) as u8);
+            out.push((128 + (cp & 63)) as u8);
+        } else if cp < 65536 {
+            out.push((224 + (cp >> 12)) as u8);
+            out.push((128 + ((cp >> 6) & 63)) as u8);
+            out.push((128 + (cp & 63)) as u8);
+        } else {
+            out.push((240 + (cp >> 18)) as u8);
+            out.push((128 + ((cp >> 12) & 63)) as u8);
+            out.push((128 + ((cp >> 6) & 63)) as u8);
+            out.push((128 + (cp & 63)) as u8);
+        }
+    }
+    return ferbrowser::bytes::byt_to_string(&out);
+}
+
+// Environment variable (UTF-8), "" when unset or longer than 1000 units.
+pub fn win_env_w(api: &WinApi, name: &str) -> String {
+    let f = win_k32_fn(api, "GetEnvironmentVariableW");
+    if f == 0 {
+        return String::from("");
+    }
+    let mut s = win_words_new(2400);
+    let np = win_words_put_wstr(&mut s, 0, name);
+    let buf = win_words_addr(&mut s) + 256;
+    let n = win_call3(f, np, buf, 1000);
+    if n <= 0 || n >= 1000 {
+        return String::from("");
+    }
+    let r = win_utf16_to_string(buf, n as i32);
+    return r;
+}
+
+pub fn win_mkdir(api: &WinApi, path: &str) {
+    let f = win_k32_fn(api, "CreateDirectoryW");
+    if f == 0 {
+        return;
+    }
+    let mut s = win_words_new(2200);
+    let p = win_words_put_wstr(&mut s, 0, path);
+    let _r = win_call2(f, p, 0);
+}
+
+// Whole file (max 16 MiB); empty Vec when missing or unreadable.
+pub fn win_file_read(api: &WinApi, path: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let size_f = win_k32_fn(api, "GetFileSize");
+    let read_f = win_k32_fn(api, "ReadFile");
+    if size_f == 0 || read_f == 0 || api.create_file == 0 {
+        return Vec::new();
+    }
+    let mut s = win_words_new(2200);
+    let p = win_words_put_wstr(&mut s, 0, path);
+    let mut args: Vec<i64> = Vec::new();
+    args.push(p);
+    args.push(2147483648i64); // GENERIC_READ
+    args.push(3); // FILE_SHARE_READ | FILE_SHARE_WRITE
+    args.push(0);
+    args.push(3); // OPEN_EXISTING
+    args.push(128);
+    args.push(0);
+    let fh = win_call(api.create_file, &args);
+    if fh == 0 || fh == -1 {
+        return Vec::new();
+    }
+    let n = win_call2(size_f, fh, 0);
+    if n > 0 && n <= 16777216 {
+        let mut b = win_words_new((n + 16) as i32);
+        let base = win_words_addr(&mut b);
+        let got = win_words_addr(&mut s) + 1800;
+        let ok = win_call5(read_f, fh, base, n, got, 0);
+        if ok != 0 && win_peek_u32(got) == n {
+            let mut i: i64 = 0;
+            while i < n {
+                out.push(win_peek_u8(base + i) as u8);
+                i += 1;
+            }
+        }
+    }
+    let _c = win_call1(api.close_handle, fh);
+    return out;
+}
+
+// Write <path>.tmp, flush, then MoveFileExW(REPLACE_EXISTING; data flushed first)
+// over <path>: a kill mid-write leaves the old file intact. true on success.
+pub fn win_file_write_atomic(api: &WinApi, path: &str, data: &str) -> bool {
+    let flush_f = win_k32_fn(api, "FlushFileBuffers");
+    if api.create_file == 0 || api.write_file == 0 || api.move_file == 0 {
+        return false;
+    }
+    let tmp = format!("{}.tmp", path);
+    let mut s = win_words_new(4400);
+    let a = win_words_put_wstr(&mut s, 0, &tmp);
+    let c = win_words_put_wstr(&mut s, 2048, path);
+    let mut args: Vec<i64> = Vec::new();
+    args.push(a);
+    args.push(1073741824); // GENERIC_WRITE
+    args.push(0);
+    args.push(0);
+    args.push(2); // CREATE_ALWAYS
+    args.push(128);
+    args.push(0);
+    let fh = win_call(api.create_file, &args);
+    if fh == 0 || fh == -1 {
+        return false;
+    }
+    let n = data.len() as i64;
+    let mut b = win_words_new((n + 16) as i32);
+    let base = win_words_addr(&mut b);
+    let mut i: i64 = 0;
+    while i < n {
+        win_poke_u8(base + i, data[i as i32] as i32);
+        i += 1;
+    }
+    let wr = win_words_addr(&mut s) + 4200;
+    let ok = win_call5(api.write_file, fh, base, n, wr, 0);
+    let full = ok != 0 && win_peek_u32(wr) == n;
+    if flush_f != 0 {
+        let _f = win_call1(flush_f, fh);
+    }
+    let _c = win_call1(api.close_handle, fh);
+    if !full {
+        return false;
+    }
+    let moved = win_call3(api.move_file, a, c, 1) != 0;
+    return moved;
+}

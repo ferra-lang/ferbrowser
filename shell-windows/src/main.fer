@@ -32,6 +32,7 @@ mod theme;
 mod pagedata;
 mod pages;
 mod sysfont;
+mod persist;
 
 
 const MAX_TABS: i32 = 8;
@@ -55,6 +56,7 @@ const SH_FB_W: i64 = 40;
 const SH_FB_H: i64 = 48;
 const SH_LOCK: i64 = 56; // kernel mutex handle around the framebuffer
 const SH_QUIT: i64 = 64; // set by the app thread: close the window
+const SH_CLOSE: i64 = 72; // set by the UI thread: window closed; app thread saves state, then sets SH_QUIT
 
 // Win32 constants.
 const WS_OVERLAPPEDWINDOW: i64 = 13565952; // 0xCF0000
@@ -193,6 +195,8 @@ struct Shell {
     dump_due: i64, // tick when the idle dump is due (0 = none)
     dump: String, // --dump=<path> (tests only): write the presented framebuffer as BMP
     bg: bool, // --bg (tests only): off-screen window, never takes focus
+    persist_dirty: bool, // state changed: the app loop saves it (never from deep inside navigate)
+    persist_on: bool, // app thread only: state.txt is loaded/saved (off for --bg/--dump runs unless --persist)
     sc: i32, // DPI scale percent: 100 / 125 / 150
     sc_force: bool, // --scale=N given: do not follow the window DPI
     cw: i32, // client size in physical pixels (win_w/win_h are logical)
@@ -354,6 +358,8 @@ fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
         dump_due: 0,
         dump: String::from(""),
         bg: false,
+        persist_on: false,
+        persist_dirty: false,
         sc: 100,
         sc_force: false,
         cw: 1280,
@@ -1650,6 +1656,83 @@ fn sh_hist_push(sh: &mut Shell, url: &str) {
     sh.hist_pos[t] = at;
 }
 
+// ---- persisted state: theme, zoom, bookmarks, history (see persist.fer) ----
+
+fn sh_state_path(sh: &Shell) -> String {
+    let base = win32::win_env_w(&sh.api, "LOCALAPPDATA");
+    if base.len() == 0 {
+        return String::from("");
+    }
+    return base;
+}
+
+fn sh_state_load(sh: &mut Shell, cli_theme: bool) {
+    let base = sh_state_path(&*sh);
+    if base.len() == 0 {
+        return;
+    }
+    let data = win32::win_file_read(&sh.api, &format!("{}\\FerBrowser\\state.txt", base));
+    if data.len() == 0 {
+        return;
+    }
+    let st = persist::ps_decode(&ferbrowser::bytes::byt_to_string(&data));
+    if st.theme >= 0 && !cli_theme {
+        sh.theme_mode = st.theme;
+    }
+    if st.zoom >= 0 {
+        sh.zoom = st.zoom;
+    }
+    let mut b = 0;
+    while b < st.bm.len() {
+        sh.bookmarks.push(st.bm[b].clone());
+        b += 1;
+    }
+    let now_wall = sh_wall_now(&mut *sh);
+    let now_tick = win32::win_call0(sh.api.get_tick_count64);
+    let now_min = persist::ps_wall_minutes(now_wall);
+    let mut i = 0;
+    while i < st.hu.len() {
+        let mut ago = now_min - persist::ps_wall_minutes(st.hw[i]);
+        if ago < 0 { ago = 0; }
+        sh.hl_url.push(st.hu[i].clone());
+        sh.hl_title.push(st.ht[i].clone());
+        sh.hl_tick.push(now_tick - ago * 60000);
+        sh.hl_wall.push(st.hw[i]);
+        i += 1;
+    }
+}
+
+// Atomic (tmp + rename). Called at exit and after every change, so a kill
+// mid-load loses nothing; failure is silent (the old file stays).
+fn sh_state_save(sh: &mut Shell) {
+    if !sh.persist_on {
+        return;
+    }
+    let base = sh_state_path(&*sh);
+    if base.len() == 0 {
+        return;
+    }
+    let mut st = persist::ps_new();
+    st.theme = sh.theme_mode;
+    st.zoom = sh.zoom;
+    let mut i = 0;
+    while i < sh.bookmarks.len() {
+        st.bm.push(sh.bookmarks[i].clone());
+        i += 1;
+    }
+    i = 0;
+    while i < sh.hl_url.len() {
+        st.hu.push(sh.hl_url[i].clone());
+        st.ht.push(sh.hl_title[i].clone());
+        st.hw.push(sh.hl_wall[i]);
+        i += 1;
+    }
+    let dir = format!("{}\\FerBrowser", base);
+    let _m = std::fs::create_dir_all(&dir);
+    let ok = win32::win_file_write_atomic(&sh.api, &format!("{}\\state.txt", dir), &persist::ps_encode(&st));
+    println!("ferbrowser: state save ok={}", ok);
+}
+
 // Session history log (what the newtab "Mở gần đây" list shows).
 fn sh_hlog_add(sh: &mut Shell, url: &str) {
     let n = sh.hl_url.len();
@@ -1667,6 +1750,7 @@ fn sh_hlog_add(sh: &mut Shell, url: &str) {
     sh.hl_tick.push(win32::win_call0(sh.api.get_tick_count64));
     let wall = sh_wall_now(&mut *sh);
     sh.hl_wall.push(wall);
+    sh.persist_dirty = true;
 }
 
 fn sh_navigate(
@@ -1705,6 +1789,7 @@ fn sh_navigate_inner(
         sh.hl_title = Vec::new();
         sh.hl_tick = Vec::new();
         sh.hl_wall = Vec::new();
+        sh.persist_dirty = true;
         sh_navigate_inner(&mut *sh, &mut *page, font, "fer://lich-su", false, depth);
         return;
     }
@@ -1782,8 +1867,8 @@ fn sh_navigate_inner(
             }
         }
     } else {
-        // ponytail: history is session-only (sh.hl_*, no disk persistence), bookmarks are
-        // in-memory; no search box, per-row actions or folders. Add with a profile store.
+        // ponytail: history/bookmarks persist in %LOCALAPPDATA%\FerBrowser\state.txt (capped,
+        // see persist.fer); no search box, per-row actions or folders yet.
         let is_hist = url == "fer://lich-su";
         let is_bm = url == "fer://dau-trang";
         let r = if is_hist {
@@ -2327,6 +2412,7 @@ fn sh_toggle_bookmark(sh: &mut Shell) {
     while i < sh.bookmarks.len() {
         if sh.bookmarks[i] == url {
             sh.bookmarks.remove(i);
+            sh.persist_dirty = true;
             sh.status = String::from("Đã bỏ dấu trang");
             sh.dirty = true;
             return;
@@ -2334,6 +2420,7 @@ fn sh_toggle_bookmark(sh: &mut Shell) {
         i += 1;
     }
     sh.bookmarks.push(url);
+    sh.persist_dirty = true;
     sh.status = String::from("Đã lưu dấu trang");
     sh.dirty = true;
 }
@@ -3858,6 +3945,7 @@ fn sh_zoom_set(sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, z
     let old_h = if page.page_h > 0 { page.page_h } else { 1 };
     let old_scroll = sh.tab_scroll[sh.active];
     sh.zoom = nz;
+    sh.persist_dirty = true;
     sh_render_active(&mut *sh, &mut *page, font);
     // Keep the same relative position in the (reflowed) document.
     let target = old_scroll * page.page_h / old_h;
@@ -3942,6 +4030,7 @@ fn sh_menu_activate(
     } else if code >= 110 {
         sh.theme_mode = code - 110;
         sh_apply_theme(&mut *sh);
+        sh.persist_dirty = true;
     }
     return true;
 }
@@ -4175,6 +4264,7 @@ fn sh_on_key(
             if m >= 0 && m <= 2 {
                 sh.theme_mode = m;
                 sh_apply_theme(&mut *sh);
+                sh.persist_dirty = true;
             }
         }
         return true;
@@ -4594,14 +4684,21 @@ fn sh_app_main(shared: i64) -> i32 {
     win32::win_poke_u64(shared + SH_TID, tid);
     let args = std::env::args();
     let mut start_url = String::from("https://example.com/");
+    let mut cli_theme = false;
+    let mut want_persist = false;
     let mut ai = 1;
     while ai < args.len() {
         if args[ai] == "--theme=dark" {
             sh.theme_mode = 1;
+            cli_theme = true;
         } else if args[ai] == "--theme=light" {
             sh.theme_mode = 0;
+            cli_theme = true;
         } else if args[ai] == "--theme=system" {
             sh.theme_mode = 2;
+            cli_theme = true;
+        } else if args[ai] == "--persist" {
+            want_persist = true;
         } else if args[ai].len() > 7 && ferbrowser::bytes::byt_substr(&args[ai], 0, 7) == "--dump=" {
             sh.dump = ferbrowser::bytes::byt_substr(&args[ai], 7, args[ai].len());
         } else if args[ai] == "--bg" {
@@ -4619,6 +4716,11 @@ fn sh_app_main(shared: i64) -> i32 {
             start_url = args[ai].clone();
         }
         ai += 1;
+    }
+    // Test runs (--bg / --dump) leave the user's state.txt alone unless --persist.
+    sh.persist_on = want_persist || (!sh.bg && sh.dump.len() == 0);
+    if sh.persist_on {
+        sh_state_load(&mut sh, cli_theme);
     }
     if !sh.sc_force {
         let s = sh_dpi_scale(&sh);
@@ -4638,6 +4740,9 @@ fn sh_app_main(shared: i64) -> i32 {
     sh.dirty = false;
 
     while !sh.quit {
+        if win32::win_peek_u64(shared + SH_CLOSE) != 0 {
+            break;
+        }
         let mut drained = false;
         loop {
             let msg_addr = win32::win_words_addr(&mut sh.msg);
@@ -4743,10 +4848,16 @@ fn sh_app_main(shared: i64) -> i32 {
             sh.dirty = false;
             sh_update_window_title(&mut sh);
         }
+        if sh.persist_dirty {
+            sh.persist_dirty = false;
+            sh_state_save(&mut sh);
+        }
         if !drained {
             let _s = win32::win_call1(sh.api.sleep, 8);
         }
     }
+    // Save before telling the UI thread it may exit (it waits for SH_QUIT).
+    sh_state_save(&mut sh);
     // Ask the UI thread to close the window and exit.
     win32::win_poke_u64(shared + SH_QUIT, 1);
     return 0;
@@ -4953,10 +5064,17 @@ fn main() {
             let _s = win32::win_call1(sh.api.sleep, 4);
         }
     }
+    win32::win_poke_u64(shared_addr + SH_CLOSE, 1);
     if sh.hwnd != 0 {
         let _d = win32::win_call1(sh.api.destroy_window, sh.hwnd);
     }
-    // The app thread may be mid-load; process exit ends it.
+    // Give the app thread up to 3 s to save state.txt (it sets SH_QUIT after saving).
+    // ponytail: a thread stuck in a long load misses the window; state is also saved on every change.
+    let mut waited = 0;
+    while waited < 300 && win32::win_peek_u64(shared_addr + SH_QUIT) == 0 {
+        let _s = win32::win_call1(sh.api.sleep, 10);
+        waited += 1;
+    }
     println!("ferbrowser: exit");
     let _keep = app;
 }
