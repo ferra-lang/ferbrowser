@@ -6,18 +6,21 @@ Mã tham chiếu được clone nông (shallow) ra ngoài repo, vào `Desktop/So
 
 - **Ladybird** 9e2ad18 (2026-12-19), sparse: `Libraries/LibWeb/{HTML,Loader,Page,Painting,DOM,CSS,Layout,Compositor,StorageAPI,IndexedDB}`, `Libraries/{LibWebView,LibIPC,LibCompositing,LibDevTools,LibDatabase}`, `Services`, `UI/Qt`, `Base/res`, `Documentation`. Ở commit này, style và layout của Ladybird đã chuyển sang Rust trong `Libraries/LibWeb/Rust/src/{css,layout}`; thư mục C++ `CSS/`, `DOM/`, `Layout/` giờ chủ yếu là lớp nối FFI. Phần Rust nằm ngoài vùng sparse nên được đọc bằng `git show HEAD:<path>`.
 - **Servo** 1c540ca (2026-12-19), sparse: `components/{constellation,paint,shared,servo,net,layout,storage,devtools,default-resources}`, `resources/`, các phần `components/script/*` về event loop, navigation, document, window, history và parser, cùng `ports/servoshell` và `docs`.
+- **html5ever** a9c73a6 (2026-12-19), clone nông đầy đủ: `github.com/servo/html5ever` (`html5ever/src/{tokenizer,tree_builder}`, `markup5ever/`). Servo thêm `components/vedro` (backend client storage).
 - **Stylo** c8875e6 (2026-12-18), clone nông đầy đủ: `github.com/servo/stylo` (`style/`, `selectors/`).
 - **WebRender** e1c924e (2025-10-07), clone nông đầy đủ: `github.com/servo/webrender` (`webrender/`, `webrender_api/`). Repo này cập nhật chậm hơn bản WebRender trong Firefox, nhưng Servo vẫn gọi đúng các API mô tả ở đây (`SV:components/paint/painter.rs:43-51`).
 - **Chromium** main d6482c4 (2026-12-19): tài liệu thiết kế trên web, đã liệt kê ở bản trước (multi-process-architecture, process_model_and_site_isolation.md, navigation.md, navigation_concepts.md, session_history.md, frame_trees.md, render_document.md, web.dev/bfcache, RenderingNG, services/network/README.md, inside-browser 1–2). Thêm mã thật, tải từng file từ mirror GitHub `chromium/chromium` vào `browser-refs/chromium-docs/`:
   - `content/browser/back_forward_cache/back_forward_cache_impl.{h,cc}` và `back_forward_cache_can_store_document_result.h`, `content/public/browser/back_forward_cache.h`;
   - `components/download/public/common/download_item{,_impl}.h`, `components/download/internal/common/download_{item,file}_impl.cc`, `content/browser/download/download_manager_impl.cc`, `chrome/browser/download/download_target_determiner.cc`;
-  - `chrome/browser/profiles/{README.md,profile.h,profile_manager.h}`, `components/keyed_service/README.md`.
+  - `chrome/browser/profiles/{README.md,profile.h,profile_manager.h}`, `components/keyed_service/README.md`;
+  - `components/download/internal/common/{download_utils,resource_downloader}.cc`, `components/keyed_service/core/{dependency_manager,keyed_service_base_factory,keyed_service_templated_factory}.cc`, `components/keyed_service/content/browser_context_{keyed_service_factory,dependency_manager}.cc`;
+  - `content/browser/renderer_host/{render_frame_host_impl,page_lifecycle_state_manager}.cc`, `third_party/blink/renderer/core/{frame/local_frame,frame/local_dom_window,page/page,exported/web_view_impl,loader/document_loader}.cc`.
 
   Ba trang tài liệu trước đây trả 404 không có bản hiện hành: file bfcache đã chuyển từ `content/browser/renderer_host/` sang `content/browser/back_forward_cache/`, còn download và profile không có tài liệu riêng ngoài README nêu trên. Vì vậy phần này đọc thẳng từ mã.
 
 Đường dẫn viết tắt:
 - `LB:` là Ladybird; `LBR:` = `LB:Libraries/LibWeb/Rust/src/`; `LBC:` = `LB:Libraries/LibCompositing/Rust/src/`.
-- `SV:` là Servo, `ST:` là Stylo, `WR:` là WebRender, `CR:` là Chromium.
+- `SV:` là Servo, `ST:` là Stylo, `WR:` là WebRender, `H5:` là html5ever, `CR:` là Chromium.
 - Đường dẫn FerBrowser tính từ gốc repo.
 
 ---
@@ -167,6 +170,41 @@ Spec ở phần (d).
 
 ### Đợt 2: tải streaming và event loop theo spec
 - Tokenizer và parser nhận theo chunk. Script parser-blocking, `defer` và `async` chạy đúng thứ tự xen giữa lúc parse. Có preload scanner.
+
+**Hiện trạng FerBrowser.**
+- `lod_load_full_into` chờ `net_fetch` tải hết body (`src/loader.fer:587-591`), rồi mới gọi `html_parse(&html)` một lần (`src/loader.fer:620`).
+- `html_parse` gọi `tok_tokenize(input)` để tách **toàn bộ** chuỗi thành mảng `Tokens` trước (`src/parser.fer:423-424`, `src/tokenizer.fer:241`), sau đó mới dựng cây.
+- Script chỉ chạy sau khi cây đã xong. Thứ tự script lấy theo `lod_script_kind` (`src/loader.fer:459`).
+- Chưa có `document.write`.
+
+**Tham chiếu.**
+- **html5ever** (`H5:` = `browser-refs/html5ever` a9c73a6):
+  - Tokenizer là máy trạng thái giữ state giữa các lần `feed(&BufferQueue)` (`H5:html5ever/src/tokenizer/mod.rs:223`, vòng lặp `run` ở `:359-395`).
+  - Hết ký tự giữa chừng một token thì trả `Suspend`, không lỗi (`:701-713`). `BufferQueue::eat` trả `None` khi mẫu bị cắt ngang ranh giới chunk (`H5:markup5ever/util/buffer_queue.rs:188-200`). Lần `feed` sau đọc tiếp đúng chỗ đó.
+  - Tokenizer chỉ biết trait `TokenSink` (`H5:html5ever/src/tokenizer/interface.rs:123-128`); tree builder là một sink.
+  - Gặp `</script>`, tree builder trả `Script(node)` (`H5:html5ever/src/tree_builder/rules.rs:1021-1025`), lan lên thành `ProcessResult::Script` (`H5:html5ever/src/tokenizer/mod.rs:45-55`). Phần input chưa đọc vẫn nằm trong `BufferQueue`.
+- **Servo** dùng html5ever (`SV:components/script/dom/servoparser/mod.rs`):
+  - Có hai hàng đợi: `network_input` cho dữ liệu mạng và `script_input` cho `document.write` (`:138`, `:142`). Chunk mạng vào bằng `push_tendril_input_chunk` (`:603-620`).
+  - `tokenize` gặp `Script` thì chạy microtask, `prepare` script; nếu còn script chặn parse thì đặt `suspended = true` và trả về (`:743-784`). Trong vòng lặp này còn gọi `reflow_if_reflow_timer_expired` (`:751`): trang hiện dần trong lúc đang parse.
+  - `document.write`: nếu đang chờ script thì nối vào `script_input`, không thì tokenize ngay chuỗi đó, phần dư nối vào `script_input` (`:438-482`). Script xong thì `resume_with_pending_parsing_blocking_script` đưa `script_input` lên trước `network_input` (`:407-430`).
+  - Preload: một tokenizer phụ đọc cùng chunk chỉ để tìm tài nguyên cần tải trước (`:633-644`).
+- **Ladybird** (parser đã chuyển sang Rust):
+  - Tokenizer giữ toàn bộ input UTF-16 trong một bộ đệm lớn dần, cộng `current_offset` và `insertion_point` (`LB:Libraries/LibWeb/HTML/Parser/Rust/src/tokenizer.rs:231`, `:243`, `append_input` `:582`).
+  - Chưa đóng input mà hết dữ liệu thì dừng, chờ thêm (`can_run_out_at`, `:1128-1136`).
+  - `document.write` chèn vào đúng `insertion_point` (`:586-600`). Khi chạy với `stop_at_insertion_point`, tokenizer không đọc quá điểm đó (`:715`).
+  - Parser có cờ `parser_pause_flag` và `script_nesting_level` (`LBR:html/parser.rs:1257`, `:1265`). `run` lặp `TreeConstruction::run` và xử lý `ExecuteScript` khi gặp script (`:1645-1700`).
+  - Nạp dữ liệu: `IncrementalDocumentParser` giải mã từng chunk rồi gọi `append_to_input_stream` (`LBR:incremental_document_parser.rs:343-359`). Nó chạy parser theo lát thời gian: 6 lát đầu mỗi lát 10 ms để có khung đầu sớm, sau đó 500 ms, mỗi lần tối đa 16 KiB. Hết giờ thì xếp task mới và nhường event loop (`:91-94`, `:405-470`). `pump` không chạy khi parser đang dừng vì script (`:656-680`).
+  - Có preload scanner riêng (`LB:Libraries/LibWeb/HTML/Parser/Rust/src/preload_scanner.rs`).
+
+**Kết luận cho FerBrowser đợt 2.**
+1. Viết lại `tok_tokenize` thành `tok_feed(t: &mut Tokenizer, chunk: &str) -> TokResult`, với `TokResult` là `NeedMore`, `Script(node)` hoặc `Done`. State, token dở dang và vị trí nằm trong struct `Tokenizer`.
+   - Input dùng **một bộ đệm lớn dần cộng offset** kiểu Ladybird, không dùng hàng đợi tendril như html5ever. Lý do: Ferra không có rope/tendril, mà `Vec<u8>` cộng offset là đủ. Bộ đệm được cắt phần đầu khi offset vượt 64 KiB.
+   - Có `insertion_point` để làm `document.write`.
+2. Tách tokenizer khỏi tree builder: tokenizer phát từng token vào `html_process_token(doc, p, tok)` thay vì trả mảng `Tokens`. Phần lớn `html_start_tag` và `html_end_tag` (`src/parser.fer:258`, `:375`) giữ nguyên; chỉ đổi đầu vào.
+3. `</script>` cổ điển, không `async`/`defer`: trả `Script(node)`. Renderer tải script, chạy, rồi gọi `tok_feed` với chuỗi rỗng để chạy tiếp. Chunk mạng tới trong lúc đó chỉ nối thêm vào bộ đệm.
+4. `document.write` chèn vào `insertion_point` rồi chạy tokenizer đến điểm đó (theo Ladybird). Có `script_nesting_level` để chặn ghi lồng nhau.
+5. Bơm parser theo lát thời gian của Ladybird (10 ms × 6 lát, sau đó lâu hơn), xen với `update the rendering`, để `slowbody.html` qua cổng.
+6. Preload scanner: một vòng quét nhẹ trên cùng chunk, chỉ tìm `src`/`href` của script, link stylesheet và img, rồi gửi cho Network tải trước (theo Servo `:633-644`).
 - Event loop: task → microtask → update the rendering, tối đa 60 Hz. rAF gọi đúng một lần mỗi khung. Paint đầu tiên không chờ load (tối đa 200 ms như Servo).
 - Ping kiểm tra treo: renderer không trả lời trong 5 s thì hiện "Trang không phản hồi", cho chọn Chờ hoặc Đóng.
 - **Cổng**:
@@ -224,6 +262,15 @@ Song song hóa style (`ST:style/driver.rs:54`, rayon) là tùy chọn, không l�
   - `IndexedDBDatabases` và `IndexedDBRecords` (`IndexedDBStore.cpp:20`, `:27`).
 - localStorage của Ladybird: lần truy cập đầu, renderer gọi IPC **đồng bộ** `connect_to_storage_area` và nhận về toàn bộ key/value. Từ đó renderer ghi bất đồng bộ vào bản sao cục bộ. Browser đẩy `storage_area_changed` sang các tab khác (`LB:Services/WebContent/WebContentClient.ipc:221-225`, `LB:Services/WebContent/WebContentServer.ipc:198-202`, `LB:Libraries/LibWeb/StorageAPI/StorageAreaMirrorClient.cpp:86`). Hạn mức 5 MiB cho mỗi origin, tính theo byte UTF-8 (`LB:Libraries/LibWebView/StorageJar.cpp:284`).
 - Servo tách thành luồng riêng: WebStorage và IndexedDB dùng SQLite (`SV:components/storage/webstorage/engines/sqlite.rs:24`, `SV:components/storage/indexeddb/engines/sqlite.rs:91`); bản riêng tư chỉ giữ trong RAM (`SV:components/storage/storage_thread.rs:48-51`). Cookie lưu `cookie_jar.json` khi thoát (`SV:components/net/resource_thread.rs:216`, `:707-717`).
+- Servo `client-storage-v1` (`SV:components/storage/client_storage/mod.rs:62-72`) là registry theo [Storage Standard](https://storage.spec.whatwg.org/). Nó gồm một file SQLite `reg.sqlite` (`SV:components/vedro/vedro/registry.rs:56-57`) với các bảng:
+  - `sheds` (local/session);
+  - `shelves` (theo origin);
+  - `buckets`;
+  - `bottles`, có `identifier` là `idb`, `ls`, `opfs` hoặc `cache`;
+  - `databases`.
+
+  (`registry.rs:82-145`). Dữ liệu thật của mỗi database nằm ở `bottles/<ký tự cuối của uuid>/<uuid>/` (`registry.rs:467-473`). Hạn mức không lưu trong DB mà theo hằng số của spec (`registry.rs:127`). Nếu không mở được file thì dùng bản trong RAM (`mod.rs:69-72`). Đây là bản đang chuyển dần sang crate `vedro` (`SV:components/vedro/README.md`).
+  - FerBrowser không cần lớp shed/shelf/bucket. Một thư mục cho mỗi origin dưới profile là đủ cho localStorage; IndexedDB để sau.
 - FerBrowser: Ferra chưa có SQLite. Đợt 4 dùng file log ghi nối (`std::fs::append`), mỗi origin một file `storage/<origin-hash>.log`, dòng là `set|key|value` hoặc `del|key`. Khi mở thì nén lại.
   - Mô hình lấy theo Ladybird: browser giữ dữ liệu; renderer lấy bản chụp đồng bộ lần đầu, sau đó ghi bất đồng bộ.
   - Hạn mức 5 MiB.
@@ -238,12 +285,20 @@ Song song hóa style (`ST:style/driver.rs:54`, rayon) là tùy chọn, không l�
 - Tải tiếp chỉ khi có ETag hoặc Last-Modified và còn file tạm; tối đa 5 lần tự tải tiếp; validator đổi thì tải lại từ đầu (`CR:components/download/internal/common/download_item_impl.cc:1464-1490`, `:288`, `:1519-1528`).
 - Ladybird lưu danh sách download trong bảng `Downloads` của `Ladybird.db` (`LB:Libraries/LibWebView/FileDownloader.h`).
 
-FerBrowser đợt 4 làm: `download.fer` trên luồng Network với 5 trạng thái (Pending, InProgress, Complete, Cancelled, Interrupted); file `.ferdownload`; tải tiếp bằng `Range` và `If-Range`; danh sách ở `profile/downloads.txt`; `fer://tai-xuong` đọc từ đó.
+FerBrowser đợt 4 làm: `download.fer` trên luồng Network với 5 trạng thái (Pending, InProgress, Complete, Cancelled, Interrupted); file `.ferdownload`; tải tiếp bằng `Range: bytes=<offset>-` kèm `If-Range: <ETag hoặc Last-Modified>`, chỉ khi có một trong hai validator này; server trả 200 thay vì 206 thì ghi lại từ đầu. Cách Chromium làm:
+  - Dựng `Range` ở `CR:components/download/internal/common/download_utils.cc:200-226`.
+  - `GetAdditionalRequestHeaders` không gửi `Range` khi thiếu ETag/Last-Modified (`:639-663`). Có validator thì gửi `If-Range` (`:668-680`), nếu không thì `If-Match`/`If-Unmodified-Since` (`:684-693`).
+  - Kiểm `Content-Range` của phản hồi 206 (`:442-470`) và `Accept-Ranges` (`:524-535`).
+
+Danh sách download lưu ở `profile/downloads.txt`; `fer://tai-xuong` đọc từ đó.
 
 **Profile.**
 - Chromium: `Profile` là một `BrowserContext` với đường dẫn cố định. Incognito là profile OTR dùng chung đường dẫn với profile gốc nhưng không ghi đĩa. Mỗi dịch vụ gắn với profile là một `KeyedService`, tắt theo thứ tự phụ thuộc (`CR:chrome/browser/profiles/profile.h:66-69`, `:84-87`, `:188-191`, `:264-294`; `CR:components/keyed_service/README.md:1-14`). `ProfileManager` nạp profile từ `user_data_dir` và nhớ profile dùng gần nhất (`CR:chrome/browser/profiles/profile_manager.h:56-102`).
 - Ladybird: `<data>/Ladybird/Profiles/<id>`, chọn bằng cờ `--profile` (`LB:Libraries/LibWebView/Profile.cpp:19`, `LB:Libraries/LibWebView/Application.cpp:550`).
 - FerBrowser: thư mục `%LOCALAPPDATA%\FerBrowser\Profiles\<tên>\`, mặc định `Default`, chọn bằng cờ `--profile=`. Cửa sổ ẩn danh dùng một `Profile` có cờ `ephemeral`: cookie và storage chỉ giữ trong RAM, như nhóm private của Servo (`SV:components/storage/storage_thread.rs:32-59`). Mỗi dịch vụ (cookie, storage, history, download, permission) là một struct do `Profile` sở hữu. Đóng profile thì gọi `*_shutdown` theo thứ tự ngược với lúc tạo.
+  - Chromium: factory khai báo `DependsOn` (`CR:components/keyed_service/core/keyed_service_base_factory.cc:36`). `DependencyManager` dựng đồ thị phụ thuộc rồi sắp thứ tự tạo (`CR:components/keyed_service/core/dependency_manager.cc:96-113`).
+  - Khi hủy, Chromium làm hai pha theo thứ tự ngược: gọi `Shutdown` cho mọi service trước, rồi mới destroy (`:130-135`, `:183-197`). Service chỉ được tạo ở lần gọi đầu tiên (`CR:components/keyed_service/core/keyed_service_templated_factory.cc:114`, `:190`). Mặc định profile ẩn danh không có service; từng factory tự chọn trỏ về profile gốc hay tạo bản riêng (`CR:components/keyed_service/content/browser_context_keyed_service_factory.cc:66-73`).
+  - FerBrowser có ít dịch vụ nên dùng thứ tự cố định trong `profile_open` và `profile_close`, không cần đồ thị. Vẫn giữ hai pha như Chromium. `ponytail:` thêm đồ thị khi số dịch vụ vượt khoảng 10.
 
 - Trang `fer://cai-dat`. Quyền theo origin, lưu ở `profile/permissions.txt`, mặc định từ chối (`LB:Libraries/LibWebView/PermissionManager.cpp`).
 - **Cổng**:
@@ -267,7 +322,17 @@ FerBrowser đợt 4 làm: `download.fer` trên luồng Network với 5 trạng t
   - Tối đa 3 renderer đóng băng (ít hơn mặc định 6 của Chromium vì mỗi renderer là một tiến trình đầy đủ), TTL 600 s, đuổi theo LRU.
   - Renderer báo `BfcacheEligibility` khi commit. Bị chặn khi: có listener `unload`, `no-store`, có `window.opener`, có WebSocket hoặc fetch đang mở, hoặc chưa xong DOMContentLoaded.
   - Đóng băng: gửi `Freeze`; renderer bắn `pagehide(persisted=true)`, dừng timer và rAF, không chạy task nữa.
-  - Khôi phục: gửi `Resume`; renderer bắn `pageshow(persisted=true)`. Theo spec HTML; Chromium làm phần này trong Blink, không nằm trong các file đã tải.
+  - Khôi phục: gửi `Resume`; renderer bắn `pageshow(persisted=true)`.
+- Chromium đóng băng và khôi phục như sau:
+  - Browser: `PageLifecycleStateManager::SetIsInBackForwardCache` đặt `pagehide_dispatch = kDispatchedPersisted`, rồi gửi `SetPageLifecycleState{is_in_back_forward_cache, is_frozen, pagehide_dispatch, eviction_enabled}` xuống renderer (`CR:content/browser/renderer_host/page_lifecycle_state_manager.cc:113-140`, `:222-244`). Renderer phải ack trong **3 s**, quá hạn thì trang bị đuổi (`:25-27`, `:343-347`). Trạng thái frame chuyển ở `RenderFrameHostImpl::DidEnterBackForwardCache` và `WillLeaveBackForwardCache` (`CR:content/browser/renderer_host/render_frame_host_impl.cc:3098`, `:3193`).
+  - Renderer, theo thứ tự trong `WebViewImpl::SetPageLifecycleStateInternal`: bắn `pagehide`, ẩn trang, báo scheduler, bắn `freeze`, rồi `SetPageFrozen(true)` để dừng mọi task (`CR:third_party/blink/renderer/core/exported/web_view_impl.cc:2652`, `:2721`, `:2742`; `freeze` ở `CR:third_party/blink/renderer/core/frame/local_frame.cc:3628-3636`).
+  - Khôi phục: đặt lại history index/length, `SetPageFrozen(false)`, hiện trang, rồi bắn `pageshow` persisted kèm thời điểm bắt đầu điều hướng back (`web_view_impl.cc:2750`, `:2763`, `:2777`; `CR:third_party/blink/renderer/core/frame/local_dom_window.cc:1026-1033`).
+  - Nếu có JS chạy trên frame đang đóng băng thì trang bị đuổi ngay (`local_frame.cc:1356-1372`).
+- FerBrowser làm theo đúng thứ tự này:
+  - `Freeze`: renderer bắn `pagehide(persisted)` và `freeze`, dừng timer, rAF và fetch callback, rồi trả `Frozen`.
+  - Quá 3 s không nhận `Frozen` thì kill.
+  - `Resume{history_index, history_len, nav_start}`: bỏ dừng, bắn `resume`, rồi `pageshow(persisted=true)`.
+  - Renderer đang đóng băng mà nhận IPC cần chạy JS (`postMessage`, storage event) thì báo host đuổi trang.
 
 **Devtools.** Cả Ladybird và Servo đều dùng Firefox Remote Debugging Protocol qua TCP, khung `<độ dài>:<JSON>`, nên Firefox `about:debugging` dùng làm giao diện được ngay.
 - Ladybird: cổng 6000 (`LB:Libraries/LibDevTools/DevToolsServer.cpp:32-33`, `LB:Libraries/LibDevTools/Connection.cpp:118-134`, `LB:Libraries/LibWebView/Options.h:77`). Server chạy trong browser process, gọi xuống WebContent qua IPC sẵn có (`LB:Libraries/LibWebView/Application.cpp:4979`, `:5508`).
@@ -407,7 +472,9 @@ Renderer gửi browser:
 
 1. Người dùng gõ URL, hoặc renderer gửi `RequestNavigate`. Host tạo `nav_id`, lấy `spare` làm `tab.pending` (spawn spare mới cho lần sau), gửi `Init`, `CookieSnapshot`, `Navigate`. `tab.active` **vẫn hiển thị và nhận input**. Thanh tab hiện spinner.
 2. Renderer pending tải trang bằng chuỗi hàm hiện tại. Trong lúc tải, nó chỉ chặn chính tiến trình của nó.
-3. `NavFailed` thì host hiện trang lỗi: render trong pending bằng `Navigate fer://loi?…`, hoặc giữ trang cũ nếu người dùng đã bấm Stop.
+3. `NavFailed` thì host hiện trang lỗi, hoặc giữ trang cũ nếu người dùng đã bấm Stop.
+   - Ladybird dựng trang lỗi **ngay trong renderer**, làm document của chính URL bị lỗi: thanh địa chỉ vẫn hiện URL đó và Tải lại là thử lại. `load_error_page` điền template `resource://ladybird/templates/error.html` (escape HTML cho URL và thông báo). Có hai kiểu: lỗi mạng (nút Thử lại) và lỗi chứng chỉ (nút Quay lại) (`LB:Libraries/LibFetch/Loader/GeneratedPagesLoader.cpp:19-59`). `populate_navigation_error_document` parse chuỗi đó vào document (`LB:Libraries/LibWeb/HTML/LocalNavigable.cpp:1755`, gọi ở `:1772`). Servo làm tương tự với `neterror.html` (`SV:components/script/dom/servoparser/mod.rs:1570`).
+   - FerBrowser làm theo: gửi `Navigate{url, error}` để renderer pending dựng trang lỗi từ template trong tài nguyên nội bộ, rồi commit với URL gốc. Không dùng `fer://loi?…`.
 4. `NavCommitted` thì host đổi `tab.active = tab.pending`, gửi `Shutdown` và kill renderer cũ (đợt 5 sẽ đóng băng thay vì kill), cập nhật `SessionHistory` (push, replace, hoặc dời index nếu là traverse), cập nhật thanh địa chỉ. Tham chiếu: `SV:constellation.rs:6184`, `:5939` `change_session_history`.
 5. Back/Forward: host lấy entry đích qua `sh_hist_target`, chạy lại bước 1 với kind `Traverse`, kèm `restore_scroll_y` và `restore_state`. Renderer cuộn tới vị trí đó sau `load`. Trường hợp `doc_id` trùng với entry đang hiển thị (pushState hoặc hash) thì **không** tạo renderer mới, chỉ gửi `ScrollTo` và bắn `popstate` trong renderer hiện tại.
 6. `Stop` (Esc): kill `tab.pending`, giữ nguyên `tab.active`.
@@ -455,14 +522,3 @@ Thay thế `sh_app_main` (`main.fer:4745`): đọc lệnh UI từ khối shared 
 ### Ngoài phạm vi đợt 1
 
 Parser streaming, event loop theo spec, compositor và DisplayList qua IPC, network service, bfcache, site isolation, devtools, sandbox (restricted token và job object như `LB:Services/RendererSandboxWindows.cpp`).
-
----
-
-## Phần còn hạn chế
-
-Mọi phần trước đây ghi "chưa đọc được" đã được đọc (xem đầu file). Còn lại vài điểm nhỏ:
-- **Chromium, đóng băng/khôi phục renderer và `pageshow persisted`**: nằm trong `RenderFrameHostImpl` và Blink, ngoài các file đã tải về. Đợt 5 làm theo spec HTML (bước "unload/restore" của session history).
-- **Chromium, cách dựng header `Range` khi tải tiếp và phần cài đặt `KeyedServiceFactory`**: không nằm trong các file đã tải. Header `Range`/`If-Range` theo RFC 9110 §14.
-- **Ladybird, định nghĩa `load_error_page`** (gọi ở `LB:Libraries/LibWeb/HTML/LocalNavigable.cpp:1772`): bản clone blobless khiến `git grep HEAD` báo "index-pack failed". Mẫu trang lỗi đã đọc: `LB:Base/res/ladybird/templates/error.html`.
-- **Servo, định dạng file trong `client-storage-v1`** (`SV:components/storage/client_storage/mod.rs:62`): chưa xác nhận. FerBrowser không cần nó.
-- **html5ever**: chưa đọc, vì ngoài phạm vi đợt 3–5. Parser streaming thuộc đợt 2.
