@@ -4,11 +4,21 @@ Ngày 2026-12-19. FerBrowser tại `main` 854925d. Tài liệu này chỉ là k�
 
 Mã tham chiếu được clone nông (shallow) ra ngoài repo, vào `Desktop/Source/browser-refs/`:
 
-- **Ladybird** 9e2ad18 (2026-12-19), sparse: `Libraries/LibWeb/{HTML,Loader,Page,Painting}`, `Libraries/LibWebView`, `Libraries/LibIPC`, `Services`, `UI/Qt`, `Documentation`.
-- **Servo** 1c540ca (2026-12-19), sparse: `components/{constellation,paint,shared,servo,net,layout}`, các phần `components/script/*` về event loop, navigation, document, window, history và parser, cùng `ports/servoshell` và `docs`.
-- **Chromium**: chỉ đọc tài liệu thiết kế trên web, không clone: multi-process-architecture, process_model_and_site_isolation.md, navigation.md, navigation_concepts.md, session_history.md, frame_trees.md, render_document.md, web.dev/bfcache, RenderingNG (architecture, data structures), services/network/README.md, inside-browser phần 1 và 2.
+- **Ladybird** 9e2ad18 (2026-12-19), sparse: `Libraries/LibWeb/{HTML,Loader,Page,Painting,DOM,CSS,Layout,Compositor,StorageAPI,IndexedDB}`, `Libraries/{LibWebView,LibIPC,LibCompositing,LibDevTools,LibDatabase}`, `Services`, `UI/Qt`, `Base/res`, `Documentation`. Ở commit này, style và layout của Ladybird đã chuyển sang Rust trong `Libraries/LibWeb/Rust/src/{css,layout}`; thư mục C++ `CSS/`, `DOM/`, `Layout/` giờ chủ yếu là lớp nối FFI. Phần Rust nằm ngoài vùng sparse nên được đọc bằng `git show HEAD:<path>`.
+- **Servo** 1c540ca (2026-12-19), sparse: `components/{constellation,paint,shared,servo,net,layout,storage,devtools,default-resources}`, `resources/`, các phần `components/script/*` về event loop, navigation, document, window, history và parser, cùng `ports/servoshell` và `docs`.
+- **Stylo** c8875e6 (2026-12-18), clone nông đầy đủ: `github.com/servo/stylo` (`style/`, `selectors/`).
+- **WebRender** e1c924e (2025-10-07), clone nông đầy đủ: `github.com/servo/webrender` (`webrender/`, `webrender_api/`). Repo này cập nhật chậm hơn bản WebRender trong Firefox, nhưng Servo vẫn gọi đúng các API mô tả ở đây (`SV:components/paint/painter.rs:43-51`).
+- **Chromium** main d6482c4 (2026-12-19): tài liệu thiết kế trên web, đã liệt kê ở bản trước (multi-process-architecture, process_model_and_site_isolation.md, navigation.md, navigation_concepts.md, session_history.md, frame_trees.md, render_document.md, web.dev/bfcache, RenderingNG, services/network/README.md, inside-browser 1–2). Thêm mã thật, tải từng file từ mirror GitHub `chromium/chromium` vào `browser-refs/chromium-docs/`:
+  - `content/browser/back_forward_cache/back_forward_cache_impl.{h,cc}` và `back_forward_cache_can_store_document_result.h`, `content/public/browser/back_forward_cache.h`;
+  - `components/download/public/common/download_item{,_impl}.h`, `components/download/internal/common/download_{item,file}_impl.cc`, `content/browser/download/download_manager_impl.cc`, `chrome/browser/download/download_target_determiner.cc`;
+  - `chrome/browser/profiles/{README.md,profile.h,profile_manager.h}`, `components/keyed_service/README.md`.
 
-Đường dẫn Ladybird viết dạng `LB:…`, Servo dạng `SV:…`. Đường dẫn FerBrowser tính từ gốc repo.
+  Ba trang tài liệu trước đây trả 404 không có bản hiện hành: file bfcache đã chuyển từ `content/browser/renderer_host/` sang `content/browser/back_forward_cache/`, còn download và profile không có tài liệu riêng ngoài README nêu trên. Vì vậy phần này đọc thẳng từ mã.
+
+Đường dẫn viết tắt:
+- `LB:` là Ladybird; `LBR:` = `LB:Libraries/LibWeb/Rust/src/`; `LBC:` = `LB:Libraries/LibCompositing/Rust/src/`.
+- `SV:` là Servo, `ST:` là Stylo, `WR:` là WebRender, `CR:` là Chromium.
+- Đường dẫn FerBrowser tính từ gốc repo.
 
 ---
 
@@ -29,7 +39,26 @@ FerBrowser làm ngược lại. Nó chỉ có **một `Page` sống** nằm tron
 | 7 | **Không cô lập lỗi.** Ferra panic thì cả tiến trình chết, không có unwind. Script dài khóa luồng app tới 60 s. | `src/webhost.fer:5664` ("the whole script phase blocks the UI thread (WM_CLOSE waits up to the 60 s cap)"); ferra `docs/SPEC.md` (panic = exit 101, không unwind) | Renderer chết thì hiện trang báo lỗi tab và respawn, giới hạn 5 lần: `LB:Libraries/LibWebView/ViewImplementation.cpp:5476` (`max_reasonable_crash_count = 5`), `:5592`, `LB:UI/Qt/WebContentView.cpp:399-406`. Servo: `SV:…/constellation.rs:3443` `handle_panic_in_webview`. Ladybird còn ping kiểm tra treo: `LB:Libraries/LibWebView/ProcessResponsiveness.cpp`. |
 | 8 | **Không có profile thật.** Mỗi lần điều hướng tạo `HttpClient` mới, nên mất pool kết nối và HTTP cache; cookie jar phải chép tay qua từng lần. Profile chỉ bật khi đặt biến môi trường `FERBROWSER_PROFILE`, shell không đặt. Không có localStorage bền. Download là dữ liệu mẫu. Không có quyền và devtools. | `main.fer:1872` `net_jar_copy`, `:1879` `net_client_new()` mỗi lần navigate, `:4801-4806` ("no download engine yet"); `src/net.fer:1080-1083` (profile opt-in qua env), `:2289` (lưu cả profile sau mỗi fetch); `shell-windows/src/persist.fer` chỉ lưu lịch sử và bookmark | Cookie, storage, quyền, lịch sử và download do tiến trình chủ giữ, lưu SQL: `LB:Libraries/LibWebView/CookieJar.cpp`, `StorageJar.cpp`, `HistoryStore.cpp`, `PermissionManager.cpp`, `FileDownloader.h`. Renderer hỏi cookie qua IPC đồng bộ: `LB:Services/WebContent/WebContentClient.ipc:204-205`. Servo giữ trong resource thread: `SV:components/net/resource_thread.rs:212-216`. |
 
-Kết luận: các vấn đề hiệu năng đo được ngày 18/12 (parse lại CSS mỗi lần paint, không incremental restyle/relayout, tải trên luồng UI, cuộn vẽ lại cả khung) và lỗi YouTube trắng 9,5 s là **hệ quả** của chẩn đoán 3–6, không phải lỗi riêng lẻ. Vá từng chỗ vẫn chỉ ra một webview nhanh hơn. Phải đổi xương sống trước.
+Kết luận: các vấn đề hiệu năng đo được ngày 18/12 (tải trên luồng UI, cuộn vẽ lại cả khung, relayout toàn trang) và lỗi YouTube trắng 9,5 s là **hệ quả** của chẩn đoán 3–6, không phải lỗi riêng lẻ. Vá từng chỗ vẫn chỉ ra một webview nhanh hơn. Phải đổi xương sống trước.
+
+### Style và layout: hiện trạng so với tham chiếu
+
+Đọc lại code tại 854925d thì thấy một phần bản phân tích 18/12 về style **đã lỗi thời**. Commit `862f851` (restyle chỉ các cây con bẩn) và `a04dba7` (bloom tổ tiên, style sharing) đã vào `main`.
+
+| Kỹ thuật | FerBrowser hiện tại | Tham chiếu | Còn thiếu |
+|---|---|---|---|
+| Parse CSS một lần | Có. `StyleCache` giữ stylesheet đã parse qua nhiều lần render (`src/style.fer:1706`, `:3553` `sty_compute_cached`, test `src/webhost.fer:7718`) | Parse một lần mỗi sheet vào `RuleStore`; sửa một khai báo thì ra rule version mới, giữ nguyên selector (`LBR:css/style/pipeline/rule_store.rs:414`). Stylist chỉ dựng lại khi sheet đổi (`ST:style/stylist.rs:1094`) | Khi sheet đổi, chỉ đánh chỉ mục lại rule đó thay vì dựng lại cả cache, như `RuleIndex::update` (`LBR:css/style/pipeline/rules.rs:2982`) |
+| Chỉ mục rule | Có id, class, tag (`style.fer:1726-1728`, `:1849`) | `SelectorMap` gồm root, id, class, local name, attribute, namespace, rare pseudo, rồi universal; chọn bucket hẹp nhất, xét từ phải sang trái; `BucketMatches::Full` bỏ qua bước match đầy đủ (`ST:style/selector_map.rs:143`, `:697-731`, `:745`, `:938`). Ladybird: `RuleIndex`/`FeatureKey` (`LBR:css/style/pipeline/rules.rs:1002`, `LBR:css/style/index.rs:180`) | Bucket attribute và pseudo; cờ "bucket đã đủ để match" |
+| Bloom filter tổ tiên | Có, 960 bit mỗi node (`style.fer:1805-1829`) | Counting bloom 4096 ô `u8`, hai hash lấy từ một hash 32 bit, push/pop theo cây (`ST:selectors/bloom.rs:13-19`, `:275-280`; `ST:style/bloom.rs:179`, `:200`, `:294`). Mỗi selector lưu sẵn 4 hash tổ tiên (`ST:selectors/parser.rs:641`); loại nhanh ở `ST:selectors/matching.rs:151`. Ladybird: `AncestorFilter` (`LBR:css/style/pipeline/bloom.rs:305`), `AncestorHashes` (`:59`), `SiblingFilter` (`:411`) | Một filter đếm duy nhất dùng chung, push/pop theo đường đi, thay cho bitset riêng từng node (đỡ bộ nhớ, đỡ chép) |
+| Style sharing | Có, chỉ giữa anh em (`style.fer:196`, `share_ok`) | Cache LRU 32 phần tử, chia sẻ cả giữa anh em họ khi cha cùng style, kèm 15 điều kiện kiểm tra và revalidation bằng bit-vector (`ST:style/sharing/mod.rs:96`, `:759`; `ST:style/sharing/checks.rs`). Ladybird: `SharingCache` (`LBR:css/style/pipeline/sharing.rs:257`) | Mở rộng sang anh em họ; thêm bit-vector revalidation |
+| Rule tree và rule cache | Không có | `RuleNode` dùng chung đường rule: cùng danh sách rule thì cùng con trỏ (`ST:style/rule_tree/core.rs:100`, `:594`). `RuleCache` lấy kết quả cascade các thuộc tính reset theo rule node (`ST:style/rule_cache.rs:143`, dùng ở `ST:style/properties/cascade.rs:1317`). Ladybird: `MatchedDeclarationsCache` (`LBR:css/style/pipeline/matched_declarations.rs:395`) | Cache "danh sách rule khớp + style cha → style tính xong" |
+| Giá trị có kiểu | Một phần. `ComputedStyles` đã là mảng số (`style.fer:54`); khai báo trong sheet vẫn là chuỗi (`src/css.fer:82` `decl_value: Vec<String>`), được chép và kiểm lại mỗi lần cascade (`style.fer:2033`, `:2157`) | Specified và computed value có kiểu (`ST:style/values/computed/mod.rs:651`); Ladybird `StyleValueData` là enum Keyword, Length, Percentage, Calc… (`LBR:css/style_value.rs:1862`) | Parse giá trị một lần lúc nạp sheet thành `(kind, unit, num, str_id)` |
+| Chia sẻ struct style | Không. Mỗi node có một hàng trong mọi cột | Style chia thành nhiều struct, mỗi struct trong một `Arc`; con chưa sửa struct nào thì dùng chung với cha (`ST:style/properties/properties.mako.rs:1609`, `:2182`, `:2288-2290`). Ladybird: nhóm style đếm tham chiếu (`LBR:css/computed_values.rs:7`) | Đợt 3 không bắt buộc. Kiểu SoA hiện tại đã rẻ |
+| Invalidation khi DOM đổi | Có `sty_restyle(roots)` cho cây con bẩn (`style.fer:3470`), nhưng gốc bẩn do đột biến DOM quyết định, không theo selector | `InvalidationMap` ánh xạ class, id, attribute, state tới đúng selector bị ảnh hưởng; so snapshot cũ và mới, chỉ đánh dấu phần đổi (`ST:style/invalidation/element/invalidation_map.rs:324`, `ST:style/invalidation/element/state_and_attributes.rs:263`). `RestyleHint` có SELF, DESCENDANTS, RECASCADE (`ST:style/invalidation/element/restyle_hints.rs:11`). Ladybird: `LBR:css/style/pipeline/invalidation.rs:969`, `mark_dirty_ancestors` (`LBR:css/style/pipeline/live.rs:2162`) | Bản đồ invalidation; đổi class chỉ restyle các phần tử có selector chứa class đó |
+| Mức thiệt hại (damage) | Không có. Restyle xong luôn layout và paint toàn trang (`src/webhost.fer:6178-6180`) | `ServoRestyleDamage` gồm REPAINT, REBUILD_STACKING_CONTEXT, RECALCULATE_OVERFLOW, RELAYOUT; nếu style mới cùng con trỏ với style cũ thì không có damage (`ST:style/servo/restyle_damage.rs:31-63`, `:172`). Ladybird: `InvalidationLevel` gồm Repaint, Relayout, RebuildLayoutTree (`LB:Libraries/LibWeb/CSS/StyleInvalidation.h:15`) | Tính damage cho mỗi node; chỉ đổi màu thì bỏ qua layout |
+| Layout từng phần | Không có. `lay_document_images` layout toàn trang mỗi lần render (`src/layout.fer:4629`, gọi ở `webhost.fer:6178`) | Cờ `NeedsLayoutUpdate` lan lên tổ tiên và dừng ở *relayout boundary*, tức box mà kích thước không phụ thuộc cây con, trừ khi có con absolute thoát ra (`LBR:layout/partial_relayout.rs:115`, `:936`). Cây layout chỉ dựng lại danh sách con bị đánh dấu (`LBR:layout/tree_update_marks.rs:56`, `LBR:layout/tree_builder/driver.rs:36`). Có cache theo lần chạy formatting context (`LBR:layout/fc_run_cache.rs:605`). Servo: `can_skip_reflow_request_entirely` (`SV:components/layout/layout_impl.rs:982`) | Cờ bẩn layout, relayout boundary, giữ cây layout giữa các lần render |
+
+Kết luận cho style và layout: **không cần viết lại style**, chỉ bổ sung 4 thứ (invalidation map, damage, rule cache, giá trị có kiểu). **Layout mới là nút cổ chai**: hiện chưa có trạng thái giữ lại giữa hai lần render. Việc này thuộc đợt 3.
 
 ### Phần giữ lại (không viết lại)
 
@@ -148,18 +177,75 @@ Spec ở phần (d).
   - YouTube trong 3 s hiện được khung trang (masthead), không còn trắng.
 
 ### Đợt 3: compositor, cuộn bất đồng bộ, incremental
-- Renderer gửi `DisplayList` (`src/paint.fer:19`). Luồng compositor raster theo tile và cuộn bằng offset, không cần renderer tham gia.
-- Dirty bit cho style và layout. Có rule index cho CSS (không parse lại CSS mỗi lần paint). `opacity` và `transform` thành layer.
+
+**Display list và cây không gian.** Opacity, transform, clip và scroll không còn là lệnh vẽ. Chúng thành nút trong một cây riêng, gửi kèm display list.
+- Ladybird: display list là một "tape" nhị phân, mỗi lệnh có header 8 byte (`LBC:display_list/tape.rs:18`; 34 loại lệnh ở `LBC:display_list/commands.rs:20`). Tape được cắt thành chunk đặt tên theo nội dung, nên lần ghi sau dùng lại được chunk không đổi (`LBC:display_list/chunks.rs:9`). Chunk đi qua shared memory (`LBC:ipc_types.rs:70-78`, `LB:Services/Compositor/CompositorWebContentServer.ipc:46`). Kèm theo là `VisualContextTree` với các nút spatial (scroll, sticky, transform), clip và effect (opacity, blend, filter) (`LBC:visual_context/mod.rs:333-358`, `:799`).
+- WebRender: `BuiltDisplayList` gồm `items_data` (mã hóa bằng peek-poke, không qua serde) và `spatial_tree` (`WR:webrender_api/src/display_list.rs:117`, `:189`, `:1237`). Layout của Servo gửi nó qua `send_display_list` (`SV:components/layout/layout_impl.rs:1731`, `SV:components/shared/paint/lib.rs:334`).
+- FerBrowser: `DisplayList` (`src/paint.fer:19`) đã là struct-of-arrays. Đợt 3 thêm cột `spatial_id`, `clip_id`, `effect_id` cho mỗi lệnh, và ba bảng nút `SpatialNode`, `ClipNode`, `EffectNode`. `alpha` đang là thuộc tính từng lệnh; đợt 3 chuyển nó vào `EffectNode`, nên `opacity` của một nhóm (một layer) sẽ hiển thị đúng.
+
+**Cuộn không cần renderer.** Compositor giữ bản sao cây scroll. Cuộn chỉ đổi offset ở nút scroll, không cần display list mới, rồi báo offset về renderer.
+- Ladybird: cây scroll bất đồng bộ (`LBC:scrolling/async_scroll_tree.rs`). Sự kiện chuột đi thẳng vào compositor (`LB:Services/Compositor/CompositorPresentationServer.ipc:9`), offset báo về renderer qua `async_scroll_updates` (`LB:Services/Compositor/CompositorWebContentClient.ipc:13`).
+- WebRender: `set_scroll_offsets` thuộc nhóm frame op, không rebuild scene (`WR:webrender/src/render_api.rs:330`, `WR:webrender/src/render_backend.rs:470-475`, `:1422`).
+- Servo: compositor gọi `set_scroll_offsets` rồi `generate_frame(APZ)` (`SV:components/paint/painter.rs:788`, `:999`).
+
+**Tile và vùng hỏng (damage).**
+- Ladybird raster layer theo tile 1024×512 px thiết bị (`LBC:display_list/tiles.rs:12`), so khung mới với khung đã vẽ để biết vùng hỏng (`LB:Services/Compositor/Rust/src/presenting/damage.rs:7`). Effect có animation được tách layer riêng, tối đa 32 (`LBC:display_list/layers/planning/placing/composited_effects.rs:12`).
+- WebRender gắn picture cache theo scroll root (`WR:webrender/src/tile_cache.rs:115`, `:229`). Mỗi tile ghi lại primitive, clip và transform mà nó phụ thuộc, nên cuộn chỉ làm hỏng những tile có transform đổi (`WR:webrender/src/picture.rs:43-49`, `:382`, `:749`). Opacity và filter thành `PictureCompositeMode::Filter` (`WR:webrender/src/picture.rs:4208`, `WR:webrender/src/scene_building.rs:3810`, `:4363`).
+- FerBrowser đợt 3 làm bản CPU: tile 256×256 BGRA cho mỗi scroll root, hỏng theo chunk display list đổi hoặc theo transform đổi. Giữ `sh_raster_scroll` làm đường dự phòng.
+
+**Nhịp khung.** Renderer gửi `RequestFrame(max_fps)`, compositor trả `RenderingOpportunity(frame_time)` theo nhịp VSync (`LB:Services/Compositor/CompositorWebContentServer.ipc:132`, `LB:Services/Compositor/CompositorWebContentClient.ipc:12`, `LB:Services/Compositor/VSyncScheduler.h:16`). Trên Windows có thể dùng `DwmFlush` hoặc timer 16 ms.
+
+**Style và layout từng phần** (theo bảng ở phần (a), làm theo thứ tự này):
+1. Damage cho từng node khi restyle: 0 = không đổi, 1 = repaint, 2 = overflow, 3 = relayout. Theo `ST:style/servo/restyle_damage.rs:31-63` và `LB:Libraries/LibWeb/CSS/StyleInvalidation.h:15`.
+2. Giữ cây layout giữa hai lần render. Thêm cờ `needs_layout` lan lên tổ tiên, dừng ở relayout boundary (`LBR:layout/partial_relayout.rs:115`, `:936`). Chỉ dựng lại danh sách con bị đánh dấu (`LBR:layout/tree_builder/driver.rs:36`).
+3. Bản đồ invalidation: class, id, attribute → selector (`ST:style/invalidation/element/invalidation_map.rs:324`, `LBR:css/style/pipeline/invalidation.rs:969`).
+4. Parse giá trị CSS một lần thành dạng có kiểu (`LBR:css/style_value.rs:1862`).
+5. Rule cache: (rule khớp + style cha) → style tính xong (`ST:style/rule_cache.rs:143`).
+6. Thêm bucket attribute vào chỉ mục và đổi bloom sang filter đếm dùng chung (`ST:style/selector_map.rs:153`, `ST:style/bloom.rs:63`).
+
+Song song hóa style (`ST:style/driver.rs:54`, rayon) là tùy chọn, không làm: Ferra chỉ có thread kiểu spawn/join.
+
 - **Cổng**:
   - `longscript.html` (renderer bận vô hạn) vẫn cuộn được 60 fps, chrome không giật.
   - Thêm 1000 `<li>` một lần mất < 16 ms cho restyle, relayout và paint.
   - Cuộn Wikipedia dài liên tục ≥ 55 fps.
   - `opacity:.5` hiển thị đúng.
+  - Đổi `color` của 1 phần tử: không chạy layout (đếm bằng log), khung mới < 4 ms.
+  - Cuộn thuần: renderer nhận 0 lệnh render, chỉ nhận cập nhật offset.
 
-### Đợt 4: network service và tính năng trình duyệt
+### Đợt 4: network service, storage, download, profile
 - Một `HttpClient` chung trên luồng Network, gồm pool, cache và cookie. Renderer xin tài nguyên qua IPC; `document.cookie` hỏi đồng bộ như `LB:…/WebContentClient.ipc:204`.
-- Download thật: tiến độ, hủy, tên file lấy từ `Content-Disposition`, thay cho dữ liệu mẫu ở `main.fer:4801`.
-- Trang `fer://cai-dat`. Quyền theo origin. localStorage lưu bền trong profile.
+
+**Storage.**
+- Ladybird dùng một file SQLite `Ladybird.db` cho cả profile, chế độ WAL (`LB:Libraries/LibWebView/Application.cpp:2838`, `LB:Libraries/LibDatabase/Database.h:96`). Các bảng:
+  - `WebStorage(storage_endpoint, storage_key, bottle_key, bottle_value, …)` (`LB:Libraries/LibWebView/StorageJar.cpp:27`);
+  - `Cookies` và `PartitionedCookies` (`CookieJar.cpp:68`, `:90`);
+  - `History` (`HistoryStore.cpp:156`);
+  - `IndexedDBDatabases` và `IndexedDBRecords` (`IndexedDBStore.cpp:20`, `:27`).
+- localStorage của Ladybird: lần truy cập đầu, renderer gọi IPC **đồng bộ** `connect_to_storage_area` và nhận về toàn bộ key/value. Từ đó renderer ghi bất đồng bộ vào bản sao cục bộ. Browser đẩy `storage_area_changed` sang các tab khác (`LB:Services/WebContent/WebContentClient.ipc:221-225`, `LB:Services/WebContent/WebContentServer.ipc:198-202`, `LB:Libraries/LibWeb/StorageAPI/StorageAreaMirrorClient.cpp:86`). Hạn mức 5 MiB cho mỗi origin, tính theo byte UTF-8 (`LB:Libraries/LibWebView/StorageJar.cpp:284`).
+- Servo tách thành luồng riêng: WebStorage và IndexedDB dùng SQLite (`SV:components/storage/webstorage/engines/sqlite.rs:24`, `SV:components/storage/indexeddb/engines/sqlite.rs:91`); bản riêng tư chỉ giữ trong RAM (`SV:components/storage/storage_thread.rs:48-51`). Cookie lưu `cookie_jar.json` khi thoát (`SV:components/net/resource_thread.rs:216`, `:707-717`).
+- FerBrowser: Ferra chưa có SQLite. Đợt 4 dùng file log ghi nối (`std::fs::append`), mỗi origin một file `storage/<origin-hash>.log`, dòng là `set|key|value` hoặc `del|key`. Khi mở thì nén lại.
+  - Mô hình lấy theo Ladybird: browser giữ dữ liệu; renderer lấy bản chụp đồng bộ lần đầu, sau đó ghi bất đồng bộ.
+  - Hạn mức 5 MiB.
+  - Cookie theo `net.fer:3208`, ghi ngay khi đổi (không chờ lúc thoát như Servo, vì Ferra panic không chạy được code dọn dẹp).
+
+**Download.** Servo chưa có download (chỉ có `Initiator::Download`, `SV:components/net/fetch/methods.rs:344`). Chromium là mẫu đầy đủ:
+- Trạng thái công khai gồm IN_PROGRESS, COMPLETE, CANCELLED, INTERRUPTED (`CR:components/download/public/common/download_item.h:66-80`). Bên trong còn TARGET_PENDING, TARGET_RESOLVED, COMPLETING, RESUMING (`CR:components/download/public/common/download_item_impl.h:485-601`).
+- Điều hướng chuyển thành download ở `InterceptNavigation` (`CR:content/browser/download/download_manager_impl.cc:1244-1295`).
+- Tên file: `net::GenerateFileName` lấy theo `Content-Disposition`, rồi tên gợi ý, rồi MIME (`CR:chrome/browser/download/download_target_determiner.cc:489-542`). Trùng tên thì thêm số (`CR:components/download/internal/common/download_file_impl.cc:465-475`).
+- Đang tải ghi vào `<tên>.crdownload`, xong thì đổi tên (`CR:chrome/browser/download/download_target_determiner.cc:1232`, `CR:components/download/internal/common/download_item_impl.cc:2105`, `:2133`).
+- Ghi file trên luồng riêng; tiến độ gửi về mỗi 500 ms (`CR:components/download/internal/common/download_file_impl.cc:42`, `:203`).
+- Tải tiếp chỉ khi có ETag hoặc Last-Modified và còn file tạm; tối đa 5 lần tự tải tiếp; validator đổi thì tải lại từ đầu (`CR:components/download/internal/common/download_item_impl.cc:1464-1490`, `:288`, `:1519-1528`).
+- Ladybird lưu danh sách download trong bảng `Downloads` của `Ladybird.db` (`LB:Libraries/LibWebView/FileDownloader.h`).
+
+FerBrowser đợt 4 làm: `download.fer` trên luồng Network với 5 trạng thái (Pending, InProgress, Complete, Cancelled, Interrupted); file `.ferdownload`; tải tiếp bằng `Range` và `If-Range`; danh sách ở `profile/downloads.txt`; `fer://tai-xuong` đọc từ đó.
+
+**Profile.**
+- Chromium: `Profile` là một `BrowserContext` với đường dẫn cố định. Incognito là profile OTR dùng chung đường dẫn với profile gốc nhưng không ghi đĩa. Mỗi dịch vụ gắn với profile là một `KeyedService`, tắt theo thứ tự phụ thuộc (`CR:chrome/browser/profiles/profile.h:66-69`, `:84-87`, `:188-191`, `:264-294`; `CR:components/keyed_service/README.md:1-14`). `ProfileManager` nạp profile từ `user_data_dir` và nhớ profile dùng gần nhất (`CR:chrome/browser/profiles/profile_manager.h:56-102`).
+- Ladybird: `<data>/Ladybird/Profiles/<id>`, chọn bằng cờ `--profile` (`LB:Libraries/LibWebView/Profile.cpp:19`, `LB:Libraries/LibWebView/Application.cpp:550`).
+- FerBrowser: thư mục `%LOCALAPPDATA%\FerBrowser\Profiles\<tên>\`, mặc định `Default`, chọn bằng cờ `--profile=`. Cửa sổ ẩn danh dùng một `Profile` có cờ `ephemeral`: cookie và storage chỉ giữ trong RAM, như nhóm private của Servo (`SV:components/storage/storage_thread.rs:32-59`). Mỗi dịch vụ (cookie, storage, history, download, permission) là một struct do `Profile` sở hữu. Đóng profile thì gọi `*_shutdown` theo thứ tự ngược với lúc tạo.
+
+- Trang `fer://cai-dat`. Quyền theo origin, lưu ở `profile/permissions.txt`, mặc định từ chối (`LB:Libraries/LibWebView/PermissionManager.cpp`).
 - **Cổng**:
   - Tab A đặt cookie, tab B thấy ngay ở request kế tiếp.
   - Tải file 100 MB không làm chậm tab khác, có thể hủy, và file khớp SHA-256.
@@ -167,9 +253,29 @@ Spec ở phần (d).
   - Mở lại cùng trang lần hai trúng cache, không có request mạng.
 
 ### Đợt 5: bfcache, cô lập theo site, devtools
-- Giữ tối đa 3 renderer đóng băng để Back/Forward. Không dùng bfcache khi trang có `unload`, `Cache-Control: no-store`, hoặc có `opener`; quy tắc này lấy từ web.dev/bfcache.
+**bfcache.** Kiến trúc đợt 1 (mỗi document một renderer) làm bfcache rẻ: thay vì kill renderer cũ khi commit, browser đóng băng nó.
+- Chromium:
+  - Mỗi `Entry` giữ một `StoredPage` (RenderFrameHost chính, RenderViewHost, proxy) (`CR:content/browser/back_forward_cache/back_forward_cache_impl.h:168-221`).
+  - Mặc định tối đa 6 trang, sống 600 s; trang `no-store` có TTL riêng 3 phút (`CR:content/browser/back_forward_cache/back_forward_cache_impl.cc:81-86`, `:139`, `:471`).
+  - Đuổi theo LRU (`:1446-1510`); khi bộ nhớ căng thì thu nhỏ hoặc xóa hết (`back_forward_cache_impl.h:130-147`).
+  - Trang chính không vào cache khi: HTTP khác 200, không phải GET, không phải http(s), là trang lỗi, có `Cache-Control: no-store`, hoặc có trang khác cùng BrowsingInstance có thể script nó (trường hợp `opener`) (`:966-1111`).
+  - Từng document không vào cache khi: có `unload` handler, chưa xong DOMContentLoaded, hoặc subframe đang điều hướng (`:1135-1155`, `:1209-1249`). Một số tính năng luôn chặn: WebSocket, WebRTC, BroadcastChannel, WebLocks, SharedWorker, request keepalive (`:228-279`).
+  - Có hai kiểm tra riêng: `CanStore()` và `CanRestore()`; trang `no-store` có thể vào cache nhưng không được khôi phục (`back_forward_cache_impl.h:115-118`).
+  - Khôi phục: `RestoreEntry` tìm theo id của history entry; entry đã bị đuổi thì điều hướng thường (`back_forward_cache_impl.cc:1601-1643`).
+- Ladybird không có bfcache (`LB:Libraries/LibWeb/HTML/LocalTraversableNavigable.cpp:331`). Servo có `NeedsToReload::No` (`SV:components/constellation/session_history.rs:137`).
+- FerBrowser đợt 5:
+  - Tối đa 3 renderer đóng băng (ít hơn mặc định 6 của Chromium vì mỗi renderer là một tiến trình đầy đủ), TTL 600 s, đuổi theo LRU.
+  - Renderer báo `BfcacheEligibility` khi commit. Bị chặn khi: có listener `unload`, `no-store`, có `window.opener`, có WebSocket hoặc fetch đang mở, hoặc chưa xong DOMContentLoaded.
+  - Đóng băng: gửi `Freeze`; renderer bắn `pagehide(persisted=true)`, dừng timer và rAF, không chạy task nữa.
+  - Khôi phục: gửi `Resume`; renderer bắn `pageshow(persisted=true)`. Theo spec HTML; Chromium làm phần này trong Blink, không nằm trong các file đã tải.
+
+**Devtools.** Cả Ladybird và Servo đều dùng Firefox Remote Debugging Protocol qua TCP, khung `<độ dài>:<JSON>`, nên Firefox `about:debugging` dùng làm giao diện được ngay.
+- Ladybird: cổng 6000 (`LB:Libraries/LibDevTools/DevToolsServer.cpp:32-33`, `LB:Libraries/LibDevTools/Connection.cpp:118-134`, `LB:Libraries/LibWebView/Options.h:77`). Server chạy trong browser process, gọi xuống WebContent qua IPC sẵn có (`LB:Libraries/LibWebView/Application.cpp:4979`, `:5508`).
+- Servo: cổng 7000 (`SV:components/devtools/lib.rs:124`, `:190-196`; `SV:components/devtools/protocol.rs:85-98`).
+- Bộ actor tối thiểu cho console và DOM: Root, Tab, Watcher, Frame, Console, Inspector, Walker, Node, PageStyle (`LB:Libraries/LibDevTools/Actors/`, `LB:Libraries/LibDevTools/DevToolsDelegate.h:40-202`).
+- FerBrowser đợt 5: `devtools.fer` trong browser process, lắng nghe `127.0.0.1:6000` qua `std::net`. Thêm message IPC `EvalJs`, `ConsoleMessage`, `GetDomTree`, `DomMutated`.
+
 - Tùy chọn mỗi site một process, giống `TabProcesses` trong `LB:Libraries/LibWebView/Settings.h:99`.
-- Devtools tối thiểu: console và cây DOM.
 - **Cổng**:
   - Back về trang trong bfcache < 50 ms, giữ trạng thái JS, nhận `pageshow` với `persisted=true`.
   - iframe khác site chạy ở renderer khác.
@@ -352,8 +458,11 @@ Parser streaming, event loop theo spec, compositor và DisplayList qua IPC, netw
 
 ---
 
-## Phần chưa đọc được
+## Phần còn hạn chế
 
-- **Ladybird**: phần Rust của LibCompositing, LibWeb DOM/CSS/Layout, LibDatabase, LibDevTools, `Base/res` (sparse checkout không lấy).
-- **Servo**: thư mục `resources/` (HTML trang lỗi), `components/storage`, WebRender, stylo, html5ever.
-- **Chromium**: các trang tài liệu về bfcache nội bộ, download và profile trả về 404.
+Mọi phần trước đây ghi "chưa đọc được" đã được đọc (xem đầu file). Còn lại vài điểm nhỏ:
+- **Chromium, đóng băng/khôi phục renderer và `pageshow persisted`**: nằm trong `RenderFrameHostImpl` và Blink, ngoài các file đã tải về. Đợt 5 làm theo spec HTML (bước "unload/restore" của session history).
+- **Chromium, cách dựng header `Range` khi tải tiếp và phần cài đặt `KeyedServiceFactory`**: không nằm trong các file đã tải. Header `Range`/`If-Range` theo RFC 9110 §14.
+- **Ladybird, định nghĩa `load_error_page`** (gọi ở `LB:Libraries/LibWeb/HTML/LocalNavigable.cpp:1772`): bản clone blobless khiến `git grep HEAD` báo "index-pack failed". Mẫu trang lỗi đã đọc: `LB:Base/res/ladybird/templates/error.html`.
+- **Servo, định dạng file trong `client-storage-v1`** (`SV:components/storage/client_storage/mod.rs:62`): chưa xác nhận. FerBrowser không cần nó.
+- **html5ever**: chưa đọc, vì ngoài phạm vi đợt 3–5. Parser streaming thuộc đợt 2.
