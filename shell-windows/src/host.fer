@@ -1,0 +1,1821 @@
+// host — luong Browser: thay sh_app_main (PLAN 1.10, 1.11, phia host cua 1.9/1.12/1.13).
+// Khong tai trang, khong ve trang: moi tab co mot renderer (act), co the them pend
+// (dang tai trang moi), prev (trang cu den khi act moi co khung dau) va mot spare.
+// Chrome ve trong Shell; vung trang chep tu shm cua renderer. R1: bien cuc bo
+// `hs`, `pt`, `x`, `hist`, `jar` o host_main, truyen &mut mot cap. R6: khong goi
+// nguoc main.fer. R7: moi khung tu renderer la du lieu khong tin.
+
+pub const NAV_NORMAL: i32 = 0; // push entry moi
+pub const NAV_REPLACE: i32 = 1;
+pub const NAV_RELOAD: i32 = 2; // giu entry va doc_id
+pub const NAV_TRAVERSE: i32 = 3; // Back/Forward/khoi phuc phien toi entry pend_target
+pub const CRASH_MAX: i32 = 5; // LB:Libraries/LibWebView/ViewImplementation.cpp:5538
+
+pub struct BrowserHost {
+    act: Vec<i32>,
+    pend: Vec<i32>,
+    prev: Vec<i32>,
+    pend_nav: Vec<i32>,
+    pend_kind: Vec<i32>,
+    pend_target: Vec<i32>,
+    pend_doc: Vec<i32>,
+    load_nav: Vec<i32>,
+    crash_count: Vec<i32>,
+    auto_nav: Vec<i32>,
+    nav_at: Vec<i64>,
+    pend_url: Vec<String>,
+    crashed: Vec<bool>,
+    spare: i32,
+    spare_fail: i32,
+    next_rid: i32,
+    next_doc: i32,
+    fp_nav: i32,
+    find_jump: bool,
+    job: i64,
+    session_due: i64,
+    jar_due: i64,
+    spin_at: i64,
+    exe: String,
+    extra: String,
+    profile_dir: String,
+}
+
+fn host_new() -> BrowserHost {
+    let mut hs = BrowserHost {
+        act: Vec::new(), pend: Vec::new(), prev: Vec::new(),
+        pend_nav: Vec::new(), pend_kind: Vec::new(), pend_target: Vec::new(), pend_doc: Vec::new(),
+        load_nav: Vec::new(), crash_count: Vec::new(), auto_nav: Vec::new(),
+        nav_at: Vec::new(), pend_url: Vec::new(), crashed: Vec::new(),
+        spare: -1, spare_fail: 0, next_rid: 1, next_doc: 1, fp_nav: 0, find_jump: false,
+        job: 0, session_due: 0, jar_due: 0, spin_at: 0,
+        exe: String::from(""), extra: String::from(""), profile_dir: String::from(""),
+    };
+    let mut i = 0;
+    while i < MAX_TABS {
+        hs.act.push(-1); hs.pend.push(-1); hs.prev.push(-1);
+        hs.pend_nav.push(0); hs.pend_kind.push(0); hs.pend_target.push(-1); hs.pend_doc.push(0);
+        hs.load_nav.push(0); hs.crash_count.push(0); hs.auto_nav.push(0);
+        hs.nav_at.push(0); hs.pend_url.push(String::from("")); hs.crashed.push(false);
+        i += 1;
+    }
+    return hs;
+}
+
+// Cot cua tab t ve trang thai rong (tab moi, hoac o cuoi sau khi dong tab).
+fn h_col_reset(hs: &mut BrowserHost, t: i32) {
+    hs.act[t] = -1; hs.pend[t] = -1; hs.prev[t] = -1;
+    hs.pend_nav[t] = 0; hs.pend_kind[t] = 0; hs.pend_target[t] = -1; hs.pend_doc[t] = 0;
+    hs.load_nav[t] = 0; hs.crash_count[t] = 0; hs.auto_nav[t] = 0;
+    hs.nav_at[t] = 0; hs.pend_url[t] = String::from(""); hs.crashed[t] = false;
+}
+
+fn h_col_move(hs: &mut BrowserHost, dst: i32, src: i32) {
+    hs.act[dst] = hs.act[src]; hs.pend[dst] = hs.pend[src]; hs.prev[dst] = hs.prev[src];
+    hs.pend_nav[dst] = hs.pend_nav[src]; hs.pend_kind[dst] = hs.pend_kind[src];
+    hs.pend_target[dst] = hs.pend_target[src]; hs.pend_doc[dst] = hs.pend_doc[src];
+    hs.load_nav[dst] = hs.load_nav[src]; hs.crash_count[dst] = hs.crash_count[src];
+    hs.auto_nav[dst] = hs.auto_nav[src]; hs.nav_at[dst] = hs.nav_at[src];
+    hs.pend_url[dst] = hs.pend_url[src].clone(); hs.crashed[dst] = hs.crashed[src];
+}
+
+// ferbrowser: mark <label> at=<now> nav=<nav> <extra> (R4); nav do nguoi goi dua.
+fn h_mark(label: &str, nav: i32, extra: &str) {
+    println!("ferbrowser: mark {} at={} nav={} {}", label, std::time::unix_now_millis(), nav, extra);
+}
+
+fn h_tick(sh: &Shell) -> i64 {
+    return win32::win_call0(sh.api.get_tick_count64);
+}
+
+// (tab, vai): 1 act, 2 pend, 3 prev, 4 spare (tab -1), 0 khong.
+fn h_role_of(hs: &BrowserHost, slot: i32) -> (i32, i32) {
+    let mut t = 0;
+    while t < MAX_TABS {
+        if hs.act[t] == slot { return (t, 1); }
+        if hs.pend[t] == slot { return (t, 2); }
+        if hs.prev[t] == slot { return (t, 3); }
+        t += 1;
+    }
+    if hs.spare == slot { return (-1, 4); }
+    return (-1, 0);
+}
+
+fn h_spare_fail(hs: &mut BrowserHost) {
+    hs.spare_fail += 1;
+    if hs.spare_fail == 3 {
+        println!("ferbrowser: spare-off");
+    }
+}
+
+fn h_spare_ensure(hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi) {
+    if hs.spare >= 0 || hs.spare_fail >= 3 {
+        return;
+    }
+    let s = proc::proc_spawn_renderer(&mut *x, &mut *pt, hs.job, &hs.exe, hs.next_rid, &hs.extra);
+    hs.next_rid += 1;
+    if s < 0 {
+        h_spare_fail(&mut *hs);
+    } else {
+        hs.spare = s;
+    }
+}
+
+fn h_proc_dead(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi, slot: i32, code: i64) {
+    let (t, role) = h_role_of(&*hs, slot);
+    let rid = pt.rid[slot];
+    if role == 1 {
+        hs.crashed[t] = true;
+        if h_tick(&*sh) - hs.nav_at[t] > 30000 {
+            hs.crash_count[t] = 1;
+        } else {
+            hs.crash_count[t] += 1;
+        }
+        println!("ferbrowser: renderer-exit rid={} code={} tab={} count={}", rid, code, t, hs.crash_count[t]);
+        hs.act[t] = -1;
+        hs.load_nav[t] = 0;
+        if hs.prev[t] >= 0 {
+            proc::proc_kill(&mut *x, &mut *pt, hs.prev[t]);
+            hs.prev[t] = -1;
+        }
+        if t == sh.active {
+            // ponytail: sad-tab la dong trang thai; nang cap: ve nut Tai lai (1.15).
+            sh.status = format!("Renderer exited (code {}). Press F5 to reload.", code);
+            sh.load_ms = 0;
+        }
+    } else if role == 2 {
+        println!("ferbrowser: nav-fail rid={} tab={} url={}", rid, t, hs.pend_url[t].clone());
+        hs.pend[t] = -1;
+        if t == sh.active {
+            sh.status = String::from("Navigation failed");
+            sh.addr = sh.tab_url[t].clone();
+            sh.load_ms = 0;
+        }
+    } else if role == 3 {
+        hs.prev[t] = -1;
+    } else if role == 4 {
+        hs.spare = -1;
+        h_spare_fail(&mut *hs);
+    }
+    proc::proc_kill(&mut *x, &mut *pt, slot);
+    if role == 4 {
+        h_spare_ensure(&mut *hs, &mut *pt, &mut *x);
+    }
+    sh.dirty = true;
+}
+
+// ---- gui toi renderer ---------------------------------------------------
+
+fn h_to_act(hs: &BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi, t: i32, frame: &Vec<u8>, droppable: bool) {
+    if t >= 0 && hs.act[t] >= 0 {
+        let _ok = proc::proc_send(&mut *x, &mut *pt, hs.act[t], frame, droppable);
+    }
+}
+
+fn h_viewport_all(sh: &Shell, hs: &BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi) {
+    let f = ipc::ipc_enc_set_viewport(sh.cw, sh.ch, sh.sc, sh.zoom);
+    let mut t = 0;
+    while t < sh.tab_count {
+        if hs.act[t] >= 0 { let _a = proc::proc_send(&mut *x, &mut *pt, hs.act[t], &f, false); }
+        if hs.pend[t] >= 0 { let _b = proc::proc_send(&mut *x, &mut *pt, hs.pend[t], &f, false); }
+        t += 1;
+    }
+}
+
+fn h_find_resend(sh: &Shell, hs: &BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi) {
+    if sh.find_open {
+        h_to_act(&*hs, &mut *pt, &mut *x, sh.active, &ipc::ipc_enc_find_in_page(&sh.find_q), false);
+    }
+}
+
+fn h_jar_text(jar: &ferbrowser::net::CookieJar) -> String {
+    return ferbrowser::net::net_jar_dump(jar, true, ipc::IPC_MAX_JAR);
+}
+
+// ---- cho phep dieu huong do trang yeu cau -------------------------------
+
+fn h_nav_allowed(sh: &Shell, t: i32, url: &str) -> bool {
+    // Cung quy tac sh_nav_blocked cu: trang web khong mo duoc fer:.
+    if sh_nav_blocked(true, &sh.tab_url[t].clone(), url) {
+        return false;
+    }
+    let l = ferbrowser::css::css_lower(url);
+    return sh_starts_with(&l, "http://") || sh_starts_with(&l, "https://") || sh_starts_with(&l, "fer:") || sh_starts_with(&l, "about:");
+}
+
+// ---- dieu huong: pending -> commit ---------------------------------------
+
+fn h_navigate(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+              hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar,
+              t: i32, raw: &str, kind0: i32, target: i32) {
+    let mut kind = kind0;
+    let mut url = String::from("");
+    let mut restore_y = -1;
+    let mut state = String::from("");
+    let mut doc = 0;
+    if target >= 0 {
+        if target >= hist.len[t] { return; }
+        let e = history::hist_at(t, target);
+        url = hist.url[e].clone();
+        restore_y = hist.scroll_y[e];
+        state = hist.state[e].clone();
+        doc = hist.doc_id[e];
+    } else {
+        url = sh_normalize_input(raw);
+    }
+    if url == "fer://search" {
+        // newtab search box: focus the address bar, no navigation
+        sh_focus_addr(&mut *sh);
+        return;
+    }
+    if url == "fer://tai-xuong" {
+        sh.menu_open = false;
+        sh.dl_open = true;
+        sh.dl_sel = -1;
+        sh.dirty = true;
+        return;
+    }
+    let is_clr = url == "fer://xoa-lich-su" || sh_starts_with(&url, "fer://xoa-lich-su?");
+    if is_clr {
+        // ponytail: mot nonce trong RAM giu hanh dong pha huy duy nhat qua fer://.
+        let tok = sh_clear_token(&url);
+        if sh_nonce_ok(&sh.clear_nonce, &tok) {
+            sh.clear_nonce = String::from("");
+            sh.hl_url = Vec::new();
+            sh.hl_title = Vec::new();
+            sh.hl_tick = Vec::new();
+            sh.hl_wall = Vec::new();
+            sh.persist_dirty = true;
+            h_navigate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, t, "fer://lich-su", NAV_REPLACE, -1);
+            return;
+        }
+        sh.clear_nonce = sh_nonce_make(std::time::unix_now_millis(), h_tick(&*sh));
+        url = String::from("fer://xoa-lich-su");
+    }
+    if kind == NAV_NORMAL && url == sh.tab_url[t] {
+        kind = NAV_REPLACE;
+    }
+    if url != sh.tab_url[t] {
+        hs.crash_count[t] = 0;
+    }
+    if hs.crashed[t] && hs.crash_count[t] >= CRASH_MAX {
+        println!("ferbrowser: crash-limit tab={}", t);
+        return;
+    }
+    let mut html = String::from("");
+    let mut fin = false;
+    if !sh_starts_with(&url, "http://") && !sh_starts_with(&url, "https://") {
+        let r = sh_fetch_internal(&mut *sh, &url);
+        if r.url.len() > 0 {
+            url = r.url.clone();
+        }
+        html = r.html.clone();
+        if (html.len() as i32) > ipc::IPC_MAX_HTML {
+            html = sh_error_html("Page too large", "Internal pages are limited to 512 KiB.");
+        }
+        fin = url == "fer://lich-su" || url == "fer://dau-trang";
+    }
+    sh.nav_seq += 1;
+    let nav_id = sh.nav_seq;
+    h_mark("nav-start", nav_id, &format!("url={}", url));
+    hs.auto_nav[t] = 0;
+    hs.nav_at[t] = h_tick(&*sh);
+    if hs.pend[t] >= 0 {
+        h_mark("nav-cancel", hs.pend_nav[t], &format!("url={}", hs.pend_url[t].clone()));
+        proc::proc_kill(&mut *x, &mut *pt, hs.pend[t]);
+        hs.pend[t] = -1;
+    }
+    let mut slot = hs.spare;
+    hs.spare = -1;
+    if slot < 0 {
+        slot = proc::proc_spawn_renderer(&mut *x, &mut *pt, hs.job, &hs.exe, hs.next_rid, &hs.extra);
+        hs.next_rid += 1;
+    }
+    if slot < 0 {
+        println!("ferbrowser: nav-fail tab={} url={} spawn", t, url);
+        if t == sh.active {
+            sh.status = String::from("Navigation failed");
+            sh.dirty = true;
+        }
+        return;
+    }
+    hs.pend[t] = slot;
+    hs.pend_nav[t] = nav_id;
+    hs.pend_kind[t] = kind;
+    hs.pend_target[t] = target;
+    hs.pend_doc[t] = doc;
+    hs.pend_url[t] = url.clone();
+    h_spare_ensure(&mut *hs, &mut *pt, &mut *x);
+    let flags = (if sh.th.dark { 1 } else { 0 }) + (if fin { 2 } else { 0 });
+    let ok1 = proc::proc_send(&mut *x, &mut *pt, slot, &ipc::ipc_enc_set_viewport(sh.cw, sh.ch, sh.sc, sh.zoom), false);
+    let ok2 = ok1 && proc::proc_send(&mut *x, &mut *pt, slot, &ipc::ipc_enc_cookie_snapshot(&h_jar_text(&*jar)), false);
+    let ok3 = ok2 && proc::proc_send(&mut *x, &mut *pt, slot, &ipc::ipc_enc_navigate(nav_id, flags, restore_y, &url, &state, &html), false);
+    if !ok3 {
+        h_proc_dead(&mut *sh, hs, pt, x, slot, 1);
+        return;
+    }
+    if t == sh.active {
+        sh.menu_open = false;
+        sh_find_close(&mut *sh);
+        println!("ferbrowser: load {}", url);
+        sh.status = String::from("Loading ");
+        sh.status.push_str(&url);
+        sh.status.push_str(" ...");
+        sh.load_err = false;
+        sh.load_pct = 10;
+        sh.addr = url.clone();
+        sh.addr_focus = false;
+        sh.addr_select_all = false;
+        sh.dirty = true;
+    }
+}
+
+fn h_commit(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+            hist: &mut history::SessionHistory, t: i32, m: &ipc::CommitMsg) {
+    let mut kind = hs.pend_kind[t];
+    let mut doc = hs.pend_doc[t];
+    let tg = hs.pend_target[t];
+    let title = if m.title.len() == 0 { m.url.clone() } else { m.title.clone() };
+    if kind == NAV_RELOAD || kind == NAV_TRAVERSE {
+        if tg < 0 || tg >= hist.len[t] || hist.doc_id[history::hist_at(t, tg)] != doc {
+            kind = NAV_NORMAL;
+        } else {
+            let st = hist.state[history::hist_at(t, tg)].clone();
+            history::hist_go(&mut *hist, t, tg);
+            history::hist_replace(&mut *hist, t, &m.url, &title, &st, doc);
+        }
+    }
+    if kind == NAV_NORMAL {
+        doc = hs.next_doc;
+        hs.next_doc += 1;
+        history::hist_push(&mut *hist, t, &m.url, &title, "", doc);
+    } else if kind == NAV_REPLACE {
+        if hist.len[t] > 0 {
+            doc = hist.doc_id[history::hist_at(t, hist.index[t])];
+        } else {
+            doc = hs.next_doc;
+            hs.next_doc += 1;
+        }
+        history::hist_replace(&mut *hist, t, &m.url, &title, "", doc);
+    }
+    if hs.prev[t] >= 0 {
+        proc::proc_kill(&mut *x, &mut *pt, hs.prev[t]);
+    }
+    hs.prev[t] = hs.act[t];
+    hs.act[t] = hs.pend[t];
+    hs.pend[t] = -1;
+    hs.load_nav[t] = m.nav_id;
+    hs.crashed[t] = false;
+    sh.tab_url[t] = m.url.clone();
+    sh.tab_title[t] = title.clone();
+    h_mark("nav-commit", m.nav_id, &format!("url={}", m.url));
+    if t == sh.active {
+        sh.fp_wait = true;
+        sh.fcp_wait = true;
+        hs.fp_nav = m.nav_id;
+        sh.load_pct = 45;
+        sh.load_err = (m.flags & 1) == 1;
+        if !sh.addr_focus {
+            sh.addr = m.url.clone();
+            sh.addr_select_all = false;
+        }
+        sh.hover_href = String::from("");
+        sh_update_window_title(&mut *sh);
+        sh.dirty = true;
+    }
+    if kind <= NAV_REPLACE && (m.flags & 1) == 0 && !sh_starts_with(&m.url, "fer://") && !sh_starts_with(&m.url, "about:") && !sh_is_newtab(&m.url) {
+        if t == sh.active {
+            sh_hlog_add(&mut *sh, &m.url);
+        }
+    }
+}
+
+fn h_stop(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi, t: i32) {
+    if hs.pend[t] >= 0 {
+        h_mark("nav-cancel", hs.pend_nav[t], &format!("url={}", hs.pend_url[t].clone()));
+        proc::proc_kill(&mut *x, &mut *pt, hs.pend[t]);
+        hs.pend[t] = -1;
+        if t == sh.active {
+            sh.addr = sh.tab_url[t].clone();
+        }
+    }
+    if hs.load_nav[t] != 0 && hs.act[t] >= 0 {
+        let _s = proc::proc_send(&mut *x, &mut *pt, hs.act[t], &ipc::ipc_enc_stop(hs.load_nav[t]), false);
+    }
+    if t == sh.active {
+        sh.status = String::from("Stopped");
+        sh.load_ms = 0;
+        sh.dirty = true;
+    }
+}
+
+fn h_request_navigate(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+                      hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar, t: i32, url: &str) {
+    let u = sh_normalize_input(url);
+    if !h_nav_allowed(&*sh, t, &u) {
+        println!("ferbrowser: nav-blocked tab={} url={}", t, u);
+        return;
+    }
+    let loading = hs.load_nav[t] != 0;
+    let c = if loading { hs.auto_nav[t] + 1 } else { 0 };
+    if c > 5 {
+        println!("ferbrowser: auto-nav-limit tab={}", t);
+        return;
+    }
+    let kind = if loading { NAV_REPLACE } else { NAV_NORMAL };
+    let a0 = sh.addr.clone();
+    let f0 = sh.addr_focus;
+    h_navigate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, t, &u, kind, -1);
+    hs.auto_nav[t] = c;
+    if t == sh.active {
+        sh.addr = a0;
+        sh.addr_focus = f0;
+    }
+}
+
+// Back/Forward: cung document thi chi bao renderer, khac document thi dieu huong.
+fn h_go(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+        hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar, delta: i32) {
+    let t = sh.active;
+    let tg = history::hist_target(&*hist, t, delta);
+    if tg < 0 {
+        sh.status = if delta < 0 { String::from("No earlier page in this tab") } else { String::from("No later page in this tab") };
+        sh.dirty = true;
+        return;
+    }
+    let e = history::hist_at(t, tg);
+    let cur = history::hist_at(t, hist.index[t]);
+    if hist.doc_id[e] == hist.doc_id[cur] && hs.act[t] >= 0 && hs.pend[t] < 0 {
+        history::hist_go(&mut *hist, t, tg);
+        sh.tab_url[t] = hist.url[e].clone();
+        sh.tab_title[t] = if hist.title[e].len() == 0 { hist.url[e].clone() } else { hist.title[e].clone() };
+        sh.addr = hist.url[e].clone();
+        sh.addr_focus = false;
+        h_to_act(&*hs, &mut *pt, &mut *x, t, &ipc::ipc_enc_traverse_same_doc(hist.scroll_y[e], &hist.url[e], &hist.state[e]), false);
+        sh.dirty = true;
+        return;
+    }
+    h_navigate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, t, "", NAV_TRAVERSE, tg);
+}
+
+// Tab co lich su nhung chua co renderer (khoi phuc lười): tai entry hien tai.
+fn h_ensure_live(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+                 hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar, t: i32) {
+    if hist.len[t] > 0 && hs.act[t] < 0 && hs.pend[t] < 0 && !hs.crashed[t] {
+        h_navigate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, t, "", NAV_TRAVERSE, hist.index[t]);
+    }
+}
+
+fn h_reload(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+            hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar) {
+    let t = sh.active;
+    if hist.len[t] == 0 {
+        return;
+    }
+    h_navigate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, t, "", NAV_RELOAD, hist.index[t]);
+}
+
+// ---- tab -------------------------------------------------------------------
+
+fn h_new_tab(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+             hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar, url: &str) {
+    if sh.tab_count >= MAX_TABS {
+        sh.status = String::from("Tab limit reached (8)");
+        sh.dirty = true;
+        return;
+    }
+    let t = sh.tab_count;
+    sh.tab_count += 1;
+    sh.active = t;
+    sh.tab_url[t] = String::from("");
+    sh.tab_title[t] = String::from("New Tab");
+    sh.tab_scroll[t] = 0;
+    h_col_reset(&mut *hs, t);
+    history::hist_clear_tab(&mut *hist, t);
+    h_navigate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, t, url, NAV_NORMAL, -1);
+    if sh_is_newtab(url) {
+        sh_focus_addr(&mut *sh);
+        sh.addr = String::from("");
+    }
+}
+
+// false khi dong tab cuoi (thoat).
+fn h_close_tab(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+               hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar, idx: i32) -> bool {
+    if sh.tab_count <= 1 || idx < 0 || idx >= sh.tab_count {
+        return false;
+    }
+    let closing_active = idx == sh.active;
+    proc::proc_kill(&mut *x, &mut *pt, hs.act[idx]);
+    proc::proc_kill(&mut *x, &mut *pt, hs.pend[idx]);
+    proc::proc_kill(&mut *x, &mut *pt, hs.prev[idx]);
+    let mut i = idx;
+    while i < sh.tab_count - 1 {
+        sh.tab_url[i] = sh.tab_url[i + 1].clone();
+        sh.tab_title[i] = sh.tab_title[i + 1].clone();
+        sh.tab_scroll[i] = sh.tab_scroll[i + 1];
+        h_col_move(&mut *hs, i, i + 1);
+        i += 1;
+    }
+    h_col_reset(&mut *hs, sh.tab_count - 1);
+    history::hist_tab_remove(&mut *hist, idx, sh.tab_count);
+    sh.tab_count -= 1;
+    if sh.active >= sh.tab_count {
+        sh.active = sh.tab_count - 1;
+    } else if idx < sh.active {
+        sh.active -= 1;
+    }
+    sh.dirty = true;
+    if closing_active {
+        sh_find_close(&mut *sh);
+        sh.addr = sh.tab_url[sh.active].clone();
+        sh.addr_focus = false;
+        let a = sh.active;
+        h_ensure_live(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, a);
+    }
+    return true;
+}
+
+fn h_switch_tab(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+                hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar, idx: i32) {
+    if idx < 0 || idx >= sh.tab_count || idx == sh.active {
+        return;
+    }
+    sh_find_close(&mut *sh);
+    sh.active = idx;
+    sh.addr = sh.tab_url[idx].clone();
+    sh.addr_focus = false;
+    sh.hover_href = String::from("");
+    sh.dirty = true;
+    h_ensure_live(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, idx);
+}
+
+// ---- khung tu renderer (R7) --------------------------------------------------
+
+// false = khung hong / sai vai-trang-thai: nguoi goi log ipc-bad va kill.
+fn h_on_frame(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+              hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar,
+              slot: i32, r: &mut ipc::IpcIn) -> bool {
+    let (t, role) = h_role_of(&*hs, slot);
+    let k = r.kind;
+    if k == ipc::IPC_K_READY {
+        let pid = ipc::ipc_get_i32(&mut *r);
+        if !ipc::ipc_done(&*r) || pid != pt.pid[slot] {
+            return false;
+        }
+        pt.state[slot] = proc::PS_READY;
+        h_mark("renderer-ready", sh.nav_seq, &format!("rid={} ms={}", pt.rid[slot], std::time::unix_now_millis() - pt.born[slot]));
+        if role == 4 {
+            hs.spare_fail = 0;
+        }
+        return true;
+    }
+    if k == ipc::IPC_K_NAV_COMMITTED {
+        let m = ipc::ipc_dec_commit(&mut *r);
+        if !ipc::ipc_done(&*r) {
+            return false;
+        }
+        if role == 2 && m.nav_id == hs.pend_nav[t] {
+            h_commit(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, t, &m);
+        }
+        return true;
+    }
+    if k == ipc::IPC_K_TITLE_CHANGED {
+        let title = ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_TITLE);
+        if !ipc::ipc_done(&*r) {
+            return false;
+        }
+        if role == 1 {
+            sh.tab_title[t] = if title.len() == 0 { sh.tab_url[t].clone() } else { title.clone() };
+            history::hist_set_title(&mut *hist, t, &sh.tab_title[t].clone());
+            if t == sh.active {
+                sh_update_window_title(&mut *sh);
+            }
+            sh.dirty = true;
+        }
+        return true;
+    }
+    if k == ipc::IPC_K_FRAME_PRESENTED {
+        let m = ipc::ipc_dec_frame(&mut *r);
+        if !ipc::ipc_done(&*r) {
+            return false;
+        }
+        if role != 1 && role != 3 {
+            return true;
+        }
+        let bytes: i64 = (m.w as i64) * (m.h as i64) * 4;
+        if m.flags < 0 || m.flags > 3 || m.w <= 0 || m.h <= 0 || bytes > (pt.shm_cap[slot] as i64) || pt.shm_addr[slot] == 0 || m.doc_h < 0 || m.scroll_y < 0 || m.scroll_y > m.doc_h {
+            return false;
+        }
+        pt.fr_flags[slot] = m.flags;
+        pt.fr_w[slot] = m.w;
+        pt.fr_h[slot] = m.h;
+        pt.fr_scroll[slot] = m.scroll_y;
+        pt.fr_doc_h[slot] = m.doc_h;
+        if role == 1 {
+            history::hist_set_scroll(&mut *hist, t, m.scroll_y);
+            if hs.prev[t] >= 0 {
+                proc::proc_kill(&mut *x, &mut *pt, hs.prev[t]);
+                hs.prev[t] = -1;
+            }
+        }
+        if t == sh.active {
+            sh.dirty = true;
+        }
+        return true;
+    }
+    if k == ipc::IPC_K_LOAD_FINISHED {
+        let nav = ipc::ipc_get_i32(&mut *r);
+        let status = ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_STATUS);
+        if !ipc::ipc_done(&*r) {
+            return false;
+        }
+        if role == 1 && nav == hs.load_nav[t] {
+            hs.load_nav[t] = 0;
+            if t == sh.active {
+                if status.len() > 0 {
+                    sh.status = status.clone();
+                }
+                sh.load_pct = 100;
+                sh.load_ms = if status == "Stopped" { 0 } else { h_tick(&*sh) - hs.nav_at[t] };
+                println!("ferbrowser: status {} ({} ms)", sh.status.clone(), sh.load_ms);
+                sh_update_window_title(&mut *sh);
+            }
+            println!("ferbrowser: navigate {} title={}", sh.tab_url[t].clone(), sh.tab_title[t].clone());
+            sh.dirty = true;
+        }
+        return true;
+    }
+    if k == ipc::IPC_K_REQUEST_NAVIGATE {
+        let url = ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_URL);
+        if !ipc::ipc_done(&*r) {
+            return false;
+        }
+        if role == 1 {
+            h_request_navigate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, t, &url);
+        }
+        return true;
+    }
+    if k == ipc::IPC_K_SAME_DOC_NAV {
+        let kind = ipc::ipc_get_u8(&mut *r);
+        let url = ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_URL);
+        let state = ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_STATE);
+        if !ipc::ipc_done(&*r) || kind < 1 || kind > 2 {
+            return false;
+        }
+        if role == 1 && hist.len[t] > 0 {
+            let doc = hist.doc_id[history::hist_at(t, hist.index[t])];
+            let title = sh.tab_title[t].clone();
+            if kind == 1 {
+                history::hist_push(&mut *hist, t, &url, &title, &state, doc);
+            } else {
+                history::hist_replace(&mut *hist, t, &url, &title, &state, doc);
+            }
+            sh.tab_url[t] = url.clone();
+            if t == sh.active && !sh.addr_focus {
+                sh.addr = url.clone();
+            }
+            sh.dirty = true;
+        }
+        return true;
+    }
+    if k == ipc::IPC_K_HISTORY_GO {
+        let delta = ipc::ipc_get_i32(&mut *r);
+        if !ipc::ipc_done(&*r) || delta < -history::HIST_MAX || delta > history::HIST_MAX {
+            return false;
+        }
+        if role == 1 && t == sh.active {
+            if delta == 0 {
+                h_reload(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar);
+            } else {
+                h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, delta);
+            }
+        }
+        return true;
+    }
+    if k == ipc::IPC_K_COOKIES_CHANGED {
+        let n = ipc::ipc_get_count(&mut *r, ipc::IPC_MAX_COOKIES);
+        let mut urls: Vec<String> = Vec::new();
+        let mut hdrs: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < n && !r.bad {
+            urls.push(ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_URL));
+            hdrs.push(ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_HEADER));
+            i += 1;
+        }
+        if !ipc::ipc_done(&*r) {
+            return false;
+        }
+        if role >= 1 && role <= 3 {
+            let mut j = 0;
+            while j < urls.len() {
+                let u = ferbrowser::url::url_parse(&urls[j]);
+                if u.valid == 1 {
+                    ferbrowser::net::net_jar_store(&mut *jar, &u, &hdrs[j]);
+                }
+                j += 1;
+            }
+        }
+        return true;
+    }
+    if k == ipc::IPC_K_CURSOR_CHANGED {
+        let hand = ipc::ipc_get_u8(&mut *r);
+        let href = ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_URL);
+        if !ipc::ipc_done(&*r) {
+            return false;
+        }
+        if role == 1 && t == sh.active {
+            sh.hover_href = href.clone();
+            win32::win_poke_u64(sh.shared + SH_HAND, if hand != 0 { 1 } else { 0 });
+            sh.dirty = true;
+        }
+        return true;
+    }
+    if k == ipc::IPC_K_PONG {
+        let _n = ipc::ipc_get_i32(&mut *r);
+        if !ipc::ipc_done(&*r) {
+            return false;
+        }
+        if pt.ping_at[slot] != 0 {
+            proc::proc_on_pong(&mut *pt, slot);
+        }
+        return true;
+    }
+    if k == ipc::IPC_K_FIND_RESULT {
+        let n = ipc::ipc_get_count(&mut *r, ipc::IPC_MAX_FIND);
+        let mut fx: Vec<f64> = Vec::new();
+        let mut fy: Vec<f64> = Vec::new();
+        let mut fw: Vec<f64> = Vec::new();
+        let mut fh: Vec<f64> = Vec::new();
+        let mut i = 0;
+        while i < n && !r.bad {
+            fx.push((ipc::ipc_get_i32(&mut *r) as f64) / 100.0);
+            fy.push((ipc::ipc_get_i32(&mut *r) as f64) / 100.0);
+            fw.push((ipc::ipc_get_i32(&mut *r) as f64) / 100.0);
+            fh.push((ipc::ipc_get_i32(&mut *r) as f64) / 100.0);
+            i += 1;
+        }
+        if !ipc::ipc_done(&*r) {
+            return false;
+        }
+        if role == 1 && t == sh.active && sh.find_open {
+            sh.find_x = fx;
+            sh.find_y = fy;
+            sh.find_w = fw;
+            sh.find_h = fh;
+            sh.find_cur = 0;
+            sh.dirty = true;
+            if hs.find_jump {
+                hs.find_jump = false;
+                h_find_goto(&mut *sh, &*hs, &mut *pt, &mut *x, 0);
+            }
+        }
+        return true;
+    }
+    if k == ipc::IPC_K_SHM_REPLACED {
+        let name = ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_SHM_NAME);
+        let cap = ipc::ipc_get_i32(&mut *r);
+        if !ipc::ipc_done(&*r) {
+            return false;
+        }
+        if role < 1 || role > 3 {
+            return true;
+        }
+        let want = format!("Local\\FerBrowser-{}-", pt.pid[slot]);
+        if !sh_starts_with(&name, &want) || cap < 1 || cap > ipc::SHM_MAX_CAP {
+            return false;
+        }
+        let (hmap, addr) = ipcwin::shm_open(&mut *x, &name);
+        if hmap == 0 {
+            return false;
+        }
+        if !ipcwin::shm_check(&mut *x, addr, cap) {
+            ipcwin::shm_close(&*x, hmap, addr);
+            return false;
+        }
+        if pt.shm_addr[slot] != 0 {
+            ipcwin::shm_close(&*x, pt.shm_h[slot], pt.shm_addr[slot]);
+        }
+        pt.shm_h[slot] = hmap;
+        pt.shm_addr[slot] = addr;
+        pt.shm_cap[slot] = cap;
+        pt.shm_name[slot] = name.clone();
+        pt.fr_w[slot] = 0;
+        return true;
+    }
+    return false; // kind la (ke ca kind browser->renderer): bad
+}
+
+// ---- ve ---------------------------------------------------------------------
+
+fn h_sync_view(sh: &mut Shell, hs: &BrowserHost, pt: &proc::ProcTable, hist: &history::SessionHistory) {
+    let mut t = 0;
+    while t < sh.tab_count {
+        sh.hist_len[t] = hist.len[t];
+        sh.hist_pos[t] = hist.index[t];
+        if hs.act[t] >= 0 {
+            sh.tab_scroll[t] = pt.fr_scroll[hs.act[t]];
+        }
+        t += 1;
+    }
+    let a = sh.active;
+    sh.loading = hs.pend[a] >= 0 || hs.load_nav[a] != 0;
+}
+
+// Tra slot da chep (act, roi prev) hoac -1.
+fn h_compose(sh: &mut Shell, hs: &BrowserHost, pt: &proc::ProcTable, x: &ipcwin::IpcApi, font: &ferbrowser::font::Font) -> i32 {
+    sh_fb_resize(&mut *sh, sh.cw, sh.ch);
+    sh_compose_chrome(&mut *sh, font);
+    let a = sh.active;
+    let cy0 = sh_sx(&*sh, theme::CHROME_H);
+    let mut src = -1;
+    if hs.act[a] >= 0 && pt.fr_w[hs.act[a]] > 0 {
+        src = hs.act[a];
+    } else if hs.prev[a] >= 0 && pt.fr_w[hs.prev[a]] > 0 {
+        src = hs.prev[a];
+    }
+    let mut doc_h = 0;
+    if src >= 0 {
+        if pt.fr_w[src] != sh.vp_w || pt.fr_h[src] != sh.vp_h {
+            let lvw = sh_lvw(&*sh);
+            let lvh = sh_lvh(&*sh);
+            sh_fill_rect(&mut *sh, 0, theme::CHROME_H, lvw, lvh, 16777215);
+        }
+        let base = pt.shm_addr[src] + 64 + ((pt.fr_flags[src] & 1) as i64) * (pt.shm_cap[src] as i64);
+        let dst = win32::win_words_addr(&mut sh.fb);
+        let max_h = if cy0 + sh.vp_h < sh.fb_h { cy0 + sh.vp_h } else { sh.fb_h };
+        ipcwin::shm_copy_rows(x, base, pt.fr_w[src], pt.fr_h[src], dst, sh.fb_w, cy0, sh.vp_w, max_h);
+        doc_h = pt.fr_doc_h[src];
+    } else {
+        let lvw = sh_lvw(&*sh);
+        let lvh = sh_lvh(&*sh);
+        sh_fill_rect(&mut *sh, 0, theme::CHROME_H, lvw, lvh, 16777215);
+    }
+    sh_compose_over(&mut *sh, font, doc_h);
+    return src;
+}
+
+fn h_frame(sh: &mut Shell, hs: &BrowserHost, pt: &proc::ProcTable, x: &ipcwin::IpcApi, hist: &history::SessionHistory, font: &ferbrowser::font::Font) {
+    h_sync_view(&mut *sh, hs, pt, hist);
+    let lock = win32::win_peek_u64(sh.shared + SH_LOCK);
+    let got = win32::win_lock(&sh.api, lock, 2000);
+    let src = h_compose(&mut *sh, hs, pt, x, font);
+    let fb_addr = win32::win_words_addr(&mut sh.fb);
+    win32::win_poke_u64(sh.shared + SH_FB_ADDR, fb_addr);
+    win32::win_poke_u64(sh.shared + SH_FB_W, sh.fb_w as i64);
+    win32::win_poke_u64(sh.shared + SH_FB_H, sh.fb_h as i64);
+    let seq = win32::win_peek_u64(sh.shared + SH_SEQ);
+    win32::win_poke_u64(sh.shared + SH_SEQ, seq + 1);
+    if got {
+        win32::win_unlock(&sh.api, lock);
+    }
+    if sh.fp_wait && src >= 0 && src == hs.act[sh.active] {
+        sh.fp_wait = false;
+        h_mark("first-paint", hs.fp_nav, "");
+    }
+    if sh.fcp_wait && src >= 0 && (pt.fr_flags[src] & 2) != 0 {
+        sh.fcp_wait = false;
+        h_mark("first-contentful-paint", hs.fp_nav, "");
+    }
+    if sh.input_at > 0 {
+        let now = std::time::unix_now_millis();
+        println!("ferbrowser: mark input-frame at={} nav={} in={} ms={} tabs={} active={}", now, sh.nav_seq, sh.input_at, now - sh.input_at, sh.tab_count, sh.active);
+        sh.input_at = 0;
+    }
+    // Not re-armed while pending: a blinking caret (530 ms) re-armed it forever and the bitmap went stale.
+    if sh.dump.len() > 0 && sh.dump_due == 0 {
+        sh.dump_due = win32::win_call0(sh.api.get_tick_count64) + 700;
+    }
+}
+
+// Keo profile tam thoi (1.14 buoc 4): doc roi ve state.txt cu de di tru; ghi vao Default.
+fn h_state_load_profile(sh: &mut Shell, cli_theme: bool) {
+    let dir = profile::pf_dir(&sh.api);
+    let mut st = profile::pf_read(&sh.api, &dir, "state.txt");
+    if st.len() == 0 {
+        st = profile::pf_read(&sh.api, &profile::pf_parent(&dir), "state.txt");
+    }
+    sh_state_load(&mut *sh, &st, cli_theme);
+}
+
+fn h_state_save(sh: &mut Shell) {
+    if !sh.persist_on {
+        return;
+    }
+    let dir = profile::pf_dir(&sh.api);
+    let ok = profile::pf_write(&sh.api, &dir, "state.txt", &sh_state_text(&*sh));
+    println!("ferbrowser: profile save file=state.txt ok={}", ok);
+}
+
+// ---- find (host: gui FindInPage, nhan FindResult) --------------------------------
+
+fn h_find_open(sh: &mut Shell, hs: &BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi) {
+    sh.find_open = true;
+    sh.addr_focus = false;
+    sh.addr_select_all = false;
+    sh.caret_on = true;
+    h_find_resend(&*sh, hs, &mut *pt, &mut *x);
+    sh.dirty = true;
+}
+
+fn h_find_goto(sh: &mut Shell, hs: &BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi, idx: i32) {
+    let n = sh.find_x.len();
+    if n == 0 {
+        return;
+    }
+    let mut k = idx % n;
+    if k < 0 {
+        k += n;
+    }
+    sh.find_cur = k;
+    let y = sh.find_y[k] as i32;
+    let a = sh.active;
+    let scroll = if hs.act[a] >= 0 { pt.fr_scroll[hs.act[a]] } else { 0 };
+    let vph = sh_lh(&*sh);
+    sh.dirty = true;
+    if y < scroll + 8 || y + 24 > scroll + vph {
+        h_to_act(hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_scroll_to(0, y - vph / 3), false);
+    }
+}
+
+fn h_find_click(sh: &mut Shell, hs: &BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi, id: i32, hid: i32) {
+    if hid != id {
+        return;
+    }
+    let cur = sh.find_cur;
+    if id == 40 {
+        h_find_goto(&mut *sh, hs, &mut *pt, &mut *x, cur - 1);
+    } else if id == 41 {
+        h_find_goto(&mut *sh, hs, &mut *pt, &mut *x, cur + 1);
+    } else if id == 42 {
+        sh_find_close(&mut *sh);
+    }
+}
+
+fn h_find_char(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi, ch: i64) {
+    if ch == 8 {
+        let mut n = sh.find_q.len();
+        while n > 0 {
+            let c = sh.find_q[n - 1] as i32;
+            n -= 1;
+            if c < 128 || c >= 192 {
+                break;
+            }
+        }
+        sh.find_q = ferbrowser::bytes::byt_substr(&sh.find_q, 0, n);
+    } else if ch >= 32 && ch != 127 && !(ch >= 55296 && ch <= 57343) {
+        let mut buf: Vec<u8> = Vec::new();
+        ferbrowser::bytes::byt_push_cp(&mut buf, ch as i32);
+        sh.find_q.push_str(&ferbrowser::bytes::byt_to_string(&buf));
+    } else {
+        return;
+    }
+    sh.caret_on = true;
+    hs.find_jump = true;
+    h_find_resend(&*sh, &*hs, &mut *pt, &mut *x);
+    sh.dirty = true;
+}
+
+// ---- zoom, dpi, resize ------------------------------------------------------------
+
+fn h_zoom_set(sh: &mut Shell, hs: &BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi, z: i32) {
+    let nz = sh_clamp(z, 25, 500);
+    if nz == sh.zoom {
+        return;
+    }
+    sh.zoom = nz;
+    sh.persist_dirty = true;
+    // Renderer giu vi tri tuong doi khi doi zoom (1.9).
+    h_viewport_all(&*sh, hs, &mut *pt, &mut *x);
+    h_find_resend(&*sh, hs, &mut *pt, &mut *x);
+    sh.dirty = true;
+}
+
+// dir > 0 muc tren, dir < 0 muc duoi, 0 ve 100.
+fn h_zoom_step(sh: &mut Shell, hs: &BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi, dir: i32) {
+    let mut steps: Vec<i32> = Vec::new();
+    steps.push(25);
+    steps.push(33);
+    steps.push(50);
+    steps.push(67);
+    steps.push(75);
+    steps.push(80);
+    steps.push(90);
+    steps.push(100);
+    steps.push(110);
+    steps.push(125);
+    steps.push(150);
+    steps.push(175);
+    steps.push(200);
+    steps.push(250);
+    steps.push(300);
+    steps.push(400);
+    steps.push(500);
+    let mut z = 100;
+    if dir > 0 {
+        z = 500;
+        let mut i = steps.len();
+        while i > 0 {
+            i -= 1;
+            if steps[i] > sh.zoom {
+                z = steps[i];
+            }
+        }
+    } else if dir < 0 {
+        z = 25;
+        let mut i = 0;
+        while i < steps.len() {
+            if steps[i] < sh.zoom {
+                z = steps[i];
+            }
+            i += 1;
+        }
+    }
+    h_zoom_set(&mut *sh, hs, &mut *pt, &mut *x, z);
+}
+
+// Theo DPI cua cua so (poll; ponytail: khong co WM_DPICHANGED).
+fn h_dpi_poll(sh: &mut Shell, hs: &BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi) {
+    if sh.sc_force {
+        return;
+    }
+    let sc = sh_dpi_scale(&*sh);
+    if sc == 0 || sc == sh.sc {
+        return;
+    }
+    sh.sc = sc;
+    sh_set_dims(&mut *sh);
+    h_viewport_all(&*sh, hs, &mut *pt, &mut *x);
+    h_find_resend(&*sh, hs, &mut *pt, &mut *x);
+    sh.dirty = true;
+}
+
+fn h_apply_resize(sh: &mut Shell, hs: &BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi, w: i32, h: i32) {
+    if w <= 0 || h <= 0 || (w == sh.cw && h == sh.ch) {
+        return;
+    }
+    sh.cw = w;
+    sh.ch = h;
+    sh_set_dims(&mut *sh);
+    h_viewport_all(&*sh, hs, &mut *pt, &mut *x);
+    h_find_resend(&*sh, hs, &mut *pt, &mut *x);
+    sh.dirty = true;
+}
+
+// ---- menu, click, phim --------------------------------------------------------------
+
+fn h_open(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+          hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar, url: &str) {
+    let t = sh.active;
+    h_navigate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, t, url, NAV_NORMAL, -1);
+}
+
+// false = thoat app.
+fn h_menu_activate(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+                   hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar, code: i32) -> bool {
+    if code == 0 {
+        h_new_tab(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, "about:home");
+    } else if code == 2 {
+        h_new_tab(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, "fer://lich-su");
+    } else if code == 4 {
+        h_new_tab(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, "fer://dau-trang");
+    } else if code == 6 {
+        sh.menu_open = false;
+        h_find_open(&mut *sh, &*hs, &mut *pt, &mut *x);
+    } else if code == 3 {
+        sh.menu_open = false;
+        sh.dl_open = true;
+        sh.dl_sel = -1;
+    } else if code == 101 {
+        h_zoom_step(&mut *sh, &*hs, &mut *pt, &mut *x, -1);
+    } else if code == 102 {
+        h_zoom_step(&mut *sh, &*hs, &mut *pt, &mut *x, 1);
+    } else if code == 10 {
+        h_open(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, "about:about");
+    } else if code == 11 {
+        return false;
+    } else if code >= 110 {
+        sh.theme_mode = code - 110;
+        sh_apply_theme(&mut *sh);
+        sh.persist_dirty = true;
+    }
+    return true;
+}
+
+// false = thoat (dong tab cuoi tu thanh tab).
+fn h_on_click(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+              hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar, cx: i32, cy: i32) -> bool {
+    if !sh.bg {
+        let _focus = win32::win_call1(sh.api.set_focus, sh.hwnd);
+    }
+    if cy < theme::CHROME_H {
+        let id = sh_hit(&*sh, cx, cy);
+        if id >= 11 && id <= 18 {
+            return h_close_tab(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, id - 11);
+        }
+        if id >= 1 && id <= 8 {
+            h_switch_tab(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, id - 1);
+        } else if id == 20 {
+            h_new_tab(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, "about:home");
+        } else if id == 30 {
+            h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, -1);
+        } else if id == 31 {
+            h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, 1);
+        } else if id == 32 {
+            let a = sh.active;
+            if hs.pend[a] >= 0 || hs.load_nav[a] != 0 {
+                h_stop(&mut *sh, &mut *hs, &mut *pt, &mut *x, a);
+            } else {
+                h_reload(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar);
+            }
+        } else if id == 33 {
+            sh_focus_addr(&mut *sh);
+        } else if id == 34 {
+            sh_toggle_bookmark(&mut *sh);
+        } else if id == 35 {
+            sh.dl_open = !sh.dl_open;
+            sh.dl_sel = -1;
+            sh.menu_open = false;
+            sh.dirty = true;
+        } else if id == 36 {
+            sh.dl_open = false;
+            sh.menu_open = !sh.menu_open;
+            sh.menu_sel = -1;
+            sh.dirty = true;
+        }
+        return true;
+    }
+    if sh.addr_focus {
+        sh.addr_focus = false;
+        sh.addr_select_all = false;
+        sh.addr = sh.tab_url[sh.active].clone();
+        sh.dirty = true;
+    }
+    if cy >= theme::CHROME_H && cy < sh.win_h - theme::STATUS_H {
+        let a = sh.active;
+        if cx >= sh.win_w - theme::SCROLL_W {
+            // Thanh cuon: cuon ve phia diem bam (so lieu tu khung cuoi cua renderer).
+            let lh = sh_lh(&*sh);
+            let src = hs.act[a];
+            if src >= 0 && pt.fr_doc_h[src] > lh {
+                let doc_h = pt.fr_doc_h[src];
+                let scroll = pt.fr_scroll[src];
+                let max_scroll = doc_h - lh;
+                let mut thumb_h = sh.vp_h * lh / doc_h;
+                if thumb_h < 24 {
+                    thumb_h = 24;
+                }
+                let thumb_y = theme::CHROME_H + (sh.vp_h - thumb_h) * scroll / max_scroll;
+                if cy < thumb_y {
+                    h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_scroll_to(1, 48 - lh), false);
+                } else if cy > thumb_y + thumb_h {
+                    h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_scroll_to(1, lh - 48), false);
+                }
+            }
+            return true;
+        }
+        h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_input(1, 0, cx, cy - theme::CHROME_H, 0), false);
+    }
+    return true;
+}
+
+fn h_on_key(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+            hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar, vk: i64, sys: bool) -> bool {
+    let ctrl_state = win32::win_call1(sh.api.get_key_state, VK_CONTROL);
+    let ctrl = (ctrl_state & 32768) != 0;
+    let a = sh.active;
+    if ctrl && vk == 84 {
+        h_new_tab(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, "about:home");
+        return true;
+    }
+    if ctrl && vk == 87 {
+        return h_close_tab(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, a);
+    }
+    if ctrl && (vk == 187 || vk == 107) {
+        h_zoom_step(&mut *sh, &*hs, &mut *pt, &mut *x, 1);
+        return true;
+    }
+    if ctrl && (vk == 189 || vk == 109) {
+        h_zoom_step(&mut *sh, &*hs, &mut *pt, &mut *x, -1);
+        return true;
+    }
+    if ctrl && (vk == 48 || vk == 96) {
+        h_zoom_step(&mut *sh, &*hs, &mut *pt, &mut *x, 0);
+        return true;
+    }
+    if ctrl && vk == 70 {
+        sh.menu_open = false;
+        h_find_open(&mut *sh, &*hs, &mut *pt, &mut *x);
+        return true;
+    }
+    if ctrl && vk == 72 {
+        h_new_tab(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, "fer://lich-su");
+        return true;
+    }
+    if ctrl && vk == 79 && (win32::win_call1(sh.api.get_key_state, 16) & 32768) != 0 {
+        h_new_tab(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, "fer://dau-trang");
+        return true;
+    }
+    if ctrl && vk == 74 {
+        sh.dl_open = !sh.dl_open;
+        sh.dl_sel = -1;
+        sh.menu_open = false;
+        sh.dirty = true;
+        return true;
+    }
+    if ctrl && vk == 76 {
+        sh_focus_addr(&mut *sh);
+        return true;
+    }
+    if ctrl && vk == 82 {
+        h_reload(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar);
+        return true;
+    }
+    if sys && vk == VK_LEFT {
+        h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, -1);
+        return true;
+    }
+    if sys && vk == VK_HOME {
+        h_open(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, "about:home");
+        return true;
+    }
+    if sys && vk == VK_RIGHT {
+        h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, 1);
+        return true;
+    }
+    if sys && vk == VK_F {
+        sh.menu_open = !sh.menu_open;
+        sh.menu_sel = if sh.menu_open { 0 } else { -1 };
+        sh.dirty = true;
+        return true;
+    }
+    if sh.dl_open {
+        let n = sh_dl_rows(&*sh);
+        if vk == VK_ESCAPE {
+            sh.dl_open = false;
+            sh.dl_sel = -1;
+        } else if vk == VK_DOWN && n > 0 {
+            sh.dl_sel = if sh.dl_sel + 1 >= n { 0 } else { sh.dl_sel + 1 };
+        } else if vk == VK_UP && n > 0 {
+            sh.dl_sel = if sh.dl_sel <= 0 { n - 1 } else { sh.dl_sel - 1 };
+        } else if vk == VK_RETURN && sh.dl_sel >= 0 {
+            sh_dl_activate(&mut *sh, 60 + sh.dl_sel);
+        }
+        sh.dirty = true;
+        return true;
+    }
+    if sh.menu_open {
+        if vk == VK_ESCAPE {
+            sh.menu_open = false;
+            sh.dirty = true;
+        } else if vk == VK_DOWN || vk == VK_UP {
+            let step = if vk == VK_DOWN { 1 } else { MENU_ROWS - 1 };
+            let mut n = sh.menu_sel;
+            let mut tries = 0;
+            while tries < MENU_ROWS {
+                n = (n + step + MENU_ROWS) % MENU_ROWS;
+                if sh_menu_row_on(n) {
+                    sh.menu_sel = n;
+                    tries = MENU_ROWS;
+                }
+                tries += 1;
+            }
+            sh.dirty = true;
+        } else if vk == VK_RETURN && sh.menu_sel >= 0 {
+            let row = sh.menu_sel;
+            if row != 5 && row != 8 {
+                return h_menu_activate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, row);
+            }
+        } else if (vk == VK_LEFT || vk == VK_RIGHT) && sh.menu_sel == 8 {
+            let m = sh.theme_mode + if vk == VK_LEFT { -1 } else { 1 };
+            if m >= 0 && m <= 2 {
+                sh.theme_mode = m;
+                sh_apply_theme(&mut *sh);
+                sh.persist_dirty = true;
+            }
+        }
+        return true;
+    }
+    if sh.addr_focus {
+        if vk == VK_RETURN {
+            let target = sh.addr.clone();
+            h_open(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, &target);
+        } else if vk == VK_ESCAPE {
+            sh.addr_focus = false;
+            sh.addr_select_all = false;
+            sh.addr = sh.tab_url[sh.active].clone();
+            sh.dirty = true;
+        }
+        return true;
+    }
+    if vk == VK_RETURN && !sh.find_open && !sh.menu_open {
+        // Host khong biet page.focus: renderer kiem.
+        h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_input(5, 0, 0, 0, 13), false);
+        return true;
+    }
+    if sh.find_open {
+        if vk == VK_ESCAPE {
+            sh_find_close(&mut *sh);
+            return true;
+        }
+        if vk == VK_RETURN {
+            let sft = (win32::win_call1(sh.api.get_key_state, VK_SHIFT) & 32768) != 0;
+            let step = if sft { -1 } else { 1 };
+            let cur = sh.find_cur;
+            h_find_goto(&mut *sh, &*hs, &mut *pt, &mut *x, cur + step);
+            return true;
+        }
+        if vk == VK_SPACE {
+            return true;
+        }
+    }
+    let lhv = sh_lh(&*sh);
+    if vk == VK_NEXT || vk == VK_SPACE {
+        h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_scroll_to(1, lhv - 48), false);
+    } else if vk == VK_PRIOR {
+        h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_scroll_to(1, 48 - lhv), false);
+    } else if vk == VK_DOWN {
+        h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_scroll_to(1, 48), false);
+    } else if vk == VK_UP {
+        h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_scroll_to(1, -48), false);
+    } else if vk == VK_HOME {
+        h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_scroll_to(0, 0), false);
+    } else if vk == VK_END {
+        h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_scroll_to(0, 2147483647), false);
+    } else if vk == VK_F5 {
+        h_reload(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar);
+    }
+    return true;
+}
+
+fn h_on_char(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi, ch: i64) {
+    if !sh.addr_focus {
+        if sh.find_open && !sh.menu_open {
+            h_find_char(&mut *sh, &mut *hs, &mut *pt, &mut *x, ch);
+        } else if !sh.menu_open && ((ch >= 32 && ch != 127 && (ch < 55296 || ch > 57343)) || ch == 8) {
+            // Ky tu vao <input> cua trang: renderer biet co focus khong (key 8 = xoa lui).
+            let a = sh.active;
+            h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_input(6, 0, 0, 0, ch as i32), false);
+        }
+        return;
+    }
+    if ch == 1 {
+        sh.addr_select_all = true;
+        sh.dirty = true;
+        return;
+    }
+    if ch == 8 {
+        sh_addr_backspace(&mut *sh);
+        sh.caret_on = true;
+        sh.dirty = true;
+        return;
+    }
+    if ch < 32 || ch == 127 {
+        return;
+    }
+    if ch >= 55296 && ch <= 57343 {
+        // Nua UTF-16 surrogate: thanh dia chi chua ho tro (gioi han da ghi).
+        return;
+    }
+    if sh.addr_select_all {
+        sh.addr = String::from("");
+        sh.addr_select_all = false;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    ferbrowser::bytes::byt_push_cp(&mut buf, ch as i32);
+    sh.addr.push_str(&ferbrowser::bytes::byt_to_string(&buf));
+    sh.caret_on = true;
+    sh.dirty = true;
+}
+
+// Mot message cua UI thread; quit qua sh.quit.
+fn h_handle_message(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+                    hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar,
+                    message: i64, wparam: i64, lparam: i64) -> bool {
+    // ponytail: dau thoi gian luc luong nay nhat message (muon hon UI thread); nang cap: UI thread ghi tick vao khoi chung.
+    if sh.input_at == 0 && (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_KEYDOWN || message == WM_SYSKEYDOWN || message == WM_CHAR || message == WM_MOUSEWHEEL) {
+        sh.input_at = std::time::unix_now_millis();
+    }
+    if message == WM_CLOSE || message == WM_DESTROY {
+        sh.quit = true;
+        return true;
+    }
+    if message == WM_PAINT {
+        let _v = win32::win_call2(sh.api.validate_rect, sh.hwnd, 0);
+        sh.dirty = true;
+        return true;
+    }
+    if message == WM_ERASEBKGND {
+        return true;
+    }
+    if message == WM_SETCURSOR {
+        let cursor = if sh.hover_href.len() > 0 { sh.cursor_hand } else { sh.cursor_arrow };
+        if cursor != 0 {
+            let _c = win32::win_call1(sh.api.set_cursor, cursor);
+        }
+        return true;
+    }
+    if message == WM_SIZE {
+        let w = win32::win_lo_word(lparam);
+        let h = win32::win_hi_word(lparam);
+        if w > 0 && h > 0 && (w != sh.cw || h != sh.ch) {
+            sh.pending_w = w;
+            sh.pending_h = h;
+            sh.pending_since = win32::win_call0(sh.api.get_tick_count64);
+        }
+        return true;
+    }
+    if message == WM_LBUTTONDOWN {
+        let mx = win32::win_lo_word(lparam) * 100 / sh.sc;
+        let my = win32::win_hi_word(lparam) * 100 / sh.sc;
+        if sh.menu_open {
+            let mc = sh_menu_hit(&*sh, mx, my);
+            if mc >= 0 {
+                if sh_menu_enabled(mc) {
+                    sh.press_ui = 1000 + mc;
+                    sh.dirty = true;
+                }
+            } else if mc == -1 && my < theme::CHROME_H && sh_hit(&*sh, mx, my) == 36 {
+                sh.press_ui = 36;
+                sh.dirty = true;
+            } else if mc == -1 {
+                sh.menu_open = false;
+                sh.dirty = true;
+            }
+            return true;
+        }
+        if sh.dl_open {
+            let dh = sh_dl_hit(&*sh, mx, my);
+            if dh >= 0 {
+                sh.press_ui = dh;
+            } else if dh == -1 {
+                let th = sh_hit(&*sh, mx, my);
+                if my < theme::CHROME_H && th == 35 {
+                    sh.press_ui = 35;
+                } else {
+                    sh.dl_open = false;
+                    if my < theme::CHROME_H && th != 0 {
+                        sh.press_ui = th;
+                    }
+                }
+            }
+            sh.dirty = true;
+            return true;
+        }
+        if sh.find_open && sh_find_hit(&*sh, mx, my) != 0 {
+            sh.press_ui = sh_find_hit(&*sh, mx, my);
+            sh.addr_focus = false;
+            sh.addr_select_all = false;
+            sh.addr = sh.tab_url[sh.active].clone();
+            sh.dirty = true;
+            return true;
+        }
+        if my < theme::CHROME_H {
+            let id = sh_hit(&*sh, mx, my);
+            if id != 0 {
+                sh.press_ui = id;
+                sh.dirty = true;
+            }
+            return true;
+        }
+        if !h_on_click(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, mx, my) {
+            sh.quit = true;
+        }
+        return true;
+    }
+    if message == WM_LBUTTONUP {
+        let mx = win32::win_lo_word(lparam) * 100 / sh.sc;
+        let my = win32::win_hi_word(lparam) * 100 / sh.sc;
+        let id = sh.press_ui;
+        sh.press_ui = 0;
+        sh.dirty = true;
+        if id >= 1000 {
+            if sh.menu_open && sh_menu_hit(&*sh, mx, my) == id - 1000 {
+                if !h_menu_activate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, id - 1000) {
+                    sh.quit = true;
+                }
+            }
+        } else {
+            let hid = sh_hit(&*sh, mx, my);
+            if id >= 40 && id <= 43 {
+                h_find_click(&mut *sh, &*hs, &mut *pt, &mut *x, id, hid);
+            } else if id >= 50 && id < 80 {
+                if sh.dl_open && hid == id {
+                    sh_dl_activate(&mut *sh, id);
+                }
+            } else if id != 0 && my < theme::CHROME_H && hid == id {
+                if !h_on_click(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, mx, my) {
+                    sh.quit = true;
+                }
+            }
+        }
+        return true;
+    }
+    if message == WM_MOUSELEAVE {
+        sh.hover_ui = 0;
+        sh.hover_href = String::from("");
+        if sh.menu_open {
+            sh.menu_sel = -1;
+        }
+        win32::win_poke_u64(sh.shared + SH_HAND, 0);
+        sh.dirty = true;
+        return true;
+    }
+    if message == WM_MOUSEMOVE {
+        let mx = win32::win_lo_word(lparam) * 100 / sh.sc;
+        let my = win32::win_hi_word(lparam) * 100 / sh.sc;
+        sh.press_ui = sh_press_keep(message, wparam, sh.press_ui);
+        let tick = win32::win_call0(sh.api.get_tick_count64);
+        if tick - sh.last_hover_tick >= 40 {
+            sh.last_hover_tick = tick;
+            let inview = my >= theme::CHROME_H && my < sh.win_h - theme::STATUS_H && mx >= 0 && mx < sh_lvw(&*sh);
+            if inview {
+                let a = sh.active;
+                h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_input(3, 0, mx, my - theme::CHROME_H, 0), true);
+            } else if sh.hover_href.len() > 0 {
+                sh.hover_href = String::from("");
+                win32::win_poke_u64(sh.shared + SH_HAND, 0);
+                sh.dirty = true;
+            }
+            if sh.menu_open {
+                let mc = sh_menu_hit(&*sh, mx, my);
+                let row = if mc >= 0 { sh_menu_row_of(mc) } else { -1 };
+                if row != sh.menu_sel {
+                    sh.menu_sel = row;
+                    sh.dirty = true;
+                }
+            }
+            let hid = sh_hit(&*sh, mx, my);
+            if hid != sh.hover_ui {
+                sh.hover_ui = hid;
+                sh.dirty = true;
+            }
+        }
+        return true;
+    }
+    if message == WM_MOUSEWHEEL {
+        let delta = win32::win_hi_word(wparam);
+        if (wparam & 8) != 0 {
+            if delta != 0 {
+                h_zoom_step(&mut *sh, &*hs, &mut *pt, &mut *x, if delta > 0 { 1 } else { -1 });
+            }
+            return true;
+        }
+        if sh.dl_open && sh.dl_name.len() > 5 {
+            let mx = sh.dl_name.len() - 5;
+            sh.dl_top = sh_clamp(sh.dl_top + if delta > 0 { -1 } else { 1 }, 0, mx);
+            sh.dirty = true;
+            return true;
+        }
+        let a = sh.active;
+        h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_scroll_to(1, 0 - delta * 72 / 120 * 100 / sh.zoom), true);
+        return true;
+    }
+    if message == WM_KEYDOWN {
+        if !h_on_key(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, wparam, false) {
+            sh.quit = true;
+        }
+        return true;
+    }
+    if message == WM_SYSKEYDOWN {
+        if !h_on_key(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, wparam, true) {
+            sh.quit = true;
+        }
+        return true;
+    }
+    if message == WM_CHAR {
+        h_on_char(&mut *sh, &mut *hs, &mut *pt, &mut *x, wparam);
+        return true;
+    }
+    return false;
+}
+
+// ---- vong lap -----------------------------------------------------------------------
+
+// Doc khung va kiem tra thoat cua moi renderer. Khung xau (R7) / ong gay thi dung proc.
+fn h_poll_procs(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
+                hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar) {
+    let mut slot = 0;
+    while slot < proc::MAX_PROCS {
+        let mut alive = pt.state[slot] != proc::PS_FREE;
+        let mut n = 0;
+        while alive && n < 64 {
+            let mut r = ipcwin::ipc_try_read_frame(&mut *x, pt.from[slot]);
+            if r.kind == 0 {
+                break;
+            }
+            n += 1;
+            if r.kind == -1 {
+                // ong dong: renderer da chet
+                let c = proc::proc_poll_exit(&mut *x, &*pt, slot);
+                h_proc_dead(&mut *sh, &mut *hs, &mut *pt, &mut *x, slot, if c == -1 { 1 } else { c });
+                alive = false;
+            } else if r.kind < 0 || !h_on_frame(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, slot, &mut r) {
+                println!("ferbrowser: ipc-bad rid={} kind={}", pt.rid[slot], r.kind);
+                h_proc_dead(&mut *sh, &mut *hs, &mut *pt, &mut *x, slot, 1);
+                alive = false;
+            }
+            if pt.state[slot] == proc::PS_FREE {
+                alive = false;
+            }
+        }
+        if alive {
+            let c = proc::proc_poll_exit(&mut *x, &*pt, slot);
+            if c != -1 {
+                h_proc_dead(&mut *sh, &mut *hs, &mut *pt, &mut *x, slot, c);
+            }
+        }
+        slot += 1;
+    }
+}
+
+pub fn host_main(shared: i64) -> i32 {
+    let api = win32::win_bootstrap();
+    if api.error.len() > 0 {
+        eprintln!("ferbrowser: host thread: Win32 bootstrap failed: {}", api.error.clone());
+        win32::win_poke_u64(shared + SH_QUIT, 1);
+        return 1;
+    }
+    // load_ca = false: Browser khong tai mang, renderer tu nap CA.
+    let mut sh = sh_shell_new(api, false);
+    sh.shared = shared;
+    sh.hwnd = win32::win_peek_u64(shared + SH_HWND);
+    sh_read_client(&mut sh);
+    let mut x = ipcwin::ipc_api(&sh.api);
+    let miss = ipcwin::ipc_api_missing(&x);
+    if miss.len() > 0 {
+        eprintln!("ferbrowser: host thread: missing Win32 function {}", miss);
+        win32::win_poke_u64(shared + SH_QUIT, 1);
+        return 1;
+    }
+    println!("ferbrowser: load font");
+    let font = ferbrowser::font::fnt_load_ext(sysfont::sf_alloc(&sh.api, 2097152), 2097152);
+    ferbrowser::font::fnt_ext_set_gdi(&font);
+    sh_gdi_prefill(&sh, &font);
+    sh_icons_load(&mut sh);
+    let _q = win32::win_call5(sh.api.peek_message, win32::win_words_addr(&mut sh.msg), 0, 0, 0, 0);
+    let tid = win32::win_call0(sh.api.get_current_thread_id);
+    win32::win_poke_u64(shared + SH_TID, tid);
+    let mut pt = proc::proc_table_new();
+    let mut hist = history::hist_new(MAX_TABS);
+    let mut jar = ferbrowser::net::net_jar_new();
+    let mut hs = host_new();
+    hs.exe = ipcwin::ipc_exe_path(&mut x);
+    hs.job = proc::proc_job_new(&mut x);
+    let args = std::env::args();
+    let mut start_url = String::from("https://example.com/");
+    let mut cli_theme = false;
+    let mut want_persist = false;
+    let mut nav_delay: i64 = 0;
+    let mut ai = 1;
+    while ai < args.len() {
+        if args[ai] == "--theme=dark" {
+            sh.theme_mode = 1;
+            cli_theme = true;
+        } else if args[ai] == "--theme=light" {
+            sh.theme_mode = 0;
+            cli_theme = true;
+        } else if args[ai] == "--theme=system" {
+            sh.theme_mode = 2;
+            cli_theme = true;
+        } else if args[ai] == "--persist" {
+            want_persist = true;
+        } else if args[ai].len() > 7 && ferbrowser::bytes::byt_substr(&args[ai], 0, 7) == "--dump=" {
+            sh.dump = ferbrowser::bytes::byt_substr(&args[ai], 7, args[ai].len());
+        } else if args[ai] == "--bg" {
+            sh.bg = true;
+        } else if args[ai] == "--scale=100" || args[ai] == "--scale=125" || args[ai] == "--scale=150" {
+            sh.sc_force = true;
+            sh.sc = if args[ai] == "--scale=100" { 100 } else if args[ai] == "--scale=125" { 125 } else { 150 };
+        } else if args[ai].len() > 12 && ferbrowser::bytes::byt_substr(&args[ai], 0, 12) == "--nav-delay=" {
+            let d = persist::ps_parse_num(&ferbrowser::bytes::byt_substr(&args[ai], 12, args[ai].len()));
+            if d > 0 {
+                nav_delay = d;
+            }
+        } else if args[ai] == "--debug-crash" {
+            sh.debug_crash = true;
+            hs.extra = String::from(" --debug-crash");
+        } else if args[ai] == "--demo-downloads" {
+            sh_dl_add(&mut sh, "logo.svg", 1048576, 419430, 1, 0);
+            sh_dl_add(&mut sh, "font-inter.ttf", 819200, 204800, 3, 0);
+            sh_dl_add(&mut sh, "ferbrowser-guide.pdf", 2202010, 2202010, 2, 0);
+            sh_dl_add(&mut sh, "ferra-0.9.2-win64.zip", 31037850, 19293798, 0, 12);
+        } else {
+            start_url = args[ai].clone();
+        }
+        ai += 1;
+    }
+    sh.persist_on = want_persist || (!sh.bg && sh.dump.len() == 0);
+    if sh.persist_on {
+        h_state_load_profile(&mut sh, cli_theme);
+    }
+    if !sh.sc_force {
+        let s = sh_dpi_scale(&sh);
+        if s > 0 {
+            sh.sc = s;
+        }
+    }
+    sh_set_dims(&mut sh);
+    sh_apply_theme(&mut sh);
+    h_frame(&mut sh, &hs, &pt, &x, &hist, &font);
+    println!("ferbrowser: first navigate");
+    sh.last_iter = std::time::unix_now_millis();
+    if nav_delay > 0 {
+        sh.nav_due = win32::win_call0(sh.api.get_tick_count64) + nav_delay;
+        sh.nav_due_url = start_url.clone();
+    } else {
+        h_open(&mut sh, &mut hs, &mut pt, &mut x, &mut hist, &mut jar, &start_url);
+    }
+    println!("ferbrowser: first page loaded, entering message loop");
+    h_frame(&mut sh, &hs, &pt, &x, &hist, &font);
+    sh_log_t(&sh, "full-paint");
+    sh.dirty = false;
+    h_spare_ensure(&mut hs, &mut pt, &mut x);
+
+    while !sh.quit {
+        let it_now = std::time::unix_now_millis();
+        if it_now - sh.last_iter > 50 {
+            sh_mark_at(&sh, "stall", sh.last_iter, &format!("ms={}", it_now - sh.last_iter));
+        }
+        sh.last_iter = it_now;
+        if win32::win_peek_u64(shared + SH_CLOSE) != 0 {
+            break;
+        }
+        let mut drained = false;
+        loop {
+            let msg_addr = win32::win_words_addr(&mut sh.msg);
+            let got = win32::win_call5(sh.api.peek_message, msg_addr, 0, 0, 0, PM_REMOVE);
+            if got == 0 {
+                break;
+            }
+            drained = true;
+            let message = win32::win_words_peek32(&mut sh.msg, 8);
+            let wparam = win32::win_words_peek64(&mut sh.msg, 16);
+            let lparam = win32::win_words_peek64(&mut sh.msg, 24);
+            let _h = h_handle_message(&mut sh, &mut hs, &mut pt, &mut x, &mut hist, &mut jar, message, wparam, lparam);
+            if sh.quit {
+                break;
+            }
+        }
+        if sh.quit {
+            break;
+        }
+        h_poll_procs(&mut sh, &mut hs, &mut pt, &mut x, &mut hist, &mut jar);
+        let tick = win32::win_call0(sh.api.get_tick_count64);
+        if sh.nav_due > 0 && tick >= sh.nav_due {
+            sh.nav_due = 0;
+            let u = sh.nav_due_url.clone();
+            h_open(&mut sh, &mut hs, &mut pt, &mut x, &mut hist, &mut jar, &u);
+        }
+        if sh.dump_due > 0 && tick >= sh.dump_due {
+            sh.dump_due = 0;
+            sh_dump(&mut sh);
+            // test-only: DOM ben canh bitmap (<dump>.html), renderer ghi.
+            let a = sh.active;
+            h_to_act(&hs, &mut pt, &mut x, a, &ipc::ipc_enc_dump_dom(&format!("{}.html", sh.dump)), false);
+        }
+        h_dpi_poll(&mut sh, &hs, &mut pt, &mut x);
+        if sh.pending_w > 0 && tick - sh.pending_since >= 90 {
+            let w = sh.pending_w;
+            let h = sh.pending_h;
+            sh.pending_w = 0;
+            sh.pending_h = 0;
+            h_apply_resize(&mut sh, &hs, &mut pt, &mut x, w, h);
+        }
+        if sh.theme_mode == 2 && tick - sh.sys_tick >= 1000 {
+            sh.sys_tick = tick;
+            if win32::win_apps_dark(&sh.api) != sh.sys_dark {
+                sh_apply_theme(&mut sh);
+            }
+        }
+        if sh.addr_focus {
+            let on = (tick / 530) % 2 == 0;
+            if on != sh.caret_on {
+                sh.caret_on = on;
+                sh.dirty = true;
+            }
+        }
+        if sh.dirty {
+            let t_frame = std::time::unix_now_millis();
+            h_frame(&mut sh, &hs, &pt, &x, &hist, &font);
+            println!("ferbrowser: frame_ms={}", std::time::unix_now_millis() - t_frame);
+            sh.dirty = false;
+            sh_update_window_title(&mut sh);
+        }
+        if sh.persist_dirty {
+            sh.persist_dirty = false;
+            h_state_save(&mut sh);
+        }
+        if !drained {
+            let _s = win32::win_call1(sh.api.sleep, 8);
+        }
+    }
+    // Luu truoc khi bao UI thread duoc thoat (no cho SH_QUIT), roi diet moi renderer.
+    h_state_save(&mut sh);
+    let mut k = 0;
+    while k < proc::MAX_PROCS {
+        proc::proc_kill(&mut x, &mut pt, k);
+        k += 1;
+    }
+    win32::win_poke_u64(shared + SH_QUIT, 1);
+    return 0;
+}

@@ -97,7 +97,6 @@ pub struct Shell {
     tab_scroll: Vec<i32>,
     tab_count: i32,
     active: i32,
-    hist: Vec<String>,
     hist_len: Vec<i32>,
     hist_pos: Vec<i32>,
     addr: String,
@@ -189,7 +188,6 @@ pub fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
     let mut tab_url: Vec<String> = Vec::new();
     let mut tab_title: Vec<String> = Vec::new();
     let mut tab_scroll: Vec<i32> = Vec::new();
-    let mut hist: Vec<String> = Vec::new();
     let mut hist_len: Vec<i32> = Vec::new();
     let mut hist_pos: Vec<i32> = Vec::new();
     let mut i = 0;
@@ -202,10 +200,6 @@ pub fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
         i += 1;
     }
     i = 0;
-    while i < MAX_TABS * MAX_HIST {
-        hist.push(String::from(""));
-        i += 1;
-    }
     // Windows fills its ROOT store on demand, so add the Mozilla
     // bundle install.ps1 puts in the install dir.
     let mut ca_pem = String::from("");
@@ -237,7 +231,6 @@ pub fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
         tab_scroll: tab_scroll,
         tab_count: 1,
         active: 0,
-        hist: hist,
         hist_len: hist_len,
         hist_pos: hist_pos,
         addr: String::from("about:home"),
@@ -1563,25 +1556,6 @@ fn sh_nav_block_and_nonce() {
     assert!(!sh_nonce_ok(&n1, &sh_clear_token(&format!("fer://xoa-lich-su?ok={}", n2))));
     assert!(!sh_nonce_ok(&n1, &sh_clear_token("fer://xoa-lich-su")));
     assert!(!sh_nonce_ok("", &sh_clear_token("fer://xoa-lich-su?ok=")));
-}
-
-pub fn sh_hist_push(sh: &mut Shell, url: &str) {
-    let t = sh.active;
-    if sh.hist_pos[t] < sh.hist_len[t] - 1 {
-        sh.hist_len[t] = sh.hist_pos[t] + 1;
-    }
-    if sh.hist_len[t] >= MAX_HIST {
-        let mut i = 0;
-        while i < MAX_HIST - 1 {
-            sh.hist[t * MAX_HIST + i] = sh.hist[t * MAX_HIST + i + 1].clone();
-            i += 1;
-        }
-        sh.hist_len[t] = MAX_HIST - 1;
-    }
-    let at = sh.hist_len[t];
-    sh.hist[t * MAX_HIST + at] = url.clone();
-    sh.hist_len[t] = at + 1;
-    sh.hist_pos[t] = at;
 }
 
 // ---- persisted state: theme, zoom, bookmarks, history (see persist.fer) ----
