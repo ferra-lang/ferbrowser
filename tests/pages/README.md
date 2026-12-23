@@ -73,6 +73,8 @@ try { Stop-All; Start-Slow; <3 lần Run-Gate của cổng> } finally { Stop-All
 Run-Gate gate163 "--scale=100 http://127.0.0.1:18765/counter.html" "wait:3000;click:400,300;click:400,300;click:400,300;click:268,24;wait:3000;dump:new;click:68,24;wait:500;dump:back;click:308,24;wait:500"
 ```
 (PLAN có `click:268,24;wait:3000;click:68,24`; thêm `dump:new` để thấy "Tab mới" thật sự mở.)
+- Từ `675310e`: mỗi `dump:` in thêm `tabs=<n> active=<i> navs=<số nav-start>`. `navs` tăng sau một bước nghĩa là bước đó tải lại. Đúng: `dumped new … tabs=2 active=1`, `dumped back … tabs=2 active=0`. Lỗi bấm chrome sau khi bấm trang (`WM_MOUSELEAVE` giả xóa `press_ui`) đã sửa ở commit này.
+- **"Không tải lại": chưa đạt, thuộc 1.10** (`h_switch_tab`, PLAN :951). Trước 1.10, `sh_switch_tab` cố ý tải lại: `navs` 2→3, thêm 1 `GET /counter.html`.
 - Thấy: `dumped new title=[Tab mới…]`; `dumped back title=[count=3…]`; `lat up:68,24` và `lat up:308,24`; trong `run.log` không `mark nav-start` nào có `at` > `sent up:68,24`; `slow.log` đúng 1 dòng `GET /counter.html`.
 - Ngưỡng (PLAN :163): `lat up:68,24` < 50 và `lat up:308,24` < 50; không tải lại.
 
