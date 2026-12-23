@@ -971,10 +971,11 @@ fn sh_frame(
     }
     if sh.input_at > 0 {
         let now = std::time::unix_now_millis();
-        println!("ferbrowser: mark input-frame at={} nav={} in={} ms={}", now, sh.nav_seq, sh.input_at, now - sh.input_at);
+        println!("ferbrowser: mark input-frame at={} nav={} in={} ms={} tabs={} active={}", now, sh.nav_seq, sh.input_at, now - sh.input_at, sh.tab_count, sh.active);
         sh.input_at = 0;
     }
-    if sh.dump.len() > 0 {
+    // Not re-armed while pending: a blinking caret (530 ms) re-armed it forever and the bitmap went stale.
+    if sh.dump.len() > 0 && sh.dump_due == 0 {
         sh.dump_due = win32::win_call0(sh.api.get_tick_count64) + 700;
     }
 }
@@ -1720,7 +1721,6 @@ fn sh_handle_message(
     }
     if message == WM_MOUSELEAVE {
         sh.hover_ui = 0;
-        sh.press_ui = 0;
         sh.hover_href = String::from("");
         if sh.menu_open {
             sh.menu_sel = -1;
@@ -1732,6 +1732,7 @@ fn sh_handle_message(
     if message == WM_MOUSEMOVE {
         let x = win32::win_lo_word(lparam) * 100 / sh.sc;
         let y = win32::win_hi_word(lparam) * 100 / sh.sc;
+        sh.press_ui = sh_press_keep(message, wparam, sh.press_ui);
         let tick = win32::win_call0(sh.api.get_tick_count64);
         if tick - sh.last_hover_tick >= 40 {
             sh.last_hover_tick = tick;
