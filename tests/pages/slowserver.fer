@@ -1,0 +1,262 @@
+// slowserver — local test server for FerBrowser (PLAN 0.3). std only.
+//
+// Build: ferra build tests/pages/slowserver.fer --target windows-x86_64
+// Run from the repo root: tests\pages\slowserver.exe [--port=18765] [--root=tests/pages]
+//
+//   /<name>.html        file <root>/<name>.html, name only [a-z0-9-]
+//   /slowbody.html?ms=N <root>/slowbody.html, headers at once, body chunked in 10 parts over N ms (3000)
+//   /wiki               tests/fixtures/wikipedia-web-browser.html
+//   /wiki-slow?ms=N     same fixture, chunked in 20 parts over N ms (5000)
+//   /cookie             sets fbtest=1
+//   /echo-cookie        echoes the request Cookie header in <title> and <p id="c">
+//   anything else       404
+
+fn sv_int(s: &str, fallback: i32) -> i32 {
+    if s.len() == 0 {
+        return fallback;
+    }
+    let mut v = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c < 48 || c > 57 {
+            return fallback;
+        }
+        if v < 1000000 {
+            v = v * 10 + (c - 48);
+        }
+        i += 1;
+    }
+    return v;
+}
+
+fn sv_hex(n: i32) -> String {
+    let digits = "0123456789abcdef";
+    if n == 0 {
+        return String::from("0");
+    }
+    let mut rev = String::new();
+    let mut v = n;
+    while v > 0 {
+        rev.push(digits[v % 16]);
+        v = v / 16;
+    }
+    let mut out = String::new();
+    let mut i = rev.len() - 1;
+    while i >= 0 {
+        out.push(rev[i]);
+        i -= 1;
+    }
+    return out;
+}
+
+// Value of `--<name>=` on the command line, or `fallback`.
+fn sv_arg(name: &str, fallback: &str) -> String {
+    let pre = format!("--{}=", name);
+    let args = std::env::args();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i].starts_with(&pre) {
+            return args[i][pre.len()..args[i].len()];
+        }
+        i += 1;
+    }
+    return String::from(fallback);
+}
+
+// Value of query key `key` in `q` ("a=1&b=2"), or "".
+fn sv_query(q: &str, key: &str) -> String {
+    let pre = format!("{}=", key);
+    let parts: Vec<String> = q.split("&");
+    let mut i = 0;
+    while i < parts.len() {
+        if parts[i].starts_with(&pre) {
+            return parts[i][pre.len()..parts[i].len()];
+        }
+        i += 1;
+    }
+    return String::new();
+}
+
+fn sv_ms(q: &str, fallback: i32) -> i32 {
+    let v = sv_int(&sv_query(q, "ms"), fallback);
+    if v > 60000 {
+        return 60000;
+    }
+    return v;
+}
+
+fn sv_name_ok(name: &str) -> bool {
+    if name.len() == 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < name.len() {
+        let c = name[i] as i32;
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45;
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn sv_escape(s: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c == 60 {
+            out.push_str("&lt;");
+        } else if c == 62 {
+            out.push_str("&gt;");
+        } else if c == 38 {
+            out.push_str("&amp;");
+        } else {
+            out.push_byte(c);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn sv_head(extra: &str) -> String {
+    return format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\n{}\r\n", extra);
+}
+
+fn sv_send(stream: &mut TcpStream, extra: &str, body: &str) {
+    let _ = (*stream).write_all_str(&sv_head(&format!("{}Content-Length: {}\r\n", extra, body.len())));
+    let _ = (*stream).write_all_str(body);
+}
+
+fn sv_404(stream: &mut TcpStream) {
+    let body = "<!doctype html><title>404</title><p>not found</p>";
+    let _ = (*stream).write_all_str(&format!("HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n", body.len()));
+    let _ = (*stream).write_all_str(body);
+}
+
+// Headers at once, then `body` in `parts` chunks, one every ms/parts.
+fn sv_chunked(stream: &mut TcpStream, body: &str, parts: i32, ms: i32) {
+    match (*stream).write_all_str(&sv_head("Transfer-Encoding: chunked\r\n")) {
+        Ok(_) => {},
+        Err(_) => return,
+    }
+    let n = body.len();
+    let mut i = 0;
+    while i < parts {
+        std::thread::sleep(ms / parts);
+        let a = n * i / parts;
+        let b = n * (i + 1) / parts;
+        if b > a {
+            let piece = body[a..b];
+            match (*stream).write_all_str(&format!("{}\r\n{}\r\n", sv_hex(b - a), piece)) {
+                Ok(_) => {},
+                Err(_) => return,
+            }
+        }
+        i += 1;
+    }
+    let _ = (*stream).write_all_str("0\r\n\r\n");
+}
+
+fn sv_handle(stream: TcpStream) -> i32 {
+    let mut st = stream;
+    let raw = match st.read_up_to(8192) {
+        Ok(d) => match String::from_utf8(d) {
+            Ok(s) => s,
+            Err(_) => return 0,
+        },
+        Err(_) => return 0,
+    };
+    let lines: Vec<String> = raw.split("\r\n");
+    let first: Vec<String> = lines[0].split(" ");
+    if first.len() < 3 || first[0] != "GET" {
+        sv_404(&mut st);
+        return 0;
+    }
+    let target = first[1].clone();
+    let mut path = target.clone();
+    let mut query = String::new();
+    let qi = target.find("?");
+    if qi >= 0 {
+        path = target[0..qi];
+        query = target[qi + 1..target.len()];
+    }
+    let mut cookie = String::new();
+    let mut i = 1;
+    while i < lines.len() {
+        if lines[i].to_lowercase().starts_with("cookie:") {
+            cookie = lines[i][7..lines[i].len()].trim();
+        }
+        i += 1;
+    }
+    println!("slowserver: at={} GET {} cookie=[{}]", std::time::unix_now_millis(), target, cookie);
+
+    // file = "" means the body is already built; parts = 0 means Content-Length.
+    let mut file = String::new();
+    let mut body = String::new();
+    let mut extra = String::new();
+    let mut parts = 0;
+    let mut ms = 0;
+    let mut found = true;
+    if path == "/cookie" {
+        extra = String::from("Set-Cookie: fbtest=1; Max-Age=86400; Path=/\r\n");
+        body = String::from("<!doctype html><title>cookie set</title><p>fbtest=1</p>");
+    } else if path == "/echo-cookie" {
+        let c = sv_escape(&cookie);
+        body = format!("<!doctype html><title>cookie=[{}]</title><p id=\"c\">cookie=[{}]</p>", c, c);
+    } else if path == "/wiki" || path == "/wiki-slow" {
+        file = String::from("tests/fixtures/wikipedia-web-browser.html");
+        if path == "/wiki-slow" {
+            parts = 20;
+            ms = sv_ms(&query, 5000);
+        }
+    } else if path.starts_with("/") && path.ends_with(".html") && sv_name_ok(&path[1..path.len() - 5]) {
+        file = format!("{}{}", sv_arg("root", "tests/pages"), path);
+        if path == "/slowbody.html" {
+            parts = 10;
+            ms = sv_ms(&query, 3000);
+        }
+    } else {
+        found = false;
+    }
+    if found && file.len() > 0 {
+        match std::fs::read_to_string(&file) {
+            Ok(s) => {
+                body = s;
+            },
+            Err(_) => {
+                found = false;
+            },
+        }
+    }
+    if !found {
+        sv_404(&mut st);
+    } else if parts > 0 {
+        sv_chunked(&mut st, &body, parts, ms);
+    } else {
+        sv_send(&mut st, &extra, &body);
+    }
+    return 0;
+}
+
+fn main() {
+    let addr = format!("127.0.0.1:{}", sv_arg("port", "18765"));
+    let listener = match std::net::TcpListener::bind(&addr) {
+        Ok(l) => l,
+        Err(e) => {
+            println!("slowserver: bind {} failed: {}", addr, e);
+            return;
+        },
+    };
+    println!("slowserver: listening on http://{}/ root={}", addr, sv_arg("root", "tests/pages"));
+    loop {
+        match listener.accept() {
+            Ok(s) => {
+                let _h = std::thread::spawn(sv_handle, s);
+            },
+            Err(e) => println!("slowserver: accept failed: {}", e),
+        }
+    }
+}
