@@ -1390,9 +1390,9 @@ fn css_expand_border(sheet: &mut Stylesheet, prop: &str, value: &str, important:
     }
 }
 
-// background subset: only background-color is modelled. The
-// shorthand resets it: first color token wins, else transparent.
-// url()/gradient layers are ignored (Stage 3/4 paint gap).
+// background subset: background-color and background-image. The
+// shorthand resets both: first color token wins, else transparent;
+// first url() token of the first layer, else none (gradients ignored).
 fn css_expand_background(sheet: &mut Stylesheet, value: &str, important: i32) {
     let low = css_lower(&css_trim(value));
     if low == "inherit" || low == "initial" || low == "unset" || low == "revert" {
@@ -3207,8 +3207,8 @@ fn css_shorthands() {
         "a { border: 1px solid #a2a9b1; background: url(x.png) #f8f9fa; font: italic bold 16px/1.6 system-ui, sans-serif; padding: 0 }",
         1,
     );
-    // border 12 + background-color 1 + font 5 + padding 4
-    assert_eq!(css_decl_count(&sheet), 22);
+    // border 12 + background-color/-image 2 + font 5 + padding 4
+    assert_eq!(css_decl_count(&sheet), 23);
     assert_eq!(sheet.decl_prop[0].clone(), "border-top-width");
     assert_eq!(sheet.decl_value[0].clone(), "1px");
     assert_eq!(sheet.decl_prop[4].clone(), "border-top-style");
@@ -3217,15 +3217,18 @@ fn css_shorthands() {
     assert_eq!(sheet.decl_value[8].clone(), "#a2a9b1");
     assert_eq!(sheet.decl_prop[12].clone(), "background-color");
     assert_eq!(sheet.decl_value[12].clone(), "#f8f9fa");
-    assert_eq!(sheet.decl_prop[13].clone(), "font-style");
-    assert_eq!(sheet.decl_value[13].clone(), "italic");
-    assert_eq!(sheet.decl_value[14].clone(), "bold");
-    assert_eq!(sheet.decl_value[15].clone(), "16px");
-    assert_eq!(sheet.decl_value[16].clone(), "1.6");
-    assert!(sheet.decl_value[17].clone().contains("system-ui"));
-    // background with no color resets to transparent
+    assert_eq!(sheet.decl_prop[13].clone(), "background-image");
+    assert_eq!(sheet.decl_value[13].clone(), "url(x.png)");
+    assert_eq!(sheet.decl_prop[14].clone(), "font-style");
+    assert_eq!(sheet.decl_value[14].clone(), "italic");
+    assert_eq!(sheet.decl_value[15].clone(), "bold");
+    assert_eq!(sheet.decl_value[16].clone(), "16px");
+    assert_eq!(sheet.decl_value[17].clone(), "1.6");
+    assert!(sheet.decl_value[18].clone().contains("system-ui"));
+    // background with no color/image resets to transparent/none
     let sheet2 = css_parse("a { background: none }", 1);
     assert_eq!(sheet2.decl_value[0].clone(), "transparent");
+    assert_eq!(sheet2.decl_value[1].clone(), "none");
     // example.com font shorthand
     let sheet3 = css_parse("body { font: 16px/1.6 system-ui,sans-serif }", 1);
     assert_eq!(sheet3.decl_value[2].clone(), "16px");
