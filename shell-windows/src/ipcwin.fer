@@ -215,6 +215,168 @@ pub fn ipc_pid(x: &IpcApi) -> i32 {
     return win32::win_call0(x.current_pid) as i32;
 }
 
+// ---- shared memory cho khung hinh (PLAN 1.3) ----------------------
+// Header: @0 u32 magic, @4 u32 version, @8 u32 cap (byte moi buffer).
+// Buffer b (0/1) o SHM_HDR + b*cap. Pixel XRGB 32 bit, hang lien nhau, stride = w*4.
+// Ten mapping UTF-16 dat o sc+2304 (toi da IPC_MAX_SHM_NAME ky tu); MBI o sc+64.
+//
+// ponytail: khong co ack; renderer luan phien 2 buffer, browser cham hon 2
+// lan present thi co the rach hinh 1 khung (bo nho van an toan). Nang cap:
+// message FrameAck. shm_put_px ghi tung diem bang win_poke_u32 (~2 ms/Mpx);
+// nang cap: goi 2 px vao 1 i64 roi RtlMoveMemory.
+
+pub const SHM_MAGIC: i32 = 1213416006; // 'FBSH' (K16)
+pub const SHM_VERSION: i32 = 1;
+pub const SHM_HDR: i64 = 64;
+const SHM_NAME_OFF: i32 = 2304;
+const SHM_MBI_OFF: i64 = 64;
+
+pub fn shm_name(pid: i32, gen: i32) -> String {
+    return format!("Local\\FerBrowser-{}-{}", pid, gen);
+}
+
+// w*h*4 lam tron len boi 1048576; w/h <= 0 hoac > SHM_MAX_CAP thi -1.
+pub fn shm_cap_for(w: i32, h: i32) -> i32 {
+    if w <= 0 || h <= 0 {
+        return -1;
+    }
+    let n: i64 = (w as i64) * (h as i64) * 4;
+    let unit: i64 = 1048576;
+    let cap: i64 = ((n + unit - 1) / unit) * unit;
+    if cap > (ipc::SHM_MAX_CAP as i64) {
+        return -1;
+    }
+    return cap as i32;
+}
+
+fn shm_name_ok(name: &str) -> bool {
+    return name.len() > 0 && (name.len() as i32) <= ipc::IPC_MAX_SHM_NAME;
+}
+
+// (hmap, addr), ghi header; (0, 0) khi loi. View ghi (FILE_MAP_WRITE).
+pub fn shm_create(x: &mut IpcApi, name: &str, cap: i32) -> (i64, i64) {
+    if cap <= 0 || cap > ipc::SHM_MAX_CAP || !shm_name_ok(name) {
+        return (0, 0);
+    }
+    let wname = win32::win_words_put_wstr(&mut x.sc, SHM_NAME_OFF, name);
+    let total: i64 = SHM_HDR + (cap as i64) * 2;
+    let mut args: Vec<i64> = Vec::new();
+    args.push(-1);
+    args.push(0);
+    args.push(4); // PAGE_READWRITE
+    args.push(0);
+    args.push(total);
+    args.push(wname);
+    let hmap = win32::win_call(x.create_mapping, &args);
+    if hmap == 0 {
+        return (0, 0);
+    }
+    let addr = win32::win_call5(x.map_view, hmap, 2, 0, 0, 0); // FILE_MAP_WRITE
+    if addr == 0 {
+        let _c = win32::win_call1(x.close_handle, hmap);
+        return (0, 0);
+    }
+    win32::win_poke_u32(addr, SHM_MAGIC);
+    win32::win_poke_u32(addr + 4, SHM_VERSION);
+    win32::win_poke_u32(addr + 8, cap);
+    return (hmap, addr);
+}
+
+// (hmap, addr) chi doc (FILE_MAP_READ); (0, 0) khi loi.
+pub fn shm_open(x: &mut IpcApi, name: &str) -> (i64, i64) {
+    if !shm_name_ok(name) {
+        return (0, 0);
+    }
+    let wname = win32::win_words_put_wstr(&mut x.sc, SHM_NAME_OFF, name);
+    let hmap = win32::win_call3(x.open_mapping, 4, 0, wname);
+    if hmap == 0 {
+        return (0, 0);
+    }
+    let addr = win32::win_call5(x.map_view, hmap, 4, 0, 0, 0);
+    if addr == 0 {
+        let _c = win32::win_call1(x.close_handle, hmap);
+        return (0, 0);
+    }
+    return (hmap, addr);
+}
+
+// Chan chinh cua R7: magic, version, cap khop va 64 + 2*cap <= RegionSize.
+pub fn shm_check(x: &mut IpcApi, addr: i64, cap: i32) -> bool {
+    if addr == 0 || cap <= 0 || cap > ipc::SHM_MAX_CAP {
+        return false;
+    }
+    let sc = win32::win_words_addr(&mut x.sc);
+    let mbi = sc + SHM_MBI_OFF;
+    let got = win32::win_call3(x.virtual_query, addr, mbi, 48);
+    if got < 48 {
+        return false;
+    }
+    let region = win32::win_peek_u64(mbi + 24);
+    if win32::win_peek_u32(addr) != (SHM_MAGIC as i64) {
+        return false;
+    }
+    if win32::win_peek_u32(addr + 4) != (SHM_VERSION as i64) {
+        return false;
+    }
+    if win32::win_peek_u32(addr + 8) != (cap as i64) {
+        return false;
+    }
+    return SHM_HDR + (cap as i64) * 2 <= region;
+}
+
+pub fn shm_close(x: &IpcApi, hmap: i64, addr: i64) {
+    if addr != 0 {
+        let _u = win32::win_call1(x.unmap_view, addr);
+    }
+    if hmap != 0 {
+        let _c = win32::win_call1(x.close_handle, hmap);
+    }
+}
+
+// Ghi w*h pixel vao buffer buf (0/1). false khi buf sai, w*h*4 > cap hoac px thieu.
+pub fn shm_put_px(addr: i64, cap: i32, buf: i32, px: &Vec<u32>, w: i32, h: i32) -> bool {
+    if addr == 0 || buf < 0 || buf > 1 || w <= 0 || h <= 0 || cap <= 0 {
+        return false;
+    }
+    let n: i64 = (w as i64) * (h as i64);
+    if n * 4 > (cap as i64) || n > (px.len() as i64) {
+        return false;
+    }
+    let base = addr + SHM_HDR + (buf as i64) * (cap as i64);
+    let mut i: i64 = 0;
+    while i < n {
+        win32::win_poke_u32(base + i * 4, px[i as i32] as i32);
+        i += 1;
+    }
+    return true;
+}
+
+// Chep toi da max_h hang tu src (stride w*4) vao dst (stride dst_w*4) tu hang
+// dst_y0; moi hang min(w, max_w, dst_w) pixel. Hang dich ngoai [0, max_h) bi bo.
+pub fn shm_copy_rows(x: &IpcApi, src: i64, w: i32, h: i32, dst: i64, dst_w: i32, dst_y0: i32, max_w: i32, max_h: i32) {
+    if src == 0 || dst == 0 || w <= 0 || dst_w <= 0 {
+        return;
+    }
+    let mut cw = w;
+    if max_w < cw { cw = max_w; }
+    if dst_w < cw { cw = dst_w; }
+    let mut rows = h;
+    if max_h < rows { rows = max_h; }
+    if cw <= 0 {
+        return;
+    }
+    let mut y = 0;
+    while y < rows {
+        let dy = dst_y0 + y;
+        if dy >= 0 && dy < max_h {
+            let d = dst + ((dy as i64) * (dst_w as i64)) * 4;
+            let s = src + ((y as i64) * (w as i64)) * 4;
+            let _r = win32::win_call3(x.rtl_move, d, s, (cw as i64) * 4);
+        }
+        y += 1;
+    }
+}
+
 // ---- test ---------------------------------------------------------
 
 #[test]
@@ -311,4 +473,64 @@ fn ipcwin_pipe_roundtrip() {
     assert!(!ipc_write_frame(&mut x, wr3, &huge));
     ipc_close(&x, wr3);
     ipc_close(&x, rd3);
+}
+
+#[test]
+fn shm_roundtrip() {
+    let api = win32::win_bootstrap();
+    let mut x = ipc_api(&api);
+    assert_eq!(ipc_api_missing(&x), "");
+    assert_eq!(shm_cap_for(1920, 1080), 8388608);
+    assert_eq!(shm_cap_for(5000, 5000), -1);
+    assert_eq!(shm_cap_for(0, 10), -1);
+    assert_eq!(shm_cap_for(16, 16), 1048576);
+    let name = shm_name(ipc_pid(&x), 1);
+    assert_eq!(name, format!("Local\\FerBrowser-{}-1", ipc_pid(&x)));
+
+    let cap = 1048576;
+    let (hmap, addr) = shm_create(&mut x, &name, cap);
+    assert!(hmap != 0 && addr != 0);
+    let mut px: Vec<u32> = Vec::new();
+    let mut i: i32 = 0;
+    while i < 256 {
+        px.push((1000 + i) as u32);
+        i += 1;
+    }
+    assert!(shm_put_px(addr, cap, 1, &px, 16, 16));
+    assert!(!shm_put_px(addr, cap, 2, &px, 16, 16)); // buf sai
+    assert!(!shm_put_px(addr, cap, 1, &px, 1024, 1024)); // qua cap
+    assert!(!shm_put_px(addr, cap, 1, &px, 32, 32)); // px thieu
+
+    let (hmap2, addr2) = shm_open(&mut x, &name);
+    assert!(hmap2 != 0 && addr2 != 0);
+    assert!(shm_check(&mut x, addr2, cap));
+    assert!(!shm_check(&mut x, addr2, cap + 1));
+    assert!(!shm_check(&mut x, addr2, 0));
+    // diem (3, 5) o buffer 1, doc qua view thu hai
+    assert_eq!(win32::win_peek_u32(addr2 + SHM_HDR + (cap as i64) + ((5 * 16 + 3) as i64) * 4), (1000 + 5 * 16 + 3) as i64);
+    assert_eq!(win32::win_peek_u32(addr2 + SHM_HDR), 0); // buffer 0 chua ghi
+
+    // header noi cap lon hon mapping that: shm_check phai tu choi (chan R7)
+    win32::win_poke_u32(addr + 8, 4 * cap);
+    assert!(!shm_check(&mut x, addr2, 4 * cap));
+    win32::win_poke_u32(addr + 8, cap);
+    assert!(shm_check(&mut x, addr2, cap));
+
+    // shm_copy_rows: 16x16 vao dst rong 20, bat dau hang 2, max 20x10
+    let mut dst = win32::win_words_new(20 * 20 * 4);
+    let da = win32::win_words_addr(&mut dst);
+    shm_copy_rows(&x, addr2 + SHM_HDR + (cap as i64), 16, 16, da, 20, 2, 20, 10);
+    assert_eq!(win32::win_peek_u32(da + ((2 * 20 + 0) as i64) * 4), 1000);
+    assert_eq!(win32::win_peek_u32(da + ((3 * 20 + 3) as i64) * 4), (1000 + 16 + 3) as i64);
+    assert_eq!(win32::win_peek_u32(da + ((2 * 20 + 16) as i64) * 4), 0); // cot 16..19 khong ghi
+    assert_eq!(win32::win_peek_u32(da + ((9 * 20 + 0) as i64) * 4), (1000 + 7 * 16) as i64); // hang 9 = y 7
+    assert_eq!(win32::win_peek_u32(da + ((10 * 20 + 0) as i64) * 4), 0); // hang 10 = max_h, bo
+
+    // mo ten khong ton tai: (0, 0)
+    let (h3, a3) = shm_open(&mut x, "Local\\FerBrowser-none-0");
+    assert_eq!(h3, 0);
+    assert_eq!(a3, 0);
+
+    shm_close(&x, hmap2, addr2);
+    shm_close(&x, hmap, addr);
 }
