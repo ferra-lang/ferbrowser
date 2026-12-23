@@ -33,6 +33,7 @@ mod pagedata;
 mod pages;
 mod sysfont;
 mod persist;
+mod history;
 
 
 const MAX_TABS: i32 = 8;
