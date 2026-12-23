@@ -1718,6 +1718,26 @@ pub fn sh_tab_w(sh: &Shell) -> i32 {
     return sh_clamp(avail / sh.tab_count, theme::TAB_MIN_W, theme::TAB_MAX_W);
 }
 
+// press_ui after WM_MOUSELEAVE / WM_MOUSEMOVE. LEAVE keeps the press:
+// TrackMouseEvent posts LEAVE at once when the real cursor is not over the
+// window (--bg + PostMessage input), and it landed between DOWN and UP, so UP
+// saw no press and the chrome click was lost. A move with the button up
+// (MK_LBUTTON clear) drops a press released outside the window (no capture).
+pub fn sh_press_keep(message: i64, wparam: i64, press: i32) -> i32 {
+    if message == WM_MOUSEMOVE && (wparam & 1) == 0 {
+        return 0;
+    }
+    return press;
+}
+
+#[test]
+fn sh_press_keep_rules() {
+    assert_eq!(sh_press_keep(WM_MOUSELEAVE, 0, 20), 20);
+    assert_eq!(sh_press_keep(WM_MOUSEMOVE, 1, 20), 20);
+    assert_eq!(sh_press_keep(WM_MOUSEMOVE, 0, 20), 0);
+    assert_eq!(sh_press_keep(WM_MOUSEMOVE, 0, 0), 0);
+}
+
 // Hit ids: 1..8 tab, 11..18 tab close, 20 new tab, 30 back,
 // 31 forward, 32 reload/stop, 33 address, 34 star,
 // 35 download, 36 menu, 0 nothing.

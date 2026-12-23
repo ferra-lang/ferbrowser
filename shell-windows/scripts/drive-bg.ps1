@@ -3,7 +3,7 @@
 # Hidden: --bg window (no focus), PostMessage only, no real mouse/keyboard.
 # -Lad <dir>: child gets LOCALAPPDATA=<dir> (isolated profile; create <dir>\FerBrowser first, Dot 0 does not).
 # Steps: click:x,y | char:text | key:vk | sys:vk (Alt+vk, WM_SYSKEYDOWN) | wheel:delta | wait:ms | dump:name | procs | close (last).
-# Prints: "sent <mark> at=<ms>", "lat <mark> ms=<n>|none" (send -> next "mark input-frame" in run.log), "procs n=<count>", "closed exit=<bool> ms=<n>".
+# Prints: "sent <mark> at=<ms>", "dumped <name> title=[..] tabs=<n> active=<i> navs=<nav-start count>", "lat <mark> ms=<n>|none" (send -> next "mark input-frame" in run.log), "procs n=<count>", "closed exit=<bool> ms=<n>".
 param([Parameter(Mandatory=$true)][string]$Work,[string]$Exe="$env:LOCALAPPDATA\FerBrowser",[string]$Url,[string]$Steps,[int]$Boot=20000,[string]$Lad="")
 if(-not (Test-Path "$Exe\ferbrowser.exe")){throw "no ferbrowser.exe in $Exe"}
 [void](New-Item -ItemType Directory -Force $Work)
@@ -48,7 +48,11 @@ try {
     elseif($k -eq "procs"){ "procs n=$(@(Get-Process ferbrowser -ErrorAction SilentlyContinue).Count)" }
     elseif($k -eq "wait"){ Start-Sleep -Milliseconds ([int]$v) }
     elseif($k -eq "dump"){ Start-Sleep -Milliseconds 1500
-      $b=[System.Drawing.Image]::FromFile("$Work\cur.bmp"); $b.Save("$Work\$v.png",[System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose(); "dumped $v title=[$([D8]::Title($h))]" }
+      $b=[System.Drawing.Image]::FromFile("$Work\cur.bmp"); $b.Save("$Work\$v.png",[System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose()
+      # tabs/active: last input-frame mark (needs a click/key first); navs: nav-start count so far (+1 after a step = that step reloaded)
+      $log = @(Get-Content "$Work\run.log"); $tf = $log | Select-String 'mark input-frame .* tabs=(\d+) active=(\d+)' | Select-Object -Last 1
+      $ta = if ($tf) { "tabs=$($tf.Matches[0].Groups[1].Value) active=$($tf.Matches[0].Groups[2].Value)" } else { "tabs=? active=?" }
+      "dumped $v title=[$([D8]::Title($h))] $ta navs=$(@($log | Select-String 'mark nav-start').Count)" }
   }
   $fr = @(Get-Content "$Work\run.log" | Select-String '^ferbrowser: mark input-frame at=(\d+)' | ForEach-Object { [int64]$_.Matches[0].Groups[1].Value })
   foreach ($s in $sent) {
