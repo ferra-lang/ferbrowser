@@ -596,20 +596,30 @@ fn r_after_js(x: &mut ipcwin::IpcApi, rv: &mut RView, sh: &mut Shell, page: &mut
     sh_print_console(&mut *page, rv.crash_ok);
     // cookie: url, header xen ke; lo <= IPC_MAX_COOKIES cap
     let log = ferbrowser::webhost::web_page_take_cookie_log(&mut page.wp);
+    if log.len() >= 512 {
+        println!("ferbrowser[r{}]: cookie-log-full", rv.rid);
+    }
+    let mut ok: Vec<String> = Vec::new();
+    let mut dropped = 0;
     let mut i = 0;
-    while i < log.len() {
-        let mut urls: Vec<String> = Vec::new();
-        let mut hdrs: Vec<String> = Vec::new();
-        while i + 1 < log.len() && (urls.len() as i32) < ipc::IPC_MAX_COOKIES {
-            urls.push(log[i].clone());
-            hdrs.push(log[i + 1].clone());
-            i += 2;
-        }
-        if urls.len() == 0 {
-            i = log.len();
+    while i + 1 < log.len() {
+        if (log[i].len() as i32) > ipc::IPC_MAX_URL || (log[i + 1].len() as i32) > ipc::IPC_MAX_HEADER {
+            dropped += 1;
         } else {
-            r_send(&mut *x, &mut *rv, &ipc::ipc_enc_cookies_changed(&urls, &hdrs));
+            ok.push(log[i].clone());
+            ok.push(log[i + 1].clone());
         }
+        i += 2;
+    }
+    if dropped > 0 {
+        println!("ferbrowser[r{}]: cookie-dropped n={}", rv.rid, dropped);
+    }
+    let total = (ok.len() as i32) / 2;
+    let mut from = 0;
+    while from < total {
+        let n = if total - from > ipc::IPC_MAX_COOKIES { ipc::IPC_MAX_COOKIES } else { total - from };
+        r_send(&mut *x, &mut *rv, &ipc::ipc_enc_cookies_changed(&ok, from, n));
+        from += n;
     }
     // history: 4 chuoi moi op: kind, delta, url, state
     let ops = ferbrowser::webhost::web_page_take_history_ops(&mut page.wp);

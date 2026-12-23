@@ -191,6 +191,40 @@ fn h_jar_text(jar: &ferbrowser::net::CookieJar) -> String {
     return ferbrowser::net::net_jar_dump(jar, true, ipc::IPC_MAX_JAR);
 }
 
+// Kind 113 (1.13). role: 1 act, 2 pend, 3 prev (h_role_of); vai khac: bo qua.
+// false = khung hong (ipc-bad). Chua luu gi truoc khi doc het khung.
+fn h_cookies_changed(sh: &Shell, hs: &mut BrowserHost, jar: &mut ferbrowser::net::CookieJar,
+                     r: &mut ipc::IpcIn, role: i32) -> bool {
+    let n = ipc::ipc_get_count(&mut *r, ipc::IPC_MAX_COOKIES);
+    let mut pairs: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < n && !r.bad {
+        pairs.push(ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_URL));
+        pairs.push(ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_HEADER));
+        i += 1;
+    }
+    if !ipc::ipc_done(&*r) {
+        return false;
+    }
+    if role < 1 || role > 3 {
+        return true;
+    }
+    let mut stored = false;
+    let mut j = 0;
+    while j < n {
+        let u = ferbrowser::url::url_parse(&pairs[2 * j]);
+        if u.valid == 1 && (u.scheme == "http" || u.scheme == "https") {
+            ferbrowser::net::net_jar_store(&mut *jar, &u, &pairs[2 * j + 1]);
+            stored = true;
+        }
+        j += 1;
+    }
+    if stored && hs.jar_due == 0 {
+        hs.jar_due = h_tick(&*sh) + 1000;
+    }
+    return true;
+}
+
 // ---- cho phep dieu huong do trang yeu cau -------------------------------
 
 fn h_nav_allowed(sh: &Shell, t: i32, url: &str) -> bool {
@@ -699,29 +733,7 @@ fn h_on_frame(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x:
         return true;
     }
     if k == ipc::IPC_K_COOKIES_CHANGED {
-        let n = ipc::ipc_get_count(&mut *r, ipc::IPC_MAX_COOKIES);
-        let mut urls: Vec<String> = Vec::new();
-        let mut hdrs: Vec<String> = Vec::new();
-        let mut i = 0;
-        while i < n && !r.bad {
-            urls.push(ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_URL));
-            hdrs.push(ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_HEADER));
-            i += 1;
-        }
-        if !ipc::ipc_done(&*r) {
-            return false;
-        }
-        if role >= 1 && role <= 3 {
-            let mut j = 0;
-            while j < urls.len() {
-                let u = ferbrowser::url::url_parse(&urls[j]);
-                if u.valid == 1 {
-                    ferbrowser::net::net_jar_store(&mut *jar, &u, &hdrs[j]);
-                }
-                j += 1;
-            }
-        }
-        return true;
+        return h_cookies_changed(&*sh, &mut *hs, &mut *jar, &mut *r, role);
     }
     if k == ipc::IPC_K_CURSOR_CHANGED {
         let hand = ipc::ipc_get_u8(&mut *r);

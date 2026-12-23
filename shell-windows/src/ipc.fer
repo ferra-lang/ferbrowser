@@ -350,15 +350,15 @@ pub fn ipc_enc_history_go(delta: i32) -> Vec<u8> {
     return b;
 }
 
-// urls[i] di cung headers[i]; so cap = urls.len().
-pub fn ipc_enc_cookies_changed(urls: &Vec<String>, headers: &Vec<String>) -> Vec<u8> {
+// pairs: url, header xen ke (log cua jar). Gui n cap tu cap `from`.
+pub fn ipc_enc_cookies_changed(pairs: &Vec<String>, from: i32, n: i32) -> Vec<u8> {
     let mut b = ipc_begin(IPC_K_COOKIES_CHANGED);
-    ipc_put_i32(&mut b, urls.len() as i32);
-    let mut i = 0;
-    while i < urls.len() as i32 {
-        ipc_put_str(&mut b, &urls[i]);
-        ipc_put_str(&mut b, &headers[i]);
-        i += 1;
+    ipc_put_i32(&mut b, n);
+    let mut j = 0;
+    while j < n {
+        ipc_put_str(&mut b, &pairs[2 * from + 2 * j]);
+        ipc_put_str(&mut b, &pairs[2 * from + 2 * j + 1]);
+        j += 1;
     }
     ipc_end(&mut b);
     return b;
@@ -588,25 +588,31 @@ fn ipc_rt_frame() {
 
 #[test]
 fn ipc_rt_cookies() {
-    let mut urls: Vec<String> = Vec::new();
-    let mut hdrs: Vec<String> = Vec::new();
-    urls.push(String::from("https://a.test/"));
-    hdrs.push(String::from("a=1; Path=/"));
-    urls.push(String::from("https://b.test/x"));
-    hdrs.push(String::from("b=2; Secure"));
-    urls.push(String::from("http://c.test/"));
-    hdrs.push(String::from("c=3"));
-    let mut r = ipc_in(ipc_enc_cookies_changed(&urls, &hdrs));
+    let mut pairs: Vec<String> = Vec::new();
+    pairs.push(String::from("https://a.test/"));
+    pairs.push(String::from("a=1; Path=/"));
+    pairs.push(String::from("https://b.test/x"));
+    pairs.push(String::from("b=2; Secure"));
+    pairs.push(String::from("http://c.test/"));
+    pairs.push(String::from("c=3"));
+    let mut r = ipc_in(ipc_enc_cookies_changed(&pairs, 0, 3));
     assert_eq!(r.kind, IPC_K_COOKIES_CHANGED);
     let n = ipc_get_count(&mut r, IPC_MAX_COOKIES);
     assert_eq!(n, 3);
     let mut i = 0;
     while i < n {
-        assert_eq!(ipc_get_str(&mut r, IPC_MAX_URL), urls[i]);
-        assert_eq!(ipc_get_str(&mut r, IPC_MAX_HEADER), hdrs[i]);
+        assert_eq!(ipc_get_str(&mut r, IPC_MAX_URL), pairs[2 * i]);
+        assert_eq!(ipc_get_str(&mut r, IPC_MAX_HEADER), pairs[2 * i + 1]);
         i += 1;
     }
     assert!(ipc_done(&r));
+    let mut r2 = ipc_in(ipc_enc_cookies_changed(&pairs, 1, 2));
+    assert_eq!(ipc_get_count(&mut r2, IPC_MAX_COOKIES), 2);
+    assert_eq!(ipc_get_str(&mut r2, IPC_MAX_URL), "https://b.test/x");
+    assert_eq!(ipc_get_str(&mut r2, IPC_MAX_HEADER), "b=2; Secure");
+    assert_eq!(ipc_get_str(&mut r2, IPC_MAX_URL), "http://c.test/");
+    assert_eq!(ipc_get_str(&mut r2, IPC_MAX_HEADER), "c=3");
+    assert!(ipc_done(&r2));
 }
 
 #[test]
