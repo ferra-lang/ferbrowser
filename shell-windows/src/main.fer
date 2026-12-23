@@ -37,6 +37,7 @@ mod history;
 mod chrome;
 mod ipc;
 mod ipcwin;
+mod proc;
 
 struct Page {
     wp: ferbrowser::webhost::WebPage,

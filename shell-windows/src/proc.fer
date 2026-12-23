@@ -1,0 +1,435 @@
+// proc — spawn / kill / poll renderer + job object + dieu tiet ong (PLAN 1.4).
+// ProcTable chi co cot Vec, la bien cuc bo `pt` cua host_main (R1): gan phan
+// tu cot qua &mut mot cap thi giu duoc. Khong goi nguoc main.fer (R6).
+//
+// ponytail: khong dung PROC_THREAD_ATTRIBUTE_HANDLE_LIST. Chi luong Browser
+// spawn, tuan tu, va dong dau ong cua con ngay sau spawn nen con chi ke thua
+// 2 dau ong (+ stdout/stderr). Nang cap khi co luong thu hai cung spawn.
+// ponytail: proc_kill chua goi shm_close (shm.fer cua 1.3 chua gop); 1.3/1.5
+// them dong do khi shm_addr != 0 (cot shm_* luon 0 truoc do).
+// ponytail: born/ping dung unix_now_millis (R5) de so voi mark; khong can api.
+
+pub const MAX_PROCS: i32 = 32;
+pub const PS_FREE: i32 = 0;
+pub const PS_STARTING: i32 = 1;
+pub const PS_READY: i32 = 2;
+pub const CREATE_NO_WINDOW: i64 = 134217728; // 0x08000000 (K14, K22)
+pub const STARTF_USESTDHANDLES: i32 = 256; // 0x100 (K23)
+pub const JOB_KILL_ON_CLOSE: i32 = 8192; // 0x2000 (K22)
+
+pub struct ProcTable {
+    state: Vec<i32>,
+    pid: Vec<i32>,
+    rid: Vec<i32>,
+    fr_flags: Vec<i32>,
+    fr_w: Vec<i32>,
+    fr_h: Vec<i32>,
+    fr_scroll: Vec<i32>,
+    fr_doc_h: Vec<i32>,
+    shm_cap: Vec<i32>,
+    hproc: Vec<i64>,
+    to: Vec<i64>,
+    from: Vec<i64>,
+    shm_h: Vec<i64>,
+    shm_addr: Vec<i64>,
+    born: Vec<i64>,
+    tx_total: Vec<i64>, // byte da ghi vao ong `to` tu luc spawn
+    tx_acked: Vec<i64>, // tx_total tai Ping da duoc Pong
+    ping_at: Vec<i64>, // tx_total ngay sau Ping dang treo; 0 = khong co
+    shm_name: Vec<String>,
+}
+
+pub fn proc_table_new() -> ProcTable {
+    let mut pt = ProcTable {
+        state: Vec::new(), pid: Vec::new(), rid: Vec::new(),
+        fr_flags: Vec::new(), fr_w: Vec::new(), fr_h: Vec::new(),
+        fr_scroll: Vec::new(), fr_doc_h: Vec::new(), shm_cap: Vec::new(),
+        hproc: Vec::new(), to: Vec::new(), from: Vec::new(),
+        shm_h: Vec::new(), shm_addr: Vec::new(), born: Vec::new(),
+        tx_total: Vec::new(), tx_acked: Vec::new(), ping_at: Vec::new(),
+        shm_name: Vec::new(),
+    };
+    let mut i = 0;
+    while i < MAX_PROCS {
+        proc_clear(&mut pt, i);
+        i += 1;
+    }
+    return pt;
+}
+
+// Dat o `slot` ve rong; push khi cot chua du dai (luc tao bang).
+fn proc_clear(pt: &mut ProcTable, slot: i32) {
+    if (pt.state.len() as i32) <= slot {
+        pt.state.push(0); pt.pid.push(0); pt.rid.push(0);
+        pt.fr_flags.push(0); pt.fr_w.push(0); pt.fr_h.push(0);
+        pt.fr_scroll.push(0); pt.fr_doc_h.push(0); pt.shm_cap.push(0);
+        pt.hproc.push(0); pt.to.push(0); pt.from.push(0);
+        pt.shm_h.push(0); pt.shm_addr.push(0); pt.born.push(0);
+        pt.tx_total.push(0); pt.tx_acked.push(0); pt.ping_at.push(0);
+        pt.shm_name.push(String::from(""));
+        return;
+    }
+    pt.state[slot] = 0; pt.pid[slot] = 0; pt.rid[slot] = 0;
+    pt.fr_flags[slot] = 0; pt.fr_w[slot] = 0; pt.fr_h[slot] = 0;
+    pt.fr_scroll[slot] = 0; pt.fr_doc_h[slot] = 0; pt.shm_cap[slot] = 0;
+    pt.hproc[slot] = 0; pt.to[slot] = 0; pt.from[slot] = 0;
+    pt.shm_h[slot] = 0; pt.shm_addr[slot] = 0; pt.born[slot] = 0;
+    pt.tx_total[slot] = 0; pt.tx_acked[slot] = 0; pt.ping_at[slot] = 0;
+    pt.shm_name[slot] = String::from("");
+}
+
+// 0 khi loi. Dong handle job (hoac cha chet) thi moi con trong job bi kill.
+pub fn proc_job_new(x: &mut ipcwin::IpcApi) -> i64 {
+    let job = win32::win_call2(x.create_job, 0, 0);
+    if job == 0 {
+        println!("ferbrowser: job-fail create");
+        return 0;
+    }
+    let mut buf = win32::win_words_new(144);
+    let addr = win32::win_words_addr(&mut buf);
+    win32::win_poke_u32(addr + 16, JOB_KILL_ON_CLOSE);
+    let ok = win32::win_call4(x.set_job_info, job, 9, addr, 144);
+    if ok == 0 {
+        println!("ferbrowser: job-fail set");
+        ipcwin::ipc_close(&*x, job);
+        return 0;
+    }
+    return job;
+}
+
+
+// raw = true: `exe` la ca dong lenh (test spawn exe bat ky). Con lai dung
+// dong lenh renderer. Tra slot hoac -1.
+fn proc_spawn_impl(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, job: i64, exe: &str, rid: i32, extra: &str, raw: bool) -> i32 {
+    let mut slot = -1;
+    let mut i = 0;
+    while i < MAX_PROCS {
+        if pt.state[i] == PS_FREE {
+            slot = i;
+            i = MAX_PROCS;
+        } else {
+            i += 1;
+        }
+    }
+    if slot < 0 {
+        println!("ferbrowser: proc-table-full");
+        return -1;
+    }
+    let (r1, w1) = ipcwin::ipc_pipe_pair(&mut *x);
+    if r1 == 0 {
+        println!("ferbrowser: spawn-fail pipe");
+        return -1;
+    }
+    let (r2, w2) = ipcwin::ipc_pipe_pair(&mut *x);
+    if r2 == 0 {
+        ipcwin::ipc_close(&*x, r1);
+        ipcwin::ipc_close(&*x, w1);
+        println!("ferbrowser: spawn-fail pipe");
+        return -1;
+    }
+    let _a = ipcwin::ipc_set_inherit(&*x, r1, true);
+    let _b = ipcwin::ipc_set_inherit(&*x, w2, true);
+    let mut cmd = String::from(exe);
+    if !raw {
+        cmd = format!("\"{}\" --type=renderer --ipc-in={} --ipc-out={} --rid={}{}", exe, r1, w2, rid, extra);
+    }
+    // CreateProcessW can buffer ghi duoc cho lpCommandLine.
+    let mut cbuf = win32::win_words_new(8192);
+    let caddr = win32::win_words_put_wstr(&mut cbuf, 0, &cmd);
+    // sc: [2560..2664) STARTUPINFOW, [2688..2712) PROCESS_INFORMATION
+    let sc = win32::win_words_addr(&mut x.sc);
+    let si = sc + 2560;
+    let pi = sc + 2688;
+    let mut z: i64 = 0;
+    while z < 104 { win32::win_poke_u8(si + z, 0); z += 1; }
+    z = 0;
+    while z < 24 { win32::win_poke_u8(pi + z, 0); z += 1; }
+    win32::win_poke_u32(si, 104); // cb (K15)
+    let so = win32::win_call1(x.get_std_handle, -11);
+    let se = win32::win_call1(x.get_std_handle, -12);
+    if so != 0 && so != -1 {
+        win32::win_poke_u32(si + 60, STARTF_USESTDHANDLES); // K23
+        win32::win_poke_u64(si + 88, so);
+        win32::win_poke_u64(si + 96, se);
+    }
+    let t0 = std::time::unix_now_millis();
+    let mut args: Vec<i64> = Vec::new();
+    args.push(0); args.push(caddr); args.push(0); args.push(0);
+    args.push(1); args.push(CREATE_NO_WINDOW); args.push(0); args.push(0);
+    args.push(si); args.push(pi);
+    let ok = win32::win_call(x.create_process, &args);
+    let ms = std::time::unix_now_millis() - t0;
+    if ok == 0 {
+        ipcwin::ipc_close(&*x, r1);
+        ipcwin::ipc_close(&*x, w1);
+        ipcwin::ipc_close(&*x, r2);
+        ipcwin::ipc_close(&*x, w2);
+        println!("ferbrowser: spawn-fail rid={}", rid);
+        return -1;
+    }
+    let hproc = win32::win_peek_u64(pi);
+    let hthread = win32::win_peek_u64(pi + 8);
+    let pid = win32::win_peek_u32(pi + 16) as i32;
+    if job != 0 {
+        if win32::win_call2(x.assign_job, job, hproc) == 0 {
+            println!("ferbrowser: job-fail assign rid={} pid={}", rid, pid);
+        }
+    }
+    ipcwin::ipc_close(&*x, hthread);
+    ipcwin::ipc_close(&*x, r1);
+    ipcwin::ipc_close(&*x, w2);
+    proc_clear(&mut *pt, slot);
+    pt.state[slot] = PS_STARTING;
+    pt.pid[slot] = pid;
+    pt.rid[slot] = rid;
+    pt.hproc[slot] = hproc;
+    pt.to[slot] = w1;
+    pt.from[slot] = r2;
+    pt.born[slot] = std::time::unix_now_millis();
+    println!("ferbrowser: spawn rid={} pid={} slot={} ms={}", rid, pid, slot, ms);
+    return slot;
+}
+
+// slot, -1 khi loi. `extra` la "" hoac " --debug-crash".
+pub fn proc_spawn_renderer(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, job: i64, exe: &str, rid: i32, extra: &str) -> i32 {
+    return proc_spawn_impl(x, pt, job, exe, rid, extra, false);
+}
+
+// Cho test: spawn dong lenh bat ky, cung duong ong/job/bang.
+pub fn proc_spawn_raw(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, job: i64, cmdline: &str, rid: i32) -> i32 {
+    return proc_spawn_impl(x, pt, job, cmdline, rid, "", true);
+}
+
+// -1 con song, khac: ma thoat (101 = panic K10; bi job kill = 0 K22).
+pub fn proc_poll_exit(x: &mut ipcwin::IpcApi, pt: &ProcTable, slot: i32) -> i64 {
+    if slot < 0 || slot >= MAX_PROCS || pt.state[slot] == PS_FREE {
+        return -1;
+    }
+    if win32::win_call2(x.wait_single, pt.hproc[slot], 0) != 0 {
+        return -1;
+    }
+    let sc = win32::win_words_addr(&mut x.sc) + 2752;
+    if win32::win_call2(x.exit_code, pt.hproc[slot], sc) == 0 {
+        return -1;
+    }
+    return win32::win_peek_u32(sc);
+}
+
+// Dung ca cho proc da chet. Slot FREE thi khong lam gi.
+pub fn proc_kill(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, slot: i32) {
+    if slot < 0 || slot >= MAX_PROCS || pt.state[slot] == PS_FREE {
+        return;
+    }
+    let _t = win32::win_call2(x.terminate_process, pt.hproc[slot], 1);
+    ipcwin::ipc_close(&*x, pt.hproc[slot]);
+    ipcwin::ipc_close(&*x, pt.to[slot]);
+    ipcwin::ipc_close(&*x, pt.from[slot]);
+    // ponytail: shm_close khi shm_addr != 0 them khi 1.3 gop.
+    proc_clear(&mut *pt, slot);
+}
+
+// false chi khi ong gay; khung bi bo van tra true.
+pub fn proc_send(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, slot: i32, frame: &Vec<u8>, droppable: bool) -> bool {
+    let un = pt.tx_total[slot] - pt.tx_acked[slot];
+    let n = frame.len() as i64;
+    if droppable && un > 262144 {
+        return true;
+    }
+    if un + n + 12 > ipcwin::IPC_PIPE_SIZE {
+        let mut kind = 0;
+        if frame.len() >= 8 { kind = frame[4] as i32; }
+        println!("ferbrowser: ipc-drop rid={} kind={}", pt.rid[slot], kind);
+        return true;
+    }
+    if un > 65536 && pt.ping_at[slot] == 0 {
+        if !ipcwin::ipc_write_frame(&mut *x, pt.to[slot], &ipc::ipc_enc_ping(pt.rid[slot])) {
+            return false;
+        }
+        pt.tx_total[slot] = pt.tx_total[slot] + 12;
+        pt.ping_at[slot] = pt.tx_total[slot];
+    }
+    if !ipcwin::ipc_write_frame(&mut *x, pt.to[slot], frame) {
+        return false;
+    }
+    pt.tx_total[slot] = pt.tx_total[slot] + n;
+    return true;
+}
+
+pub fn proc_on_pong(pt: &mut ProcTable, slot: i32) {
+    pt.tx_acked[slot] = pt.ping_at[slot];
+    pt.ping_at[slot] = 0;
+}
+
+pub fn proc_find_pid(pt: &ProcTable, pid: i32) -> i32 {
+    let mut i = 0;
+    while i < MAX_PROCS {
+        if pt.state[i] != PS_FREE && pt.pid[i] == pid {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// ---- test ---------------------------------------------------------
+
+#[test]
+fn proc_table_slots() {
+    let pt = proc_table_new();
+    assert_eq!(pt.state.len() as i32, MAX_PROCS);
+    assert_eq!(pt.shm_name.len() as i32, MAX_PROCS);
+    let mut i = 0;
+    while i < MAX_PROCS {
+        assert_eq!(pt.state[i], PS_FREE);
+        i += 1;
+    }
+    assert_eq!(proc_find_pid(&pt, 1234), -1);
+}
+
+#[test]
+fn proc_ack_math() {
+    let mut pt = proc_table_new();
+    pt.tx_total[3] = 100000;
+    pt.ping_at[3] = 70000;
+    proc_on_pong(&mut pt, 3);
+    assert_eq!(pt.tx_acked[3], 70000);
+    assert_eq!(pt.ping_at[3], 0);
+}
+
+// Cho toi 2 s toi khi proc thoat; tra ma thoat hoac -1.
+fn proc_wait_exit(x: &mut ipcwin::IpcApi, pt: &ProcTable, slot: i32, ms: i32) -> i64 {
+    let mut t = 0;
+    while t <= ms {
+        let c = proc_poll_exit(&mut *x, pt, slot);
+        if c != -1 {
+            return c;
+        }
+        let _s = win32::win_call1(x.sleep, 50);
+        t += 50;
+    }
+    return -1;
+}
+
+fn proc_ping_cmd() -> String {
+    return String::from("C:\\Windows\\System32\\PING.EXE -n 30 127.0.0.1");
+}
+
+#[test]
+fn proc_spawn_kill_poll() {
+    let api = win32::win_bootstrap();
+    let mut x = ipcwin::ipc_api(&api);
+    let mut pt = proc_table_new();
+    let job = proc_job_new(&mut x);
+    assert!(job != 0);
+    let s = proc_spawn_raw(&mut x, &mut pt, job, &proc_ping_cmd(), 7);
+    assert!(s >= 0);
+    assert_eq!(pt.state[s], PS_STARTING);
+    assert_eq!(pt.rid[s], 7);
+    let pid = pt.pid[s];
+    assert!(pid > 0);
+    assert_eq!(proc_find_pid(&pt, pid), s);
+    assert_eq!(proc_poll_exit(&mut x, &pt, s), -1); // con song
+    proc_kill(&mut x, &mut pt, s);
+    assert_eq!(pt.state[s], PS_FREE);
+    assert_eq!(proc_find_pid(&pt, pid), -1);
+    proc_kill(&mut x, &mut pt, s); // slot FREE: khong lam gi
+    // proc_poll_exit tren handle cu: kiem ma thoat bang spawn khac
+    let s2 = proc_spawn_raw(&mut x, &mut pt, job, "C:\\Windows\\System32\\cmd.exe /c exit 5", 8);
+    assert!(s2 >= 0);
+    assert_eq!(proc_wait_exit(&mut x, &pt, s2, 2000), 5);
+    proc_kill(&mut x, &mut pt, s2);
+    // bang day: log + -1
+    let mut k = 0;
+    while k < MAX_PROCS { pt.state[k] = PS_READY; k += 1; }
+    assert_eq!(proc_spawn_raw(&mut x, &mut pt, job, &proc_ping_cmd(), 9), -1);
+    ipcwin::ipc_close(&x, job);
+}
+
+// Dong handle job (= cha chet) thi moi con trong job bi kill (K22).
+#[test]
+fn proc_job_kills_children() {
+    let api = win32::win_bootstrap();
+    let mut x = ipcwin::ipc_api(&api);
+    let mut pt = proc_table_new();
+    let job = proc_job_new(&mut x);
+    assert!(job != 0);
+    let a = proc_spawn_raw(&mut x, &mut pt, job, &proc_ping_cmd(), 1);
+    let b = proc_spawn_raw(&mut x, &mut pt, job, &proc_ping_cmd(), 2);
+    assert!(a >= 0 && b >= 0);
+    assert_eq!(proc_poll_exit(&mut x, &pt, a), -1);
+    assert_eq!(proc_poll_exit(&mut x, &pt, b), -1);
+    ipcwin::ipc_close(&x, job);
+    assert_eq!(proc_wait_exit(&mut x, &pt, a, 1000), 0);
+    assert_eq!(proc_wait_exit(&mut x, &pt, b, 1000), 0);
+    proc_kill(&mut x, &mut pt, a);
+    proc_kill(&mut x, &mut pt, b);
+}
+
+#[test]
+fn proc_send_throttle() {
+    let api = win32::win_bootstrap();
+    let mut x = ipcwin::ipc_api(&api);
+    let mut pt = proc_table_new();
+    let (rd, wr) = ipcwin::ipc_pipe_pair(&mut x);
+    assert!(rd != 0);
+    pt.state[0] = PS_STARTING;
+    pt.rid[0] = 4;
+    pt.to[0] = wr;
+    let f = ipc::ipc_enc_stop(1);
+    let n = f.len() as i64;
+    // binh thuong: ghi thang, khong Ping
+    assert!(proc_send(&mut x, &mut pt, 0, &f, false));
+    assert_eq!(pt.tx_total[0], n);
+    assert_eq!(pt.ping_at[0], 0);
+    // > 65536 chua xac nhan: Ping chen truoc khung
+    pt.tx_total[0] = 70000;
+    assert!(proc_send(&mut x, &mut pt, 0, &f, false));
+    assert_eq!(pt.ping_at[0], 70012);
+    let b1: i64 = 70012;
+    let e1: i64 = b1 + n;
+    assert_eq!(pt.tx_total[0], e1);
+    // da co Ping treo: khong Ping them
+    assert!(proc_send(&mut x, &mut pt, 0, &f, false));
+    assert_eq!(pt.ping_at[0], 70012);
+    let e2: i64 = b1 + n + n;
+    assert_eq!(pt.tx_total[0], e2);
+    // > 262144: khung bo duoc bi bo, khung thuong van ghi
+    pt.tx_total[0] = 300000;
+    assert!(proc_send(&mut x, &mut pt, 0, &f, true));
+    assert_eq!(pt.tx_total[0], 300000);
+    assert!(proc_send(&mut x, &mut pt, 0, &f, false));
+    let b3: i64 = 300000;
+    let e3: i64 = b3 + n;
+    assert_eq!(pt.tx_total[0], e3);
+    // un + n + 12 > 1 MiB: bo moi khung, van true
+    pt.tx_total[0] = ipcwin::IPC_PIPE_SIZE;
+    assert!(proc_send(&mut x, &mut pt, 0, &f, false));
+    assert_eq!(pt.tx_total[0], ipcwin::IPC_PIPE_SIZE);
+    // Pong: ha un
+    proc_on_pong(&mut pt, 0);
+    assert_eq!(pt.tx_acked[0], 70012);
+    // ong gay -> false
+    ipcwin::ipc_close(&x, rd);
+    pt.tx_total[0] = 0;
+    pt.tx_acked[0] = 0;
+    assert!(!proc_send(&mut x, &mut pt, 0, &f, false));
+    ipcwin::ipc_close(&x, wr);
+}
+
+// Chau (grandchild): cmd.exe /c PING => PING la con cua con, van nam trong job.
+// Kiem ngoai: sau test khong con PING.EXE nao do test sinh (PLAN 1.4 test job).
+#[test]
+fn proc_job_kills_grandchild() {
+    let api = win32::win_bootstrap();
+    let mut x = ipcwin::ipc_api(&api);
+    let mut pt = proc_table_new();
+    let job = proc_job_new(&mut x);
+    assert!(job != 0);
+    let s = proc_spawn_raw(&mut x, &mut pt, job, "C:\\Windows\\System32\\cmd.exe /c C:\\Windows\\System32\\PING.EXE -n 37 127.0.0.1", 1);
+    assert!(s >= 0);
+    let _w = win32::win_call1(x.sleep, 500); // cho cmd sinh ping
+    assert_eq!(proc_poll_exit(&mut x, &pt, s), -1);
+    ipcwin::ipc_close(&x, job);
+    assert_eq!(proc_wait_exit(&mut x, &pt, s, 1000), 0);
+    proc_kill(&mut x, &mut pt, s);
+}
