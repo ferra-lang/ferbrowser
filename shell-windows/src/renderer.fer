@@ -1,0 +1,79 @@
+// renderer — khung tien trinh renderer (PLAN 1.5). Chua co engine: chi
+// Ready, Ping -> Pong, kind -1 thi thoat. 1.8 them Navigate/paint.
+// Khong goi nguoc main.fer (R6).
+
+// "--ten=123" -> 123; arg khac ten, so sai hoac rong -> -1. `name` gom "--" va "=".
+pub fn rd_flag(a: &str, name: &str) -> i64 {
+    let n = name.len();
+    if a.len() <= n || ferbrowser::bytes::byt_substr(a, 0, n) != name {
+        return -1;
+    }
+    return persist::ps_parse_num(&ferbrowser::bytes::byt_substr(a, n, a.len()));
+}
+
+pub fn renderer_main(args: &Vec<String>) {
+    let t0 = std::time::unix_now_millis();
+    let mut rin: i64 = -1;
+    let mut rout: i64 = -1;
+    let mut rid: i64 = -1;
+    let mut ai = 1;
+    while ai < args.len() {
+        let v1 = rd_flag(&args[ai], "--ipc-in=");
+        let v2 = rd_flag(&args[ai], "--ipc-out=");
+        let v3 = rd_flag(&args[ai], "--rid=");
+        if v1 >= 0 { rin = v1; }
+        if v2 >= 0 { rout = v2; }
+        if v3 >= 0 { rid = v3; }
+        ai += 1;
+    }
+    if rin < 0 || rout < 0 || rid < 0 {
+        println!("ferbrowser[r{}]: bad flags", rid);
+        return;
+    }
+    let api = win32::win_bootstrap();
+    if api.error.len() > 0 {
+        println!("ferbrowser[r{}]: bootstrap failed", rid);
+        return;
+    }
+    let mut x = ipcwin::ipc_api(&api);
+    let miss = ipcwin::ipc_api_missing(&x);
+    if miss.len() > 0 {
+        println!("ferbrowser[r{}]: missing {}", rid, miss);
+        return;
+    }
+    let my_pid = ipcwin::ipc_pid(&x);
+    if !ipcwin::ipc_write_frame(&mut x, rout, &ipc::ipc_enc_ready(my_pid)) {
+        println!("ferbrowser[r{}]: ready write failed", rid);
+        return;
+    }
+    println!("ferbrowser[r{}]: renderer-ready boot_ms={}", rid, std::time::unix_now_millis() - t0);
+    let mut run = true;
+    while run {
+        let mut f = ipcwin::ipc_try_read_frame(&mut x, rin);
+        if f.kind == -1 || f.kind == -2 {
+            run = false; // ong dong (browser chet / dong `to`) hoac luong sai
+        } else if f.kind == 0 {
+            let _s = win32::win_call1(x.sleep, 4);
+        } else if f.kind == ipc::IPC_K_PING {
+            let n = ipc::ipc_get_i32(&mut f);
+            if ipc::ipc_done(&f) {
+                if !ipcwin::ipc_write_frame(&mut x, rout, &ipc::ipc_enc_pong(n)) {
+                    run = false;
+                }
+            }
+        }
+        // kind khac: bo qua (1.8 them)
+    }
+}
+
+#[test]
+fn rd_flag_parse() {
+    assert_eq!(rd_flag("--rid=12", "--rid="), 12);
+    assert_eq!(rd_flag("--ipc-in=4096", "--ipc-in="), 4096);
+    assert_eq!(rd_flag("--rid=", "--rid="), -1);
+    assert_eq!(rd_flag("--rid=x1", "--rid="), -1);
+    assert_eq!(rd_flag("--rid=-3", "--rid="), -1);
+    assert_eq!(rd_flag("--ipc-out=5", "--rid="), -1);
+    assert_eq!(rd_flag("--type=renderer", "--rid="), -1);
+    assert_eq!(rd_flag("", "--rid="), -1);
+}

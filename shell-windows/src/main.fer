@@ -38,6 +38,7 @@ mod chrome;
 mod ipc;
 mod ipcwin;
 mod proc;
+mod renderer;
 
 struct Page {
     wp: ferbrowser::webhost::WebPage,
@@ -2073,6 +2074,20 @@ fn sh_forwarded(message: i64) -> bool {
 }
 
 fn main() {
+    // PLAN 1.5: co renderer / selftest quet truoc moi println cua browser.
+    let cli = std::env::args();
+    let mut ci = 1;
+    while ci < cli.len() {
+        if cli[ci] == "--type=renderer" {
+            renderer::renderer_main(&cli);
+            return;
+        }
+        if cli[ci] == "--selftest-ipc" {
+            proc::proc_selftest();
+            return;
+        }
+        ci += 1;
+    }
     // First line out: if the console build shows nothing
     // at all, the crash is before main (runtime/entry);
     // each step after this names where it stopped.

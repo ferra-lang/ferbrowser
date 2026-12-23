@@ -5,8 +5,6 @@
 // ponytail: khong dung PROC_THREAD_ATTRIBUTE_HANDLE_LIST. Chi luong Browser
 // spawn, tuan tu, va dong dau ong cua con ngay sau spawn nen con chi ke thua
 // 2 dau ong (+ stdout/stderr). Nang cap khi co luong thu hai cung spawn.
-// ponytail: proc_kill chua goi shm_close (shm.fer cua 1.3 chua gop); 1.3/1.5
-// them dong do khi shm_addr != 0 (cot shm_* luon 0 truoc do).
 // ponytail: born/ping dung unix_now_millis (R5) de so voi mark; khong can api.
 
 pub const MAX_PROCS: i32 = 32;
@@ -224,7 +222,9 @@ pub fn proc_kill(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, slot: i32) {
     ipcwin::ipc_close(&*x, pt.hproc[slot]);
     ipcwin::ipc_close(&*x, pt.to[slot]);
     ipcwin::ipc_close(&*x, pt.from[slot]);
-    // ponytail: shm_close khi shm_addr != 0 them khi 1.3 gop.
+    if pt.shm_addr[slot] != 0 {
+        ipcwin::shm_close(&*x, pt.shm_h[slot], pt.shm_addr[slot]);
+    }
     proc_clear(&mut *pt, slot);
 }
 
@@ -432,4 +432,225 @@ fn proc_job_kills_grandchild() {
     ipcwin::ipc_close(&x, job);
     assert_eq!(proc_wait_exit(&mut x, &pt, s, 1000), 0);
     proc_kill(&mut x, &mut pt, s);
+}
+
+// ---- selftest (PLAN 1.5): `ferbrowser.exe --selftest-ipc` -----------
+// Khong dung ma thoat (std::process::exit chi co tren Linux): ket qua la dong
+// cuoi `selftest ok` hoac `selftest FAIL <buoc>`.
+
+// Doc ong `from` toi khi co Ready (kind 101) hoac het `ms`. true khi Ready dung pid.
+fn proc_wait_ready(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, slot: i32, ms: i64) -> bool {
+    let t0 = std::time::unix_now_millis();
+    while std::time::unix_now_millis() - t0 <= ms {
+        let mut f = ipcwin::ipc_try_read_frame(&mut *x, pt.from[slot]);
+        if f.kind == ipc::IPC_K_READY {
+            let pid = ipc::ipc_get_i32(&mut f);
+            let done = ipc::ipc_done(&f);
+            if pid != pt.pid[slot] || !done {
+                return false;
+            }
+            pt.state[slot] = PS_READY;
+            let now = std::time::unix_now_millis();
+            println!("ferbrowser: mark renderer-ready at={} nav=0 rid={} ms={}", now, pt.rid[slot], now - pt.born[slot]);
+            return true;
+        }
+        if f.kind < 0 {
+            return false;
+        }
+        if f.kind == 0 {
+            let _s = win32::win_call1(x.sleep, 1);
+        }
+    }
+    return false;
+}
+
+// Cho Pong{n}; true khi nhan dung n trong `ms`.
+fn proc_wait_pong(x: &mut ipcwin::IpcApi, pt: &ProcTable, slot: i32, n: i32, ms: i64) -> bool {
+    let t0 = std::time::unix_now_millis();
+    while std::time::unix_now_millis() - t0 <= ms {
+        let mut f = ipcwin::ipc_try_read_frame(&mut *x, pt.from[slot]);
+        if f.kind == ipc::IPC_K_PONG {
+            let got = ipc::ipc_get_i32(&mut f);
+            return got == n && ipc::ipc_done(&f);
+        }
+        if f.kind < 0 {
+            return false;
+        }
+        if f.kind == 0 {
+            let _s = win32::win_call1(x.sleep, 1);
+        }
+    }
+    return false;
+}
+
+fn proc_st_handles(x: &mut ipcwin::IpcApi, f: i64) -> i64 {
+    let sc = win32::win_words_addr(&mut x.sc) + 2800;
+    let _r = win32::win_call2(f, -1, sc); // -1 = GetCurrentProcess()
+    return win32::win_peek_u32(sc);
+}
+
+// Don het ong con + job, in FAIL; tra false de goi `return proc_st_fail(..)`.
+fn proc_st_fail(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, job: i64, step: &str) {
+    let mut i = 0;
+    while i < MAX_PROCS {
+        proc_kill(&mut *x, &mut *pt, i);
+        i += 1;
+    }
+    if job != 0 {
+        ipcwin::ipc_close(&*x, job);
+    }
+    println!("selftest FAIL {}", step);
+}
+
+pub fn proc_selftest() {
+    let api = win32::win_bootstrap();
+    if api.error.len() > 0 {
+        println!("selftest FAIL bootstrap");
+        return;
+    }
+    let mut x = ipcwin::ipc_api(&api);
+    let miss = ipcwin::ipc_api_missing(&x);
+    if miss.len() > 0 {
+        println!("selftest FAIL api {}", miss);
+        return;
+    }
+    let f_hc = win32::win_k32_fn(&api, "GetProcessHandleCount");
+    let f_op = win32::win_k32_fn(&api, "OpenProcess");
+    if f_hc == 0 || f_op == 0 {
+        println!("selftest FAIL api GetProcessHandleCount/OpenProcess");
+        return;
+    }
+    let exe = ipcwin::ipc_exe_path(&mut x);
+    let mut pt = proc_table_new();
+    let job = proc_job_new(&mut x);
+    if job == 0 || exe.len() == 0 {
+        println!("selftest FAIL job");
+        return;
+    }
+
+    // 1 ready
+    let s = proc_spawn_renderer(&mut x, &mut pt, job, &exe, 1, "");
+    if s < 0 || !proc_wait_ready(&mut x, &mut pt, s, 5000) {
+        return proc_st_fail(&mut x, &mut pt, job, "ready");
+    }
+    println!("selftest ready ms={}", std::time::unix_now_millis() - pt.born[s]);
+
+    // 2 ping
+    let t = std::time::unix_now_millis();
+    let sent = proc_send(&mut x, &mut pt, s, &ipc::ipc_enc_ping(7), false);
+    let ponged = sent && proc_wait_pong(&mut x, &pt, s, 7, 5000);
+    if !ponged {
+        return proc_st_fail(&mut x, &mut pt, job, "ping");
+    }
+    println!("selftest ping ms={}", std::time::unix_now_millis() - t);
+
+    // 3 ipc: Navigate html 500000 byte qua mot cap ong trong cung tien trinh
+    let (rd, wr) = ipcwin::ipc_pipe_pair(&mut x);
+    if rd == 0 {
+        return proc_st_fail(&mut x, &mut pt, job, "ipc");
+    }
+    let mut hb: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 500000 {
+        hb.push((97 + i % 26) as u8);
+        i += 1;
+    }
+    let html = ferbrowser::bytes::byt_to_string(&hb);
+    let t = std::time::unix_now_millis();
+    let frame = ipc::ipc_enc_navigate(5, 1, -1, "https://a.test/", "", &html);
+    let t_io = std::time::unix_now_millis();
+    let ok_w = ipcwin::ipc_write_frame(&mut x, wr, &frame);
+    let mut nf = ipcwin::ipc_try_read_frame(&mut x, rd);
+    let nk = nf.kind;
+    let io_ms = std::time::unix_now_millis() - t_io;
+    let m = ipc::ipc_dec_navigate(&mut nf);
+    let ipc_ms = std::time::unix_now_millis() - t; // + encode + decode
+    ipcwin::ipc_close(&x, wr);
+    ipcwin::ipc_close(&x, rd);
+    if !ok_w || nk != ipc::IPC_K_NAVIGATE || !ipc::ipc_done(&nf) || m.html.len() as i32 != 500000 {
+        return proc_st_fail(&mut x, &mut pt, job, "ipc");
+    }
+    println!("selftest ipc_ms={} ipc_full_ms={}", io_ms, ipc_ms);
+
+    // 4 px: 1280x720 vao shm
+    let cap = ipcwin::shm_cap_for(1280, 720);
+    let shm_nm = ipcwin::shm_name(ipcwin::ipc_pid(&x), 99);
+    let (hmap, addr) = ipcwin::shm_create(&mut x, &shm_nm, cap);
+    if hmap == 0 {
+        return proc_st_fail(&mut x, &mut pt, job, "px");
+    }
+    let mut px: Vec<u32> = Vec::new();
+    i = 0;
+    while i < 921600 {
+        px.push(i as u32);
+        i += 1;
+    }
+    let t = std::time::unix_now_millis();
+    let ok_p = ipcwin::shm_put_px(addr, cap, 0, &px, 1280, 720);
+    let px_ms = std::time::unix_now_millis() - t;
+    ipcwin::shm_close(&x, hmap, addr);
+    if !ok_p {
+        return proc_st_fail(&mut x, &mut pt, job, "px");
+    }
+    println!("selftest px_ms={}", px_ms);
+
+    // 5 kill: proc_kill giai phong slot, nen giu 1 handle SYNCHRONIZE rieng de cho proc chet
+    let hw = win32::win_call3(f_op, 1048576, 0, pt.pid[s] as i64);
+    proc_kill(&mut x, &mut pt, s);
+    let dead = hw != 0 && win32::win_call2(x.wait_single, hw, 1000) == 0;
+    if hw != 0 {
+        ipcwin::ipc_close(&x, hw);
+    }
+    if !dead || pt.state[s] != PS_FREE {
+        return proc_st_fail(&mut x, &mut pt, job, "kill");
+    }
+    println!("selftest kill ok");
+
+    // 6 pipe: dong `to` thi renderer tu thoat <= 2 s
+    let s2 = proc_spawn_renderer(&mut x, &mut pt, job, &exe, 2, "");
+    if s2 < 0 || !proc_wait_ready(&mut x, &mut pt, s2, 5000) {
+        return proc_st_fail(&mut x, &mut pt, job, "pipe");
+    }
+    ipcwin::ipc_close(&x, pt.to[s2]);
+    pt.to[s2] = 0;
+    let ec = proc_wait_exit(&mut x, &pt, s2, 2000);
+    proc_kill(&mut x, &mut pt, s2);
+    if ec == -1 {
+        return proc_st_fail(&mut x, &mut pt, job, "pipe");
+    }
+    println!("selftest pipe exit={}", ec);
+
+    // 7 cycle: 50 vong spawn/Ready/kill
+    let h0 = proc_st_handles(&mut x, f_hc);
+    let t = std::time::unix_now_millis();
+    let mut sum: i64 = 0;
+    let mut n = 0;
+    while n < 50 {
+        let c = proc_spawn_renderer(&mut x, &mut pt, job, &exe, 10 + n, "");
+        if c < 0 || !proc_wait_ready(&mut x, &mut pt, c, 5000) {
+            return proc_st_fail(&mut x, &mut pt, job, "cycle");
+        }
+        sum = sum + (std::time::unix_now_millis() - pt.born[c]);
+        proc_kill(&mut x, &mut pt, c);
+        n += 1;
+    }
+    let h1 = proc_st_handles(&mut x, f_hc);
+    println!("selftest cycle n=50 total_ms={} spawn_ready_ms_avg={} handle_before={} handle_after={} handle_delta={}", std::time::unix_now_millis() - t, sum / 50, h0, h1, h1 - h0);
+    if h1 - h0 > 10 {
+        return proc_st_fail(&mut x, &mut pt, job, "cycle handles");
+    }
+
+    // 8 job: dong handle job thi renderer thoat <= 1 s
+    let s3 = proc_spawn_renderer(&mut x, &mut pt, job, &exe, 3, "");
+    if s3 < 0 || !proc_wait_ready(&mut x, &mut pt, s3, 5000) {
+        return proc_st_fail(&mut x, &mut pt, job, "job");
+    }
+    ipcwin::ipc_close(&x, job);
+    let ec3 = proc_wait_exit(&mut x, &pt, s3, 1000);
+    proc_kill(&mut x, &mut pt, s3);
+    if ec3 == -1 {
+        return proc_st_fail(&mut x, &mut pt, 0, "job");
+    }
+    println!("selftest job exit={}", ec3);
+    println!("selftest ok");
 }
