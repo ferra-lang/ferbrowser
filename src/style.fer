@@ -1072,6 +1072,8 @@ pub fn sty_ua_css() -> String {
     byt_push_str(&mut buf, "input[type=hidden] { display: none }\n");
     byt_push_str(&mut buf, "button,input,select,textarea { font-size: 13.33px; color: #000; background-color: #efefef; border: 1px solid #767676; padding: 1px 6px }\n");
     byt_push_str(&mut buf, "input,textarea,select { background-color: #fff }\n");
+    // HTML rendering 15.5.x / Chrome UA: button-like controls size their border box
+    byt_push_str(&mut buf, "button,select,input[type=button],input[type=submit],input[type=reset],input[type=color] { box-sizing: border-box }\n");
     byt_push_str(&mut buf, "input[type=checkbox],input[type=radio] { padding: 0 }\n");
     return byt_to_string(&buf);
 }
@@ -2427,6 +2429,7 @@ fn sty_resolve_element(
     let p_grid_row_start = if parent >= 0 { cs.grid_row_start[parent].clone() } else { String::from("") };
     let p_grid_row_end = if parent >= 0 { cs.grid_row_end[parent].clone() } else { String::from("") };
     let p_grid_area = if parent >= 0 { cs.grid_area[parent].clone() } else { String::from("") };
+    let p_bg_image = if parent >= 0 { cs.bg_image[parent].clone() } else { String::from("") };
     let p_grid_auto_flow = if parent >= 0 { cs.grid_auto_flow[parent].clone() } else { String::from("") };
     let p_justify_items = if parent >= 0 { cs.justify_items[parent] } else { 0 };
     let p_justify_self = if parent >= 0 { cs.justify_self[parent] } else { 0 };
@@ -2988,7 +2991,7 @@ fn sty_resolve_element(
     cs.grid_auto_flow[node] =
         sty_string_or(&vals, &has, 77, &p_grid_auto_flow);
     cs.box_shadow[node] = sty_string_or(&vals, &has, 80, "");
-    cs.bg_image[node] = sty_string_or(&vals, &has, 81, "");
+    cs.bg_image[node] = sty_string_or(&vals, &has, 81, &p_bg_image);
     cs.justify_items[node] =
         sty_enum_or(&vals, &has, 78, 0, p_justify_items, 0);
     cs.justify_self[node] =
@@ -4222,4 +4225,16 @@ fn sty_background_url_is_kept_and_parsed() {
     assert!(css_url_arg(&cs.bg_image[a].clone()) == "/x.png");
     assert!(css_url_arg(&cs.bg_image[b].clone()) == "y.png");
     assert!(css_url_arg("none") == "");
+}
+
+#[test]
+fn sty_background_keyword_resets_image() {
+    // background: inherit|initial|unset applies to background-image too
+    let doc = html_parse("<html><body><div id=pb><p id=b1></p></div><div id=pc><p id=c1 class=img></p><p id=c2 class=img></p><p id=c3 class=img></p></div></body></html>");
+    let cs = sty_compute_css(&doc, "#pb{background-color:red;background-image:url(s.svg)} .img{background-image:url(own.svg)} #b1{background:inherit} #c1{background:inherit} #c2{background:initial} #c3{background:unset}", 800.0, 600.0);
+    assert!(css_url_arg(&cs.bg_image[dom_by_id(&doc, "b1")].clone()) == "s.svg");
+    assert!(cs.background_color[dom_by_id(&doc, "b1")] == cs.background_color[dom_by_id(&doc, "pb")]);
+    assert!(css_url_arg(&cs.bg_image[dom_by_id(&doc, "c1")].clone()) == "");
+    assert!(css_url_arg(&cs.bg_image[dom_by_id(&doc, "c2")].clone()) == "");
+    assert!(css_url_arg(&cs.bg_image[dom_by_id(&doc, "c3")].clone()) == "");
 }
