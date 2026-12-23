@@ -62,7 +62,7 @@ try { Stop-All; Start-Slow; <3 lần Run-Gate của cổng> } finally { Stop-All
 ```
 
 - `Run-Gate <tên> "<Url kèm cờ>" "<Steps>" [-Lad dir]` gọi `drive-bg.ps1 -Exe $Exe -Work $env:TEMP\<tên> -Boot 3000` rồi in `sent/lat/dumped/procs/closed`, số tiến trình `ferbrowser` còn lại (`left=` phải 0) và các dòng `GET` của slowserver. `T0=` in ra là mốc để lọc `slow.log` (`at` ≥ T0). Slowserver bật lại mỗi cổng (`Start-Slow` xóa `slow.log`).
-- Khóa: `ferra-lang\.ferra-build.lock`, `owner` = `qa-gate`. `Get-GateLock` mkdir lỗi thì chờ 60 s thử lại, hết lượt thì `HAVELOCK=$false`; luôn kiểm cờ này (một lượt đo đã chạy khi không có khóa vì quên kiểm, số đo đó bị loại).
+- Khóa: `ferra-lang\.ferra-build.lock`, `owner` = `qa-gate`. `Get-GateLock` mkdir lỗi thì chờ 60 s thử lại, hết lượt thì `HAVELOCK=$false`; luôn kiểm cờ này (một lượt đo 23/12 19:11 đã chạy khi không có khóa vì bản đầu của hàm trả cả chữ lẫn `$false`, bị đọc là đúng; số đo đó bị loại).
 - `drive-bg.ps1` không cần sửa thêm cho 7 cổng: đã có `-Lad`, `wheel`, `close`, `procs`, `lat`. `dump:` ghi thêm `cur.bmp.html` (DOM) cho cổng 168 httpbin.
 - Chrome sau khi bấm vào trang: ở Đợt 0 mọi lần bấm chrome (tab, "+", ô địa chỉ, Back) **sau** một lần bấm vào viewport đều không có tác dụng (xem "Phát hiện Đợt 0"). Kịch bản dưới giữ đúng bước của PLAN nhưng thêm `dump:` kiểm tra tại đó để nếu hiện tượng còn ở Đợt 1 thì cổng trượt có tên, không "đạt rỗng".
 - Cổng 164B, 168 httpbin, 169 dùng mạng thật: ghi giờ đo, đo bản cũ xen kẽ bản mới cùng ngày.
@@ -86,7 +86,7 @@ Run-Gate gate163 "--scale=100 http://127.0.0.1:18765/counter.html" "wait:3000;cl
 | `GET /counter.html` | 1 | 1 | 1 | 1 | | | | |
 | `dumped new` = "Tab mới" | không (count=3) | không | không | **0/3** | | | | |
 
-Đợt 0: số `lat` hợp lệ nhưng **cổng chưa đo được hành vi đổi tab**: sau 3 lần bấm trang, "+" (268,24) không mở tab (không có `nav-start about:home`; thử thêm chờ 500 ms, bấm 2 lần, bấm ô địa chỉ trước: vẫn không), nên `back` = `count=3` chỉ vì không đổi gì. Biến thể "+ trước, chưa bấm trang" (`wait:3000;click:268,24;wait:1500;click:68,24;wait:500;dump:t0;click:308,24;wait:500;dump:t1;click:68,24;wait:500;dump:t0b;click:308,24;wait:500`, 3 lần): `lat up:268,24` 42/41/35, `lat up:68,24` (lần 1) 36/35/38 (median 36), (lần 2) 36/39/40, `lat up:308,24` 36/37/38 và 36/36/39; có `nav-start` mới + `GET /counter.html` thứ 2 (= **tải lại khi đổi về tab 1**) ở 1/3 lần (lần 3, `nav=3`); 2/3 lần tiêu đề cửa sổ vẫn "Tab mới" sau khi bấm tab 1 (đổi tab không hiệu lực), ảnh `cur.bmp` chỉ thấy 1 tab. Kết luận baseline: độ trễ bấm chrome ≈ 36 ms (đây là nhịp khung ~35 ms của vòng UI, không phải thời gian xử lý); chưa có số "đổi tab có tải lại" ổn định.
+Đợt 0: số `lat` hợp lệ nhưng **cổng chưa đo được hành vi đổi tab**: sau 3 lần bấm trang, "+" (268,24) không mở tab (không có `nav-start about:home`; thử thêm chờ 500 ms, bấm 2 lần, bấm ô địa chỉ trước: vẫn không), nên `back` = `count=3` chỉ vì không đổi gì. Biến thể "+ trước, chưa bấm trang" (`wait:3000;click:268,24;wait:1500;click:68,24;wait:500;dump:t0;click:308,24;wait:500;dump:t1;click:68,24;wait:500;dump:t0b;click:308,24;wait:500`, 3 lần): `lat up:268,24` 42/41/35, `lat up:68,24` (lần 1) 36/35/38 (median 36), (lần 2) 36/39/40, `lat up:308,24` 36/37/38 và 36/36/39; có `nav-start` mới + `GET /counter.html` thứ 2 (= **tải lại khi đổi về tab 1**) ở 1/3 lần (lần 3, `nav=3`; tới hết lần 3 cũng có `nav=4 about:home`); 2/3 lần tiêu đề cửa sổ vẫn "Tab mới" sau khi bấm tab 1 (đổi tab không hiệu lực), ảnh `cur.bmp` chỉ thấy 1 tab. Kết luận baseline: độ trễ bấm chrome ≈ 36 ms (ổn định 33–40 ms ở mọi lần; chưa giải thích được nguồn); chưa có số "đổi tab có tải lại" ổn định.
 
 ### Cổng 164: thao tác tab và ô địa chỉ < 100 ms trong lúc tải; Browser và UI không bị chặn > 50 ms
 
@@ -121,7 +121,7 @@ Run-Gate gate164a "--scale=100 http://127.0.0.1:18765/counter.html" "wait:3000;c
 | `https://en.wikipedia.org/wiki/Web_browser` (60 s, mạng thật, đo 23/12 19:38–19:39) | `stall_max` | 9119 | 9179 | 9077 | **9119** | | | | |
 | | `probe_max` | 17 | 17 | 18 | **17** | | | | |
 
-Đợt 0 (`fp` đi kèm: slowbody 10246/10254/10253; wiki-slow 7041/6909/6792; Wikipedia 3030/3076/3039). `probe_max` 437 ở lần chạy đầu của lượt (exe chưa nằm trong cache đĩa/quét AV, một lần duy nhất; 14 lượt còn lại ≤ 49). Một lượt Wikipedia khác (19:11, `stall_max` 9798/9845/9963) bị loại vì chạy khi không giữ khóa.
+Đợt 0 (`fp` đi kèm: slowbody 10246/10254/10253; wiki-slow 7041/6909/6792; Wikipedia 3030/3076/3039). `probe_max` 437 ở lần chạy đầu của lượt slowbody (một lần, chưa rõ nguyên nhân; các lần còn lại của cổng 164B ≤ 49). Một lượt Wikipedia khác (19:11, `stall_max` 9798/9845/9963) bị loại vì chạy khi không giữ khóa.
 
 **C. `longscript.html`** (renderer treo; Đợt 0 treo cả trình duyệt, chạy kèm `tests\pages\ws-watch.ps1 -Exe $Exe -Seconds 25 -CapMB 2048` trong một job để ngắt ở 2 GB):
 ```powershell
@@ -136,7 +136,7 @@ Run-Gate gate164c "--scale=100 http://127.0.0.1:18765/counter.html" "wait:3000;c
 | `procs` lần 1 → lần 2 | 1 → 1 | 1 → 1 | 1 → 1 | 1 → 1 | | | | |
 | Working set cao nhất trong 25 s | không ghi | 1329 MB | 1348 MB | ~1,3 GB (không chạm 2 GB) | | | | |
 
-Đợt 0: luồng app kẹt trong `while(true){}` (sau 2 s), không còn khung nào; không có `mark stall` vì app thread không bao giờ quay lại để ghi (stall chỉ ghi khi hết). Một lượt 2/3 chạy lần đầu hỏng vì slowserver bị tắt giữa lượt (trang "Không kết nối được tới máy chủ"), đã chạy lại 2 lần đó.
+Đợt 0: luồng app kẹt trong `while(true){}` (sau 2 s), không còn khung nào; không có dòng `mark stall` nào trong log tới lúc Kill. Lần 2 và 3 chạy lại vì lượt đầu của chúng hỏng do slowserver bị tắt giữa lượt (trang "Không kết nối được tới máy chủ"); lần 1 không ghi working set (chỉ 2 lần sau).
 
 ### Cổng 165: trang cũ hiển thị và cuộn được tới `nav-commit`; Esc hủy (trang cũ nguyên vẹn)
 
@@ -151,7 +151,7 @@ Run-Gate gate165a "--scale=100 http://127.0.0.1:18765/counter.html" "wait:3000;c
 |---|---|---|---|---|---|
 | A | **N/A Đợt 0** | | | | |
 
-N/A Đợt 0: bản cũ không có `nav-cancel`/Esc-hủy (luồng app khóa, Esc xếp hàng 10 s: `lat key:27` = 10059 ms). Hơn nữa kịch bản này không chạy tới `slowbody` trên Đợt 0: sau lần bấm trang, bấm ô địa chỉ (300,62) vô hiệu, `char` không vào ô, không có `GET /slowbody.html` (2 lần thử). Đợt 1 phải thấy `GET /slowbody.html`, nếu không là hiện tượng chrome-sau-viewport còn tồn tại.
+N/A Đợt 0: bản cũ không có `nav-cancel`/Esc-hủy. Hơn nữa kịch bản này không chạy tới `slowbody` trên Đợt 0: sau lần bấm trang, bấm ô địa chỉ (300,62) vô hiệu, `char` không vào ô, không có `GET /slowbody.html` (2 lần thử). Đợt 1 phải thấy `GET /slowbody.html`, nếu không là hiện tượng chrome-sau-viewport còn tồn tại.
 
 **B, cuộn khi pending** (ô địa chỉ bấm trước, không bấm trang nên chạy được ở Đợt 0):
 ```powershell
@@ -237,7 +237,7 @@ Select-String fbtest "$env:TEMP\gate168hb\cur.bmp.html"
 | httpbin: `cur.bmp.html` có `fbtest` (23/12 19:44:44–19:46:01) | không (`{"cookies": {}}`) | không | không | **0/3** | | | | |
 | bị Kill (cục bộ) | chưa đo (cùng kết quả vì không có `cookies.txt` nào) | | | | | | | |
 
-Đợt 0: `--persist` + `-Lad` chỉ ghi `FerBrowser\state.txt`, không có `Default\cookies.txt`; cookie không sang lượt sau (đúng với K30/K31). `close` (WM_CLOSE) chạy được ở Đợt 0, exit sạch ≤ 80 ms.
+Đợt 0: `--persist` + `-Lad` chỉ ghi `FerBrowser\state.txt`, không có `Default\cookies.txt`; cookie không sang lượt sau. `close` (WM_CLOSE) chạy được ở Đợt 0, exit sạch ≤ 80 ms.
 
 ### Cổng 169: example.com tới khung đầu ≤ baseline + 100 ms, có spare sẵn
 
@@ -258,7 +258,7 @@ Run-Gate gate169 "--scale=100 --nav-delay=2000 https://example.com/" "wait:8000;
 | `probe_max` A / B | 387 / 28 | | | | | | | |
 | spare: `renderer-ready` trước `nav-start`, `procs n=3` | **N/A Đợt 0** | | | | | | | |
 
-Baseline bắt buộc: `fp_med` = **966** (lượt A) và **958** (lượt B), gộp 6 lần: 937, 950, 958, 966, 967, 1005 → median **962 ms**, nên ngưỡng Đợt 1 ≈ 1062 ms theo cách gộp, hoặc A + 100 = 1066 / B + 100 = 1058 theo từng lượt. Lượt A có `probe_max` 387 ms (lần chạy lạnh đầu tiên; cùng hiện tượng ở 164B slowbody). Lượt thứ ba (19:11, 1009/1029/1066) bị loại vì chạy khi không giữ khóa. N/A spare: Đợt 0 một tiến trình, không có `renderer-ready`.
+Baseline bắt buộc: `fp_med` = **966** (lượt A) và **958** (lượt B), gộp 6 lần: 937, 950, 958, 966, 967, 1005 → median **962 ms**, nên ngưỡng Đợt 1 ≈ 1062 ms theo cách gộp, hoặc A + 100 = 1066 / B + 100 = 1058 theo từng lượt. Lượt A có `probe_max` 387 ms (lần chạy đầu của lượt; chưa rõ nguyên nhân, cùng kiểu với 164B slowbody). Lượt thứ ba (19:11, 1009/1029/1066) bị loại vì chạy khi không giữ khóa. N/A spare: Đợt 0 một tiến trình, không có `renderer-ready`.
 
 ### Phát hiện Đợt 0 (cho Tech Lead)
 
