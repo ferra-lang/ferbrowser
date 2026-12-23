@@ -433,3 +433,13 @@ pub fn pg_bookmarks(k: &mut Vec<String>, v: &mut Vec<String>, urls: &Vec<String>
     k.push(String::from("body")); v.push(body);
     return pg_fill(pagedata::pg_tpl_history(), &*k, &*v);
 }
+
+// "Clear history?" page: the red link carries the one-shot nonce, Cancel goes back.
+pub fn pg_clear_confirm(k: &mut Vec<String>, v: &mut Vec<String>, nonce: &str) -> String {
+    k.push(String::from("title")); v.push(String::from("Xóa lịch sử"));
+    k.push(String::from("heading")); v.push(String::from("Lịch sử"));
+    k.push(String::from("on1")); v.push(String::from(" on"));
+    k.push(String::from("clear")); v.push(format!("<a class=\"x\" href=\"fer://xoa-lich-su?ok={}\">Xóa tất cả</a>", nonce));
+    k.push(String::from("body")); v.push(String::from("<div class=\"cd\"><div class=\"em\"><b>Xóa toàn bộ lịch sử?</b><div>Không thể hoàn tác.</div><br><a href=\"fer://lich-su\">Hủy</a></div></div>"));
+    return pg_fill(pagedata::pg_tpl_history(), &*k, &*v);
+}
