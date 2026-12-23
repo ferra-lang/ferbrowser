@@ -1,0 +1,27 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>bginherit</title>
+<style>
+/* Kỳ vọng (Chrome): inherit lay MOI longhand cua cha (mau + anh); initial/unset => trong suot, khong anh.
+   Hang A: cha chi co background-color do. Hang B: cha co background-image (SVG sọc xanh/vang) + mau do.
+   Hang C: con tu co background-image (.img) roi shorthand ghi de: initial/unset phai XOA anh, inherit lay cua cha (khong anh). */
+body { margin: 0; background: #fff; font: 14px sans-serif; }
+.c { position: absolute; width: 150px; height: 90px; border: 3px solid #000; }
+.pre { background-color: rgb(0,200,0); }
+.img { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Crect width='10' height='20' fill='blue'/%3E%3Crect x='10' width='10' height='20' fill='yellow'/%3E%3C/svg%3E"); }
+#pa { background: rgb(220,0,0); height: 20px; }
+#pb { background-color: rgb(220,0,0); background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Crect width='10' height='20' fill='blue'/%3E%3Crect x='10' width='10' height='20' fill='yellow'/%3E%3C/svg%3E"); height: 20px; }
+#pc { height: 20px; }
+.in { background: inherit; } .ii { background: initial; } .iu { background: unset; }
+#a1 { top: 30px; left: 10px; } #a2 { top: 30px; left: 200px; } #a3 { top: 30px; left: 390px; }
+#a4 { top: 30px; left: 600px; } #a5 { top: 30px; left: 790px; } #a6 { top: 30px; left: 980px; }
+#b1 { top: 170px; left: 10px; } #b2 { top: 170px; left: 200px; } #b3 { top: 170px; left: 390px; }
+#c1 { top: 310px; left: 10px; } #c2 { top: 310px; left: 200px; } #c3 { top: 310px; left: 390px; }
+</style></head>
+<body>
+<div id="pa">
+ <div class="c pre in" id="a1">A inherit (pre)</div><div class="c pre ii" id="a2">A initial (pre)</div><div class="c pre iu" id="a3">A unset (pre)</div>
+ <div class="c in" id="a4">A inherit</div><div class="c ii" id="a5">A initial</div><div class="c iu" id="a6">A unset</div>
+</div>
+<div id="pb"><div class="c in" id="b1">B inherit</div><div class="c ii" id="b2">B initial</div><div class="c iu" id="b3">B unset</div></div>
+<div id="pc"><div class="c img in" id="c1">C inherit (img)</div><div class="c img ii" id="c2">C initial (img)</div><div class="c img iu" id="c3">C unset (img)</div></div>
+</body></html>
