@@ -113,6 +113,9 @@ pub struct Layout {
     line_count: i32,
     float_count: i32,
     abs_count: i32,
+    // last line box laid by lay_inline_lines: top y (-1 = none), right end of its content
+    last_line_y: f64,
+    last_line_r: f64,
 }
 
 pub fn lay_new(node_count: i32, vw: f64, vh: f64) -> Layout {
@@ -201,6 +204,7 @@ pub fn lay_new(node_count: i32, vw: f64, vh: f64) -> Layout {
         q_fixed: q_fixed, q_owner: q_owner, q_len: 0,
         pref_cache: pref, img_intr_w: img_w, img_intr_h: img_h, root: -1, viewport_w: vw, viewport_h: vh,
         page_height: 0.0, line_count: 0, float_count: 0, abs_count: 0,
+        last_line_y: -1.0, last_line_r: 0.0,
     };
 }
 
@@ -1352,9 +1356,12 @@ fn lay_inline_lines(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font:
     let strut_lh = cs.line_height[container];
     let mut align = cs.text_align[container];
     if align == 6 { align = 2; } // -webkit-center: inline content centres like center
+    lay.last_line_y = -1.0;
     while i < n {
         // Forced break at line start = empty line.
         if items.kind[i] == 2 {
+            lay.last_line_y = y;
+            lay.last_line_r = cx;
             y += strut_lh;
             lay.line_count += 1;
             i += 1;
@@ -1535,6 +1542,8 @@ fn lay_inline_lines(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font:
             x += items.w[k3];
             k3 += 1;
         }
+        lay.last_line_y = y;
+        lay.last_line_r = x;
         y += line_h;
         lay.line_count += 1;
         first_line = false;
@@ -1860,6 +1869,9 @@ fn lay_flow(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
     let mut first_is_block = 0;
     let mut last_mb = 0.0;
     let mut last_is_block = 0;
+    // last line of the preceding inline run, for a float that follows it
+    let mut line_y = -1.0;
+    let mut line_r = 0.0;
     let mut i = 0;
     while i < kids.len() {
         let child = kids[i];
@@ -1883,7 +1895,8 @@ fn lay_flow(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
         }
         if kind == 2 && cs.float_kind[child] != 0 {
             lay_place_float(&mut *lay, doc, cs, font, child, box_id, cx, cy, cw,
-                            child_cb_h, cursor, prev_mb, float_floor, cb_box, depth);
+                            child_cb_h, cursor, prev_mb, float_floor, cb_box, depth,
+                            line_y, line_r);
             i += 1;
             continue;
         }
@@ -1914,6 +1927,7 @@ fn lay_flow(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
                                       float_floor, cb_box, depth + 1);
             cursor = lay.flow_bottom[child_box];
             prev_mb = lay.eff_mb[child_box];
+            line_y = -1.0;
             last_mb = prev_mb;
             last_is_block = 1;
             has = 1;
@@ -1951,6 +1965,8 @@ fn lay_flow(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
             lay.cy[anon] = top;
             let height = lay_inline_lines(&mut *lay, doc, cs, font, anon, node,
                                           &mut items, cx, top, cw, float_floor);
+            line_y = lay.last_line_y;
+            line_r = lay.last_line_r;
             lay.h[anon] = height;
             lay.ch[anon] = height;
             lay_finish_box(&mut *lay, anon);
@@ -2000,7 +2016,7 @@ fn lay_clear_y(lay: &Layout, floor: i32, clear_kind: i32) -> f64 {
 fn lay_place_float(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: &Font,
                    node: i32, parent_box: i32, cx: f64, cy: f64, cw: f64,
                    cb_h: f64, cursor: f64, prev_mb: f64, float_floor: i32,
-                   cb_box: i32, depth: i32) {
+                   cb_box: i32, depth: i32, line_y: f64, line_r: f64) {
     let box_id = lay_block(&mut *lay, doc, cs, font, node, parent_box, 0.0, cw, cb_h,
                            0.0, 1, -1.0, -1.0, float_floor, cb_box, depth + 1);
     let mw = lay.ml[box_id] + lay.w[box_id] + lay.mr[box_id];
@@ -2014,6 +2030,24 @@ fn lay_place_float(lay: &mut Layout, doc: &Document, cs: &ComputedStyles, font: 
             y = lay.f_y[f];
         }
         f += 1;
+    }
+    // CSS 2.1 9.5.1: a float after inline content sits on that content's
+    // last line when it fits beside it, not below the line.
+    // ponytail: right floats only; a left float would have to push the
+    // line's runs right (needs float-aware line boxes).
+    if side == 2 && line_y >= cy && line_y < y {
+        let mut ok = true;
+        let mut f3 = float_floor;
+        while f3 < lay.f_len {
+            if lay.f_active[f3] == 1 && lay.f_y[f3] > line_y {
+                ok = false;
+            }
+            f3 += 1;
+        }
+        let le = lay_float_edges(&*lay, float_floor, cx, cw, line_y, lay_max(1.0, mh));
+        if ok && line_r + mw <= le.mr + 0.01 {
+            y = line_y;
+        }
     }
     let mut placed_x = cx;
     let mut guard = 0;
@@ -4815,6 +4849,28 @@ fn lay_float_clear_and_intrusion() {
     let after = lay_box_for_node(&lay, divs[1]);
     assert!(lay.y[after] >= 59.0); // cleared below the 60px float
 }
+
+#[test]
+fn lay_float_right_on_inline_line() {
+    // float:right after an inline-block sits on the same line, not below it
+    let doc = html_parse("<html><head><style>body{margin:0} h1{margin:0;font-size:20px;line-height:30px}</style></head><body><div style=\"height:40px\"><h1 style=\"display:inline-block\">A</h1><a style=\"float:right;width:50px\">B</a></div><p>after</p></body></html>");
+    let cs = sty_compute(&doc, 400.0, 600.0);
+    let font = fnt_load();
+    let lay = lay_document(&doc, &cs, &font, 400.0, 600.0);
+    let h1 = lay_box_for_node(&lay, dom_by_tag(&doc, "h1")[0]);
+    let a = lay_box_for_node(&lay, dom_by_tag(&doc, "a")[0]);
+    let line = lay.parent[h1]; // anonymous line-box container
+    assert!(lay_near(lay.y[a], lay.y[line]));
+    assert!(lay_near(lay.y[a], 0.0));
+    assert!(lay_near(lay.x[a] + lay.w[a], 400.0));
+    // no room left on the line: the float drops below it
+    let doc2 = html_parse("<html><head><style>body{margin:0}</style></head><body><div><span style=\"display:inline-block;width:380px;height:30px\"></span><a style=\"float:right;width:50px;height:10px\"></a></div></body></html>");
+    let cs2 = sty_compute(&doc2, 400.0, 600.0);
+    let lay2 = lay_document(&doc2, &cs2, &font, 400.0, 600.0);
+    let a2 = lay_box_for_node(&lay2, dom_by_tag(&doc2, "a")[0]);
+    assert!(lay2.y[a2] >= 29.0);
+}
+
 
 #[test]
 fn lay_positioning() {
