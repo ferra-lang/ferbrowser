@@ -219,6 +219,15 @@ struct Shell {
     ca_pem: String, // Windows ROOT store as PEM ("" = core default)
     t0: i64,        // process start (ms), for timestamped log lines
     shared: i64,    // address of the UI<->app shared block (see SH_*)
+    // Measurement marks (R4): "ferbrowser: mark <name> at=<unix ms> nav=<n> ..."; fb-measure.ps1 reads only these.
+    nav_seq: i32,   // bumped at each nav-start, printed in every mark
+    fp_wait: bool,  // waiting for the first frame after nav-commit
+    fcp_wait: bool, // waiting for the first frame with text or image
+    last_iter: i64, // unix ms at the top of the previous app-loop iteration
+    input_at: i64,  // unix ms of the first input not yet answered by a frame (0 = none)
+    nav_due: i64,   // GetTickCount64 at which the first navigation runs (--nav-delay), 0 = none
+    nav_due_url: String,
+    debug_crash: bool, // --debug-crash
 }
 
 fn sh_page_blank(vp_w: i32, vp_h: i32) -> Page {
@@ -384,6 +393,14 @@ fn sh_shell_new(api: win32::WinApi, load_ca: bool) -> Shell {
         ca_pem: ca_pem,
         t0: std::time::unix_now_millis(),
         shared: 0,
+        nav_seq: 0,
+        fp_wait: false,
+        fcp_wait: false,
+        last_iter: 0,
+        input_at: 0,
+        nav_due: 0,
+        nav_due_url: String::from(""),
+        debug_crash: false,
     };
 }
 
@@ -395,6 +412,28 @@ fn sh_log_t(sh: &Shell, label: &str) {
         std::time::unix_now_millis() - sh.t0,
         label,
     );
+}
+
+// Measurement mark with an explicit time (R4). One println! per line.
+fn sh_mark_at(sh: &Shell, label: &str, at: i64, extra: &str) {
+    println!("ferbrowser: mark {} at={} nav={} {}", label, at, sh.nav_seq, extra);
+}
+
+fn sh_mark(sh: &Shell, label: &str, extra: &str) {
+    sh_mark_at(sh, label, std::time::unix_now_millis(), extra);
+}
+
+// True when the display list has text (kind 1) or an image placeholder (kind 2).
+// ponytail: ignores whether the item is inside the viewport; upgrade: filter y < scroll + vp_h.
+fn sh_has_content(page: &Page) -> bool {
+    let mut i = 0;
+    while i < page.dl.kind.len() {
+        if page.dl.kind[i] == 1 || page.dl.kind[i] == 2 {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
 }
 
 fn sh_starts_with(s: &str, prefix: &str) -> bool {
@@ -1920,6 +1959,8 @@ fn sh_navigate_inner(
         sh.clear_nonce = sh_nonce_make(std::time::unix_now_millis(), win32::win_call0(sh.api.get_tick_count64));
         url = String::from("fer://xoa-lich-su");
     }
+    sh.nav_seq += 1;
+    sh_mark(&*sh, "nav-start", &format!("url={}", url));
     sh.menu_open = false;
     sh_find_close(&mut *sh);
     println!("ferbrowser: load {}", url);
@@ -2029,6 +2070,9 @@ fn sh_navigate_inner(
     sh.load_pct = 45;
     let t = sh.active;
     sh.tab_url[t] = final_url.clone();
+    sh_mark(&*sh, "nav-commit", &format!("url={}", final_url));
+    sh.fp_wait = true;
+    sh.fcp_wait = true;
     sh.tab_scroll[t] = 0;
     if push {
         sh_hist_push(&mut *sh, &final_url);
@@ -2059,6 +2103,12 @@ fn sh_navigate_inner(
             let _w = std::fs::write(&dd, &ferbrowser::webhost::web_page_serialize(&page.wp));
         }
         sh_render_active(&mut *sh, &mut *page, font);
+    }
+    let lf = ferbrowser::webhost::web_page_load_fired_ms(&page.wp);
+    if lf > 0 {
+        sh_mark_at(&*sh, "load", lf, "");
+    } else {
+        sh_mark(&*sh, "load", "nofire=1");
     }
     sh.status = sh_load_status(&*page, &base_status);
     sh.loading = false;
@@ -3194,6 +3244,19 @@ fn sh_frame(
     win32::win_poke_u64(sh.shared + SH_SEQ, seq + 1);
     if got {
         win32::win_unlock(&sh.api, lock);
+    }
+    if sh.fp_wait {
+        sh.fp_wait = false;
+        sh_mark(&*sh, "first-paint", "");
+    }
+    if sh.fcp_wait && sh_has_content(page) {
+        sh.fcp_wait = false;
+        sh_mark(&*sh, "first-contentful-paint", "");
+    }
+    if sh.input_at > 0 {
+        let now = std::time::unix_now_millis();
+        println!("ferbrowser: mark input-frame at={} nav={} in={} ms={}", now, sh.nav_seq, sh.input_at, now - sh.input_at);
+        sh.input_at = 0;
     }
     if sh.dump.len() > 0 {
         sh.dump_due = win32::win_call0(sh.api.get_tick_count64) + 700;
@@ -4585,6 +4648,10 @@ fn sh_handle_message(
     wparam: i64,
     lparam: i64,
 ) -> bool {
+    // ponytail: stamped when the app thread picks the message up (later than the UI thread got it); upgrade: UI thread writes a tick into the shared block.
+    if sh.input_at == 0 && (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_KEYDOWN || message == WM_SYSKEYDOWN || message == WM_CHAR || message == WM_MOUSEWHEEL) {
+        sh.input_at = std::time::unix_now_millis();
+    }
     if message == WM_CLOSE || message == WM_DESTROY {
         sh.quit = true;
         return true;
@@ -4850,6 +4917,7 @@ fn sh_app_main(shared: i64) -> i32 {
     let mut start_url = String::from("https://example.com/");
     let mut cli_theme = false;
     let mut want_persist = false;
+    let mut nav_delay: i64 = 0;
     let mut ai = 1;
     while ai < args.len() {
         if args[ai] == "--theme=dark" {
@@ -4867,9 +4935,16 @@ fn sh_app_main(shared: i64) -> i32 {
             sh.dump = ferbrowser::bytes::byt_substr(&args[ai], 7, args[ai].len());
         } else if args[ai] == "--bg" {
             sh.bg = true;
-        } else if args[ai] == "--scale=125" || args[ai] == "--scale=150" {
+        } else if args[ai] == "--scale=100" || args[ai] == "--scale=125" || args[ai] == "--scale=150" {
             sh.sc_force = true;
-            sh.sc = if args[ai] == "--scale=125" { 125 } else { 150 };
+            sh.sc = if args[ai] == "--scale=100" { 100 } else if args[ai] == "--scale=125" { 125 } else { 150 };
+        } else if args[ai].len() > 12 && ferbrowser::bytes::byt_substr(&args[ai], 0, 12) == "--nav-delay=" {
+            let d = persist::ps_parse_num(&ferbrowser::bytes::byt_substr(&args[ai], 12, args[ai].len()));
+            if d > 0 {
+                nav_delay = d;
+            }
+        } else if args[ai] == "--debug-crash" {
+            sh.debug_crash = true;
         } else if args[ai] == "--demo-downloads" {
             // Sample rows for screenshots / manual checks (no download engine yet).
             sh_dl_add(&mut sh, "logo.svg", 1048576, 419430, 1, 0);
@@ -4897,13 +4972,24 @@ fn sh_app_main(shared: i64) -> i32 {
     let mut page = sh_page_blank(sh.vp_w, sh.vp_h);
     sh_frame(&mut sh, &page, &font);
     println!("ferbrowser: first navigate");
-    sh_navigate(&mut sh, &mut page, &font, &start_url, true, false);
+    sh.last_iter = std::time::unix_now_millis();
+    if nav_delay > 0 {
+        sh.nav_due = win32::win_call0(sh.api.get_tick_count64) + nav_delay;
+        sh.nav_due_url = start_url.clone();
+    } else {
+        sh_navigate(&mut sh, &mut page, &font, &start_url, true, false);
+    }
     println!("ferbrowser: first page loaded, entering message loop");
     sh_frame(&mut sh, &page, &font);
     sh_log_t(&sh, "full-paint");
     sh.dirty = false;
 
     while !sh.quit {
+        let it_now = std::time::unix_now_millis();
+        if it_now - sh.last_iter > 50 {
+            sh_mark_at(&sh, "stall", sh.last_iter, &format!("ms={}", it_now - sh.last_iter));
+        }
+        sh.last_iter = it_now;
         if win32::win_peek_u64(shared + SH_CLOSE) != 0 {
             break;
         }
@@ -4941,6 +5027,11 @@ fn sh_app_main(shared: i64) -> i32 {
             break;
         }
         let tick = win32::win_call0(sh.api.get_tick_count64);
+        if sh.nav_due > 0 && tick >= sh.nav_due {
+            sh.nav_due = 0;
+            let u = sh.nav_due_url.clone();
+            sh_navigate(&mut sh, &mut page, &font, &u, true, false);
+        }
         if sh.dump_due > 0 && tick >= sh.dump_due {
             sh.dump_due = 0;
             sh_dump(&mut sh);

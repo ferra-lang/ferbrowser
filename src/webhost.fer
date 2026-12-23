@@ -5762,6 +5762,7 @@ pub fn web_run_page(vm: &mut JsVm, pump_budget_ms: i32) {
     net_trace("load-fire-start");
     web_fire(&mut *vm, -2, "load", false, false);
     net_trace("load-fired");
+    vm.load_fired_ms = std::time::unix_now_millis();
     web_drain_microtasks(&mut *vm);
     web_mo_deliver(&mut *vm);
     web_drain_microtasks(&mut *vm);
@@ -6293,6 +6294,11 @@ pub fn web_page_pending_timers(page: &WebPage) -> i32 {
 
 pub fn web_page_mutations(page: &WebPage) -> i32 {
     return page.vm.host.mutation_count;
+}
+
+// Unix ms when window load fired (0 = not yet).
+pub fn web_page_load_fired_ms(page: &WebPage) -> i64 {
+    return page.vm.load_fired_ms;
 }
 
 // Pending navigation requested by the page (link click, form

@@ -290,6 +290,7 @@ pub struct JsVm {
     mq_head: i32,
     // Console host hook.
     console_buf: Vec<String>,
+    load_fired_ms: i64, // unix ms when window load fired (0 = not yet), read by the shell mark
     console_print: bool,
     // Well-known prototypes / constructors (object ids).
     proto_object: i32, proto_function: i32, proto_array: i32,
@@ -444,6 +445,7 @@ pub fn js_vm_new() -> JsVm {
     let strings: Vec<String> = Vec::new();
     let intern: HashMap<String, i32> = HashMap::new();
     let console_buf: Vec<String> = Vec::new();
+    let load_fired_ms: i64 = 0;
     let host_roots: Vec<i32> = Vec::new();
     let mod_url: Vec<String> = Vec::new();
     let mod_realm: Vec<i32> = Vec::new();
@@ -554,7 +556,7 @@ pub fn js_vm_new() -> JsVm {
         en_this_n: en_this_n,
         a_num: a_num,
         arg_n: arg_n,
-        strings: strings, intern: intern, console_buf: console_buf,
+        strings: strings, intern: intern, console_buf: console_buf, load_fired_ms: load_fired_ms,
         flow: 0, comp_k: 0, comp_n: 0.0, steps: 0, rng_state: 0, step_limit: 200000000, deadline_ns: 0, deadline_page_ns: 0, script_cap_ns: 0,
         parse_error: String::from(""), last_result_k: 0, last_result_n: 0.0,
         console_print: false,
