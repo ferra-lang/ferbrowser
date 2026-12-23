@@ -813,3 +813,20 @@ fn jst_bigint_minimal() {
     let pass = jst_run(&s, &e);
     assert!(pass == s.len());
 }
+
+// Blocks without let/const/class/function run in the parent env: a long loop
+// must not allocate an obj + env per iteration (longscript.html RAM, no GC mid-loop).
+#[test]
+fn jst_block_no_alloc_without_lexical() {
+    let mut vm = js_new();
+    let _w = js_eval_describe(&mut vm, "var i = 0; 'ok'");
+    let envs = vm.en_parent.len();
+    let objs = vm.o_len.len();
+    let got = js_eval_describe(&mut vm, "while (i < 20000) { i++; } i");
+    assert_eq!(got, "20000");
+    assert!(vm.en_parent.len() - envs < 50);
+    assert!(vm.o_len.len() - objs < 50);
+    // blocks that do declare keep their own scope
+    assert_eq!(js_eval_describe(&mut vm, "var o = 1; { let o = 2; } o"), "1");
+    assert_eq!(js_eval_describe(&mut vm, "var fs = []; for (var k = 0; k < 3; k++) { fs.push(function () { return k; }); } fs[0]()"), "3");
+}

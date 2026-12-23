@@ -1426,7 +1426,33 @@ pub fn js_exec_list(vm: &mut JsVm, stmt: i32, env: i32) -> JsVal {
     }
     return result;
 }
+// True when a statement list declares anything block-scoped (let, const,
+// class, function), i.e. when the block needs its own environment.
+pub fn js_block_has_lexical(vm: &JsVm, stmt: i32) -> bool {
+    let mut s = stmt;
+    while s >= 0 {
+        let mut n = s;
+        if vm.a_kind[s] == JS_A_EXPORT { n = vm.a_a[s]; }
+        let kind = vm.a_kind[n];
+        if (kind == JS_A_VARDECL && vm.a_c[n] != 0) ||
+           kind == JS_A_CLASSDECL || kind == JS_A_FUNCDECL ||
+           kind == JS_A_EXPORT {
+            return true;
+        }
+        s = vm.a_next[s];
+    }
+    return false;
+}
 pub fn js_exec_block(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
+    // A block with no lexical declarations has no bindings of its own:
+    // run it in the parent env. Allocating an obj + env per execution
+    // made `while (true) {}` grow ~350 MB/s, since GC only runs at safe
+    // points outside the loop (jsinterp js_collect note in js.fer).
+    // ponytail: blocks that do declare let/const still allocate per run until GC
+    // runs; upgrade: collect at loop back-edges (needs rooting Ferra locals).
+    if !js_block_has_lexical(&*vm, vm.a_a[node]) {
+        return js_exec_list(&mut *vm, vm.a_a[node], env);
+    }
     let obj = js_plain(&mut *vm);
     let strict_flag = if js_env_strict(&mut *vm, env) { 4 } else { 0 };
     let benv = js_env_new(&mut *vm, env, obj, strict_flag);

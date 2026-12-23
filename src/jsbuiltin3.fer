@@ -534,6 +534,30 @@ pub fn js_nat_json(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32)
     }
     return js_undef();
 }
+// JSON.stringify(v) from Rust-side code. A throw (cycle, ...) returns ""
+// and leaves vm.flow == JS_F_THROW for the caller to propagate.
+pub fn js_json_text(vm: &mut JsVm, v: &JsVal) -> String {
+    let replacer = js_undef();
+    let holder = js_plain(&mut *vm);
+    let empty = js_intern(&mut *vm, "");
+    js_prop_define(&mut *vm, holder, empty, v, JS_P_DEF);
+    let hv = js_objv(holder);
+    let mut stack: Vec<i32> = Vec::new();
+    let r = js_json_stringify_value(&mut *vm, &hv, empty, &replacer, "", "", &mut stack);
+    if vm.flow == JS_F_THROW { return String::from(""); }
+    return r;
+}
+// JSON.parse(text) from Rust-side code. Errors give js_null(), never throw.
+pub fn js_json_value(vm: &mut JsVm, text: &str) -> JsVal {
+    let mut p = JsJsonParser { src: String::from(text), pos: 0, error: String::from("") };
+    let v = js_json_parse_value(&mut *vm, &mut p, 0);
+    js_json_skip_ws(&mut p);
+    if p.error.len() == 0 && p.pos < p.src.len() {
+        p.error = String::from("Unexpected trailing characters");
+    }
+    if p.error.len() > 0 { return js_null(); }
+    return v;
+}
 pub fn js_json_top_omitted(vm: &mut JsVm, v: &JsVal) -> bool {
     if v.k == 0 || v.k == 6 { return true; }
     if v.k == 5 && js_is_callable(&*vm, v) { return true; }
