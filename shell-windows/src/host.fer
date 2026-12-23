@@ -438,29 +438,69 @@ fn h_request_navigate(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcT
     }
 }
 
-// Back/Forward: cung document thi chi bao renderer, khac document thi dieu huong.
+// "Can have its URL rewritten" (LB:Libraries/LibWebView/WebContentPage.cpp:3747-3768).
+fn h_url_rewritable(cur: &str, target: &str) -> bool {
+    let a = ferbrowser::url::url_parse(cur);
+    let b = ferbrowser::url::url_parse(target);
+    if a.valid != 1 || b.valid != 1 {
+        return false;
+    }
+    if a.scheme != b.scheme || a.host != b.host || ferbrowser::url::url_effective_port(&a) != ferbrowser::url::url_effective_port(&b) {
+        return false;
+    }
+    if a.scheme == "http" || a.scheme == "https" {
+        return true;
+    }
+    if a.scheme == "file" {
+        return a.path == b.path;
+    }
+    return a.path == b.path && a.query == b.query;
+}
+
+// Back/Forward/history.go (PLAN 1.12): cung document thi chi bao renderer, khac document thi dieu huong.
 fn h_go(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi,
-        hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar, delta: i32) {
-    let t = sh.active;
-    let tg = history::hist_target(&*hist, t, delta);
-    if tg < 0 {
-        sh.status = if delta < 0 { String::from("No earlier page in this tab") } else { String::from("No later page in this tab") };
-        sh.dirty = true;
+        hist: &mut history::SessionHistory, jar: &mut ferbrowser::net::CookieJar, t: i32, delta: i32) {
+    if delta == 0 {
+        if hist.len[t] > 0 {
+            let i0 = hist.index[t];
+            h_navigate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, t, "", NAV_RELOAD, i0);
+        }
         return;
     }
-    let e = history::hist_at(t, tg);
+    let i = history::hist_target(&*hist, t, delta);
+    if i < 0 {
+        if t == sh.active {
+            sh.status = if delta < 0 { String::from("No earlier page in this tab") } else { String::from("No later page in this tab") };
+            sh.dirty = true;
+        }
+        return;
+    }
+    if hs.pend[t] >= 0 {
+        h_mark("nav-cancel", hs.pend_nav[t], &format!("url={}", hs.pend_url[t].clone()));
+        proc::proc_kill(&mut *x, &mut *pt, hs.pend[t]);
+        hs.pend[t] = -1;
+    }
+    let e = history::hist_at(t, i);
     let cur = history::hist_at(t, hist.index[t]);
-    if hist.doc_id[e] == hist.doc_id[cur] && hs.act[t] >= 0 && hs.pend[t] < 0 {
-        history::hist_go(&mut *hist, t, tg);
+    if hist.doc_id[e] == hist.doc_id[cur] && hs.act[t] >= 0 && !hs.crashed[t] {
+        history::hist_go(&mut *hist, t, i);
         sh.tab_url[t] = hist.url[e].clone();
         sh.tab_title[t] = if hist.title[e].len() == 0 { hist.url[e].clone() } else { hist.title[e].clone() };
-        sh.addr = hist.url[e].clone();
-        sh.addr_focus = false;
-        h_to_act(&*hs, &mut *pt, &mut *x, t, &ipc::ipc_enc_traverse_same_doc(hist.scroll_y[e], &hist.url[e], &hist.state[e]), false);
+        if t == sh.active {
+            if !sh.addr_focus {
+                sh.addr = hist.url[e].clone();
+            }
+            sh_update_window_title(&mut *sh);
+        }
+        let a = hs.act[t];
+        if !proc::proc_send(&mut *x, &mut *pt, a, &ipc::ipc_enc_traverse_same_doc(hist.scroll_y[e], &hist.url[e], &hist.state[e]), false) {
+            h_proc_dead(&mut *sh, &mut *hs, &mut *pt, &mut *x, a, 1);
+        }
+        println!("ferbrowser: traverse same-doc tab={} index={} url={}", t, i, hist.url[e].clone());
         sh.dirty = true;
         return;
     }
-    h_navigate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, t, "", NAV_TRAVERSE, tg);
+    h_navigate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, t, "", NAV_TRAVERSE, i);
 }
 
 // Tab co lich su nhung chua co renderer (khoi phuc lười): tai entry hien tai.
@@ -668,7 +708,9 @@ fn h_on_frame(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x:
         if !ipc::ipc_done(&*r) || kind < 1 || kind > 2 {
             return false;
         }
-        if role == 1 && hist.len[t] > 0 {
+        if role == 1 && !h_url_rewritable(&sh.tab_url[t].clone(), &url) {
+            println!("ferbrowser: samedoc-reject tab={} url={}", t, url);
+        } else if role == 1 && hist.len[t] > 0 {
             let doc = hist.doc_id[history::hist_at(t, hist.index[t])];
             let title = sh.tab_title[t].clone();
             if kind == 1 {
@@ -689,12 +731,8 @@ fn h_on_frame(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x:
         if !ipc::ipc_done(&*r) || delta < -history::HIST_MAX || delta > history::HIST_MAX {
             return false;
         }
-        if role == 1 && t == sh.active {
-            if delta == 0 {
-                h_reload(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar);
-            } else {
-                h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, delta);
-            }
+        if role == 1 {
+            h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, t, delta);
         }
         return true;
     }
@@ -1123,9 +1161,9 @@ fn h_on_click(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x:
         } else if id == 20 {
             h_new_tab(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, "about:home");
         } else if id == 30 {
-            h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, -1);
+            { let a = sh.active; h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, a, -1); }
         } else if id == 31 {
-            h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, 1);
+            { let a = sh.active; h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, a, 1); }
         } else if id == 32 {
             let a = sh.active;
             if hs.pend[a] >= 0 || hs.load_nav[a] != 0 {
@@ -1237,7 +1275,7 @@ fn h_on_key(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &
         return true;
     }
     if sys && vk == VK_LEFT {
-        h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, -1);
+        { let a = sh.active; h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, a, -1); }
         return true;
     }
     if sys && vk == VK_HOME {
@@ -1245,7 +1283,7 @@ fn h_on_key(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &
         return true;
     }
     if sys && vk == VK_RIGHT {
-        h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, 1);
+        { let a = sh.active; h_go(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, a, 1); }
         return true;
     }
     if sys && vk == VK_F {
@@ -1846,4 +1884,15 @@ pub fn host_main(shared: i64) -> i32 {
     }
     win32::win_poke_u64(shared + SH_QUIT, 1);
     return 0;
+}
+
+#[test]
+fn h_url_rewritable_rules() {
+    assert!(h_url_rewritable("http://127.0.0.1:18765/pushstate.html", "http://127.0.0.1:18765/a?step=1"));
+    assert!(h_url_rewritable("https://a.test/x", "https://a.test:443/y"));
+    assert!(!h_url_rewritable("https://a.test/x", "https://b.test/x"));
+    assert!(!h_url_rewritable("http://a.test/x", "https://a.test/x"));
+    assert!(!h_url_rewritable("http://a.test:80/x", "http://a.test:81/x"));
+    assert!(!h_url_rewritable("file:///c/a.html", "file:///c/b.html"));
+    assert!(!h_url_rewritable("", "http://a.test/"));
 }
