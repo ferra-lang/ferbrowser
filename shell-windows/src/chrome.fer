@@ -1586,24 +1586,11 @@ pub fn sh_hist_push(sh: &mut Shell, url: &str) {
 
 // ---- persisted state: theme, zoom, bookmarks, history (see persist.fer) ----
 
-pub fn sh_state_path(sh: &Shell) -> String {
-    let base = win32::win_env_w(&sh.api, "LOCALAPPDATA");
-    if base.len() == 0 {
-        return String::from("");
-    }
-    return base;
-}
-
-pub fn sh_state_load(sh: &mut Shell, cli_theme: bool) {
-    let base = sh_state_path(&*sh);
-    if base.len() == 0 {
+pub fn sh_state_load(sh: &mut Shell, text: &str, cli_theme: bool) {
+    if text.len() == 0 {
         return;
     }
-    let data = win32::win_file_read(&sh.api, &format!("{}\\FerBrowser\\state.txt", base));
-    if data.len() == 0 {
-        return;
-    }
-    let st = persist::ps_decode(&ferbrowser::bytes::byt_to_string(&data));
+    let st = persist::ps_decode(text);
     if st.theme >= 0 && !cli_theme {
         sh.theme_mode = st.theme;
     }
@@ -1630,16 +1617,8 @@ pub fn sh_state_load(sh: &mut Shell, cli_theme: bool) {
     }
 }
 
-// Atomic (tmp + rename). Called at exit and after every change, so a kill
-// mid-load loses nothing; failure is silent (the old file stays).
-pub fn sh_state_save(sh: &mut Shell) {
-    if !sh.persist_on {
-        return;
-    }
-    let base = sh_state_path(&*sh);
-    if base.len() == 0 {
-        return;
-    }
+// state.txt content; the caller writes it (profile::pf_write is atomic).
+pub fn sh_state_text(sh: &Shell) -> String {
     let mut st = persist::ps_new();
     st.theme = sh.theme_mode;
     st.zoom = sh.zoom;
@@ -1655,10 +1634,7 @@ pub fn sh_state_save(sh: &mut Shell) {
         st.hw.push(sh.hl_wall[i]);
         i += 1;
     }
-    let dir = format!("{}\\FerBrowser", base);
-    let _m = std::fs::create_dir_all(&dir);
-    let ok = win32::win_file_write_atomic(&sh.api, &format!("{}\\state.txt", dir), &persist::ps_encode(&st));
-    println!("ferbrowser: state save ok={}", ok);
+    return persist::ps_encode(&st);
 }
 
 // Session history log (what the newtab "Mở gần đây" list shows).
