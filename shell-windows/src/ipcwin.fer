@@ -1,0 +1,314 @@
+// ipcwin — ong (anonymous pipe) va doc/ghi khung cho ipc.fer (PLAN 1.2).
+// Lop Win32: mo ong, ghi khung (chan toi khi ghi het), doc khung KHONG chan
+// (PeekNamedPipe thay du len byte roi moi ReadFile, K12). Ong gay -> kind -1.
+//
+// IpcApi la bien cuc bo o host_main / renderer_main, khong long trong struct
+// khac (R1). Khung chep tung byte qua scratch win_words (K26).
+//
+// ponytail: ipc_try_read_frame khong tu thoat khi ben ghi da dong ma ong con
+// du lieu le < 8 byte (avail < 8 thi kind 0); host da doc not toi kind -1 khi
+// thay proc chet (K29). Nang cap: them tham so `closed` neu can.
+
+pub const IPC_PIPE_SIZE: i64 = 1048576; // nSize cua CreatePipe (K11)
+
+pub struct IpcApi {
+    // chep tu WinApi (K21)
+    write_file: i64,
+    wait_single: i64,
+    close_handle: i64,
+    rtl_move: i64,
+    sleep: i64,
+    // resolve bang win32::win_k32_fn
+    read_file: i64,
+    peek_pipe: i64,
+    create_pipe: i64,
+    set_handle_info: i64,
+    create_process: i64,
+    terminate_process: i64,
+    exit_code: i64,
+    get_std_handle: i64,
+    create_job: i64,
+    set_job_info: i64,
+    assign_job: i64,
+    create_mapping: i64,
+    open_mapping: i64,
+    map_view: i64,
+    unmap_view: i64,
+    virtual_query: i64,
+    module_file_name: i64,
+    current_pid: i64,
+    rbuf: Vec<i64>, // IPC_MAX_FRAME + 8 byte, cap mot lan (win_words khong grow)
+    wbuf: Vec<i64>,
+    sc: Vec<i64>, // out-param, STARTUPINFOW, PROCESS_INFORMATION, MBI, chuoi UTF-16
+}
+
+pub fn ipc_api(api: &win32::WinApi) -> IpcApi {
+    return IpcApi {
+        write_file: api.write_file,
+        wait_single: api.wait_single,
+        close_handle: api.close_handle,
+        rtl_move: api.rtl_move_memory,
+        sleep: api.sleep,
+        read_file: win32::win_k32_fn(api, "ReadFile"),
+        peek_pipe: win32::win_k32_fn(api, "PeekNamedPipe"),
+        create_pipe: win32::win_k32_fn(api, "CreatePipe"),
+        set_handle_info: win32::win_k32_fn(api, "SetHandleInformation"),
+        create_process: win32::win_k32_fn(api, "CreateProcessW"),
+        terminate_process: win32::win_k32_fn(api, "TerminateProcess"),
+        exit_code: win32::win_k32_fn(api, "GetExitCodeProcess"),
+        get_std_handle: win32::win_k32_fn(api, "GetStdHandle"),
+        create_job: win32::win_k32_fn(api, "CreateJobObjectW"),
+        set_job_info: win32::win_k32_fn(api, "SetInformationJobObject"),
+        assign_job: win32::win_k32_fn(api, "AssignProcessToJobObject"),
+        create_mapping: win32::win_k32_fn(api, "CreateFileMappingW"),
+        open_mapping: win32::win_k32_fn(api, "OpenFileMappingW"),
+        map_view: win32::win_k32_fn(api, "MapViewOfFile"),
+        unmap_view: win32::win_k32_fn(api, "UnmapViewOfFile"),
+        virtual_query: win32::win_k32_fn(api, "VirtualQuery"),
+        module_file_name: win32::win_k32_fn(api, "GetModuleFileNameW"),
+        current_pid: win32::win_k32_fn(api, "GetCurrentProcessId"),
+        rbuf: win32::win_words_new(ipc::IPC_MAX_FRAME + 8),
+        wbuf: win32::win_words_new(ipc::IPC_MAX_FRAME + 8),
+        sc: win32::win_words_new(4096),
+    };
+}
+
+// "" hoac ten ham dau tien resolve ra 0.
+pub fn ipc_api_missing(x: &IpcApi) -> String {
+    if x.write_file == 0 { return String::from("WriteFile"); }
+    if x.wait_single == 0 { return String::from("WaitForSingleObject"); }
+    if x.close_handle == 0 { return String::from("CloseHandle"); }
+    if x.rtl_move == 0 { return String::from("RtlMoveMemory"); }
+    if x.sleep == 0 { return String::from("Sleep"); }
+    if x.read_file == 0 { return String::from("ReadFile"); }
+    if x.peek_pipe == 0 { return String::from("PeekNamedPipe"); }
+    if x.create_pipe == 0 { return String::from("CreatePipe"); }
+    if x.set_handle_info == 0 { return String::from("SetHandleInformation"); }
+    if x.create_process == 0 { return String::from("CreateProcessW"); }
+    if x.terminate_process == 0 { return String::from("TerminateProcess"); }
+    if x.exit_code == 0 { return String::from("GetExitCodeProcess"); }
+    if x.get_std_handle == 0 { return String::from("GetStdHandle"); }
+    if x.create_job == 0 { return String::from("CreateJobObjectW"); }
+    if x.set_job_info == 0 { return String::from("SetInformationJobObject"); }
+    if x.assign_job == 0 { return String::from("AssignProcessToJobObject"); }
+    if x.create_mapping == 0 { return String::from("CreateFileMappingW"); }
+    if x.open_mapping == 0 { return String::from("OpenFileMappingW"); }
+    if x.map_view == 0 { return String::from("MapViewOfFile"); }
+    if x.unmap_view == 0 { return String::from("UnmapViewOfFile"); }
+    if x.virtual_query == 0 { return String::from("VirtualQuery"); }
+    if x.module_file_name == 0 { return String::from("GetModuleFileNameW"); }
+    if x.current_pid == 0 { return String::from("GetCurrentProcessId"); }
+    return String::from("");
+}
+
+// (dau doc, dau ghi); (0, 0) khi loi (K17). lpPipeAttributes = 0 nen hai dau
+// mac dinh khong ke thua.
+pub fn ipc_pipe_pair(x: &mut IpcApi) -> (i64, i64) {
+    let sc = win32::win_words_addr(&mut x.sc);
+    let ok = win32::win_call4(x.create_pipe, sc, sc + 8, 0, IPC_PIPE_SIZE);
+    if ok == 0 {
+        return (0, 0);
+    }
+    return (win32::win_peek_u64(sc), win32::win_peek_u64(sc + 8));
+}
+
+// SetHandleInformation(h, HANDLE_FLAG_INHERIT, on ? 1 : 0)
+pub fn ipc_set_inherit(x: &IpcApi, h: i64, on: bool) -> bool {
+    let mut v: i64 = 0;
+    if on {
+        v = 1;
+    }
+    return win32::win_call3(x.set_handle_info, h, 1, v) != 0;
+}
+
+// false = ong gay (hoac khung rong / qua IPC_MAX_FRAME).
+pub fn ipc_write_frame(x: &mut IpcApi, h: i64, frame: &Vec<u8>) -> bool {
+    let n = frame.len() as i32;
+    if n <= 0 || n > ipc::IPC_MAX_FRAME {
+        return false;
+    }
+    let addr = win32::win_words_addr(&mut x.wbuf);
+    let mut i = 0;
+    while i < n {
+        win32::win_poke_u8(addr + (i as i64), frame[i] as i32);
+        i += 1;
+    }
+    let sc = win32::win_words_addr(&mut x.sc);
+    let mut done: i64 = 0;
+    let total = n as i64;
+    while done < total {
+        let ok = win32::win_call5(x.write_file, h, addr + done, total - done, sc, 0);
+        if ok == 0 {
+            return false;
+        }
+        let w = win32::win_peek_u32(sc);
+        if w <= 0 {
+            return false;
+        }
+        done += w;
+    }
+    return true;
+}
+
+// kind 0 chua du khung, -1 ong gay, -2 len sai (khong chan).
+pub fn ipc_try_read_frame(x: &mut IpcApi, h: i64) -> ipc::IpcIn {
+    let addr = win32::win_words_addr(&mut x.rbuf);
+    let sc = win32::win_words_addr(&mut x.sc);
+    let mut args: Vec<i64> = Vec::new();
+    args.push(h);
+    args.push(addr);
+    args.push(8);
+    args.push(sc);
+    args.push(sc + 8);
+    args.push(0);
+    let ok = win32::win_call(x.peek_pipe, &args);
+    if ok == 0 {
+        return ipc::ipc_status(-1);
+    }
+    let avail = win32::win_peek_u32(sc + 8);
+    if avail < 8 {
+        return ipc::ipc_status(0);
+    }
+    let len = win32::win_peek_u32(addr);
+    if len < 8 || len > (ipc::IPC_MAX_FRAME as i64) {
+        return ipc::ipc_status(-2);
+    }
+    if avail < len {
+        return ipc::ipc_status(0); // K12
+    }
+    let mut got: i64 = 0;
+    while got < len {
+        let r = win32::win_call5(x.read_file, h, addr + got, len - got, sc, 0);
+        if r == 0 {
+            return ipc::ipc_status(-1);
+        }
+        let n = win32::win_peek_u32(sc);
+        if n <= 0 {
+            return ipc::ipc_status(-1);
+        }
+        got += n;
+    }
+    let mut v: Vec<u8> = Vec::new();
+    let mut i: i64 = 0;
+    while i < len {
+        v.push(win32::win_peek_u8(addr + i) as u8);
+        i += 1;
+    }
+    return ipc::ipc_in(v);
+}
+
+pub fn ipc_close(x: &IpcApi, h: i64) {
+    let _c = win32::win_call1(x.close_handle, h);
+}
+
+// GetModuleFileNameW(0, buf, 1024): duong dan co chu Unicode van dung.
+pub fn ipc_exe_path(x: &mut IpcApi) -> String {
+    let buf = win32::win_words_addr(&mut x.sc) + 256;
+    let n = win32::win_call3(x.module_file_name, 0, buf, 1024);
+    if n <= 0 || n >= 1024 {
+        return String::from("");
+    }
+    return win32::win_utf16_to_string(buf, n as i32);
+}
+
+pub fn ipc_pid(x: &IpcApi) -> i32 {
+    return win32::win_call0(x.current_pid) as i32;
+}
+
+// ---- test ---------------------------------------------------------
+
+#[test]
+fn ipcwin_pipe_roundtrip() {
+    let api = win32::win_bootstrap();
+    let mut x = ipc_api(&api);
+    assert_eq!(ipc_api_missing(&x), "");
+    assert!(ipc_pid(&x) > 0);
+    assert!(ipc_exe_path(&mut x).len() > 0);
+
+    // 1 khung Ping
+    let (rd, wr) = ipc_pipe_pair(&mut x);
+    assert!(rd != 0 && wr != 0);
+    assert_eq!(ipc::ipc_in(Vec::new()).kind, -2);
+    assert_eq!(ipc_try_read_frame(&mut x, rd).kind, 0); // ong rong
+    assert!(ipc_write_frame(&mut x, wr, &ipc::ipc_enc_ping(7)));
+    let mut r = ipc_try_read_frame(&mut x, rd);
+    assert_eq!(r.kind, ipc::IPC_K_PING);
+    assert_eq!(ipc::ipc_get_i32(&mut r), 7);
+    assert!(ipc::ipc_done(&r));
+
+    // 3 khung lien: dung thu tu
+    assert!(ipc_write_frame(&mut x, wr, &ipc::ipc_enc_ping(1)));
+    assert!(ipc_write_frame(&mut x, wr, &ipc::ipc_enc_stop(2)));
+    assert!(ipc_write_frame(&mut x, wr, &ipc::ipc_enc_history_go(-3)));
+    let mut a = ipc_try_read_frame(&mut x, rd);
+    assert_eq!(a.kind, ipc::IPC_K_PING);
+    assert_eq!(ipc::ipc_get_i32(&mut a), 1);
+    let mut b = ipc_try_read_frame(&mut x, rd);
+    assert_eq!(b.kind, ipc::IPC_K_STOP);
+    assert_eq!(ipc::ipc_get_i32(&mut b), 2);
+    let mut c = ipc_try_read_frame(&mut x, rd);
+    assert_eq!(c.kind, ipc::IPC_K_HISTORY_GO);
+    assert_eq!(ipc::ipc_get_i32(&mut c), -3);
+    assert_eq!(ipc_try_read_frame(&mut x, rd).kind, 0);
+
+    // Navigate html 500000 byte
+    let mut hb: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < 500000 {
+        hb.push((97 + i % 26) as u8);
+        i += 1;
+    }
+    let html = ferbrowser::bytes::byt_to_string(&hb);
+    assert!(ipc_write_frame(&mut x, wr, &ipc::ipc_enc_navigate(5, 1, -1, "https://a.test/", "", &html)));
+    let mut n = ipc_try_read_frame(&mut x, rd);
+    assert_eq!(n.kind, ipc::IPC_K_NAVIGATE);
+    let m = ipc::ipc_dec_navigate(&mut n);
+    assert!(ipc::ipc_done(&n));
+    assert_eq!(m.nav_id, 5);
+    assert_eq!(m.html.len() as i32, 500000);
+    assert_eq!(m.html, html);
+
+    // chi 4 byte dau cua mot khung: kind 0 (khong chan), du tiep thi doc duoc
+    let full = ipc::ipc_enc_ping(9);
+    let mut head: Vec<u8> = Vec::new();
+    let mut tail: Vec<u8> = Vec::new();
+    i = 0;
+    while i < full.len() as i32 {
+        if i < 4 { head.push(full[i]); } else { tail.push(full[i]); }
+        i += 1;
+    }
+    assert!(ipc_write_frame(&mut x, wr, &head));
+    assert_eq!(ipc_try_read_frame(&mut x, rd).kind, 0);
+    assert!(ipc_write_frame(&mut x, wr, &tail));
+    let mut p = ipc_try_read_frame(&mut x, rd);
+    assert_eq!(p.kind, ipc::IPC_K_PING);
+    assert_eq!(ipc::ipc_get_i32(&mut p), 9);
+
+    // dong dau ghi, ong rong: kind -1 (K29)
+    ipc_close(&x, wr);
+    assert_eq!(ipc_try_read_frame(&mut x, rd).kind, -1);
+    ipc_close(&x, rd);
+
+    // len = 4 (< 8): kind -2
+    let (rd2, wr2) = ipc_pipe_pair(&mut x);
+    let bad: Vec<u8> = vec![4, 0, 0, 0, 9, 0, 0, 0];
+    assert!(ipc_write_frame(&mut x, wr2, &bad));
+    assert_eq!(ipc_try_read_frame(&mut x, rd2).kind, -2);
+    ipc_close(&x, wr2);
+    ipc_close(&x, rd2);
+
+    // len > IPC_MAX_FRAME: kind -2; ghi qua IPC_MAX_FRAME bi tu choi
+    let (rd3, wr3) = ipc_pipe_pair(&mut x);
+    let big: Vec<u8> = vec![1, 0, 16, 0, 9, 0, 0, 0]; // len = 1048577
+    assert!(ipc_write_frame(&mut x, wr3, &big));
+    assert_eq!(ipc_try_read_frame(&mut x, rd3).kind, -2);
+    let mut huge: Vec<u8> = Vec::new();
+    i = 0;
+    while i < ipc::IPC_MAX_FRAME + 1 {
+        huge.push(0);
+        i += 1;
+    }
+    assert!(!ipc_write_frame(&mut x, wr3, &huge));
+    ipc_close(&x, wr3);
+    ipc_close(&x, rd3);
+}

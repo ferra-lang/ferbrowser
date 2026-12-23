@@ -35,6 +35,8 @@ mod sysfont;
 mod persist;
 mod history;
 mod chrome;
+mod ipc;
+mod ipcwin;
 
 struct Page {
     wp: ferbrowser::webhost::WebPage,

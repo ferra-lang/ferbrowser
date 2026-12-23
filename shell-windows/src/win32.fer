@@ -1503,7 +1503,7 @@ fn win_words_helpers() {
 
 // ---- profile files (state persistence) ------------------------------
 
-fn win_k32_fn(api: &WinApi, name: &str) -> i64 {
+pub fn win_k32_fn(api: &WinApi, name: &str) -> i64 {
     if api.load_library == 0 || api.get_proc == 0 {
         return 0;
     }
@@ -1513,7 +1513,7 @@ fn win_k32_fn(api: &WinApi, name: &str) -> i64 {
 }
 
 // n UTF-16LE code units at addr -> UTF-8 (lone surrogates become U+FFFD).
-fn win_utf16_to_string(addr: i64, n: i32) -> String {
+pub fn win_utf16_to_string(addr: i64, n: i32) -> String {
     let mut out: Vec<u8> = Vec::new();
     let mut i = 0;
     while i < n {

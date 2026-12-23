@@ -1,0 +1,724 @@
+// ipc — khung va codec tung message giua tien trinh browser va renderer
+// (PLAN 1.1). Thuan Ferra, khong Win32, nen `ferra test ipc_` chay duoc.
+//
+// Khung: byte 0-3 len (u32 LE, tong do dai ke ca 8 byte dau, 8 <= len <=
+// IPC_MAX_FRAME); byte 4-7 kind (i32 LE); payload tu byte 8.
+// Kieu payload: u8 (1 byte); i32 (4 byte LE, bu hai, K6); str = i32 n roi n
+// byte UTF-8 (0 <= n <= max).
+// Vi du Ping{7}: 0C 00 00 00 | 09 00 00 00 | 07 00 00 00.
+//
+// Giai ma khong tin du lieu (R7): sai dinh dang hoac vuot gioi han thi
+// IpcIn.bad = true, tu do moi lan doc tra 0 / "" va bad khong tat lai.
+// Kiem y nghia (vai tro, nav_id, pid, w/h, origin...) la viec cua host.
+//
+// ponytail: message < 3 truong khong co struct decoder, doc thang bang
+// ipc_get_* theo dung thu tu bang trong PLAN roi ipc_done. Cookies va
+// FindResult cung vay (ipc_get_count kiem n).
+
+pub const IPC_HDR: i32 = 8;
+pub const IPC_MAX_FRAME: i32 = 1048576; // = nSize cua CreatePipe (K11)
+pub const IPC_MAX_URL: i32 = 8192;
+pub const IPC_MAX_TITLE: i32 = 1024;
+pub const IPC_MAX_STATUS: i32 = 256;
+pub const IPC_MAX_STATE: i32 = 65536;
+pub const IPC_MAX_HTML: i32 = 524288;
+pub const IPC_MAX_JAR: i32 = 262144;
+pub const IPC_MAX_HEADER: i32 = 4096;
+pub const IPC_MAX_COOKIES: i32 = 64; // cap / khung; 64 x 12296 < 1 MiB
+pub const IPC_MAX_FIND: i32 = 2000; // = FIND_MAX main.fer:110
+pub const IPC_MAX_PATH: i32 = 1024;
+pub const IPC_MAX_SHM_NAME: i32 = 64;
+pub const SHM_MAX_CAP: i32 = 67108864; // byte / buffer
+
+// Browser -> renderer
+pub const IPC_K_COOKIE_SNAPSHOT: i32 = 2;
+pub const IPC_K_NAVIGATE: i32 = 3;
+pub const IPC_K_STOP: i32 = 4;
+pub const IPC_K_SET_VIEWPORT: i32 = 5;
+pub const IPC_K_INPUT: i32 = 6;
+pub const IPC_K_SCROLL_TO: i32 = 7;
+pub const IPC_K_FIND_IN_PAGE: i32 = 8;
+pub const IPC_K_PING: i32 = 9;
+pub const IPC_K_TRAVERSE_SAME_DOC: i32 = 11;
+pub const IPC_K_DUMP_DOM: i32 = 12;
+// Renderer -> browser
+pub const IPC_K_READY: i32 = 101;
+pub const IPC_K_NAV_COMMITTED: i32 = 103;
+pub const IPC_K_TITLE_CHANGED: i32 = 106;
+pub const IPC_K_FRAME_PRESENTED: i32 = 107;
+pub const IPC_K_LOAD_FINISHED: i32 = 108;
+pub const IPC_K_REQUEST_NAVIGATE: i32 = 109;
+pub const IPC_K_SAME_DOC_NAV: i32 = 110;
+pub const IPC_K_HISTORY_GO: i32 = 111;
+pub const IPC_K_COOKIES_CHANGED: i32 = 113;
+pub const IPC_K_CURSOR_CHANGED: i32 = 114;
+pub const IPC_K_PONG: i32 = 115;
+pub const IPC_K_FIND_RESULT: i32 = 117;
+pub const IPC_K_SHM_REPLACED: i32 = 118;
+
+// kind 0 = chua co, -1 = ong gay, -2 = len sai
+pub struct IpcIn {
+    b: Vec<u8>,
+    pos: i32,
+    bad: bool,
+    kind: i32,
+}
+
+// ---- khung ------------------------------------------------------
+
+fn ipc_le32(b: &Vec<u8>, at: i32) -> i32 {
+    let mut v: i64 = 0;
+    let mut i = 3;
+    while i >= 0 {
+        v = v * 256 + (b[at + i] as i64);
+        i -= 1;
+    }
+    if v >= 2147483648 {
+        v -= 4294967296;
+    }
+    return v as i32;
+}
+
+fn ipc_put_le32(b: &mut Vec<u8>, v: i32) {
+    let mut x: i64 = v as i64;
+    if x < 0 {
+        x += 4294967296;
+    }
+    let mut i = 0;
+    while i < 4 {
+        b.push((x % 256) as u8);
+        x = x / 256;
+        i += 1;
+    }
+}
+
+// 8 byte dau, len tam 0.
+pub fn ipc_begin(kind: i32) -> Vec<u8> {
+    let mut b: Vec<u8> = Vec::new();
+    ipc_put_le32(&mut b, 0);
+    ipc_put_le32(&mut b, kind);
+    return b;
+}
+
+pub fn ipc_put_u8(b: &mut Vec<u8>, v: i32) {
+    b.push((v & 255) as u8);
+}
+
+pub fn ipc_put_i32(b: &mut Vec<u8>, v: i32) {
+    ipc_put_le32(b, v);
+}
+
+pub fn ipc_put_str(b: &mut Vec<u8>, s: &str) {
+    ipc_put_le32(&mut *b, s.len() as i32);
+    ferbrowser::bytes::byt_push_str(b, s);
+}
+
+// Va len o byte 0-3.
+pub fn ipc_end(b: &mut Vec<u8>) {
+    let mut x: i64 = b.len() as i64;
+    let mut i = 0;
+    while i < 4 {
+        b[i] = (x % 256) as u8;
+        x = x / 256;
+        i += 1;
+    }
+}
+
+// Doc kind, pos = 8; len khac b.len() (hoac khung < 8 byte) thi bad.
+pub fn ipc_in(frame: Vec<u8>) -> IpcIn {
+    let n = frame.len() as i32;
+    let mut bad = n < IPC_HDR;
+    let mut kind = -2;
+    if !bad {
+        let len = ipc_le32(&frame, 0);
+        kind = ipc_le32(&frame, 4);
+        bad = len != n || n > IPC_MAX_FRAME;
+    }
+    return IpcIn { b: frame, pos: IPC_HDR, bad: bad, kind: kind };
+}
+
+// IpcIn rong mang kind 0 / -1 / -2 (cho ipcwin).
+pub fn ipc_status(kind: i32) -> IpcIn {
+    return IpcIn { b: Vec::new(), pos: IPC_HDR, bad: true, kind: kind };
+}
+
+pub fn ipc_get_u8(r: &mut IpcIn) -> i32 {
+    if r.bad || r.pos + 1 > r.b.len() as i32 {
+        r.bad = true;
+        return 0;
+    }
+    let v = r.b[r.pos] as i32;
+    r.pos += 1;
+    return v;
+}
+
+pub fn ipc_get_i32(r: &mut IpcIn) -> i32 {
+    if r.bad || r.pos + 4 > r.b.len() as i32 {
+        r.bad = true;
+        return 0;
+    }
+    let v = ipc_le32(&r.b, r.pos);
+    r.pos += 4;
+    return v;
+}
+
+// n < 0, n > max, vuot cuoi khung: bad, tra "".
+pub fn ipc_get_str(r: &mut IpcIn, max: i32) -> String {
+    let n = ipc_get_i32(&mut *r);
+    if r.bad || n < 0 || n > max || r.pos + n > r.b.len() as i32 {
+        r.bad = true;
+        return String::from("");
+    }
+    let mut raw: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        raw.push(r.b[r.pos + i]);
+        i += 1;
+    }
+    r.pos += n;
+    return ferbrowser::bytes::byt_to_string(&raw);
+}
+
+// So phan tu cua mang (cookie, hinh find): 0..max, ngoai do bad.
+pub fn ipc_get_count(r: &mut IpcIn, max: i32) -> i32 {
+    let n = ipc_get_i32(&mut *r);
+    if r.bad || n < 0 || n > max {
+        r.bad = true;
+        return 0;
+    }
+    return n;
+}
+
+pub fn ipc_done(r: &IpcIn) -> bool {
+    return !r.bad && r.pos == r.b.len() as i32;
+}
+
+// ---- encoder browser -> renderer ----------------------------------
+
+pub fn ipc_enc_cookie_snapshot(text: &str) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_COOKIE_SNAPSHOT);
+    ipc_put_str(&mut b, text);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_navigate(nav_id: i32, flags: i32, restore_y: i32, url: &str, state: &str, html: &str) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_NAVIGATE);
+    ipc_put_i32(&mut b, nav_id);
+    ipc_put_u8(&mut b, flags);
+    ipc_put_i32(&mut b, restore_y);
+    ipc_put_str(&mut b, url);
+    ipc_put_str(&mut b, state);
+    ipc_put_str(&mut b, html);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_stop(nav_id: i32) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_STOP);
+    ipc_put_i32(&mut b, nav_id);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_set_viewport(cw: i32, ch: i32, sc: i32, zoom: i32) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_SET_VIEWPORT);
+    ipc_put_i32(&mut b, cw);
+    ipc_put_i32(&mut b, ch);
+    ipc_put_i32(&mut b, sc);
+    ipc_put_i32(&mut b, zoom);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_input(typ: i32, mods: i32, x: i32, y: i32, key: i32) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_INPUT);
+    ipc_put_u8(&mut b, typ);
+    ipc_put_u8(&mut b, mods);
+    ipc_put_i32(&mut b, x);
+    ipc_put_i32(&mut b, y);
+    ipc_put_i32(&mut b, key);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_scroll_to(rel: i32, y: i32) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_SCROLL_TO);
+    ipc_put_u8(&mut b, rel);
+    ipc_put_i32(&mut b, y);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_find_in_page(text: &str) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_FIND_IN_PAGE);
+    ipc_put_str(&mut b, text);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_ping(n: i32) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_PING);
+    ipc_put_i32(&mut b, n);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_traverse_same_doc(scroll_y: i32, url: &str, state: &str) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_TRAVERSE_SAME_DOC);
+    ipc_put_i32(&mut b, scroll_y);
+    ipc_put_str(&mut b, url);
+    ipc_put_str(&mut b, state);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_dump_dom(path: &str) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_DUMP_DOM);
+    ipc_put_str(&mut b, path);
+    ipc_end(&mut b);
+    return b;
+}
+
+// ---- encoder renderer -> browser ----------------------------------
+
+pub fn ipc_enc_ready(pid: i32) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_READY);
+    ipc_put_i32(&mut b, pid);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_nav_committed(nav_id: i32, flags: i32, url: &str, title: &str, status: &str) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_NAV_COMMITTED);
+    ipc_put_i32(&mut b, nav_id);
+    ipc_put_u8(&mut b, flags);
+    ipc_put_str(&mut b, url);
+    ipc_put_str(&mut b, title);
+    ipc_put_str(&mut b, status);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_title_changed(title: &str) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_TITLE_CHANGED);
+    ipc_put_str(&mut b, title);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_frame_presented(flags: i32, w: i32, h: i32, scroll_y: i32, doc_h: i32) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_FRAME_PRESENTED);
+    ipc_put_u8(&mut b, flags);
+    ipc_put_i32(&mut b, w);
+    ipc_put_i32(&mut b, h);
+    ipc_put_i32(&mut b, scroll_y);
+    ipc_put_i32(&mut b, doc_h);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_load_finished(nav_id: i32, status: &str) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_LOAD_FINISHED);
+    ipc_put_i32(&mut b, nav_id);
+    ipc_put_str(&mut b, status);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_request_navigate(url: &str) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_REQUEST_NAVIGATE);
+    ipc_put_str(&mut b, url);
+    ipc_end(&mut b);
+    return b;
+}
+
+// kind: 1 push, 2 replace
+pub fn ipc_enc_same_doc_nav(kind: i32, url: &str, state: &str) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_SAME_DOC_NAV);
+    ipc_put_u8(&mut b, kind);
+    ipc_put_str(&mut b, url);
+    ipc_put_str(&mut b, state);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_history_go(delta: i32) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_HISTORY_GO);
+    ipc_put_i32(&mut b, delta);
+    ipc_end(&mut b);
+    return b;
+}
+
+// urls[i] di cung headers[i]; so cap = urls.len().
+pub fn ipc_enc_cookies_changed(urls: &Vec<String>, headers: &Vec<String>) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_COOKIES_CHANGED);
+    ipc_put_i32(&mut b, urls.len() as i32);
+    let mut i = 0;
+    while i < urls.len() as i32 {
+        ipc_put_str(&mut b, &urls[i]);
+        ipc_put_str(&mut b, &headers[i]);
+        i += 1;
+    }
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_cursor_changed(hand: i32, href: &str) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_CURSOR_CHANGED);
+    ipc_put_u8(&mut b, hand);
+    ipc_put_str(&mut b, href);
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_pong(n: i32) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_PONG);
+    ipc_put_i32(&mut b, n);
+    ipc_end(&mut b);
+    return b;
+}
+
+// rects: phang x, y, w, h cho tung hinh (px logic x 100); so hinh = len / 4.
+pub fn ipc_enc_find_result(rects: &Vec<i32>) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_FIND_RESULT);
+    let n = rects.len() as i32 / 4;
+    ipc_put_i32(&mut b, n);
+    let mut i = 0;
+    while i < n * 4 {
+        ipc_put_i32(&mut b, rects[i]);
+        i += 1;
+    }
+    ipc_end(&mut b);
+    return b;
+}
+
+pub fn ipc_enc_shm_replaced(name: &str, cap: i32) -> Vec<u8> {
+    let mut b = ipc_begin(IPC_K_SHM_REPLACED);
+    ipc_put_str(&mut b, name);
+    ipc_put_i32(&mut b, cap);
+    ipc_end(&mut b);
+    return b;
+}
+
+// ---- decoder 4 message >= 3 truong --------------------------------
+
+pub struct NavigateMsg {
+    nav_id: i32,
+    flags: i32,
+    restore_y: i32,
+    url: String,
+    state: String,
+    html: String,
+}
+
+pub struct InputMsg {
+    typ: i32,
+    mods: i32,
+    x: i32,
+    y: i32,
+    key: i32,
+}
+
+pub struct CommitMsg {
+    nav_id: i32,
+    flags: i32,
+    url: String,
+    title: String,
+    status: String,
+}
+
+pub struct FrameMsg {
+    flags: i32,
+    w: i32,
+    h: i32,
+    scroll_y: i32,
+    doc_h: i32,
+}
+
+// Caller kiem r.kind va ipc_done(r) sau khi giai.
+pub fn ipc_dec_navigate(r: &mut IpcIn) -> NavigateMsg {
+    let nav_id = ipc_get_i32(&mut *r);
+    let flags = ipc_get_u8(&mut *r);
+    let restore_y = ipc_get_i32(&mut *r);
+    let url = ipc_get_str(&mut *r, IPC_MAX_URL);
+    let state = ipc_get_str(&mut *r, IPC_MAX_STATE);
+    let html = ipc_get_str(&mut *r, IPC_MAX_HTML);
+    return NavigateMsg { nav_id: nav_id, flags: flags, restore_y: restore_y, url: url, state: state, html: html };
+}
+
+pub fn ipc_dec_input(r: &mut IpcIn) -> InputMsg {
+    let typ = ipc_get_u8(&mut *r);
+    let mods = ipc_get_u8(&mut *r);
+    let x = ipc_get_i32(&mut *r);
+    let y = ipc_get_i32(&mut *r);
+    let key = ipc_get_i32(&mut *r);
+    return InputMsg { typ: typ, mods: mods, x: x, y: y, key: key };
+}
+
+pub fn ipc_dec_commit(r: &mut IpcIn) -> CommitMsg {
+    let nav_id = ipc_get_i32(&mut *r);
+    let flags = ipc_get_u8(&mut *r);
+    let url = ipc_get_str(&mut *r, IPC_MAX_URL);
+    let title = ipc_get_str(&mut *r, IPC_MAX_TITLE);
+    let status = ipc_get_str(&mut *r, IPC_MAX_STATUS);
+    return CommitMsg { nav_id: nav_id, flags: flags, url: url, title: title, status: status };
+}
+
+pub fn ipc_dec_frame(r: &mut IpcIn) -> FrameMsg {
+    let flags = ipc_get_u8(&mut *r);
+    let w = ipc_get_i32(&mut *r);
+    let h = ipc_get_i32(&mut *r);
+    let scroll_y = ipc_get_i32(&mut *r);
+    let doc_h = ipc_get_i32(&mut *r);
+    return FrameMsg { flags: flags, w: w, h: h, scroll_y: scroll_y, doc_h: doc_h };
+}
+
+// ---- test ---------------------------------------------------------
+
+#[test]
+fn ipc_i32_edges() {
+    let vals: Vec<i32> = vec![0, 1, -1, 2147483647, -2147483647 - 1, 256, -256, 65536];
+    let mut b = ipc_begin(1);
+    let mut i = 0;
+    while i < vals.len() {
+        ipc_put_i32(&mut b, vals[i]);
+        i += 1;
+    }
+    ipc_end(&mut b);
+    let mut r = ipc_in(b);
+    i = 0;
+    while i < vals.len() {
+        assert_eq!(ipc_get_i32(&mut r), vals[i]);
+        i += 1;
+    }
+    assert!(ipc_done(&r));
+}
+
+#[test]
+fn ipc_str_utf8() {
+    let mut b = ipc_begin(1);
+    ipc_put_str(&mut b, "Tiêu đề");
+    ipc_end(&mut b);
+    // n nam o byte 8..12
+    assert_eq!(b[8] as i32, 11);
+    assert_eq!(b.len() as i32, 8 + 4 + 11);
+    let mut r = ipc_in(b);
+    assert_eq!(ipc_get_str(&mut r, IPC_MAX_TITLE), "Tiêu đề");
+    assert!(ipc_done(&r));
+}
+
+#[test]
+fn ipc_header() {
+    let b = ipc_enc_ping(7);
+    let want: Vec<i32> = vec![12, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0];
+    assert_eq!(b.len() as i32, 12);
+    let mut i = 0;
+    while i < 12 {
+        assert_eq!(b[i] as i32, want[i]);
+        i += 1;
+    }
+    let mut r = ipc_in(b);
+    assert_eq!(r.kind, IPC_K_PING);
+    assert_eq!(ipc_get_i32(&mut r), 7);
+    assert!(ipc_done(&r));
+}
+
+#[test]
+fn ipc_rt_navigate() {
+    let mut html = String::from("");
+    let mut i = 0;
+    while i < 1000 {
+        html.push_str("<p>0123456</p>"); // 14 byte x 1000 ~ 14 KB
+        i += 1;
+    }
+    let b = ipc_enc_navigate(42, 3, -1, "https://a.test/x?y=1", "{\"k\":1}", &html);
+    let mut r = ipc_in(b);
+    assert_eq!(r.kind, IPC_K_NAVIGATE);
+    let m = ipc_dec_navigate(&mut r);
+    assert!(ipc_done(&r));
+    assert_eq!(m.nav_id, 42);
+    assert_eq!(m.flags, 3);
+    assert_eq!(m.restore_y, -1);
+    assert_eq!(m.url, "https://a.test/x?y=1");
+    assert_eq!(m.state, "{\"k\":1}");
+    assert_eq!(m.html, html);
+}
+
+#[test]
+fn ipc_rt_input() {
+    let mut r = ipc_in(ipc_enc_input(1, 6, 120, -5, 8));
+    assert_eq!(r.kind, IPC_K_INPUT);
+    let m = ipc_dec_input(&mut r);
+    assert!(ipc_done(&r));
+    assert_eq!(m.typ, 1);
+    assert_eq!(m.mods, 6);
+    assert_eq!(m.x, 120);
+    assert_eq!(m.y, -5);
+    assert_eq!(m.key, 8);
+}
+
+#[test]
+fn ipc_rt_commit() {
+    let mut r = ipc_in(ipc_enc_nav_committed(9, 1, "fer://loi", "Tiêu đề", "Xong"));
+    assert_eq!(r.kind, IPC_K_NAV_COMMITTED);
+    let m = ipc_dec_commit(&mut r);
+    assert!(ipc_done(&r));
+    assert_eq!(m.nav_id, 9);
+    assert_eq!(m.flags, 1);
+    assert_eq!(m.url, "fer://loi");
+    assert_eq!(m.title, "Tiêu đề");
+    assert_eq!(m.status, "Xong");
+}
+
+#[test]
+fn ipc_rt_frame() {
+    let b = ipc_enc_frame_presented(3, 1280, 720, 400, 5000);
+    assert_eq!(b.len() as i32, 8 + 17);
+    let mut r = ipc_in(b);
+    assert_eq!(r.kind, IPC_K_FRAME_PRESENTED);
+    let m = ipc_dec_frame(&mut r);
+    assert!(ipc_done(&r));
+    assert_eq!(m.flags, 3);
+    assert_eq!(m.w, 1280);
+    assert_eq!(m.h, 720);
+    assert_eq!(m.scroll_y, 400);
+    assert_eq!(m.doc_h, 5000);
+}
+
+#[test]
+fn ipc_rt_cookies() {
+    let mut urls: Vec<String> = Vec::new();
+    let mut hdrs: Vec<String> = Vec::new();
+    urls.push(String::from("https://a.test/"));
+    hdrs.push(String::from("a=1; Path=/"));
+    urls.push(String::from("https://b.test/x"));
+    hdrs.push(String::from("b=2; Secure"));
+    urls.push(String::from("http://c.test/"));
+    hdrs.push(String::from("c=3"));
+    let mut r = ipc_in(ipc_enc_cookies_changed(&urls, &hdrs));
+    assert_eq!(r.kind, IPC_K_COOKIES_CHANGED);
+    let n = ipc_get_count(&mut r, IPC_MAX_COOKIES);
+    assert_eq!(n, 3);
+    let mut i = 0;
+    while i < n {
+        assert_eq!(ipc_get_str(&mut r, IPC_MAX_URL), urls[i]);
+        assert_eq!(ipc_get_str(&mut r, IPC_MAX_HEADER), hdrs[i]);
+        i += 1;
+    }
+    assert!(ipc_done(&r));
+}
+
+#[test]
+fn ipc_rt_find_result() {
+    let rects: Vec<i32> = vec![100, 200, 300, 400, -1, 0, 2147483647, 7];
+    let mut r = ipc_in(ipc_enc_find_result(&rects));
+    assert_eq!(r.kind, IPC_K_FIND_RESULT);
+    let n = ipc_get_count(&mut r, IPC_MAX_FIND);
+    assert_eq!(n, 2);
+    let mut i = 0;
+    while i < n * 4 {
+        assert_eq!(ipc_get_i32(&mut r), rects[i]);
+        i += 1;
+    }
+    assert!(ipc_done(&r));
+}
+
+#[test]
+fn ipc_rt_same_doc() {
+    let mut r = ipc_in(ipc_enc_same_doc_nav(1, "https://a.test/p#2", "{\"n\":2}"));
+    assert_eq!(r.kind, IPC_K_SAME_DOC_NAV);
+    assert_eq!(ipc_get_u8(&mut r), 1);
+    assert_eq!(ipc_get_str(&mut r, IPC_MAX_URL), "https://a.test/p#2");
+    assert_eq!(ipc_get_str(&mut r, IPC_MAX_STATE), "{\"n\":2}");
+    assert!(ipc_done(&r));
+    // TraverseSameDoc: scroll_y am (-1 = giu) di nguyen
+    let mut t = ipc_in(ipc_enc_traverse_same_doc(-1, "u", ""));
+    assert_eq!(t.kind, IPC_K_TRAVERSE_SAME_DOC);
+    assert_eq!(ipc_get_i32(&mut t), -1);
+    assert_eq!(ipc_get_str(&mut t, IPC_MAX_URL), "u");
+    assert_eq!(ipc_get_str(&mut t, IPC_MAX_STATE), "");
+    assert!(ipc_done(&t));
+}
+
+#[test]
+fn ipc_rt_shm() {
+    let mut r = ipc_in(ipc_enc_shm_replaced("Local\\FerBrowser-1234-2", 33554432));
+    assert_eq!(r.kind, IPC_K_SHM_REPLACED);
+    assert_eq!(ipc_get_str(&mut r, IPC_MAX_SHM_NAME), "Local\\FerBrowser-1234-2");
+    assert_eq!(ipc_get_i32(&mut r), 33554432);
+    assert!(ipc_done(&r));
+}
+
+#[test]
+fn ipc_truncated() {
+    let mut b = ipc_enc_nav_committed(1, 0, "u", "t", "s");
+    b.pop();
+    let mut r = ipc_in(b); // len khong khop cung bad
+    let _m = ipc_dec_commit(&mut r);
+    assert!(!ipc_done(&r));
+    // khung dung len nhung payload thieu: cat 1 byte roi va lai len
+    let mut c = ipc_enc_ping(7);
+    c.pop();
+    ipc_end(&mut c);
+    let mut r2 = ipc_in(c);
+    let _n = ipc_get_i32(&mut r2);
+    assert!(!ipc_done(&r2));
+    assert!(r2.bad);
+}
+
+#[test]
+fn ipc_len_mismatch() {
+    let mut b = ipc_enc_ping(7);
+    b[0] = 13;
+    let r = ipc_in(b);
+    assert!(r.bad);
+    assert!(!ipc_done(&r));
+    // khung < 8 byte
+    let s: Vec<u8> = vec![4, 0, 0, 0];
+    assert!(ipc_in(s).bad);
+}
+
+#[test]
+fn ipc_str_negative_len() {
+    let mut b = ipc_begin(1);
+    ipc_put_i32(&mut b, -1);
+    ipc_end(&mut b);
+    let mut r = ipc_in(b);
+    assert_eq!(ipc_get_str(&mut r, IPC_MAX_URL), "");
+    assert!(r.bad);
+}
+
+#[test]
+fn ipc_str_over_max() {
+    let mut u = String::from("");
+    let mut i = 0;
+    while i < IPC_MAX_URL + 1 {
+        u.push('a');
+        i += 1;
+    }
+    let mut r = ipc_in(ipc_enc_request_navigate(&u));
+    assert_eq!(ipc_get_str(&mut r, IPC_MAX_URL), "");
+    assert!(r.bad);
+    // dung bang max thi qua
+    let mut ok = String::from("");
+    i = 0;
+    while i < IPC_MAX_URL {
+        ok.push('a');
+        i += 1;
+    }
+    let mut r2 = ipc_in(ipc_enc_request_navigate(&ok));
+    assert_eq!(ipc_get_str(&mut r2, IPC_MAX_URL), ok);
+    assert!(ipc_done(&r2));
+}
+
+#[test]
+fn ipc_trailing_bytes() {
+    let mut b = ipc_enc_ping(7);
+    b.push(0);
+    ipc_end(&mut b); // len khop, nhung thua 1 byte payload
+    let mut r = ipc_in(b);
+    assert!(!r.bad);
+    assert_eq!(ipc_get_i32(&mut r), 7);
+    assert!(!ipc_done(&r));
+}
