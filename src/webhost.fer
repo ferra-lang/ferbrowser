@@ -1696,8 +1696,9 @@ fn web_install_globals(vm: &mut JsVm) {
     web_method(&mut *vm, sw, "register", 919, 1);
     web_value(&mut *vm, nav, "serviceWorker", &js_objv(sw));
     let geo = js_plain(&mut *vm);
-    web_method(&mut *vm, geo, "getCurrentPosition", 902, 1);
+    web_method(&mut *vm, geo, "getCurrentPosition", 924, 1);
     web_method(&mut *vm, geo, "watchPosition", 922, 1);
+    web_method(&mut *vm, geo, "clearWatch", 902, 1);
     web_value(&mut *vm, nav, "geolocation", &js_objv(geo));
     let ua_data = js_plain(&mut *vm);
     let brand = js_plain(&mut *vm);
@@ -5196,8 +5197,30 @@ pub fn web_misc_method(vm: &mut JsVm, code: i32, this_v: &JsVal,
         web_method(&mut *vm, obj, "addEventListener", 902, 2);
         return web_promise_of(&mut *vm, &js_objv(obj));
     }
-    if code == 922 {
-        return js_num(0.0);
+    if code == 922 || code == 924 {
+        // geolocation watchPosition / getCurrentPosition: always
+        // denied. Error callback (arg 1) runs on a 0 ms timer, never
+        // synchronously; success callback is never called.
+        // ponytail: no PermStore yet (PLAN 4.15); add a prompt there.
+        let err_cb = js_arg_at(&mut *vm, base, 1, argc);
+        let mut id = 1;
+        if js_is_callable(&*vm, &err_cb) {
+            let e = js_plain(&mut *vm);
+            web_value(&mut *vm, e, "code", &js_num(1.0));
+            web_set_str(&mut *vm, e, "message", "User denied Geolocation");
+            web_value(&mut *vm, e, "PERMISSION_DENIED", &js_num(1.0));
+            web_value(&mut *vm, e, "POSITION_UNAVAILABLE", &js_num(2.0));
+            web_value(&mut *vm, e, "TIMEOUT", &js_num(3.0));
+            let mut items = web_vals_new();
+            web_vals_push(&mut items, &js_objv(e));
+            let args_arr = web_array(&mut *vm, items);
+            id = web_schedule(&mut *vm, err_cb.o, 0.0, 0.0,
+                              args_arr.o, "", 0);
+        }
+        if code == 924 {
+            return js_undef();
+        }
+        return js_num(id as f64);
     }
     if code == 923 {
         // AbortController.abort()
@@ -6530,6 +6553,17 @@ fn web_fragment_query_and_abort_signal() {
     let got2 = web_test_eval(&mut page,
         "const c = new AbortController(); let n = 0; c.signal.addEventListener('abort', () => n++); c.signal.addEventListener('abort', () => n += 10, {once: true}); const before = c.signal.aborted; c.abort(); c.abort(); const s = AbortSignal.abort('why'); let t = ''; try { s.throwIfAborted(); } catch (e) { t = e; } [before, c.signal.aborted, n, c.signal.reason.name, s.aborted, t, typeof AbortSignal.timeout].join('|')");
     assert_eq!(got2, "false|true|11|AbortError|true|why|function");
+}
+
+#[test]
+fn web_geo_denied_async() {
+    let mut page = web_test_page("<body></body>");
+    let got = web_test_eval(&mut page,
+        "window.__log = []; const g = navigator.geolocation; g.getCurrentPosition(function(){ __log.push('ok'); }, function(e){ __log.push('err:' + e.code + ':' + e.message + ':' + e.PERMISSION_DENIED); }); __log.push('sync'); g.getCurrentPosition(function(){ __log.push('ok2'); }); const w = g.watchPosition(function(){ __log.push('wok'); }, function(e){ __log.push('werr:' + e.code); }); g.clearWatch(w); [__log.join('|'), typeof w].join('#')");
+    assert_eq!(got, "sync#number");
+    let _ran = web_pump(&mut page.vm, 50, 100);
+    let after = web_test_eval(&mut page, "__log.join('|')");
+    assert_eq!(after, "sync|err:1:User denied Geolocation:1|werr:1");
 }
 
 #[test]
