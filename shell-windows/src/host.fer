@@ -408,6 +408,7 @@ fn h_commit(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &
     hs.crashed[t] = false;
     sh.tab_url[t] = m.url.clone();
     sh.tab_title[t] = title.clone();
+    h_touch_session(&*sh, &mut *hs);
     h_mark("nav-commit", m.nav_id, &format!("url={}", m.url));
     if t == sh.active {
         sh.fp_wait = true;
@@ -518,6 +519,7 @@ fn h_go(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut 
     let cur = history::hist_at(t, hist.index[t]);
     if hist.doc_id[e] == hist.doc_id[cur] && hs.act[t] >= 0 && !hs.crashed[t] {
         history::hist_go(&mut *hist, t, i);
+        h_touch_session(&*sh, &mut *hs);
         sh.tab_url[t] = hist.url[e].clone();
         sh.tab_title[t] = if hist.title[e].len() == 0 { hist.url[e].clone() } else { hist.title[e].clone() };
         if t == sh.active {
@@ -572,6 +574,7 @@ fn h_new_tab(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: 
     h_col_reset(&mut *hs, t);
     history::hist_clear_tab(&mut *hist, t);
     h_navigate(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, t, url, NAV_NORMAL, -1);
+    h_touch_session(&*sh, &mut *hs);
     if sh_is_newtab(url) {
         sh_focus_addr(&mut *sh);
         sh.addr = String::from("");
@@ -599,6 +602,7 @@ fn h_close_tab(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x
     h_col_reset(&mut *hs, sh.tab_count - 1);
     history::hist_tab_remove(&mut *hist, idx, sh.tab_count);
     sh.tab_count -= 1;
+    h_touch_session(&*sh, &mut *hs);
     if sh.active >= sh.tab_count {
         sh.active = sh.tab_count - 1;
     } else if idx < sh.active {
@@ -622,6 +626,7 @@ fn h_switch_tab(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, 
     }
     sh_find_close(&mut *sh);
     sh.active = idx;
+    h_touch_session(&*sh, &mut *hs);
     sh.addr = sh.tab_url[idx].clone();
     sh.addr_focus = false;
     sh.hover_href = String::from("");
@@ -667,6 +672,7 @@ fn h_on_frame(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x:
         if role == 1 {
             sh.tab_title[t] = if title.len() == 0 { sh.tab_url[t].clone() } else { title.clone() };
             history::hist_set_title(&mut *hist, t, &sh.tab_title[t].clone());
+            h_touch_session(&*sh, &mut *hs);
             if t == sh.active {
                 sh_update_window_title(&mut *sh);
             }
@@ -753,6 +759,7 @@ fn h_on_frame(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x:
                 history::hist_replace(&mut *hist, t, &url, &title, &state, doc);
             }
             sh.tab_url[t] = url.clone();
+            h_touch_session(&*sh, &mut *hs);
             if t == sh.active && !sh.addr_focus {
                 sh.addr = url.clone();
             }
@@ -943,23 +950,20 @@ fn h_frame(sh: &mut Shell, hs: &BrowserHost, pt: &proc::ProcTable, x: &ipcwin::I
     }
 }
 
-// Keo profile tam thoi (1.14 buoc 4): doc roi ve state.txt cu de di tru; ghi vao Default.
-fn h_state_load_profile(sh: &mut Shell, cli_theme: bool) {
-    let dir = profile::pf_dir(&sh.api);
-    let mut st = profile::pf_read(&sh.api, &dir, "state.txt");
-    if st.len() == 0 {
-        st = profile::pf_read(&sh.api, &profile::pf_parent(&dir), "state.txt");
-    }
-    sh_state_load(&mut *sh, &st, cli_theme);
-}
-
-fn h_state_save(sh: &mut Shell) {
+fn h_save(sh: &Shell, hs: &BrowserHost, file: &str, text: &str) {
     if !sh.persist_on {
         return;
     }
-    let dir = profile::pf_dir(&sh.api);
-    let ok = profile::pf_write(&sh.api, &dir, "state.txt", &sh_state_text(&*sh));
-    println!("ferbrowser: profile save file=state.txt ok={}", ok);
+    let t0 = std::time::unix_now_millis();
+    let ok = profile::pf_write(&sh.api, &hs.profile_dir, file, text);
+    println!("ferbrowser: profile save file={} ok={} ms={}", file, ok, std::time::unix_now_millis() - t0);
+}
+
+// Hen luu session.txt, nhieu nhat 1 lan moi giay.
+fn h_touch_session(sh: &Shell, hs: &mut BrowserHost) {
+    if hs.session_due == 0 {
+        hs.session_due = win32::win_call0(sh.api.get_tick_count64) + 1000;
+    }
 }
 
 // ---- find (host: gui FindInPage, nhan FindResult) --------------------------------
@@ -1738,6 +1742,7 @@ pub fn host_main(shared: i64) -> i32 {
     let mut start_url = String::from("https://example.com/");
     let mut cli_theme = false;
     let mut want_persist = false;
+    let mut url_given = false;
     let mut nav_delay: i64 = 0;
     let mut ai = 1;
     while ai < args.len() {
@@ -1774,12 +1779,26 @@ pub fn host_main(shared: i64) -> i32 {
             sh_dl_add(&mut sh, "ferra-0.9.2-win64.zip", 31037850, 19293798, 0, 12);
         } else {
             start_url = args[ai].clone();
+            url_given = true;
         }
         ai += 1;
     }
     sh.persist_on = want_persist || (!sh.bg && sh.dump.len() == 0);
     if sh.persist_on {
-        h_state_load_profile(&mut sh, cli_theme);
+        hs.profile_dir = profile::pf_dir(&sh.api);
+        if hs.profile_dir.len() == 0 {
+            sh.persist_on = false;
+        }
+    }
+    if sh.persist_on {
+        let mut st = profile::pf_read(&sh.api, &hs.profile_dir, "state.txt");
+        if st.len() == 0 {
+            st = profile::pf_read(&sh.api, &profile::pf_parent(&hs.profile_dir), "state.txt");
+        }
+        sh_state_load(&mut sh, &st, cli_theme);
+        let ck = profile::pf_read(&sh.api, &hs.profile_dir, "cookies.txt");
+        let nc = ferbrowser::net::net_jar_load(&mut jar, &ck, true, ferbrowser::net::NET_JAR_MAX);
+        println!("ferbrowser: profile dir={} cookies={}", hs.profile_dir, nc);
     }
     if !sh.sc_force {
         let s = sh_dpi_scale(&sh);
@@ -1792,7 +1811,46 @@ pub fn host_main(shared: i64) -> i32 {
     h_frame(&mut sh, &hs, &pt, &x, &hist, &font);
     println!("ferbrowser: first navigate");
     sh.last_iter = std::time::unix_now_millis();
-    if nav_delay > 0 {
+    let mut rn = 0;
+    let mut ra = 0;
+    if sh.persist_on {
+        let (n, a) = profile::pf_session_decode(&profile::pf_read(&sh.api, &hs.profile_dir, "session.txt"), &mut hist);
+        rn = n;
+        ra = a;
+    }
+    if rn > 0 {
+        sh.tab_count = rn;
+        sh.active = ra;
+        let mut mx = 0;
+        let mut t = 0;
+        while t < rn {
+            let e = history::hist_at(t, hist.index[t]);
+            sh.tab_url[t] = hist.url[e].clone();
+            sh.tab_title[t] = if hist.title[e].len() == 0 { hist.url[e].clone() } else { hist.title[e].clone() };
+            let mut i = 0;
+            while i < hist.len[t] {
+                let d = hist.doc_id[history::hist_at(t, i)];
+                if d > mx {
+                    mx = d;
+                }
+                i += 1;
+            }
+            t += 1;
+        }
+        hs.next_doc = mx + 1;
+        sh.addr = sh.tab_url[ra].clone();
+        println!("ferbrowser: session restore tabs={} active={}", rn, ra);
+        let room = sh.tab_count < MAX_TABS;
+        if !url_given {
+            let ti = hist.index[ra];
+            h_navigate(&mut sh, &mut hs, &mut pt, &mut x, &mut hist, &mut jar, ra, "", NAV_TRAVERSE, ti);
+        } else if room {
+            h_new_tab(&mut sh, &mut hs, &mut pt, &mut x, &mut hist, &mut jar, &start_url);
+        } else {
+            let a = sh.active;
+            h_navigate(&mut sh, &mut hs, &mut pt, &mut x, &mut hist, &mut jar, a, &start_url, NAV_NORMAL, -1);
+        }
+    } else if nav_delay > 0 {
         sh.nav_due = win32::win_call0(sh.api.get_tick_count64) + nav_delay;
         sh.nav_due_url = start_url.clone();
     } else {
@@ -1881,14 +1939,24 @@ pub fn host_main(shared: i64) -> i32 {
         }
         if sh.persist_dirty {
             sh.persist_dirty = false;
-            h_state_save(&mut sh);
+            h_save(&sh, &hs, "state.txt", &sh_state_text(&sh));
+        }
+        if hs.session_due > 0 && tick >= hs.session_due {
+            hs.session_due = 0;
+            h_save(&sh, &hs, "session.txt", &profile::pf_session_encode(&hist, sh.tab_count, sh.active));
+        }
+        if hs.jar_due > 0 && tick >= hs.jar_due {
+            hs.jar_due = 0;
+            h_save(&sh, &hs, "cookies.txt", &ferbrowser::net::net_jar_dump(&jar, true, 2147483647));
         }
         if !drained {
             let _s = win32::win_call1(sh.api.sleep, 8);
         }
     }
     // Luu truoc khi bao UI thread duoc thoat (no cho SH_QUIT), roi diet moi renderer.
-    h_state_save(&mut sh);
+    h_save(&sh, &hs, "state.txt", &sh_state_text(&sh));
+    h_save(&sh, &hs, "session.txt", &profile::pf_session_encode(&hist, sh.tab_count, sh.active));
+    h_save(&sh, &hs, "cookies.txt", &ferbrowser::net::net_jar_dump(&jar, true, 2147483647));
     let mut k = 0;
     while k < proc::MAX_PROCS {
         proc::proc_kill(&mut x, &mut pt, k);
