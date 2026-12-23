@@ -512,7 +512,13 @@ pub struct CookieJar {
     host_only: Vec<i32>,
     secure: Vec<i32>,
     expires: Vec<i64>, // unix seconds, 0 = session cookie
+    // Log cac lan store (PLAN 1.13). Chi cot Vec: push/truncate qua duong long van giu (R1).
+    log_on: Vec<i32>,       // co phan tu = dang ghi log
+    log_url: Vec<String>,   // url_to_string(url) cua tung lan store
+    log_header: Vec<String>, // header nguyen van
 }
+
+pub const NET_JAR_MAX: i32 = 1000; // muc moi jar
 
 pub fn net_jar_new() -> CookieJar {
     let a: Vec<String> = Vec::new();
@@ -522,9 +528,13 @@ pub fn net_jar_new() -> CookieJar {
     let e: Vec<i32> = Vec::new();
     let f: Vec<i32> = Vec::new();
     let g: Vec<i64> = Vec::new();
+    let h: Vec<i32> = Vec::new();
+    let lu: Vec<String> = Vec::new();
+    let lh: Vec<String> = Vec::new();
     return CookieJar {
         name: a, value: b, domain: c, path: d,
         host_only: e, secure: f, expires: g,
+        log_on: h, log_url: lu, log_header: lh,
     };
 }
 
@@ -582,6 +592,11 @@ fn net_default_cookie_path(url_path: &str) -> String {
 
 // Store one Set-Cookie header value received from `url`.
 pub fn net_jar_store(jar: &mut CookieJar, url: &Url, header: &str) {
+    // Log ca header sau do bi tu choi (Domain sai...): host chay cung luat nen cung tu choi.
+    if jar.log_on.len() > 0 && jar.log_url.len() < 256 {
+        jar.log_url.push(url_to_string(url));
+        jar.log_header.push(String::from(header));
+    }
     let parts = net_split_char(header, 59); // ';'
     if parts.len() == 0 {
         return;
@@ -665,6 +680,25 @@ pub fn net_jar_store(jar: &mut CookieJar, url: &Url, header: &str) {
         jar.expires[idx] = expires;
         return;
     }
+    // Tran jar: day thi ghi de o chet dau tien (cung dieu kien voi tren), khong co thi bo cookie moi.
+    // ponytail: khong tran theo domain, khong duoi cookie cu. Nang cap: cot thoi diem tao, duoi cu nhat (Dot 4).
+    if (jar.name.len() as i32) >= NET_JAR_MAX {
+        let mut k = 0;
+        while k < jar.name.len() {
+            if jar.expires[k] != 0 && jar.expires[k] <= now {
+                jar.name[k] = name.clone();
+                jar.value[k] = value.clone();
+                jar.domain[k] = domain.clone();
+                jar.path[k] = path.clone();
+                jar.host_only[k] = host_only;
+                jar.secure[k] = secure;
+                jar.expires[k] = expires;
+                return;
+            }
+            k += 1;
+        }
+        return;
+    }
     jar.name.push(name.clone());
     jar.value.push(value.clone());
     jar.domain.push(domain.clone());
@@ -683,6 +717,33 @@ pub fn net_client_jar_store(client: &mut HttpClient, url: &Url,
     net_jar_store(&mut client.jar, url, header);
 }
 
+pub fn net_jar_set_log(jar: &mut CookieJar, on: bool) {
+    jar.log_on.truncate(0);
+    jar.log_url.truncate(0);
+    jar.log_header.truncate(0);
+    if on {
+        jar.log_on.push(1);
+    }
+}
+
+// url, header xen ke. Chep roi truncate ca hai cot.
+pub fn net_jar_take_log(jar: &mut CookieJar) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < jar.log_url.len() && i < jar.log_header.len() {
+        out.push(jar.log_url[i].clone());
+        out.push(jar.log_header[i].clone());
+        i += 1;
+    }
+    jar.log_url.truncate(0);
+    jar.log_header.truncate(0);
+    return out;
+}
+
+// Mot hop: caller giu &mut HttpClient (client.jar long khong lay &mut truc tiep duoc).
+pub fn net_client_take_jar_log(client: &mut HttpClient) -> Vec<String> {
+    return net_jar_take_log(&mut client.jar);
+}
 // Deep copy of a jar. The shell makes a fresh client per navigation;
 // carrying the jar over keeps the SG_SS cookie a script challenge sets
 // before the redirect it triggers.
@@ -3204,6 +3265,22 @@ fn net_b64_decode_bytes(s: &str) -> Vec<u8> {
     return out;
 }
 
+// Mot dong cookie (gom '\n' cuoi), cung dinh dang serialize.
+fn net_jar_line(jar: &CookieJar, i: i32) -> String {
+    let mut out = String::from("");
+    out.push_str(&net_field_escape(&jar.name[i].clone()));
+    out.push_str("\t");
+    out.push_str(&net_field_escape(&jar.value[i].clone()));
+    out.push_str("\t");
+    out.push_str(&net_field_escape(&jar.domain[i].clone()));
+    out.push_str("\t");
+    out.push_str(&net_field_escape(&jar.path[i].clone()));
+    out.push_str(&format!("\t{}\t{}\t{}\n",
+                          jar.host_only[i], jar.secure[i],
+                          jar.expires[i]));
+    return out;
+}
+
 // Serialize the persistent subset of the jar (tests + save).
 pub fn net_jar_serialize(jar: &CookieJar) -> String {
     let now = std::time::unix_now();
@@ -3214,16 +3291,7 @@ pub fn net_jar_serialize(jar: &CookieJar) -> String {
         // Session cookies (expires 0) and expired cookies are
         // never persisted.
         if jar.expires[i] > now && jar.name[i].len() > 0 {
-            out.push_str(&net_field_escape(&jar.name[i].clone()));
-            out.push_str("\t");
-            out.push_str(&net_field_escape(&jar.value[i].clone()));
-            out.push_str("\t");
-            out.push_str(&net_field_escape(&jar.domain[i].clone()));
-            out.push_str("\t");
-            out.push_str(&net_field_escape(&jar.path[i].clone()));
-            out.push_str(&format!("\t{}\t{}\t{}\n",
-                                  jar.host_only[i], jar.secure[i],
-                                  jar.expires[i]));
+            out.push_str(&net_jar_line(jar, i));
             written += 1;
         }
         i += 1;
@@ -3231,21 +3299,41 @@ pub fn net_jar_serialize(jar: &CookieJar) -> String {
     return out;
 }
 
-// Load serialized cookies into a jar; returns count loaded.
-// Malformed lines are skipped, never fatal.
-pub fn net_jar_deserialize(jar: &mut CookieJar,
-                           text: &str) -> i32 {
+// Dump cho snapshot host -> renderer. all = giu ca cookie phien (expires 0).
+// Dung truoc dong lam vuot max_bytes. ponytail: snapshot qua IPC_MAX_JAR bi cat, mat cac muc cuoi (moi nhat).
+// Nang cap: loc snapshot theo site, hoac renderer hoi cookie theo request.
+pub fn net_jar_dump(jar: &CookieJar, all: bool, max_bytes: i32) -> String {
+    let now = std::time::unix_now();
+    let mut out = String::from("ferbrowser-cookies 1\n");
+    let mut i = 0;
+    while i < jar.name.len() {
+        if jar.name[i].len() > 0 &&
+           (jar.expires[i] > now || (all && jar.expires[i] == 0)) {
+            let line = net_jar_line(jar, i);
+            if (out.len() as i32) + (line.len() as i32) > max_bytes {
+                break;
+            }
+            out.push_str(&line);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Nap cookie vao jar, tra so nap. Dong hong bi bo, khong bao gio loi. Khong qua net_jar_store nen khong ghi log.
+pub fn net_jar_load(jar: &mut CookieJar, text: &str, all: bool,
+                    max_n: i32) -> i32 {
     let now = std::time::unix_now();
     let lines = net_split_lines(text);
     let mut loaded = 0;
     let mut i = 0;
-    while i < lines.len() && loaded < NET_PROFILE_MAX_COOKIES {
+    while i < lines.len() && loaded < max_n {
         let line = lines[i].clone();
         if line.len() > 0 && !css_starts_with(&line, "ferbrowser-") {
             let f = net_split_char(&line, 9); // tab
             if f.len() >= 7 {
                 let expires = net_parse_i64(&f[6].clone());
-                if expires > now {
+                if expires > now || (all && expires == 0) {
                     jar.name.push(net_field_unescape(&f[0].clone()));
                     jar.value.push(net_field_unescape(&f[1].clone()));
                     jar.domain.push(net_field_unescape(&f[2].clone()));
@@ -3262,6 +3350,12 @@ pub fn net_jar_deserialize(jar: &mut CookieJar,
     return loaded;
 }
 
+// Load serialized cookies into a jar; returns count loaded.
+// Malformed lines are skipped, never fatal.
+pub fn net_jar_deserialize(jar: &mut CookieJar,
+                           text: &str) -> i32 {
+    return net_jar_load(jar, text, false, NET_PROFILE_MAX_COOKIES);
+}
 pub fn net_cache_serialize(cache: &HttpCache) -> String {
     let mut out = String::from("ferbrowser-cache 1\n");
     let mut written = 0;
@@ -3440,6 +3534,63 @@ fn net_jar_copy_keeps_cookies() {
     net_jar_store(&mut jar, &url, "SG_SS=tok; Path=/; Max-Age=600");
     let copy = net_jar_copy(&jar);
     assert!(css_find(&net_jar_header(&copy, &url), "SG_SS=tok", 0) >= 0);
+}
+
+#[test]
+fn net_jar_dump_all() {
+    let mut jar = net_jar_new();
+    let url = url_parse("https://a.test/");
+    net_jar_store(&mut jar, &url, "s=1; Path=/"); // cookie phien
+    net_jar_store(&mut jar, &url, "p=2; Path=/; Max-Age=3600");
+    let all = net_jar_dump(&jar, true, 2147483647);
+    let mut j2 = net_jar_new();
+    assert_eq!(net_jar_load(&mut j2, &all, true, NET_JAR_MAX), 2);
+    let h = net_jar_header(&j2, &url);
+    assert!(css_find(&h, "s=1", 0) >= 0);
+    assert!(css_find(&h, "p=2", 0) >= 0);
+    let mut j3 = net_jar_new();
+    assert_eq!(net_jar_load(&mut j3, &all, false, NET_JAR_MAX), 1);
+    let mut j4 = net_jar_new();
+    assert_eq!(net_jar_deserialize(&mut j4, &net_jar_serialize(&jar)), 1);
+    assert_eq!(net_jar_dump(&jar, true, 21).len(), 21); // chi dong dau
+}
+
+#[test]
+fn net_jar_log_take() {
+    let mut jar = net_jar_new();
+    let url = url_parse("https://a.test/x");
+    net_jar_store(&mut jar, &url, "a=1"); // log tat
+    assert_eq!(net_jar_take_log(&mut jar).len(), 0);
+    net_jar_set_log(&mut jar, true);
+    net_jar_store(&mut jar, &url, "b=2; Path=/");
+    net_jar_store(&mut jar, &url, "c=3; Domain=other.test"); // bi tu choi nhung van vao log
+    let log = net_jar_take_log(&mut jar);
+    assert_eq!(log.len(), 4);
+    assert_eq!(url_parse(&log[0].clone()).host, "a.test");
+    assert_eq!(log[1].clone(), "b=2; Path=/");
+    assert_eq!(net_jar_take_log(&mut jar).len(), 0);
+    let mut host = net_jar_new(); // host chay lai log
+    net_jar_store(&mut host, &url_parse(&log[0].clone()), &log[1].clone());
+    net_jar_store(&mut host, &url_parse(&log[2].clone()), &log[3].clone());
+    let h = net_jar_header(&host, &url);
+    assert!(css_find(&h, "b=2", 0) >= 0);
+    assert!(css_find(&h, "c=3", 0) < 0);
+}
+
+#[test]
+fn net_jar_cap() {
+    let mut jar = net_jar_new();
+    let url = url_parse("https://a.test/");
+    let mut i = 0;
+    while i < 1001 {
+        net_jar_store(&mut jar, &url, &format!("x{}=1", i));
+        i += 1;
+    }
+    assert_eq!(jar.name.len(), 1000);
+    net_jar_store(&mut jar, &url, "x0=; Max-Age=0"); // o 0 thanh o chet
+    net_jar_store(&mut jar, &url, "new=1");
+    assert_eq!(jar.name.len(), 1000);
+    assert!(css_find(&net_jar_header(&jar, &url), "new=1", 0) >= 0);
 }
 
 #[test]
