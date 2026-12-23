@@ -1,5 +1,5 @@
-// renderer — tien trinh renderer: nhan Navigate, tai trang, ve, gui khung (PLAN 1.5, 1.8).
-// Ready, Ping -> Pong, Navigate/SetViewport/Stop/Cookie/DumpDom; input/find o 1.9.
+// renderer — tien trinh renderer: nhan Navigate, tai trang, ve, gui khung (PLAN 1.5, 1.8, 1.9).
+// Ready, Ping -> Pong, Navigate/SetViewport/Stop/Cookie/DumpDom, Input/ScrollTo/FindInPage.
 // Khong goi nguoc main.fer (R6).
 
 // ---- trang + ve (chuyen tu main.fer, PLAN 1.8 buoc 1) ----
@@ -343,8 +343,9 @@ pub fn sh_element_ancestor(page: &Page, node: i32) -> i32 {
 }
 
 // DOM element under viewport point (x, y), or -1. Text
-// runs first (inline content), then the smallest
-// containing box.
+// runs first (inline content), then the last-painted
+// containing box (not the smallest: a child wider than its
+// parent, e.g. width:1300px, must still be hit).
 pub fn sh_node_at(page: &Page, x: i32, y: i32, scroll: i32) -> i32 {
     let doc_y = (y + scroll) as f64;
     let fx = x as f64;
@@ -363,19 +364,15 @@ pub fn sh_node_at(page: &Page, x: i32, y: i32, scroll: i32) -> i32 {
         r += 1;
     }
     let mut best = -1;
-    let mut best_area = 0.0;
     let mut b = 0;
     while b < page.lay.node.len() {
         if page.lay.kind[b] != 9 {
             let node = page.lay.node[b];
             if node >= 0 && fx >= page.lay.x[b] && fx <= page.lay.x[b] + page.lay.w[b] && doc_y >= page.lay.y[b] && doc_y <= page.lay.y[b] + page.lay.h[b] {
-                let area = page.lay.w[b] * page.lay.h[b];
-                if best < 0 || area <= best_area {
-                    let el = sh_element_ancestor(page, node);
-                    if el >= 0 {
-                        best = el;
-                        best_area = area;
-                    }
+                // Hop ve sau cung (cha truoc con, ve sau nam tren) thang: con tran khoi cha van trung.
+                let el = sh_element_ancestor(page, node);
+                if el >= 0 {
+                    best = el;
                 }
             }
         }
@@ -453,6 +450,62 @@ pub fn sh_find_run(sh: &mut Shell, page: &Page, font: &ferbrowser::font::Font) {
         }
         i += 1;
     }
+}
+
+// ---- input: lien ket, click (PLAN 1.9) -----------------------------
+
+// Chep sh_follow_link (main.fer): href -> URL can dieu huong, "" khi khong di dau.
+// ponytail: "#..." tra "" (chua cuon toi anchor); nang cap: tim id roi sh_scroll_to.
+fn r_link_target(sh: &Shell, href: &str) -> String {
+    if sh_starts_with(href, "#") {
+        return String::from("");
+    }
+    let colon = ferbrowser::css::css_find(href, ":", 0);
+    let slash = ferbrowser::css::css_find(href, "/", 0);
+    if colon > 0 && (slash < 0 || colon < slash) {
+        return String::from(href);
+    }
+    let base = ferbrowser::url::url_parse(&sh.tab_url[0].clone());
+    if base.valid == 1 {
+        let resolved = ferbrowser::url::url_resolve(&base, href);
+        if resolved.valid == 1 {
+            return ferbrowser::url::url_to_string(&resolved);
+        }
+    }
+    return String::from(href);
+}
+
+// Chep sh_viewport_click (main.fer): click vao trang (JS, activation), tra URL can dieu huong, "" neu khong.
+// Khong ve lai o day: caller goi r_after_js (console, nav, mutations). x, y: px logic goc viewport.
+// clientX/clientY cua su kien = toa do sau khi chia zoom (px CSS).
+fn r_viewport_click(sh: &mut Shell, page: &mut Page, x: i32, y: i32) -> String {
+    let cx = x * 100 / sh.zoom;
+    let cy = y * 100 / sh.zoom;
+    let node = sh_node_at(&*page, cx, cy, sh.tab_scroll[0]);
+    if node < 0 {
+        return String::from("");
+    }
+    let href = sh_ancestor_href(&*page, node);
+    page.focus = if ferbrowser::webhost::web_page_is_text_input(&page.wp, node) { node } else { -1 };
+    ferbrowser::webhost::web_page_click_at(&mut page.wp, node, true, cx as f64, cy as f64);
+    let nav = ferbrowser::webhost::web_page_take_nav_url(&mut page.wp);
+    let colon = ferbrowser::css::css_find(&href, ":", 0);
+    let slash = ferbrowser::css::css_find(&href, "/", 0);
+    let scheme = href.len() > 0 && colon > 0 && (slash < 0 || colon < slash);
+    if nav.len() > 0 {
+        if scheme && !sh_starts_with(&href, "http:") && !sh_starts_with(&href, "https:") {
+            return r_link_target(&*sh, &href);
+        }
+        return nav;
+    }
+    if ferbrowser::webhost::web_page_mutations(&page.wp) != page.mutations {
+        return String::from(""); // JS doi trang: r_after_js ve lai, khong theo href
+    }
+    // javascript: da chay trong web_click, khong dieu huong
+    if href.len() > 0 && !sh_starts_with(&href, "javascript:") {
+        return r_link_target(&*sh, &href);
+    }
+    return String::from("");
 }
 
 // ---- trang thai + vong chinh renderer (PLAN 1.8) --------------------
@@ -715,6 +768,83 @@ fn r_navigate(x: &mut ipcwin::IpcApi, rv: &mut RView, sh: &mut Shell, page: &mut
     r_send(&mut *x, &mut *rv, &ipc::ipc_enc_load_finished(m.nav_id, &st));
 }
 
+// Input{typ 1 click, 3 move, 5 key, 6 char} (PLAN 1.9). Chi khi da commit. x, y: px logic goc viewport.
+fn r_on_input(x: &mut ipcwin::IpcApi, rv: &mut RView, sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, m: &ipc::InputMsg) {
+    if !rv.committed {
+        return;
+    }
+    // tin toa do vua phai: x * 100 khong tran i32
+    let px = sh_clamp(m.x, 0 - 1000000, 1000000);
+    let py = sh_clamp(m.y, 0 - 1000000, 1000000);
+    if m.typ == 1 {
+        let u = r_viewport_click(&mut *sh, &mut *page, px, py);
+        r_after_js(&mut *x, &mut *rv, &mut *sh, &mut *page, font);
+        if u.len() > 0 {
+            r_send(&mut *x, &mut *rv, &ipc::ipc_enc_request_navigate(&u));
+        }
+    } else if m.typ == 3 {
+        let mut href = sh_link_at(&*sh, &*page, px, py);
+        if href.len() > ipc::IPC_MAX_URL {
+            href = ferbrowser::bytes::byt_substr(&href, 0, ipc::IPC_MAX_URL);
+        }
+        let hand = href.len() > 0;
+        if hand != rv.hand || href != rv.last_href {
+            rv.hand = hand;
+            rv.last_href = href.clone();
+            r_send(&mut *x, &mut *rv, &ipc::ipc_enc_cursor_changed(if hand { 1 } else { 0 }, &href));
+        }
+    } else if m.typ == 5 {
+        if m.key == 13 && page.focus >= 0 {
+            let fnode = page.focus;
+            ferbrowser::webhost::web_page_enter(&mut page.wp, fnode);
+            r_after_js(&mut *x, &mut *rv, &mut *sh, &mut *page, font);
+        }
+    } else if m.typ == 6 {
+        // ky tu in duoc hoac Backspace (8); nua thay the UTF-16 khong ho tro
+        let ok = m.key == 8 || (m.key >= 32 && m.key != 127 && (m.key < 55296 || m.key > 57343) && m.key <= 1114111);
+        if page.focus >= 0 && ok {
+            let fnode = page.focus;
+            ferbrowser::webhost::web_page_input_edit(&mut page.wp, fnode, if m.key == 8 { 0 - 1 } else { m.key });
+            sh_render_active(&mut *sh, &mut *page, font);
+            rv.dirty = true;
+            r_after_js(&mut *x, &mut *rv, &mut *sh, &mut *page, font);
+        }
+    }
+}
+
+// ScrollTo{rel, y}: rel = 1 cong vao vi tri hien tai, 0 tuyet doi. sh_scroll_to tu ket.
+fn r_scroll_to(rv: &mut RView, sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, rel: i32, y: i32) {
+    if !rv.committed {
+        return;
+    }
+    let mut target = y;
+    if rel == 1 {
+        target = sh_clamp(y, 0 - 1000000000, 1000000000) + sh.tab_scroll[0];
+    }
+    sh_scroll_to(&mut *sh, &mut *page, font, target);
+    rv.user_scrolled = true;
+    rv.dirty = true;
+}
+
+// FindInPage{text}: rect (px logic x 100) moi ket qua, toi da IPC_MAX_FIND; "" thi n = 0.
+fn r_find(x: &mut ipcwin::IpcApi, rv: &mut RView, sh: &mut Shell, page: &Page, font: &ferbrowser::font::Font, text: &str) {
+    if !rv.committed {
+        return;
+    }
+    sh.find_q = String::from(text);
+    sh_find_run(&mut *sh, page, font);
+    let mut rects: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < sh.find_x.len() && (i as i32) < ipc::IPC_MAX_FIND {
+        rects.push((sh.find_x[i] * 100.0) as i32);
+        rects.push((sh.find_y[i] * 100.0) as i32);
+        rects.push((sh.find_w[i] * 100.0) as i32);
+        rects.push((sh.find_h[i] * 100.0) as i32);
+        i += 1;
+    }
+    r_send(&mut *x, &mut *rv, &ipc::ipc_enc_find_result(&rects));
+}
+
 fn r_on_frame(x: &mut ipcwin::IpcApi, rv: &mut RView, sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, r: &mut ipc::IpcIn) {
     let k = r.kind;
     if k == ipc::IPC_K_COOKIE_SNAPSHOT {
@@ -742,13 +872,24 @@ fn r_on_frame(x: &mut ipcwin::IpcApi, rv: &mut RView, sh: &mut Shell, page: &mut
         let sc = ipc::ipc_get_i32(&mut *r);
         let zoom = ipc::ipc_get_i32(&mut *r);
         if ipc::ipc_done(&*r) && cw > 0 && ch > 0 && sc > 0 && zoom > 0 {
+            let zoom_changed = zoom != sh.zoom;
+            let old_h = if page.page_h > 0 { page.page_h } else { 1 };
+            let old_scroll = sh.tab_scroll[0];
             sh.cw = cw;
             sh.ch = ch;
             sh.sc = sc;
             sh.zoom = zoom;
             sh_set_dims(&mut *sh);
+            if rv.committed {
+                sh_render_active(&mut *sh, &mut *page, font);
+                if zoom_changed {
+                    // giu vi tri tuong doi trong tai lieu da reflow
+                    let target = ((old_scroll as i64) * (page.page_h as i64) / (old_h as i64)) as i32;
+                    sh_scroll_to(&mut *sh, &mut *page, font, target);
+                }
+                rv.dirty = true;
+            }
         }
-        // da commit thi ve lai: 1.9
     } else if k == ipc::IPC_K_PING {
         let n = ipc::ipc_get_i32(&mut *r);
         if ipc::ipc_done(&*r) {
@@ -759,8 +900,24 @@ fn r_on_frame(x: &mut ipcwin::IpcApi, rv: &mut RView, sh: &mut Shell, page: &mut
         if ipc::ipc_done(&*r) && p.len() > 0 {
             let _w = std::fs::write(&p, &ferbrowser::webhost::web_page_serialize(&page.wp));
         }
-    } else if k == ipc::IPC_K_INPUT || k == ipc::IPC_K_SCROLL_TO || k == ipc::IPC_K_FIND_IN_PAGE || k == ipc::IPC_K_TRAVERSE_SAME_DOC {
-        // 1.9, 1.12
+    } else if k == ipc::IPC_K_INPUT {
+        let m = ipc::ipc_dec_input(&mut *r);
+        if ipc::ipc_done(&*r) {
+            r_on_input(&mut *x, &mut *rv, &mut *sh, &mut *page, font, &m);
+        }
+    } else if k == ipc::IPC_K_SCROLL_TO {
+        let rel = ipc::ipc_get_u8(&mut *r);
+        let y = ipc::ipc_get_i32(&mut *r);
+        if ipc::ipc_done(&*r) {
+            r_scroll_to(&mut *rv, &mut *sh, &mut *page, font, rel, y);
+        }
+    } else if k == ipc::IPC_K_FIND_IN_PAGE {
+        let t = ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_TITLE);
+        if ipc::ipc_done(&*r) {
+            r_find(&mut *x, &mut *rv, &mut *sh, &*page, font, &t);
+        }
+    } else if k == ipc::IPC_K_TRAVERSE_SAME_DOC {
+        // 1.12
     } else {
         println!("ferbrowser[r{}]: ipc-unknown kind={}", rv.rid, k);
     }
@@ -886,4 +1043,37 @@ fn rd_flag_parse() {
     assert_eq!(rd_flag("--ipc-out=5", "--rid="), -1);
     assert_eq!(rd_flag("--type=renderer", "--rid="), -1);
     assert_eq!(rd_flag("", "--rid="), -1);
+}
+
+// Trang ve san (khong Shell/GDI) de thu hit-test: layout bang font nhung.
+fn rd_test_page(html: &str) -> Page {
+    let mut page = sh_page_blank(1280, 800);
+    page.wp = ferbrowser::webhost::web_page_from_html(html, "https://t.test/", 1280.0, 800.0, 0);
+    let font = ferbrowser::font::fnt_load();
+    let (c, h) = ferbrowser::webhost::web_page_render_parts(&mut page.wp, &font, 1280.0, 800.0, &mut page.cs, &mut page.lay, &mut page.dl);
+    page.canvas = c;
+    page.page_h = h;
+    return page;
+}
+
+fn rd_id_at(page: &Page, x: i32, y: i32) -> String {
+    let n = sh_node_at(page, x, y, 0);
+    if n < 0 {
+        return String::from("-");
+    }
+    return ferbrowser::webhost::web_page_node_attr(&page.wp, n, "id");
+}
+
+// Con rong 1300px tran khoi body (1264px): dien tich con > body, ban cu chon BODY.
+#[test]
+fn rd_node_at_overflow_child() {
+    let page = rd_test_page("<body><div id=c style='width:1300px;height:30px'></div></body>");
+    assert_eq!(rd_id_at(&page, 1100, 20), "c");
+}
+
+#[test]
+fn rd_node_at_nested_picks_child() {
+    let page = rd_test_page("<body><div id=p style='width:200px;height:100px'><div id=k style='width:50px;height:50px'></div></div></body>");
+    assert_eq!(rd_id_at(&page, 20, 20), "k");
+    assert_eq!(rd_id_at(&page, 150, 90), "p");
 }

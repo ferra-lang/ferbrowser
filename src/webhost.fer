@@ -6245,10 +6245,17 @@ pub fn web_page_render_parts(page: &mut WebPage, font: &Font,
 // timers briefly. A link/form navigation request lands in
 // web_page_take_nav_url for the embedder to perform.
 pub fn web_page_click(page: &mut WebPage, node: i32) {
+    web_page_click_at(&mut *page, node, false, 0.0, 0.0);
+}
+
+// web_page_click with the click's viewport coordinates (CSS px) in
+// event.clientX / clientY.
+pub fn web_page_click_at(page: &mut WebPage, node: i32, has_xy: bool,
+                         cx: f64, cy: f64) {
     if node < 0 || node >= page.vm.host.doc.kinds.len() {
         return;
     }
-    web_click(&mut page.vm, node);
+    web_click_at(&mut page.vm, node, has_xy, cx, cy);
     web_drain_microtasks(&mut page.vm);
     web_mo_deliver(&mut page.vm);
     web_drain_microtasks(&mut page.vm);
@@ -8117,4 +8124,17 @@ fn web_google_sg_ss_cookie_expiry_then_replace() {
         "<html><body><script>var b = new Date(); b.setSeconds(b.getSeconds() + 30); document.cookie = 'SG_SS=x; expires=' + b.toUTCString() + '; path=/'; if (document.cookie.indexOf('SG_SS=') >= 0) { location.replace('/next'); }</script></body></html>",
         "https://example.test/search?q=a", 1280.0, 800.0, 300);
     assert_eq!(web_page_take_nav_url(&mut page), "https://example.test/next");
+}
+
+#[test]
+fn web_click_at_sets_client_xy() {
+    let mut page = web_test_page("<body><div id=d>x</div></body>");
+    let _s = web_test_eval(&mut page,
+        "window.__c = []; document.getElementById('d').addEventListener('click', e => window.__c.push(e.clientX + ',' + e.clientY)); 1");
+    let n = dom_by_id(&page.vm.host.doc, "d");
+    web_page_click_at(&mut page, n, true, 12.0, 34.0);
+    web_page_click(&mut page, n);
+    // coordinates only when given; web_page_click leaves them undefined
+    assert_eq!(web_test_eval(&mut page, "window.__c.join('|')"),
+               "12,34|undefined,undefined");
 }

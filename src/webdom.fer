@@ -1225,6 +1225,13 @@ pub fn web_rect_obj(vm: &mut JsVm, x: f64, y: f64,
 // toggle + input/change, link navigation request, form submit
 // button, label forwarding to its control).
 pub fn web_click(vm: &mut JsVm, node: i32) {
+    web_click_at(&mut *vm, node, false, 0.0, 0.0);
+}
+
+// Same, with viewport coordinates (CSS px) on the click event's clientX/clientY
+// when has_xy. ponytail: no pageX/screenX/offsetX; add when a page needs them.
+pub fn web_click_at(vm: &mut JsVm, node: i32, has_xy: bool,
+                    cx: f64, cy: f64) {
     if vm.host.doc.kinds[node] != 2 {
         return;
     }
@@ -1257,7 +1264,12 @@ pub fn web_click(vm: &mut JsVm, node: i32) {
             }
         }
     }
-    let proceeded = web_fire(&mut *vm, node, "click", true, true);
+    let ev = web_make_event(&mut *vm, "click", true, true, true);
+    if has_xy {
+        web_value(&mut *vm, ev, "clientX", &js_num(cx));
+        web_value(&mut *vm, ev, "clientY", &js_num(cy));
+    }
+    let proceeded = web_dispatch_event(&mut *vm, node, ev);
     if !proceeded {
         // Canceled click reverts the pre-activation toggle.
         if is_checkbox || is_radio {

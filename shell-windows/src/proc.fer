@@ -616,6 +616,155 @@ fn proc_st_render(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, job: i64, exe: &st
     return true;
 }
 
+// PLAN 1.9: spawn renderer, nap `html` (flags bit1 = trang noi bo), doi LoadFinished. Tra slot, -1 khi loi.
+fn proc_st_open(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, job: i64, exe: &str, rid: i32, html: &str) -> i32 {
+    let s = proc_spawn_renderer(&mut *x, &mut *pt, job, exe, rid, "");
+    if s < 0 || !proc_wait_ready(&mut *x, &mut *pt, s, 5000) {
+        return -1;
+    }
+    let ok1 = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_set_viewport(1280, 720, 100, 100), false);
+    let ok2 = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_cookie_snapshot(""), false);
+    let ok3 = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_navigate(rid, 2, -1, "https://a.test/", "", html), false);
+    if !ok1 || !ok2 || !ok3 {
+        return -1;
+    }
+    let f = proc_st_wait(&mut *x, &*pt, s, ipc::IPC_K_LOAD_FINISHED, 15000);
+    if f.kind != ipc::IPC_K_LOAD_FINISHED {
+        return -1;
+    }
+    return s;
+}
+
+// Doc khung toi khi gap kind (bo qua khung khac) hoac het `ms`; kind 0 khi het gio, < 0 khi ong gay.
+fn proc_st_wait(x: &mut ipcwin::IpcApi, pt: &ProcTable, slot: i32, kind: i32, ms: i64) -> ipc::IpcIn {
+    let t0 = std::time::unix_now_millis();
+    while std::time::unix_now_millis() - t0 <= ms {
+        let f = ipcwin::ipc_try_read_frame(&mut *x, pt.from[slot]);
+        let k = f.kind;
+        if k == kind || k < 0 {
+            return f;
+        } else if k == 0 {
+            let _s = win32::win_call1(x.sleep, 1);
+        }
+    }
+    return ipc::ipc_status(0);
+}
+
+// Doc FramePresented toi khi scroll_y == want (<= ms). Tra scroll_y cuoi thay, -1 khi het gio.
+// want < 0: nhan khung dau tien, tra scroll_y; doc_h/h ghi vao out[0], out[1].
+fn proc_st_wait_scroll(x: &mut ipcwin::IpcApi, pt: &ProcTable, slot: i32, want: i32, ms: i64, out: &mut Vec<i32>) -> i32 {
+    let t0 = std::time::unix_now_millis();
+    while std::time::unix_now_millis() - t0 <= ms {
+        let mut f = proc_st_wait(&mut *x, &*pt, slot, ipc::IPC_K_FRAME_PRESENTED, 100);
+        if f.kind == ipc::IPC_K_FRAME_PRESENTED {
+            let fm = ipc::ipc_dec_frame(&mut f);
+            if ipc::ipc_done(&f) && (want < 0 || fm.scroll_y == want) {
+                out[0] = fm.doc_h;
+                out[1] = fm.h;
+                return fm.scroll_y;
+            }
+        } else if f.kind < 0 {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+// Buoc `input`: hover len lien ket -> CursorChanged hand; click -> RequestNavigate; chuot ra ngoai -> hand 0.
+fn proc_st_input(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, job: i64, exe: &str) -> bool {
+    let s = proc_st_open(&mut *x, &mut *pt, job, exe, 30, "<a href=\"http://x.test/\">link</a>");
+    if s < 0 {
+        println!("selftest input no open");
+        return false;
+    }
+    let _a = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_input(3, 0, 12, 16, 0), false);
+    let mut f = proc_st_wait(&mut *x, &*pt, s, ipc::IPC_K_CURSOR_CHANGED, 3000);
+    let hand = ipc::ipc_get_u8(&mut f);
+    let href = ipc::ipc_get_str(&mut f, ipc::IPC_MAX_URL);
+    if f.kind != ipc::IPC_K_CURSOR_CHANGED || !ipc::ipc_done(&f) || hand != 1 || href != "http://x.test/" {
+        println!("selftest input cursor kind={} hand={} href=[{}]", f.kind, hand, href);
+        return false;
+    }
+    let _b = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_input(1, 0, 12, 16, 0), false);
+    let mut g = proc_st_wait(&mut *x, &*pt, s, ipc::IPC_K_REQUEST_NAVIGATE, 3000);
+    let url = ipc::ipc_get_str(&mut g, ipc::IPC_MAX_URL);
+    if g.kind != ipc::IPC_K_REQUEST_NAVIGATE || !ipc::ipc_done(&g) || url != "http://x.test/" {
+        println!("selftest input click kind={} url=[{}]", g.kind, url);
+        return false;
+    }
+    let _c = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_input(3, 0, 700, 500, 0), false);
+    let mut h = proc_st_wait(&mut *x, &*pt, s, ipc::IPC_K_CURSOR_CHANGED, 3000);
+    let hand2 = ipc::ipc_get_u8(&mut h);
+    let href2 = ipc::ipc_get_str(&mut h, ipc::IPC_MAX_URL);
+    proc_kill(&mut *x, &mut *pt, s);
+    if h.kind != ipc::IPC_K_CURSOR_CHANGED || !ipc::ipc_done(&h) || hand2 != 0 || href2.len() != 0 {
+        println!("selftest input leave kind={} hand={} href=[{}]", h.kind, hand2, href2);
+        return false;
+    }
+    println!("selftest input ok");
+    return true;
+}
+
+// Buoc `find`: 3 chu "ferra" (hoa/thuong) -> FindResult n = 3; chu khong co -> n = 0.
+fn proc_st_find(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, job: i64, exe: &str) -> bool {
+    let s = proc_st_open(&mut *x, &mut *pt, job, exe, 31, "<p>ferra Ferra</p><p>xx FERRA</p>");
+    if s < 0 {
+        println!("selftest find no open");
+        return false;
+    }
+    let _a = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_find_in_page("ferra"), false);
+    let mut f = proc_st_wait(&mut *x, &*pt, s, ipc::IPC_K_FIND_RESULT, 3000);
+    let n = ipc::ipc_get_i32(&mut f);
+    if f.kind != ipc::IPC_K_FIND_RESULT || n != 3 {
+        println!("selftest find kind={} n={}", f.kind, n);
+        return false;
+    }
+    let _b = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_find_in_page("zzz"), false);
+    let mut g = proc_st_wait(&mut *x, &*pt, s, ipc::IPC_K_FIND_RESULT, 3000);
+    let n0 = ipc::ipc_get_i32(&mut g);
+    proc_kill(&mut *x, &mut *pt, s);
+    if g.kind != ipc::IPC_K_FIND_RESULT || n0 != 0 {
+        println!("selftest find none kind={} n={}", g.kind, n0);
+        return false;
+    }
+    println!("selftest find ok");
+    return true;
+}
+
+// Buoc `scroll`: trang cao 4000 px; abs 500 -> scroll_y 500; rel +100 -> 600; abs max -> doc_h - vp_h; abs 0 -> 0.
+fn proc_st_scroll(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, job: i64, exe: &str) -> bool {
+    let s = proc_st_open(&mut *x, &mut *pt, job, exe, 32, "<div style=\"height:4000px\">x</div>");
+    if s < 0 {
+        println!("selftest scroll no open");
+        return false;
+    }
+    let mut out: Vec<i32> = Vec::new();
+    out.push(0);
+    out.push(0);
+    let _a = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_scroll_to(0, 500), false);
+    let r1 = proc_st_wait_scroll(&mut *x, &*pt, s, 500, 3000, &mut out);
+    let _b = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_scroll_to(1, 100), false);
+    let r2 = proc_st_wait_scroll(&mut *x, &*pt, s, 600, 3000, &mut out);
+    let _c = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_scroll_to(0, 2147483647), false);
+    let r3 = proc_st_wait_scroll(&mut *x, &*pt, s, -2, 3000, &mut out);
+    // khung dau sau lenh cuoi co the la khung 600 cu: doc den khi dung vi tri cuoi
+    let mut last = r3;
+    let mut tries = 0;
+    while last != out[0] - out[1] && tries < 20 {
+        last = proc_st_wait_scroll(&mut *x, &*pt, s, -2, 500, &mut out);
+        tries += 1;
+    }
+    let _d = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_scroll_to(0, 0), false);
+    let r4 = proc_st_wait_scroll(&mut *x, &*pt, s, 0, 3000, &mut out);
+    proc_kill(&mut *x, &mut *pt, s);
+    println!("selftest scroll r1={} r2={} end={} doc_h={} vp_h={} r4={}", r1, r2, last, out[0], out[1], r4);
+    if r1 != 500 || r2 != 600 || r4 != 0 || out[0] <= out[1] || last != out[0] - out[1] {
+        return false;
+    }
+    println!("selftest scroll ok");
+    return true;
+}
+
 pub fn proc_selftest() {
     let api = win32::win_bootstrap();
     if api.error.len() > 0 {
@@ -764,6 +913,16 @@ pub fn proc_selftest() {
     }
     if !proc_st_render(&mut x, &mut pt, job, &exe, 22, "nav-html", "https://a.test/", "<title>t</title><p>x</p>", 2, "t", false, false, f_op, f_pm) {
         return proc_st_fail(&mut x, &mut pt, job, "nav-html");
+    }
+    // 7c input / find / scroll (PLAN 1.9)
+    if !proc_st_input(&mut x, &mut pt, job, &exe) {
+        return proc_st_fail(&mut x, &mut pt, job, "input");
+    }
+    if !proc_st_find(&mut x, &mut pt, job, &exe) {
+        return proc_st_fail(&mut x, &mut pt, job, "find");
+    }
+    if !proc_st_scroll(&mut x, &mut pt, job, &exe) {
+        return proc_st_fail(&mut x, &mut pt, job, "scroll");
     }
 
     // 8 job: dong handle job thi renderer thoat <= 1 s
