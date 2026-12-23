@@ -120,6 +120,14 @@ fn h_spare_ensure(hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin
     }
 }
 
+// Ong gay co the toi truoc khi handle tien trinh signal: cho toi da 20 ms, chi khi crash (PLAN 1.15).
+fn h_dead_code(x: &mut ipcwin::IpcApi, pt: &proc::ProcTable, slot: i32) -> i64 {
+    let c = proc::proc_poll_exit(&mut *x, pt, slot);
+    if c != -1 { return c; }
+    let _w = win32::win_call2(x.wait_single, pt.hproc[slot], 20);
+    return proc::proc_poll_exit(&mut *x, pt, slot); // van -1 thi log code=-1; proc_kill don
+}
+
 fn h_proc_dead(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &mut ipcwin::IpcApi, slot: i32, code: i64) {
     let (t, role) = h_role_of(&*hs, slot);
     let rid = pt.rid[slot];
@@ -138,8 +146,8 @@ fn h_proc_dead(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x
             hs.prev[t] = -1;
         }
         if t == sh.active {
-            // ponytail: sad-tab la dong trang thai; nang cap: ve nut Tai lai (1.15).
-            sh.status = format!("Renderer exited (code {}). Press F5 to reload.", code);
+            sh.status = String::from("Tab crashed");
+            sh.load_pct = 100;
             sh.load_ms = 0;
         }
     } else if role == 2 {
@@ -908,6 +916,8 @@ fn h_compose(sh: &mut Shell, hs: &BrowserHost, pt: &proc::ProcTable, x: &ipcwin:
         let max_h = if cy0 + sh.vp_h < sh.fb_h { cy0 + sh.vp_h } else { sh.fb_h };
         ipcwin::shm_copy_rows(x, base, pt.fr_w[src], pt.fr_h[src], dst, sh.fb_w, cy0, sh.vp_w, max_h);
         doc_h = pt.fr_doc_h[src];
+    } else if hs.crashed[a] && hs.act[a] < 0 {
+        sh_draw_sad_tab(&mut *sh, font, hs.crash_count[a] >= CRASH_MAX);
     } else {
         let lvw = sh_lvw(&*sh);
         let lvh = sh_lvh(&*sh);
@@ -1210,8 +1220,14 @@ fn h_on_click(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x:
         sh.addr = sh.tab_url[sh.active].clone();
         sh.dirty = true;
     }
+    let a = sh.active;
+    if hs.crashed[a] && hs.act[a] < 0 && cy >= theme::CHROME_H && cy < sh.win_h - theme::STATUS_H {
+        if cx >= 40 && cx < 160 && cy >= theme::CHROME_H + 100 && cy < theme::CHROME_H + 136 {
+            h_reload(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar); // nhu F5; h_navigate chan crash-limit
+        }
+        return true; // click khac tren sad-tab: bo, khong gui Input
+    }
     if cy >= theme::CHROME_H && cy < sh.win_h - theme::STATUS_H {
-        let a = sh.active;
         if cx >= sh.win_w - theme::SCROLL_W {
             // Thanh cuon: cuon ve phia diem bam (so lieu tu khung cuoi cua renderer).
             let lh = sh_lh(&*sh);
@@ -1670,8 +1686,8 @@ fn h_poll_procs(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, 
             n += 1;
             if r.kind == -1 {
                 // ong dong: renderer da chet
-                let c = proc::proc_poll_exit(&mut *x, &*pt, slot);
-                h_proc_dead(&mut *sh, &mut *hs, &mut *pt, &mut *x, slot, if c == -1 { 1 } else { c });
+                let c = h_dead_code(&mut *x, &*pt, slot);
+                h_proc_dead(&mut *sh, &mut *hs, &mut *pt, &mut *x, slot, c);
                 alive = false;
             } else if r.kind < 0 || !h_on_frame(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, slot, &mut r) {
                 println!("ferbrowser: ipc-bad rid={} kind={}", pt.rid[slot], r.kind);
