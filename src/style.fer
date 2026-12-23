@@ -1072,6 +1072,8 @@ pub fn sty_ua_css() -> String {
     byt_push_str(&mut buf, "input[type=hidden] { display: none }\n");
     byt_push_str(&mut buf, "button,input,select,textarea { font-size: 13.33px; color: #000; background-color: #efefef; border: 1px solid #767676; padding: 1px 6px }\n");
     byt_push_str(&mut buf, "input,textarea,select { background-color: #fff }\n");
+    // HTML rendering 15.5.x / Chrome UA: button-like controls size their border box
+    byt_push_str(&mut buf, "button,select,input[type=button],input[type=submit],input[type=reset],input[type=color] { box-sizing: border-box }\n");
     byt_push_str(&mut buf, "input[type=checkbox],input[type=radio] { padding: 0 }\n");
     return byt_to_string(&buf);
 }
