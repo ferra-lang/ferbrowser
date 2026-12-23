@@ -39,6 +39,7 @@ pub struct WebHost {
     ready_state: i32,        // 0 loading, 1 interactive, 2 complete
     errors: Vec<String>,     // uncaught script/listener errors
     nav_url: String,         // pending navigation request, "" none
+    hops: Vec<String>,       // history ops, 4 strings each: kind (1 push, 2 replace, 3 go), delta, url, state JSON (PLAN 1.12)
     tr_log: Vec<String>,     // load diagnostics (cookie writes, nav requests), flushed to the console after load
     tr_cookie_gets: i32,     // document.cookie reads during load
     current_script: i32,     // node id or -1
@@ -323,13 +324,14 @@ pub fn web_host_new() -> WebHost {
     let v_bu_url: Vec<String> = Vec::new();
     let v_bu_blob: Vec<i32> = Vec::new();
     let v_bu_active: Vec<i32> = Vec::new();
+    let v_hops: Vec<String> = Vec::new();
     return WebHost {
         installed: 0, doc: dom_new(),
         client: net_client_blank(),
         url: String::from("about:blank"),
         base_url: String::from("about:blank"),
         vw: 1280.0, vh: 800.0, ready_state: 0,
-        nav_url: String::from(""), tr_log: Vec::new(), tr_cookie_gets: 0,
+        nav_url: String::from(""), hops: v_hops, tr_log: Vec::new(), tr_cookie_gets: 0,
         current_script: -1, ce_pending: -1,
         active_element: -1, scripts_run: 0,
         scripts_failed: 0, scripts_skipped: 0,
@@ -2992,11 +2994,29 @@ pub fn web_host_method(vm: &mut JsVm, code: i32, this_v: &JsVal,
     }
     if this_v.k == 5 && this_v.o == vm.host.obj_history {
         if code == 134 || code == 135 || code == 136 {
-            // No session history stack in this stage.
+            // back/forward/go only queue an op; the embedder owns the
+            // session history and traverses asynchronously (PLAN 1.12).
+            let mut delta = 0;
+            if code == 134 { delta = -1; }
+            if code == 135 { delta = 1; }
+            if code == 136 {
+                let a = js_arg_at(&mut *vm, base, 0, argc);
+                if a.k == 3 { delta = a.n as i32; }
+                if delta < -32 || delta > 32 { return js_undef(); }
+            }
+            vm.host.hops.push(String::from("3"));
+            vm.host.hops.push(format!("{}", delta));
+            vm.host.hops.push(String::from(""));
+            vm.host.hops.push(String::from(""));
             return js_undef();
         }
         if code == 137 || code == 138 {
             let state = js_arg_at(&mut *vm, base, 0, argc);
+            let mut json = String::from("");
+            if state.k == 5 {
+                json = js_json_text(&mut *vm, &state);
+                if vm.flow == JS_F_THROW { return js_undef(); }
+            }
             if state.k == 5 {
                 web_host_set_i32(&mut vm.host, 45, state.o);
                 web_root(&mut *vm, state.o);
@@ -3010,6 +3030,11 @@ pub fn web_host_method(vm: &mut JsVm, code: i32, this_v: &JsVal,
                     web_host_set_string(&mut vm.host, 1, made_url);
                 }
             }
+            vm.host.hops.push(String::from(if code == 137 { "1" } else { "2" }));
+            vm.host.hops.push(String::from("0"));
+            let cur_url = vm.host.url.clone();
+            vm.host.hops.push(cur_url);
+            vm.host.hops.push(json);
             return js_undef();
         }
         return js_undef();
@@ -6317,6 +6342,59 @@ pub fn web_page_take_nav_url(page: &mut WebPage) -> String {
     return url;
 }
 
+// History ops queued by history.pushState/replaceState/back/forward/go,
+// 4 strings per op: kind ("1" push, "2" replace, "3" go), delta, url,
+// state JSON. Taking them clears the queue (PLAN 1.12).
+fn web_host_take_hops(host: &mut WebHost) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < host.hops.len() {
+        out.push(host.hops[i].clone());
+        i += 1;
+    }
+    host.hops.truncate(0);
+    return out;
+}
+
+pub fn web_page_take_history_ops(page: &mut WebPage) -> Vec<String> {
+    return web_host_take_hops(&mut page.vm.host);
+}
+
+// The embedder moved session history to an entry of this document: set the
+// location url and history.state (JSON, "" = null).
+// ponytail: state is JSON, not structured clone (loses Date/Map/undefined);
+// upgrade: structured-clone codec in ipc.fer.
+pub fn web_page_set_history(page: &mut WebPage, url: &str, state: &str) {
+    web_host_set_string(&mut page.vm.host, 1, String::from(url));
+    let mut set = false;
+    if state.len() > 0 {
+        let v = js_json_value(&mut page.vm, state);
+        if v.k == 5 {
+            web_host_set_i32(&mut page.vm.host, 45, v.o);
+            web_root(&mut page.vm, v.o);
+            set = true;
+        }
+    }
+    if !set {
+        web_host_set_i32(&mut page.vm.host, 45, -1);
+    }
+}
+
+// Fire `popstate` at window with the current history.state. No timer pump:
+// the renderer pumps timers in its own loop.
+pub fn web_page_popstate(page: &mut WebPage) {
+    let ev = web_make_event(&mut page.vm, "popstate", false, false, true);
+    let mut st = js_null();
+    if page.vm.host.history_state >= 0 {
+        st = js_objv(page.vm.host.history_state);
+    }
+    web_value(&mut page.vm, ev, "state", &st);
+    let _ok = web_dispatch_event(&mut page.vm, -2, ev);
+    web_drain_microtasks(&mut page.vm);
+    web_mo_deliver(&mut page.vm);
+    web_drain_microtasks(&mut page.vm);
+}
+
 // Cookie log (url, header xen ke) cua trang; lay xong thi xoa. Renderer gui thanh CookiesChanged.
 pub fn web_page_take_cookie_log(page: &mut WebPage) -> Vec<String> {
     return web_host_take_cookie_log(&mut page.vm.host);
@@ -6653,6 +6731,37 @@ fn web_events_capture_bubble_and_activation() {
     assert_eq!(form, "submitted");
     assert_eq!(page.vm.host.nav_url,
                "https://example.test/search?q=ferra");
+}
+
+#[test]
+fn web_history_ops() {
+    let mut page = web_test_page("<body></body>");
+    assert_eq!(web_test_eval(&mut page, "history.pushState({k: 1}, '', '/a'); history.replaceState(null, '', '/b'); history.back(); history.go(2); history.go(99); 'ok'"), "ok");
+    let ops = web_page_take_history_ops(&mut page);
+    assert_eq!(ops.len(), 16);
+    assert_eq!(ops[0], "1");
+    assert_eq!(ops[2], "https://example.test/a");
+    assert_eq!(ops[3], "{\"k\":1}");
+    assert_eq!(ops[4], "2");
+    assert_eq!(ops[6], "https://example.test/b");
+    assert_eq!(ops[7], "");
+    assert_eq!(ops[8], "3");
+    assert_eq!(ops[9], "-1");
+    assert_eq!(ops[12], "3");
+    assert_eq!(ops[13], "2");
+    assert_eq!(web_page_take_history_ops(&mut page).len(), 0);
+    // circular state throws, no op queued
+    let thrown = web_test_eval(&mut page, "var c = {}; c.me = c; var r = 'no'; try { history.pushState(c, ''); } catch (e) { r = 'threw'; } r");
+    assert_eq!(thrown, "threw");
+    assert_eq!(web_page_take_history_ops(&mut page).len(), 0);
+    web_test_eval(&mut page, "window.addEventListener('popstate', function (e) { window.__p = JSON.stringify(e.state) + ' ' + location.href; }); 'ok'");
+    web_page_set_history(&mut page, "https://example.test/z", "{\"k\":2}");
+    web_page_popstate(&mut page);
+    assert_eq!(web_test_eval(&mut page, "window.__p"), "{\"k\":2} https://example.test/z");
+    assert_eq!(web_test_eval(&mut page, "JSON.stringify(history.state)"), "{\"k\":2}");
+    web_page_set_history(&mut page, "https://example.test/y", "");
+    web_page_popstate(&mut page);
+    assert_eq!(web_test_eval(&mut page, "window.__p"), "null https://example.test/y");
 }
 
 #[test]
