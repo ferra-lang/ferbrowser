@@ -145,16 +145,28 @@ Không có hạng mục nào chặn đợt 1: mọi thứ đều đi được qu
 
 ## (c) Lộ trình
 
-Đo bằng `sh_log_t` (đã có, ví dụ `"load-start"`), cộng các mốc mới: `nav-commit`, `first-paint`, `first-contentful-paint`, `load`. Máy chuẩn là NITRO V15, chạy bản release. Trang thử đặt ở `tests/pages/` (đợt 0 tạo). Riêng trang mạng thật dùng corpus trong `docs/CORPUS.md`.
+Đo bằng các mốc `ferbrowser: mark <tên> at=<unix ms> nav=<n>` (đợt 0 thêm: `nav-start`, `nav-commit`, `first-paint`, `first-contentful-paint`, `load`, `stall`, `input-frame`). `sh_log_t` in ms từ lúc chạy nên không so được giữa hai tiến trình. Máy chuẩn là NITRO V15, bản build thường (ferra 4.11.0 không có bản release). Trang thử đặt ở `tests/pages/` (đợt 0 tạo). Riêng trang mạng thật dùng corpus trong `docs/CORPUS.md`.
 
 ### Đợt 0: đo baseline (1–2 ngày)
 - Thêm các mốc log và 5 trang thử:
   - `counter.html`: nút đếm, giữ trạng thái JS;
   - `pushstate.html`;
   - `longscript.html`: `while(true)` sau 2 s;
-  - `crash.html`: gọi native gây panic, chỉ chạy khi có cờ debug;
-  - `slowbody.html`: server cục bộ trả body chậm trong 3 s.
+  - `crash.html`: gọi `console.log('__fbCrash')`, shell panic chỉ khi có `--debug-crash`;
+  - `slowbody.html`: server cục bộ (`tests/pages/slowserver.fer`, Ferra `std::net`) trả body chậm theo `?ms=N`, mặc định 3000.
 - **Cổng**: có bảng baseline cho example.com, Wikipedia "Web_browser", Hacker News và GitHub, gồm thời gian tới khung đầu tiên, tới load, và tổng thời gian UI bị khóa.
+- **Baseline đã đo (2026-12-23, `shell-windows\scripts\fb-measure.ps1 -Runs 5`, trung vị, ngoặc là min–max; chi tiết và cách đọc ở `tests/pages/README.md`):**
+
+| Trang | Khung đầu | Load | UI bị khóa (Σ app thread) |
+|---|---|---|---|
+| example.com | 989 ms (983–1014) | 1075 ms (1062–1120) | 1137 ms |
+| Wikipedia "Web_browser" | 3227 ms (3203–3532) | 8917 ms (8788–9443) | 9777 ms |
+| Hacker News | 2289 ms (2256–2358) | 3581 ms (3372–3636) | 3644 ms |
+| GitHub | 7740 ms (7420–8275) | 18304 ms (18161–19520) | 20790 ms |
+| `slowbody.html?ms=3000` | 3278 ms (3259–3284) | 3299 ms (3285–3307) | 3340 ms |
+| `wiki-slow?ms=5000` | 6655 ms (6584–6827) | 15671 ms (15525–15723) | 16101 ms |
+
+Luồng UI vẫn trả lời WM_NULL trong ≤ 26 ms ở cả 30 run; chỉ app thread bị khóa, và nó bị khóa suốt lúc điều hướng.
 
 ### Đợt 1: tách tiến trình, IPC, điều hướng pending, session history
 Spec ở phần (d).
