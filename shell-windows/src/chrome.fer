@@ -1612,7 +1612,7 @@ pub fn sh_state_text(sh: &Shell) -> String {
 }
 
 // Session history log (what the newtab "Mở gần đây" list shows).
-pub fn sh_hlog_add(sh: &mut Shell, url: &str) {
+pub fn sh_hlog_add(sh: &mut Shell, url: &str, title: &str) {
     let n = sh.hl_url.len();
     if n > 0 && sh.hl_url[n - 1] == url.clone() {
         return;
@@ -1624,7 +1624,7 @@ pub fn sh_hlog_add(sh: &mut Shell, url: &str) {
         sh.hl_wall.remove(0);
     }
     sh.hl_url.push(url.clone());
-    sh.hl_title.push(sh.tab_title[sh.active].clone());
+    sh.hl_title.push(title.clone());
     sh.hl_tick.push(win32::win_call0(sh.api.get_tick_count64));
     let wall = sh_wall_now(&mut *sh);
     sh.hl_wall.push(wall);

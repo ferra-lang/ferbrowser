@@ -194,12 +194,19 @@ fn h_jar_text(jar: &ferbrowser::net::CookieJar) -> String {
 // ---- cho phep dieu huong do trang yeu cau -------------------------------
 
 fn h_nav_allowed(sh: &Shell, t: i32, url: &str) -> bool {
-    // Cung quy tac sh_nav_blocked cu: trang web khong mo duoc fer:.
-    if sh_nav_blocked(true, &sh.tab_url[t].clone(), url) {
-        return false;
-    }
     let l = ferbrowser::css::css_lower(url);
-    return sh_starts_with(&l, "http://") || sh_starts_with(&l, "https://") || sh_starts_with(&l, "fer:") || sh_starts_with(&l, "about:");
+    let c = ferbrowser::css::css_lower(&sh.tab_url[t].clone());
+    if sh_starts_with(&l, "http://") || sh_starts_with(&l, "https://") || l == "about:blank" {
+        return true;
+    }
+    // fer:, about:, file: chi tu trang cung loai (trang noi bo goi nhau); data:, javascript:, scheme la: chan.
+    if sh_starts_with(&l, "fer:") || sh_starts_with(&l, "about:") {
+        return sh_starts_with(&c, "fer://") || sh_starts_with(&c, "about:");
+    }
+    if sh_starts_with(&l, "file:") {
+        return sh_starts_with(&c, "file:");
+    }
+    return false;
 }
 
 // ---- dieu huong: pending -> commit ---------------------------------------
@@ -383,9 +390,8 @@ fn h_commit(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &
         sh.dirty = true;
     }
     if kind <= NAV_REPLACE && (m.flags & 1) == 0 && !sh_starts_with(&m.url, "fer://") && !sh_starts_with(&m.url, "about:") && !sh_is_newtab(&m.url) {
-        if t == sh.active {
-            sh_hlog_add(&mut *sh, &m.url);
-        }
+        let hl_title = sh.tab_title[t].clone();
+        sh_hlog_add(&mut *sh, &m.url, &hl_title);
     }
 }
 
@@ -1328,6 +1334,10 @@ fn h_on_key(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, x: &
             return true;
         }
     }
+    if vk == VK_ESCAPE && (hs.pend[a] >= 0 || hs.load_nav[a] != 0) {
+        h_stop(&mut *sh, &mut *hs, &mut *pt, &mut *x, a);
+        return true;
+    }
     let lhv = sh_lh(&*sh);
     if vk == VK_NEXT || vk == VK_SPACE {
         h_to_act(&*hs, &mut *pt, &mut *x, a, &ipc::ipc_enc_scroll_to(1, lhv - 48), false);
@@ -1621,6 +1631,19 @@ fn h_poll_procs(sh: &mut Shell, hs: &mut BrowserHost, pt: &mut proc::ProcTable, 
         if alive {
             let c = proc::proc_poll_exit(&mut *x, &*pt, slot);
             if c != -1 {
+                // K29: doc not khung con trong ong (NavCommitted/CookiesChanged ghi ngay truoc khi chet).
+                let mut m = 0;
+                while m < 256 && pt.state[slot] != proc::PS_FREE {
+                    let mut r = ipcwin::ipc_try_read_frame(&mut *x, pt.from[slot]);
+                    if r.kind <= 0 {
+                        break;
+                    }
+                    m += 1;
+                    if !h_on_frame(&mut *sh, &mut *hs, &mut *pt, &mut *x, &mut *hist, &mut *jar, slot, &mut r) {
+                        println!("ferbrowser: ipc-bad rid={} kind={}", pt.rid[slot], r.kind);
+                        break;
+                    }
+                }
                 h_proc_dead(&mut *sh, &mut *hs, &mut *pt, &mut *x, slot, c);
             }
         }
@@ -1786,6 +1809,11 @@ pub fn host_main(shared: i64) -> i32 {
             if win32::win_apps_dark(&sh.api) != sh.sys_dark {
                 sh_apply_theme(&mut sh);
             }
+        }
+        let ta = sh.active;
+        if (hs.pend[ta] >= 0 || hs.load_nav[ta] != 0) && tick - hs.spin_at >= 110 {
+            hs.spin_at = tick;
+            sh.dirty = true;
         }
         if sh.addr_focus {
             let on = (tick / 530) % 2 == 0;
