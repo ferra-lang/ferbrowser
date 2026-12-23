@@ -1,6 +1,770 @@
-// renderer — khung tien trinh renderer (PLAN 1.5). Chua co engine: chi
-// Ready, Ping -> Pong, kind -1 thi thoat. 1.8 them Navigate/paint.
+// renderer — tien trinh renderer: nhan Navigate, tai trang, ve, gui khung (PLAN 1.5, 1.8).
+// Ready, Ping -> Pong, Navigate/SetViewport/Stop/Cookie/DumpDom; input/find o 1.9.
 // Khong goi nguoc main.fer (R6).
+
+// ---- trang + ve (chuyen tu main.fer, PLAN 1.8 buoc 1) ----
+
+pub struct Page {
+    wp: ferbrowser::webhost::WebPage,
+    cs: ferbrowser::style::ComputedStyles,
+    lay: ferbrowser::layout::Layout,
+    dl: ferbrowser::paint::DisplayList,
+    canvas: i64,
+    page_h: i32,
+    px: Vec<u32>, // cached viewport raster, vp_w x vp_h XRGB
+    px_scroll: i32, // scroll offset px was rastered at
+    mutations: i32,
+    focus: i32, // page text input receiving typing (-1 none)
+}
+
+pub fn sh_page_blank(vp_w: i32, vp_h: i32) -> Page {
+    let wp = ferbrowser::webhost::web_page_from_html(
+        "",
+        "about:blank",
+        vp_w as f64,
+        vp_h as f64,
+        0,
+    );
+    let doc = ferbrowser::parser::html_parse("");
+    let cs = ferbrowser::style::sty_compute(
+        &doc,
+        vp_w as f64,
+        vp_h as f64,
+    );
+    let lay = ferbrowser::layout::lay_new(
+        doc.kinds.len(),
+        vp_w as f64,
+        vp_h as f64,
+    );
+    let dl = ferbrowser::paint::pai_build(&doc, &cs, &lay);
+    let px: Vec<u32> = Vec::new();
+    return Page {
+        wp: wp,
+        cs: cs,
+        lay: lay,
+        dl: dl,
+        canvas: ferbrowser::css::css_pack_color(255, 255, 255, 255),
+        page_h: vp_h,
+        px: px,
+        px_scroll: 0,
+        mutations: -1,
+        focus: -1,
+    };
+}
+
+// True when the display list has text (kind 1) or an image placeholder (kind 2).
+// ponytail: ignores whether the item is inside the viewport; upgrade: filter y < scroll + vp_h.
+pub fn sh_has_content(page: &Page) -> bool {
+    let mut i = 0;
+    while i < page.dl.kind.len() {
+        if page.dl.kind[i] == 1 || page.dl.kind[i] == 2 {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn sh_raster(
+    sh: &Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    scroll: i32,
+) {
+    let empty: Vec<u32> = Vec::new();
+    page.px = empty;
+    if sh_ez(sh) == 100 {
+        page.px = ferbrowser::paint::pai_raster_packed_images(
+            &page.wp.vm.host.doc,
+            &page.cs,
+            font,
+            &page.dl,
+            sh.vp_w,
+            sh.vp_h,
+            scroll as f64,
+            page.canvas,
+            &page.wp.images,
+        );
+    } else {
+        let lw = sh_lw(sh);
+        let lh = sh_lh(sh);
+        let big = ferbrowser::paint::pai_raster_packed_images(
+            &page.wp.vm.host.doc,
+            &page.cs,
+            font,
+            &page.dl,
+            lw,
+            lh,
+            scroll as f64,
+            page.canvas,
+            &page.wp.images,
+        );
+        page.px = sh_scale(&big, lw, lh, sh.vp_w, sh.vp_h, sh_ez(sh));
+    }
+    page.px_scroll = scroll;
+    // Glyph bitmaps asked for while painting are rasterized now (GDI), then
+    // the viewport is painted again with them (one extra pass, once).
+    if ferbrowser::font::fnt_ext_pending(font) > 0 {
+        let _f = sysfont::sf_fill_pending(&sh.api, font);
+        sh_raster(sh, &mut *page, font, scroll);
+    }
+}
+
+// Scroll without rastering the whole viewport again: shift the
+// cached bitmap by the scroll delta in place and raster only the
+// strip that scrolled into view (rows are independent, so a strip
+// drawn on its own is identical to the same rows of a full
+// raster). Falls back to a full raster when there is no cache of
+// the current size or the jump is a viewport or more.
+pub fn sh_raster_scroll(
+    sh: &Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    scroll: i32,
+) {
+    let w = sh.vp_w;
+    let h = sh.vp_h;
+    let d = scroll - page.px_scroll;
+    let adel = if d < 0 { 0 - d } else { d };
+    if sh_ez(sh) != 100 || page.px.len() != w * h || adel == 0 || adel >= h {
+        sh_raster(sh, &mut *page, font, scroll);
+        return;
+    }
+    let keep = h - adel;
+    if d > 0 {
+        // Content moves up: row r <- row r + d.
+        let mut i = 0;
+        let n = keep * w;
+        let off = adel * w;
+        while i < n {
+            page.px[i] = page.px[i + off];
+            i += 1;
+        }
+    } else {
+        // Content moves down: row r + a <- row r (copy backwards).
+        let mut i = keep * w;
+        let off = adel * w;
+        while i > 0 {
+            i -= 1;
+            page.px[i + off] = page.px[i];
+        }
+    }
+    // Exposed strip: bottom rows when scrolling down, top rows up.
+    let strip_top = if d > 0 { scroll + keep } else { scroll };
+    let dst_row = if d > 0 { keep } else { 0 };
+    let strip = ferbrowser::paint::pai_raster_packed_images(
+        &page.wp.vm.host.doc,
+        &page.cs,
+        font,
+        &page.dl,
+        w,
+        adel,
+        strip_top as f64,
+        page.canvas,
+        &page.wp.images,
+    );
+    if ferbrowser::font::fnt_ext_pending(font) > 0 {
+        let _f = sysfont::sf_fill_pending(&sh.api, font);
+        sh_raster(sh, &mut *page, font, scroll);
+        return;
+    }
+    let mut j = 0;
+    let n = adel * w;
+    let base = dst_row * w;
+    while j < n {
+        page.px[base + j] = strip[j];
+        j += 1;
+    }
+    page.px_scroll = scroll;
+}
+
+// Cascade/layout/paint the live page's current DOM and
+// raster the viewport at the active tab's scroll.
+pub fn sh_render_active(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+) {
+    let t = sh.active;
+    // Glyphs outside the atlas come from the OS fonts (src/sysfont.fer).
+    let missing = ferbrowser::webhost::web_page_missing_cps(&page.wp, font, 128);
+    sysfont::sf_fill(&sh.api, font, &missing);
+    if ferbrowser::font::fnt_ext_nearly_full(font) {
+        ferbrowser::font::fnt_ext_reset(font);
+        sh_gdi_prefill(&*sh, font);
+    }
+    let (canvas0, page_h0) = ferbrowser::webhost::web_page_render_parts(
+        &mut page.wp,
+        font,
+        sh_lw(&*sh) as f64,
+        sh_lh(&*sh) as f64,
+        &mut page.cs,
+        &mut page.lay,
+        &mut page.dl,
+    );
+    let mut canvas = canvas0;
+    let mut page_h = page_h0;
+    // Advances the layout asked for are measured now; lay out again with
+    // them (new characters only, so at most a few passes).
+    let mut pass = 0;
+    while pass < 3 && ferbrowser::font::fnt_ext_pending(font) > 0 {
+        let _f = sysfont::sf_fill_pending(&sh.api, font);
+        let (c2, h2) = ferbrowser::webhost::web_page_render_parts(
+            &mut page.wp,
+            font,
+            sh_lw(&*sh) as f64,
+            sh_lh(&*sh) as f64,
+            &mut page.cs,
+            &mut page.lay,
+            &mut page.dl,
+        );
+        canvas = c2;
+        page_h = h2;
+        pass += 1;
+    }
+    page.canvas = canvas;
+    page.page_h = page_h;
+    page.mutations = ferbrowser::webhost::web_page_mutations(&page.wp);
+    let title = ferbrowser::webhost::web_page_title(&page.wp);
+    if title.len() > 0 {
+        sh.tab_title[t] = title;
+    } else {
+        sh.tab_title[t] = sh.tab_url[t].clone();
+    }
+    let max_scroll = page.page_h - sh_lh(&*sh);
+    if sh.tab_scroll[t] > max_scroll {
+        sh.tab_scroll[t] = max_scroll;
+    }
+    if sh.tab_scroll[t] < 0 {
+        sh.tab_scroll[t] = 0;
+    }
+    sh_raster(&*sh, &mut *page, font, sh.tab_scroll[t]);
+    sh.dirty = true;
+}
+
+pub fn sh_load_status(page: &Page, base: &str) -> String {
+    let mut st = base.clone();
+    if page.wp.css_fetched + page.wp.css_failed > 0 {
+        st.push_str(" - css ");
+        st.push_str(&sh_i32_string(page.wp.css_fetched));
+        st.push_str("/");
+        st.push_str(
+            &sh_i32_string(
+                page.wp.css_fetched + page.wp.css_failed,
+            ),
+        );
+    }
+    if page.wp.img_fetched + page.wp.img_failed > 0 {
+        st.push_str(" - img ");
+        st.push_str(&sh_i32_string(page.wp.img_decoded));
+        st.push_str("/");
+        st.push_str(
+            &sh_i32_string(
+                page.wp.img_fetched + page.wp.img_failed,
+            ),
+        );
+    }
+    st.push_str(" - js ");
+    st.push_str(&sh_i32_string(page.wp.vm.host.scripts_run));
+    st.push_str(" run");
+    if page.wp.vm.host.scripts_failed > 0 {
+        st.push_str(", ");
+        st.push_str(
+            &sh_i32_string(
+                page.wp.vm.host.scripts_failed,
+            ),
+        );
+        st.push_str(" failed");
+    }
+    if page.wp.challenge.len() > 0 {
+        st.push_str(" - challenge page (solve it here)");
+    }
+    if page.wp.mixed_blocked > 0 {
+        st.push_str(" - mixed content blocked ");
+        st.push_str(&sh_i32_string(page.wp.mixed_blocked));
+    }
+    return st;
+}
+
+// crash_ok (--debug-crash only): a console line containing __fbCrash panics the shell, so tests can crash it.
+// ponytail: console string instead of a native JS function; upgrade: a builtin once the shell can register one.
+pub fn sh_print_console(page: &mut Page, crash_ok: bool) {
+    let lines = ferbrowser::webhost::web_page_console_drain(&mut page.wp);
+    let mut i = 0;
+    while i < lines.len() {
+        println!("ferbrowser: console: {}", lines[i].clone());
+        if crash_ok && ferbrowser::css::css_find(&lines[i], "__fbCrash", 0) >= 0 {
+            panic!("ferbrowser: debug crash");
+        }
+        i += 1;
+    }
+}
+
+pub fn sh_scroll_to(
+    sh: &mut Shell,
+    page: &mut Page,
+    font: &ferbrowser::font::Font,
+    y: i32,
+) {
+    let max_scroll = page.page_h - sh_lh(&*sh);
+    let mut v = y;
+    if v > max_scroll {
+        v = max_scroll;
+    }
+    if v < 0 {
+        v = 0;
+    }
+    if v != sh.tab_scroll[sh.active] {
+        sh.tab_scroll[sh.active] = v;
+        let t_raster = std::time::unix_now_millis();
+        sh_raster_scroll(&*sh, &mut *page, font, v);
+        println!(
+            "ferbrowser: scroll y={} raster_ms={}",
+            v,
+            std::time::unix_now_millis() - t_raster,
+        );
+        sh.dirty = true;
+    }
+}
+
+// ---- hit testing + link clicks ------------------------------------
+
+pub fn sh_element_ancestor(page: &Page, node: i32) -> i32 {
+    let mut n = node;
+    let mut depth = 0;
+    while n >= 0 && depth < 64 {
+        if ferbrowser::webhost::web_page_node_kind(&page.wp, n) == 2 {
+            return n;
+        }
+        n = ferbrowser::webhost::web_page_node_parent(&page.wp, n);
+        depth += 1;
+    }
+    return -1;
+}
+
+// DOM element under viewport point (x, y), or -1. Text
+// runs first (inline content), then the smallest
+// containing box.
+pub fn sh_node_at(page: &Page, x: i32, y: i32, scroll: i32) -> i32 {
+    let doc_y = (y + scroll) as f64;
+    let fx = x as f64;
+    let mut r = 0;
+    while r < page.lay.run_node.len() {
+        let node = page.lay.run_node[r];
+        if node >= 0 && node < page.cs.font_size.len() {
+            let fs = page.cs.font_size[node];
+            if fx >= page.lay.run_x[r] && fx <= page.lay.run_x[r] + page.lay.run_w[r] && doc_y >= page.lay.run_y[r] - fs && doc_y <= page.lay.run_y[r] + fs * 0.35 {
+                let el = sh_element_ancestor(page, node);
+                if el >= 0 {
+                    return el;
+                }
+            }
+        }
+        r += 1;
+    }
+    let mut best = -1;
+    let mut best_area = 0.0;
+    let mut b = 0;
+    while b < page.lay.node.len() {
+        if page.lay.kind[b] != 9 {
+            let node = page.lay.node[b];
+            if node >= 0 && fx >= page.lay.x[b] && fx <= page.lay.x[b] + page.lay.w[b] && doc_y >= page.lay.y[b] && doc_y <= page.lay.y[b] + page.lay.h[b] {
+                let area = page.lay.w[b] * page.lay.h[b];
+                if best < 0 || area <= best_area {
+                    let el = sh_element_ancestor(page, node);
+                    if el >= 0 {
+                        best = el;
+                        best_area = area;
+                    }
+                }
+            }
+        }
+        b += 1;
+    }
+    return best;
+}
+
+pub fn sh_ancestor_href(page: &Page, node: i32) -> String {
+    let mut n = node;
+    let mut depth = 0;
+    while n >= 0 && depth < 64 {
+        if ferbrowser::webhost::web_page_node_name(&page.wp, n) == "a" {
+            let href = ferbrowser::webhost::web_page_node_attr(
+                &page.wp,
+                n,
+                "href",
+            );
+            if href.len() > 0 {
+                return href;
+            }
+        }
+        n = ferbrowser::webhost::web_page_node_parent(&page.wp, n);
+        depth += 1;
+    }
+    return String::from("");
+}
+
+pub fn sh_link_at(sh: &Shell, page: &Page, x: i32, y: i32) -> String {
+    let node = sh_node_at(page, x * 100 / sh.zoom, y * 100 / sh.zoom, sh.tab_scroll[sh.active]);
+    if node < 0 {
+        return String::from("");
+    }
+    return sh_ancestor_href(page, node);
+}
+
+pub fn sh_find_run(sh: &mut Shell, page: &Page, font: &ferbrowser::font::Font) {
+    sh.find_x = Vec::new();
+    sh.find_y = Vec::new();
+    sh.find_w = Vec::new();
+    sh.find_h = Vec::new();
+    sh.find_cur = 0;
+    sh.dirty = true;
+    let ql = sh.find_q.len();
+    if ql == 0 {
+        return;
+    }
+    let q = ferbrowser::bytes::byt_lower_substr(&sh.find_q, 0, ql);
+    let mut i = 0;
+    while i < page.dl.kind.len() && sh.find_x.len() < FIND_MAX {
+        if page.dl.kind[i] == 1 {
+            let t = page.dl.text[i].clone();
+            if t.len() >= ql {
+                let node = page.dl.node[i];
+                let fs = page.cs.font_size[node];
+                let weight = page.cs.font_weight[node];
+                let mono = ferbrowser::font::fnt_face(font, &page.cs.font_family[node].clone());
+                let mut p = 0;
+                while p + ql <= t.len() && sh.find_x.len() < FIND_MAX {
+                    if ferbrowser::bytes::byt_match_ci(&t, p, &q) {
+                        let pre = ferbrowser::bytes::byt_substr(&t, 0, p);
+                        let mid = ferbrowser::bytes::byt_substr(&t, p, p + ql);
+                        let pw = ferbrowser::font::fnt_measure(font, &pre, fs, weight, mono);
+                        let mw = ferbrowser::font::fnt_measure(font, &mid, fs, weight, mono);
+                        sh.find_x.push(page.dl.x[i] + pw);
+                        sh.find_y.push(page.dl.y[i] - fs * 0.85);
+                        sh.find_w.push(mw);
+                        sh.find_h.push(fs * 1.15);
+                        p += ql;
+                    } else {
+                        p += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+// ---- trang thai + vong chinh renderer (PLAN 1.8) --------------------
+// Quy tuoc R1: scalar o struct ngoai cung (`rv`), Shell/Page truyen &mut mot cap.
+
+pub struct RView {
+    rid: i32,
+    pid: i32,
+    nav_id: i32,
+    restore_y: i32,
+    shm_gen: i32,
+    shm_cap: i32,
+    buf: i32,
+    inp: i64,
+    outp: i64,
+    shm_h: i64,
+    shm_addr: i64,
+    last_present: i64,
+    committed: bool,
+    stop: bool,
+    crash_ok: bool,
+    dirty: bool,
+    dead: bool,
+    user_scrolled: bool,
+    hand: bool,
+    last_title: String,
+    last_href: String,
+    jar_text: String,
+}
+
+// ferbrowser[r<rid>]: mark <label> at=<now> nav=<nav_id> <extra> (R4)
+fn r_mark(rv: &RView, label: &str, extra: &str) {
+    println!("ferbrowser[r{}]: mark {} at={} nav={} {}", rv.rid, label, std::time::unix_now_millis(), rv.nav_id, extra);
+}
+
+fn r_send(x: &mut ipcwin::IpcApi, rv: &mut RView, frame: &Vec<u8>) {
+    if rv.dead {
+        return;
+    }
+    if !ipcwin::ipc_write_frame(&mut *x, rv.outp, frame) {
+        rv.dead = true;
+    }
+}
+
+fn r_present(x: &mut ipcwin::IpcApi, rv: &mut RView, sh: &mut Shell, page: &Page) {
+    if !rv.committed || rv.dead {
+        return;
+    }
+    let need = ipcwin::shm_cap_for(sh.vp_w, sh.vp_h);
+    if need < 0 {
+        println!("ferbrowser[r{}]: present-too-big {}x{}", rv.rid, sh.vp_w, sh.vp_h);
+        return;
+    }
+    if rv.shm_cap < need {
+        rv.shm_gen += 1;
+        let nm = ipcwin::shm_name(rv.pid, rv.shm_gen);
+        let (hmap, addr) = ipcwin::shm_create(&mut *x, &nm, need);
+        if hmap == 0 {
+            println!("ferbrowser[r{}]: shm-create failed {}", rv.rid, nm);
+            return;
+        }
+        let old_h = rv.shm_h;
+        let old_a = rv.shm_addr;
+        rv.shm_h = hmap;
+        rv.shm_addr = addr;
+        rv.shm_cap = need;
+        r_send(&mut *x, &mut *rv, &ipc::ipc_enc_shm_replaced(&nm, need));
+        // browser giu handle rieng, nen dong mapping cu o day an toan
+        ipcwin::shm_close(&*x, old_h, old_a);
+        rv.buf = 0;
+    }
+    if !ipcwin::shm_put_px(rv.shm_addr, rv.shm_cap, rv.buf, &page.px, sh.vp_w, sh.vp_h) {
+        println!("ferbrowser[r{}]: present put_px failed px={} vp={}x{}", rv.rid, page.px.len(), sh.vp_w, sh.vp_h);
+        return;
+    }
+    let mut fl = rv.buf;
+    if sh_has_content(page) {
+        fl += 2;
+    }
+    r_send(&mut *x, &mut *rv, &ipc::ipc_enc_frame_presented(fl, sh.vp_w, sh.vp_h, sh.tab_scroll[0], page.page_h));
+    rv.buf = 1 - rv.buf;
+    rv.dirty = false;
+    rv.last_present = std::time::unix_now_millis();
+}
+
+// Goi sau moi cho JS co the da chay.
+fn r_after_js(x: &mut ipcwin::IpcApi, rv: &mut RView, sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font) {
+    sh_print_console(&mut *page, rv.crash_ok);
+    // cookie: url, header xen ke; lo <= IPC_MAX_COOKIES cap
+    let log = ferbrowser::webhost::web_page_take_cookie_log(&mut page.wp);
+    let mut i = 0;
+    while i < log.len() {
+        let mut urls: Vec<String> = Vec::new();
+        let mut hdrs: Vec<String> = Vec::new();
+        while i + 1 < log.len() && (urls.len() as i32) < ipc::IPC_MAX_COOKIES {
+            urls.push(log[i].clone());
+            hdrs.push(log[i + 1].clone());
+            i += 2;
+        }
+        if urls.len() == 0 {
+            i = log.len();
+        } else {
+            r_send(&mut *x, &mut *rv, &ipc::ipc_enc_cookies_changed(&urls, &hdrs));
+        }
+    }
+    // history: 4 chuoi moi op: kind, delta, url, state
+    let ops = ferbrowser::webhost::web_page_take_history_ops(&mut page.wp);
+    let mut k = 0;
+    while k + 3 < ops.len() {
+        let kind = persist::ps_parse_num(&ops[k]) as i32;
+        if kind == 3 {
+            let neg = ops[k + 1].len() > 0 && ops[k + 1][0] == 45;
+            let mut d = 0;
+            if neg {
+                d = 0 - (persist::ps_parse_num(&ferbrowser::bytes::byt_substr(&ops[k + 1], 1, ops[k + 1].len())) as i32);
+            } else {
+                d = persist::ps_parse_num(&ops[k + 1]) as i32;
+            }
+            r_send(&mut *x, &mut *rv, &ipc::ipc_enc_history_go(d));
+        } else {
+            r_send(&mut *x, &mut *rv, &ipc::ipc_enc_same_doc_nav(kind, &ops[k + 2], &ops[k + 3]));
+        }
+        k += 4;
+    }
+    let nav = ferbrowser::webhost::web_page_take_nav_url(&mut page.wp);
+    if nav.len() > 0 {
+        r_send(&mut *x, &mut *rv, &ipc::ipc_enc_request_navigate(&nav));
+    }
+    if ferbrowser::webhost::web_page_mutations(&page.wp) != page.mutations && rv.committed {
+        sh_render_active(&mut *sh, &mut *page, font);
+        rv.dirty = true;
+    }
+    if rv.committed && sh.tab_title[0] != rv.last_title {
+        rv.last_title = sh.tab_title[0].clone();
+        let lt = rv.last_title.clone();
+        r_send(&mut *x, &mut *rv, &ipc::ipc_enc_title_changed(&lt));
+    }
+}
+
+fn r_drain(x: &mut ipcwin::IpcApi, rv: &mut RView, sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font) {
+    let mut n = 0;
+    while n < 64 {
+        let mut r = ipcwin::ipc_try_read_frame(&mut *x, rv.inp);
+        if r.kind == 0 {
+            return;
+        }
+        if r.kind < 0 {
+            rv.dead = true;
+            return;
+        }
+        r_on_frame(&mut *x, &mut *rv, &mut *sh, &mut *page, font, &mut r);
+        n += 1;
+    }
+}
+
+fn r_navigate(x: &mut ipcwin::IpcApi, rv: &mut RView, sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, m: &ipc::NavigateMsg) {
+    rv.nav_id = m.nav_id;
+    rv.restore_y = m.restore_y;
+    sh.theme_mode = m.flags & 1;
+    sh_apply_theme(&mut *sh);
+    *page = sh_page_blank(sh.vp_w, sh.vp_h);
+    let url = m.url.clone();
+    let mut final_url = url.clone();
+    let mut base_status = String::from("");
+    let mut cflags = 0;
+    let mut net = false;
+    if m.html.len() > 0 {
+        // trang noi bo, host da dung html
+        page.wp = ferbrowser::webhost::web_page_from_html(&m.html, &url, sh_lw(&*sh) as f64, sh_lh(&*sh) as f64, PUMP_MS);
+        if (m.flags & 2) != 0 {
+            ferbrowser::webhost::web_page_load_finish(&mut page.wp, 0);
+        }
+        base_status = String::from("built-in page");
+    } else {
+        net = true;
+        let mut client = ferbrowser::net::net_client_new();
+        client.ca_pem = sh.ca_pem.clone();
+        let mut jar = ferbrowser::net::net_jar_new();
+        let _n = ferbrowser::net::net_jar_load(&mut jar, &rv.jar_text, true, ferbrowser::net::NET_JAR_MAX);
+        ferbrowser::net::net_jar_set_log(&mut jar, true);
+        client.jar = jar;
+        client.profile_dir = String::from("");
+        page.wp = ferbrowser::webhost::web_page_load_early(client, &url, sh_lw(&*sh) as f64, sh_lh(&*sh) as f64);
+        if page.wp.error.len() > 0 {
+            let detail = page.wp.error.clone();
+            println!("ferbrowser[r{}]: load error {}", rv.rid, detail);
+            if sh.ico_key.len() == 0 {
+                sh_icons_load(&mut *sh);
+            }
+            let html = sh_error_page(&*sh, &url, &detail);
+            page.wp = ferbrowser::webhost::web_page_from_html(&html, &url, sh_lw(&*sh) as f64, sh_lh(&*sh) as f64, 0);
+            ferbrowser::webhost::web_page_load_finish(&mut page.wp, 0);
+            base_status = String::from(pages::pg_err_status(pages::pg_err_kind(&detail)));
+            cflags = 1;
+            net = false;
+        } else {
+            if page.wp.final_url.len() > 0 {
+                final_url = page.wp.final_url.clone();
+            }
+            if sh_starts_with(&final_url, "https://") {
+                base_status = String::from("HTTPS ");
+            } else {
+                base_status = String::from("HTTP ");
+            }
+            base_status.push_str(&sh_i32_string(page.wp.status));
+            if page.wp.alpn.len() > 0 {
+                base_status.push_str(" - ALPN ");
+                base_status.push_str(&page.wp.alpn.clone());
+            }
+            if page.wp.redirects > 0 {
+                base_status.push_str(" - ");
+                base_status.push_str(&sh_i32_string(page.wp.redirects));
+                base_status.push_str(" redirects");
+            }
+        }
+    }
+    sh.tab_url[0] = final_url.clone();
+    sh.tab_scroll[0] = 0;
+    if m.state.len() > 0 {
+        ferbrowser::webhost::web_page_set_history(&mut page.wp, &final_url, &m.state);
+    }
+    sh_render_active(&mut *sh, &mut *page, font);
+    r_send(&mut *x, &mut *rv, &ipc::ipc_enc_nav_committed(m.nav_id, cflags, &final_url, &sh.tab_title[0].clone(), &base_status));
+    rv.committed = true;
+    rv.last_title = sh.tab_title[0].clone();
+    if m.restore_y >= 0 {
+        sh_scroll_to(&mut *sh, &mut *page, font, m.restore_y);
+        r_mark(&*rv, "restore", &format!("want={} got={}", m.restore_y, sh.tab_scroll[0]));
+    }
+    r_present(&mut *x, &mut *rv, &mut *sh, &*page);
+    r_after_js(&mut *x, &mut *rv, &mut *sh, &mut *page, font);
+    r_drain(&mut *x, &mut *rv, &mut *sh, &mut *page, font);
+    if net && !rv.stop && !rv.dead {
+        ferbrowser::webhost::web_page_load_images(&mut page.wp);
+        sh_render_active(&mut *sh, &mut *page, font);
+        r_present(&mut *x, &mut *rv, &mut *sh, &*page);
+        r_after_js(&mut *x, &mut *rv, &mut *sh, &mut *page, font);
+        r_drain(&mut *x, &mut *rv, &mut *sh, &mut *page, font);
+    }
+    if net && !rv.stop && !rv.dead {
+        ferbrowser::webhost::web_page_load_scripts(&mut page.wp, PUMP_MS);
+        sh_render_active(&mut *sh, &mut *page, font);
+        if m.restore_y >= 0 && !rv.user_scrolled {
+            sh_scroll_to(&mut *sh, &mut *page, font, m.restore_y);
+            r_mark(&*rv, "restore", &format!("want={} got={}", m.restore_y, sh.tab_scroll[0]));
+        }
+        r_present(&mut *x, &mut *rv, &mut *sh, &*page);
+        r_after_js(&mut *x, &mut *rv, &mut *sh, &mut *page, font);
+    }
+    let lf = ferbrowser::webhost::web_page_load_fired_ms(&page.wp);
+    if lf > 0 {
+        println!("ferbrowser[r{}]: mark load at={} nav={} ", rv.rid, lf, rv.nav_id);
+    } else {
+        r_mark(&*rv, "load", "nofire=1");
+    }
+    let mut st = sh_load_status(&*page, &base_status);
+    if rv.stop {
+        st = String::from("Stopped");
+    }
+    r_send(&mut *x, &mut *rv, &ipc::ipc_enc_load_finished(m.nav_id, &st));
+}
+
+fn r_on_frame(x: &mut ipcwin::IpcApi, rv: &mut RView, sh: &mut Shell, page: &mut Page, font: &ferbrowser::font::Font, r: &mut ipc::IpcIn) {
+    let k = r.kind;
+    if k == ipc::IPC_K_COOKIE_SNAPSHOT {
+        let t = ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_JAR);
+        if ipc::ipc_done(&*r) {
+            rv.jar_text = t;
+        }
+    } else if k == ipc::IPC_K_NAVIGATE {
+        let m = ipc::ipc_dec_navigate(&mut *r);
+        if !ipc::ipc_done(&*r) {
+            println!("ferbrowser[r{}]: bad navigate frame", rv.rid);
+        } else if rv.nav_id == 0 {
+            r_navigate(&mut *x, &mut *rv, &mut *sh, &mut *page, font, &m);
+        } else {
+            println!("ferbrowser[r{}]: second-navigate", rv.rid);
+        }
+    } else if k == ipc::IPC_K_STOP {
+        let id = ipc::ipc_get_i32(&mut *r);
+        if ipc::ipc_done(&*r) && id == rv.nav_id {
+            rv.stop = true;
+        }
+    } else if k == ipc::IPC_K_SET_VIEWPORT {
+        let cw = ipc::ipc_get_i32(&mut *r);
+        let ch = ipc::ipc_get_i32(&mut *r);
+        let sc = ipc::ipc_get_i32(&mut *r);
+        let zoom = ipc::ipc_get_i32(&mut *r);
+        if ipc::ipc_done(&*r) && cw > 0 && ch > 0 && sc > 0 && zoom > 0 {
+            sh.cw = cw;
+            sh.ch = ch;
+            sh.sc = sc;
+            sh.zoom = zoom;
+            sh_set_dims(&mut *sh);
+        }
+        // da commit thi ve lai: 1.9
+    } else if k == ipc::IPC_K_PING {
+        let n = ipc::ipc_get_i32(&mut *r);
+        if ipc::ipc_done(&*r) {
+            r_send(&mut *x, &mut *rv, &ipc::ipc_enc_pong(n));
+        }
+    } else if k == ipc::IPC_K_DUMP_DOM {
+        let p = ipc::ipc_get_str(&mut *r, ipc::IPC_MAX_PATH);
+        if ipc::ipc_done(&*r) && p.len() > 0 {
+            let _w = std::fs::write(&p, &ferbrowser::webhost::web_page_serialize(&page.wp));
+        }
+    } else if k == ipc::IPC_K_INPUT || k == ipc::IPC_K_SCROLL_TO || k == ipc::IPC_K_FIND_IN_PAGE || k == ipc::IPC_K_TRAVERSE_SAME_DOC {
+        // 1.9, 1.12
+    } else {
+        println!("ferbrowser[r{}]: ipc-unknown kind={}", rv.rid, k);
+    }
+}
 
 // "--ten=123" -> 123; arg khac ten, so sai hoac rong -> -1. `name` gom "--" va "=".
 pub fn rd_flag(a: &str, name: &str) -> i64 {
@@ -16,6 +780,7 @@ pub fn renderer_main(args: &Vec<String>) {
     let mut rin: i64 = -1;
     let mut rout: i64 = -1;
     let mut rid: i64 = -1;
+    let mut crash_ok = false;
     let mut ai = 1;
     while ai < args.len() {
         let v1 = rd_flag(&args[ai], "--ipc-in=");
@@ -24,6 +789,7 @@ pub fn renderer_main(args: &Vec<String>) {
         if v1 >= 0 { rin = v1; }
         if v2 >= 0 { rout = v2; }
         if v3 >= 0 { rid = v3; }
+        if args[ai] == "--debug-crash" { crash_ok = true; }
         ai += 1;
     }
     if rin < 0 || rout < 0 || rid < 0 {
@@ -42,27 +808,71 @@ pub fn renderer_main(args: &Vec<String>) {
         return;
     }
     let my_pid = ipcwin::ipc_pid(&x);
+    // Shell la trang thai ve; load_ca = true (renderer tu goi mang)
+    let mut sh = sh_shell_new(api, true);
+    let font = ferbrowser::font::fnt_load_ext(sysfont::sf_alloc(&sh.api, 2097152), 2097152);
+    ferbrowser::font::fnt_ext_set_gdi(&font);
+    sh_gdi_prefill(&sh, &font);
+    sh.tab_count = 1;
+    sh.active = 0;
+    sh_set_dims(&mut sh);
+    let mut page = sh_page_blank(sh.vp_w, sh.vp_h);
+    let mut rv = RView {
+        rid: rid as i32,
+        pid: my_pid,
+        nav_id: 0,
+        restore_y: -1,
+        shm_gen: 0,
+        shm_cap: 0,
+        buf: 0,
+        inp: rin,
+        outp: rout,
+        shm_h: 0,
+        shm_addr: 0,
+        last_present: 0,
+        committed: false,
+        stop: false,
+        crash_ok: crash_ok,
+        dirty: false,
+        dead: false,
+        user_scrolled: false,
+        hand: false,
+        last_title: String::from(""),
+        last_href: String::from(""),
+        jar_text: String::from(""),
+    };
     if !ipcwin::ipc_write_frame(&mut x, rout, &ipc::ipc_enc_ready(my_pid)) {
         println!("ferbrowser[r{}]: ready write failed", rid);
         return;
     }
     println!("ferbrowser[r{}]: renderer-ready boot_ms={}", rid, std::time::unix_now_millis() - t0);
-    let mut run = true;
-    while run {
-        let mut f = ipcwin::ipc_try_read_frame(&mut x, rin);
-        if f.kind == -1 || f.kind == -2 {
-            run = false; // ong dong (browser chet / dong `to`) hoac luong sai
-        } else if f.kind == 0 {
-            let _s = win32::win_call1(x.sleep, 4);
-        } else if f.kind == ipc::IPC_K_PING {
-            let n = ipc::ipc_get_i32(&mut f);
-            if ipc::ipc_done(&f) {
-                if !ipcwin::ipc_write_frame(&mut x, rout, &ipc::ipc_enc_pong(n)) {
-                    run = false;
-                }
+    loop {
+        let mut n = 0;
+        while n < 64 {
+            let mut r = ipcwin::ipc_try_read_frame(&mut x, rv.inp);
+            if r.kind == 0 {
+                break;
             }
+            if r.kind < 0 {
+                return; // ong gay: browser da di
+            }
+            r_on_frame(&mut x, &mut rv, &mut sh, &mut page, &font, &mut r);
+            n += 1;
         }
-        // kind khac: bo qua (1.8 them)
+        if rv.dead {
+            return;
+        }
+        if rv.committed && ferbrowser::webhost::web_page_pending_timers(&page.wp) > 0 {
+            let _p = ferbrowser::webhost::web_page_pump(&mut page.wp, 0);
+            r_after_js(&mut x, &mut rv, &mut sh, &mut page, &font);
+        }
+        let now = std::time::unix_now_millis();
+        if rv.dirty && now - rv.last_present >= 16 {
+            r_present(&mut x, &mut rv, &mut sh, &page);
+        }
+        if n == 0 {
+            let _s = win32::win_call1(x.sleep, 4);
+        }
     }
 }
 

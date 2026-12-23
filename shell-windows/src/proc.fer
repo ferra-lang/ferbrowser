@@ -502,6 +502,120 @@ fn proc_st_fail(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, job: i64, step: &str
     println!("selftest FAIL {}", step);
 }
 
+// Working Set (MB) cua tien trinh pid: OpenProcess(QUERY|VM_READ) + K32GetProcessMemoryInfo; -1 khi loi.
+fn proc_st_ws(x: &mut ipcwin::IpcApi, f_op: i64, f_pm: i64, pid: i32) -> i64 {
+    if f_op == 0 || f_pm == 0 {
+        return -1;
+    }
+    let h = win32::win_call3(f_op, 1040, 0, pid as i64);
+    if h == 0 {
+        return -1;
+    }
+    let sc = win32::win_words_addr(&mut x.sc) + 2800;
+    win32::win_poke_u32(sc, 72); // cb = sizeof(PROCESS_MEMORY_COUNTERS)
+    let ok = win32::win_call3(f_pm, h, sc, 72);
+    let ws = win32::win_peek_u64(sc + 16) / 1048576;
+    ipcwin::ipc_close(&*x, h);
+    if ok == 0 {
+        return -1;
+    }
+    return ws;
+}
+
+// PLAN 1.8 test: spawn renderer moi, SetViewport + CookieSnapshot + Navigate, doc khung toi LoadFinished <= 15 s.
+// want_title "" = bo qua; want_err: NavCommitted bit0 = 1 va url = url goc; want_frame: co FramePresented bit1 va doc_h > 0.
+fn proc_st_render(x: &mut ipcwin::IpcApi, pt: &mut ProcTable, job: i64, exe: &str, rid: i32, name: &str, url: &str, html: &str, nflags: i32, want_title: &str, want_err: bool, want_frame: bool, f_op: i64, f_pm: i64) -> bool {
+    let s = proc_spawn_renderer(&mut *x, &mut *pt, job, exe, rid, "");
+    if s < 0 || !proc_wait_ready(&mut *x, &mut *pt, s, 5000) {
+        println!("selftest {} no ready", name);
+        return false;
+    }
+    let boot = std::time::unix_now_millis() - pt.born[s];
+    let t0 = std::time::unix_now_millis();
+    let ok1 = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_set_viewport(1280, 720, 100, 100), false);
+    let ok2 = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_cookie_snapshot(""), false);
+    let ok3 = proc_send(&mut *x, &mut *pt, s, &ipc::ipc_enc_navigate(rid, nflags, -1, url, "", html), false);
+    if !ok1 || !ok2 || !ok3 {
+        println!("selftest {} send failed", name);
+        return false;
+    }
+    let mut committed = false;
+    let mut cflags = 0;
+    let mut ctitle = String::from("");
+    let mut curl = String::from("");
+    let mut frames = 0;
+    let mut frame_ok = false;
+    let mut shm_ok = true;
+    let mut finished = false;
+    let mut lstatus = String::from("");
+    let mut commit_ms: i64 = -1;
+    let mut load_ms: i64 = -1;
+    while !finished && std::time::unix_now_millis() - t0 <= 15000 {
+        let mut f = ipcwin::ipc_try_read_frame(&mut *x, pt.from[s]);
+        if f.kind == 0 {
+            let _s = win32::win_call1(x.sleep, 1);
+        } else if f.kind < 0 {
+            println!("selftest {} pipe broke", name);
+            return false;
+        } else if f.kind == ipc::IPC_K_NAV_COMMITTED {
+            let c = ipc::ipc_dec_commit(&mut f);
+            if ipc::ipc_done(&f) && c.nav_id == rid {
+                committed = true;
+                cflags = c.flags;
+                ctitle = c.title.clone();
+                curl = c.url.clone();
+                commit_ms = std::time::unix_now_millis() - t0;
+            }
+        } else if f.kind == ipc::IPC_K_FRAME_PRESENTED {
+            let fm = ipc::ipc_dec_frame(&mut f);
+            if ipc::ipc_done(&f) {
+                frames += 1;
+                if (fm.flags & 2) != 0 && fm.doc_h > 0 {
+                    frame_ok = true;
+                }
+            }
+        } else if f.kind == ipc::IPC_K_SHM_REPLACED {
+            let nm = ipc::ipc_get_str(&mut f, ipc::IPC_MAX_SHM_NAME);
+            let cap = ipc::ipc_get_i32(&mut f);
+            let (hm, ad) = ipcwin::shm_open(&mut *x, &nm);
+            if hm == 0 || !ipcwin::shm_check(&mut *x, ad, cap) {
+                shm_ok = false;
+            }
+            ipcwin::shm_close(&*x, hm, ad);
+        } else if f.kind == ipc::IPC_K_LOAD_FINISHED {
+            let id = ipc::ipc_get_i32(&mut f);
+            lstatus = ipc::ipc_get_str(&mut f, ipc::IPC_MAX_STATUS);
+            if ipc::ipc_done(&f) && id == rid {
+                finished = true;
+                load_ms = std::time::unix_now_millis() - t0;
+            }
+        }
+    }
+    let ws = proc_st_ws(&mut *x, f_op, f_pm, pt.pid[s]);
+    proc_kill(&mut *x, &mut *pt, s);
+    println!("selftest {} boot_ms={} commit_ms={} load_ms={} ws_mb={} frames={} title=[{}] cflags={} status=[{}]", name, boot, commit_ms, load_ms, ws, frames, ctitle, cflags, lstatus);
+    if !finished || !committed || !shm_ok {
+        return false;
+    }
+    if want_title.len() > 0 && ctitle != want_title {
+        return false;
+    }
+    if want_err && ((cflags & 1) == 0 || curl != url) {
+        return false;
+    }
+    if !want_err && (cflags & 1) != 0 {
+        return false;
+    }
+    if want_frame && !frame_ok {
+        return false;
+    }
+    if boot > 500 || (ws > 200) {
+        println!("selftest {} over budget boot_ms={} ws_mb={}", name, boot, ws);
+        return false;
+    }
+    return true;
+}
+
 pub fn proc_selftest() {
     let api = win32::win_bootstrap();
     if api.error.len() > 0 {
@@ -638,6 +752,18 @@ pub fn proc_selftest() {
     println!("selftest cycle n=50 total_ms={} spawn_ready_ms_avg={} handle_before={} handle_after={} handle_delta={}", std::time::unix_now_millis() - t, sum / 50, h0, h1, h1 - h0);
     if h1 - h0 > 10 {
         return proc_st_fail(&mut x, &mut pt, job, "cycle handles");
+    }
+
+    // 7b nav / nav-err / nav-html (PLAN 1.8): moi buoc mot renderer moi
+    let f_pm = win32::win_k32_fn(&api, "K32GetProcessMemoryInfo");
+    if !proc_st_render(&mut x, &mut pt, job, &exe, 20, "nav", "https://example.com/", "", 0, "Example Domain", false, true, f_op, f_pm) {
+        return proc_st_fail(&mut x, &mut pt, job, "nav");
+    }
+    if !proc_st_render(&mut x, &mut pt, job, &exe, 21, "nav-err", "http://127.0.0.1:1/", "", 0, "", true, false, f_op, f_pm) {
+        return proc_st_fail(&mut x, &mut pt, job, "nav-err");
+    }
+    if !proc_st_render(&mut x, &mut pt, job, &exe, 22, "nav-html", "https://a.test/", "<title>t</title><p>x</p>", 2, "t", false, false, f_op, f_pm) {
+        return proc_st_fail(&mut x, &mut pt, job, "nav-html");
     }
 
     // 8 job: dong handle job thi renderer thoat <= 1 s
