@@ -471,7 +471,8 @@ fn sh_navigate_inner(
     } else {
         // ponytail: history/bookmarks persist in %LOCALAPPDATA%\FerBrowser\state.txt (capped,
         // see persist.fer); no search box, per-row actions or folders yet.
-        let is_hist = url == "fer://lich-su";
+        // all three use the history template: sidebar icons are data: <img>s that must be loaded
+        let is_hist = url == "fer://lich-su" || url == "fer://xoa-lich-su";
         let is_bm = url == "fer://dau-trang";
         let r = sh_fetch_internal(&mut *sh, &url);
         if r.url.len() > 0 {
