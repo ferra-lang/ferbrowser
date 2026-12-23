@@ -1,0 +1,166 @@
+// profile — %LOCALAPPDATA%\FerBrowser\Default\: state.txt, cookies.txt, session.txt.
+pub fn pf_dir(api: &win32::WinApi) -> String {
+    let base = win32::win_env_w(api, "LOCALAPPDATA");
+    if base.len() == 0 { return String::from(""); }
+    return format!("{}\\FerBrowser\\Default", base);
+}
+
+pub fn pf_parent(dir: &str) -> String {
+    let mut i = (dir.len() as i32) - 1;
+    while i >= 0 && (dir[i] as i32) != 92 { i -= 1; }
+    if i <= 0 { return String::from(""); }
+    return ferbrowser::bytes::byt_substr(dir, 0, i);
+}
+
+pub fn pf_read(api: &win32::WinApi, dir: &str, file: &str) -> String {
+    if dir.len() == 0 { return String::from(""); }
+    let data = win32::win_file_read(api, &format!("{}\\{}", dir, file));
+    return ferbrowser::bytes::byt_to_string(&data);
+}
+
+pub fn pf_write(api: &win32::WinApi, dir: &str, file: &str, data: &str) -> bool {
+    if dir.len() == 0 { return false; }
+    win32::win_mkdir(api, &pf_parent(dir));
+    win32::win_mkdir(api, dir);
+    return win32::win_file_write_atomic(api, &format!("{}\\{}", dir, file), data);
+}
+
+pub fn pf_session_encode(h: &history::SessionHistory, tabs: i32, active: i32) -> String {
+    let mut out = String::from("FBSESSION 1\n");
+    let mut a = 0;
+    let mut k = 0;
+    let mut t = 0;
+    while t < tabs {
+        if h.len[t] > 0 {
+            if t == active { a = k; }
+            k += 1;
+        }
+        t += 1;
+    }
+    out.push_str(&format!("active\t{}\n", a));
+    t = 0;
+    while t < tabs {
+        if h.len[t] > 0 {
+            out.push_str(&format!("t\t{}\n", h.index[t]));
+            let mut i = 0;
+            while i < h.len[t] {
+                let e = history::hist_at(t, i);
+                let st = if h.state[e].len() > 4096 { String::from("") } else { persist::ps_clean(&h.state[e]) };
+                out.push_str(&format!("e\t{}\t{}\t{}\t{}\t{}\n", h.scroll_y[e], h.doc_id[e],
+                    persist::ps_clean(&h.url[e]), persist::ps_clean(&h.title[e]), st));
+                i += 1;
+            }
+        }
+        t += 1;
+    }
+    return out;
+}
+
+// Kết thúc một tab đang đọc: đặt index; trả 1 nếu tab có entry.
+fn pf_close_tab(h: &mut history::SessionHistory, t: i32, want: i32) -> i32 {
+    if h.len[t] == 0 { return 0; }
+    let mut w = want;
+    if w < 0 || w >= h.len[t] { w = h.len[t] - 1; }
+    history::hist_go(&mut *h, t, w);
+    return 1;
+}
+
+// h phải mới (mọi len = 0). Trả (số tab, tab active).
+pub fn pf_session_decode(text: &str, h: &mut history::SessionHistory) -> (i32, i32) {
+    if text.len() < 12 || ferbrowser::bytes::byt_substr(text, 0, 12) != "FBSESSION 1\n" { return (0, 0); }
+    let maxt = h.len.len() as i32;
+    let mut n = 0;
+    let mut cur = -1;
+    let mut want = 0;
+    let mut act: i64 = 0;
+    let mut start = 12;
+    let mut i = 12;
+    while i <= text.len() {
+        if i == text.len() || (text[i] as i32) == 10 {
+            let mut end = i;
+            if end > start && (text[end - 1] as i32) == 13 { end -= 1; }
+            let f = ferbrowser::net::net_split_char(&ferbrowser::bytes::byt_substr(text, start, end), 9);
+            if f.len() == 2 && f[0] == "active" {
+                act = persist::ps_parse_num(&f[1]);
+            } else if f.len() == 2 && f[0] == "t" {
+                if cur >= 0 { n += pf_close_tab(&mut *h, cur, want); }
+                cur = if n < maxt { n } else { -1 };
+                want = persist::ps_parse_num(&f[1]) as i32;
+            } else if f.len() == 6 && f[0] == "e" && cur >= 0 && h.len[cur] < history::HIST_MAX {
+                let sc = persist::ps_parse_num(&f[1]);
+                let d = persist::ps_parse_num(&f[2]);
+                if sc >= 0 && sc <= 1000000000 && d >= 1 && d <= 1000000000 && f[3].len() > 0 && f[3].len() <= 8192 {
+                    let st = if f[5].len() <= 4096 { f[5].clone() } else { String::from("") };
+                    history::hist_push(&mut *h, cur, &f[3], &f[4], &st, d as i32);
+                    history::hist_set_scroll(&mut *h, cur, sc as i32);
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if cur >= 0 { n += pf_close_tab(&mut *h, cur, want); }
+    let mut a = act as i32;
+    if act < 0 || act >= (n as i64) { a = 0; }
+    return (n, a);
+}
+
+#[test]
+fn pf_session_roundtrip() {
+    let mut h = history::hist_new(8);
+    history::hist_push(&mut h, 0, "http://a/1", "A1", "", 1);
+    history::hist_push(&mut h, 0, "http://a/2", "A2", "{\"k\":1}", 1);
+    history::hist_set_scroll(&mut h, 0, 300);
+    history::hist_go(&mut h, 0, 0);
+    history::hist_push(&mut h, 2, "http://b/", "B\tx", "", 2);   // tab 1 rỗng: bị bỏ
+    let text = pf_session_encode(&h, 3, 2);
+    let mut g = history::hist_new(8);
+    let (n, a) = pf_session_decode(&text, &mut g);
+    assert_eq!(n, 2);
+    assert_eq!(a, 1);
+    assert_eq!(g.len[0], 2);
+    assert_eq!(g.index[0], 0);
+    assert_eq!(g.url[history::hist_at(0, 1)].clone(), "http://a/2");
+    assert_eq!(g.state[history::hist_at(0, 1)].clone(), "{\"k\":1}");
+    assert_eq!(g.scroll_y[history::hist_at(0, 1)], 300);
+    assert_eq!(g.title[history::hist_at(1, 0)].clone(), "B x");
+    assert_eq!(g.doc_id[history::hist_at(1, 0)], 2);
+}
+
+#[test]
+fn pf_session_bad_input() {
+    let mut h = history::hist_new(8);
+    let (n0, a0) = pf_session_decode("", &mut h);
+    assert_eq!(n0, 0);
+    assert_eq!(a0, 0);
+    let (n1, a1) = pf_session_decode("FBSESSION 2\nt\t0\ne\t0\t1\thttp://x/\tx\t\n", &mut h);
+    assert_eq!(n1, 0);
+    assert_eq!(a1, 0);
+    let txt = "FBSESSION 1\nactive\t7\ne\t0\t1\thttp://early/\t\t\nt\t99\ne\tx\t1\thttp://bad/\t\t\ne\t5\t1\thttp://ok/\tok\t\ne\t0\t0\thttp://nodoc/\t\t\ne\t0\t2\thttp://ok2/\t\t\nt\t0\ne\t0\t3\thttp://c/\t\t\n";
+    let mut g = history::hist_new(8);
+    let (n2, a2) = pf_session_decode(txt, &mut g);
+    assert_eq!(n2, 2);
+    assert_eq!(a2, 0);
+    assert_eq!(g.len[0], 2);
+    assert_eq!(g.index[0], 1);
+    assert_eq!(g.url[history::hist_at(0, 0)].clone(), "http://ok/");
+    assert_eq!(g.scroll_y[history::hist_at(0, 0)], 5);
+    assert_eq!(g.len[1], 1);
+    let mut many = String::from("FBSESSION 1\n");
+    let mut i = 0;
+    while i < 9 {
+        many.push_str(&format!("t\t0\ne\t0\t1\thttp://t{}/\t\t\n", i));
+        i += 1;
+    }
+    let mut m = history::hist_new(8);
+    let (n3, a3) = pf_session_decode(&many, &mut m);
+    assert_eq!(n3, 8);
+    assert_eq!(a3, 0);
+    assert_eq!(m.url[history::hist_at(7, 0)].clone(), "http://t7/");
+}
+
+#[test]
+fn pf_parent_cases() {
+    assert_eq!(pf_parent("a\\b\\c"), "a\\b");
+    assert_eq!(pf_parent("abc"), "");
+}

@@ -1,5 +1,5 @@
 // persist — theme mode, zoom, bookmarks and history survive a restart.
-// One text file, %LOCALAPPDATA%\FerBrowser\state.txt (no registry), written
+// One text file, %LOCALAPPDATA%\FerBrowser\Default\state.txt (no registry), written
 // atomically (state.txt.tmp, then MoveFileExW over state.txt).
 //
 //   FBSTATE 1
@@ -29,7 +29,7 @@ pub fn ps_new() -> PState {
 }
 
 // Tabs/newlines would break the line format.
-fn ps_clean(s: &str) -> String {
+pub fn ps_clean(s: &str) -> String {
     let mut out: Vec<u8> = Vec::new();
     let mut i = 0;
     while i < s.len() {

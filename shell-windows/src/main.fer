@@ -33,6 +33,7 @@ mod pagedata;
 mod pages;
 mod sysfont;
 mod persist;
+mod profile;
 mod history;
 mod chrome;
 mod ipc;
@@ -1360,6 +1361,25 @@ fn sh_handle_message(
     }
     return false;
 }
+// Temporary glue until host.fer owns profile I/O (1.14 bước 4). Reads fall back to
+// the pre-Default FerBrowser\state.txt (migration, PLAN 1.14); writes go to Default.
+fn sh_state_load_profile(sh: &mut Shell, cli_theme: bool) {
+    let dir = profile::pf_dir(&sh.api);
+    let mut st = profile::pf_read(&sh.api, &dir, "state.txt");
+    if st.len() == 0 {
+        st = profile::pf_read(&sh.api, &profile::pf_parent(&dir), "state.txt");
+    }
+    sh_state_load(&mut *sh, &st, cli_theme);
+}
+
+fn sh_state_save(sh: &mut Shell) {
+    if !sh.persist_on {
+        return;
+    }
+    let dir = profile::pf_dir(&sh.api);
+    let ok = profile::pf_write(&sh.api, &dir, "state.txt", &sh_state_text(&*sh));
+    println!("ferbrowser: profile save file=state.txt ok={}", ok);
+}
 
 // ---- app thread -----------------------------------------------------
 // Everything except window creation, message pumping and the
@@ -1447,7 +1467,7 @@ fn sh_app_main(shared: i64) -> i32 {
     // Test runs (--bg / --dump) leave the user's state.txt alone unless --persist.
     sh.persist_on = want_persist || (!sh.bg && sh.dump.len() == 0);
     if sh.persist_on {
-        sh_state_load(&mut sh, cli_theme);
+        sh_state_load_profile(&mut sh, cli_theme);
     }
     if !sh.sc_force {
         let s = sh_dpi_scale(&sh);
