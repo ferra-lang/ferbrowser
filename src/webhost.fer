@@ -878,6 +878,11 @@ pub fn web_net_jar_store(host: &mut WebHost, url: &Url,
     net_client_jar_store(&mut host.client, url, header);
 }
 
+// Log cookie (url, header xen ke) cua jar client, lay xong thi xoa (PLAN 1.13).
+fn web_host_take_cookie_log(host: &mut WebHost) -> Vec<String> {
+    return net_client_take_jar_log(&mut host.client);
+}
+
 // ---- shared host helpers -------------------------------------
 
 pub fn web_now_ms() -> f64 {
@@ -6310,6 +6315,11 @@ pub fn web_page_take_nav_url(page: &mut WebPage) -> String {
         web_host_set_string(&mut page.vm.host, 3, String::from(""));
     }
     return url;
+}
+
+// Cookie log (url, header xen ke) cua trang; lay xong thi xoa. Renderer gui thanh CookiesChanged.
+pub fn web_page_take_cookie_log(page: &mut WebPage) -> Vec<String> {
+    return web_host_take_cookie_log(&mut page.vm.host);
 }
 
 pub fn web_page_node_kind(page: &WebPage, node: i32) -> i32 {
