@@ -27,7 +27,7 @@ Mã tham chiếu được clone nông (shallow) ra ngoài repo, vào `Desktop/So
 
 ## (a) Chẩn đoán: vì sao FerBrowser đang là webview
 
-Mọi trình duyệt thật đều có **một tiến trình chủ tin cậy, sống lâu**: Hub của Ladybird, Constellation của Servo, browser process của Chromium. Tiến trình này giữ tab, lịch sử phiên, quyết định điều hướng, cookie, storage và quyền, và quyết định trang chạy ở tiến trình nào. Renderer chỉ là thứ dùng xong bỏ: chết thì dựng lại, lịch sử vẫn còn.
+Mọi trình duyệt thật đều có **một tiến trình chủ tin cậy, sống lâu**: UI + Hub của Ladybird, Constellation của Servo, browser process của Chromium. Tiến trình này giữ tab, lịch sử phiên, quyết định điều hướng, cookie, storage và quyền, và quyết định trang chạy ở tiến trình nào. Renderer chỉ là thứ dùng xong bỏ: chết thì dựng lại, lịch sử vẫn còn. Ladybird chia hai: UI giữ tab và session history (`LB:Libraries/LibWebView/SessionHistory.h:25-26`), lịch sử duyệt web và bookmark (`LB:Documentation/ProcessArchitecture.md:54`); Hub giữ cookie, storage, quyền và chọn tiến trình (`:54`, `:56`). FerBrowser gộp cả hai vào tiến trình browser (luồng UI + luồng Browser). Thiết kế không đổi.
 
 FerBrowser làm ngược lại. Nó chỉ có **một `Page` sống** nằm trong luồng app. Tab và lịch sử chỉ là danh sách chuỗi URL. Mỗi thao tác của người dùng đều phá trang hiện có rồi tải lại từ đầu, giống một webview được nhúng vào khung có thanh tab.
 
@@ -39,8 +39,8 @@ FerBrowser làm ngược lại. Nó chỉ có **một `Page` sống** nằm tron
 | 4 | **Tải toàn bộ rồi parse toàn bộ.** Không streaming. Script chạy một lượt sau khi parse xong. First paint sớm chỉ là "đã có CSS", vẫn phải chờ HTML về hết. | `src/loader.fer:587` `lod_load_full_into` gọi `net_fetch` lấy trọn body rồi `html_parse(&html)` ở `:620`; `src/parser.fer:423` `html_parse(input: &str)`; `src/tokenizer.fer:241`; `src/webhost.fer:6061` `web_clone_document` đánh số lại node; `src/webhost.fer:5655` `web_run_page` | Từng chunk mạng được đẩy vào parser thành task: `LB:Libraries/LibWeb/HTML/Parser/IncrementalDocumentParser.cpp`, `SV:components/script/dom/servoparser/mod.rs:1633` `process_response_chunk`. Paint đầu tiên không chờ load: Servo đặt `INITIAL_REFLOW_DELAY = 200ms` (`SV:components/script/dom/window/window.rs:248`), Ladybird nhường trang đang tải tối đa 4 ms (`LB:Libraries/LibWeb/HTML/EventLoop/EventLoop.cpp:1741`). |
 | 5 | **Không có event loop theo spec.** Timer được bơm 100 ms một lần, mỗi lần 5 task. `requestAnimationFrame` chỉ là một timer. Không có bước "update the rendering", và mỗi thay đổi DOM kéo theo render lại toàn bộ. | `main.fer:4899` (`tick - sh.last_pump_tick >= 100`), `:4905` `web_page_pump(&mut page.wp, 5)`, `:1583` `sh_render_active`; `src/webhost.fer:3820-3830` (kind 3 = rAF), `:3905` `web_pump` | Mỗi lượt event loop: task → microtask checkpoint → update the rendering khi có rendering opportunity: `LB:…/EventLoop.cpp:280` và `:1038`, `SV:components/script/event_loop/script_thread.rs:1129`. Nhịp do VSync hoặc refresh driver quyết định: `LB:Services/Compositor/VSyncScheduler.cpp`, `SV:components/paint/refresh_driver.rs`. |
 | 6 | **Không có compositor.** Chrome và trang dùng chung một framebuffer, vẽ trên luồng app. Cuộn phải đợi luồng app rảnh (có tái dùng raster một phần). | `main.fer:1519` `sh_raster_scroll`, `:4937` `sh_frame`, `:5007` spawn luồng app | Renderer gửi display list sang compositor, compositor cuộn bất đồng bộ: `LB:Libraries/LibWeb/Painting/DisplayListRecording.h`, `LB:Libraries/LibWebView/PageBackingStores.cpp` (front và backup shared buffer), `SV:components/paint/webview_renderer.rs:917`, `SV:components/paint/painter.rs:1042`. |
-| 7 | **Không cô lập lỗi.** Ferra panic thì cả tiến trình chết, không có unwind. Script dài khóa luồng app tới 60 s. | `src/webhost.fer:5664` ("the whole script phase blocks the UI thread (WM_CLOSE waits up to the 60 s cap)"); ferra `docs/SPEC.md` (panic = exit 101, không unwind) | Renderer chết thì hiện trang báo lỗi tab và respawn, giới hạn 5 lần: `LB:Libraries/LibWebView/ViewImplementation.cpp:5476` (`max_reasonable_crash_count = 5`), `:5592`, `LB:UI/Qt/WebContentView.cpp:399-406`. Servo: `SV:…/constellation.rs:3443` `handle_panic_in_webview`. Ladybird còn ping kiểm tra treo: `LB:Libraries/LibWebView/ProcessResponsiveness.cpp`. |
-| 8 | **Không có profile thật.** Mỗi lần điều hướng tạo `HttpClient` mới, nên mất pool kết nối và HTTP cache; cookie jar phải chép tay qua từng lần. Profile chỉ bật khi đặt biến môi trường `FERBROWSER_PROFILE`, shell không đặt. Không có localStorage bền. Download là dữ liệu mẫu. Không có quyền và devtools. | `main.fer:1872` `net_jar_copy`, `:1879` `net_client_new()` mỗi lần navigate, `:4801-4806` ("no download engine yet"); `src/net.fer:1080-1083` (profile opt-in qua env), `:2289` (lưu cả profile sau mỗi fetch); `shell-windows/src/persist.fer` chỉ lưu lịch sử và bookmark | Cookie, storage, quyền, lịch sử và download do tiến trình chủ giữ, lưu SQL: `LB:Libraries/LibWebView/CookieJar.cpp`, `StorageJar.cpp`, `HistoryStore.cpp`, `PermissionManager.cpp`, `FileDownloader.h`. Renderer hỏi cookie qua IPC đồng bộ: `LB:Services/WebContent/WebContentClient.ipc:204-205`. Servo giữ trong resource thread: `SV:components/net/resource_thread.rs:212-216`. |
+| 7 | **Không cô lập lỗi.** Ferra panic thì cả tiến trình chết, không có unwind. Script dài khóa luồng app tới 60 s. | `src/webhost.fer:5664` ("the whole script phase blocks the UI thread (WM_CLOSE waits up to the 60 s cap)"); ferra `docs/SPEC.md` (panic = exit 101, không unwind) | Renderer chết thì hiện trang báo lỗi tab và respawn, giới hạn 5 lần: `LB:Libraries/LibWebView/ViewImplementation.cpp` (hằng `max_reasonable_crash_count = 5U` ở `:5538`, đếm ở `:5545`, gọi respawn ở `:5554`, hàm respawn ở `:5592`), `LB:UI/Qt/WebContentView.cpp:399-406`. Servo: `SV:…/constellation.rs:3443` `handle_panic_in_webview`. Ladybird còn ping kiểm tra treo: `LB:Libraries/LibWebView/ProcessResponsiveness.cpp`. |
+| 8 | **Không có profile thật.** Mỗi lần điều hướng tạo `HttpClient` mới, nên mất pool kết nối và HTTP cache; cookie jar phải chép tay qua từng lần. Profile chỉ bật khi đặt biến môi trường `FERBROWSER_PROFILE`, shell không đặt. Không có localStorage bền. Download là dữ liệu mẫu. Không có quyền và devtools. | `main.fer:1872` `net_jar_copy`, `:1880` `net_client_new()` mỗi lần navigate (số dòng tại 854925d, `main.fer` đã tách ở 1.10), `:4801-4806` ("no download engine yet"); `src/net.fer:1080-1083` (profile opt-in qua env), `:2289` (lưu cả profile sau mỗi fetch); `shell-windows/src/persist.fer` chỉ lưu lịch sử và bookmark | Cookie, storage, quyền, lịch sử và download do tiến trình chủ giữ, lưu SQL: `LB:Libraries/LibWebView/CookieJar.cpp`, `StorageJar.cpp`, `HistoryStore.cpp`, `PermissionManager.cpp`, `FileDownloader.h`. Renderer hỏi cookie qua IPC đồng bộ: `LB:Services/WebContent/WebContentClient.ipc:204-205` (thêm `:206` `did_update_cookie`). Servo giữ trong resource thread: `SV:components/net/resource_thread.rs:212-216`. |
 
 Kết luận: các vấn đề hiệu năng đo được ngày 18/12 (tải trên luồng UI, cuộn vẽ lại cả khung, relayout toàn trang) và lỗi YouTube trắng 9,5 s là **hệ quả** của chẩn đoán 3–6, không phải lỗi riêng lẻ. Vá từng chỗ vẫn chỉ ra một webview nhanh hơn. Phải đổi xương sống trước.
 
@@ -68,7 +68,7 @@ Kết luận cho style và layout: **không cần viết lại style**, chỉ b�
 - **Engine**: `src/{tokenizer,parser,dom,css,style,layout,paint,font*,svg,image,png,jpeg,vp8}.fer`. Riêng `DisplayList` (`src/paint.fer:19`) đã ở dạng struct-of-arrays, tuần tự hóa qua IPC dễ dàng.
 - **JS**: `src/js*.fer`, `webhost.fer` và `webdom.fer`, theo nguyên tắc "host-agnostic JS engine" trong `PLAN.md`.
 - **Mạng**: `src/{net,http2,hpack,url}.fer`, cùng TLS, `CookieJar` (`net.fer:507`), `HttpCache` (`:824`) và hàm serialize jar/cache (`:3208`, `:3265`).
-- **Shell**: phần bootstrap Win32 và trampoline `win_call` (`shell-windows/src/win32.fer`, đã có `win_peek/poke_*`, `CreateMutexA`, `ReadFile`, `WriteFile`); code vẽ chrome; các trang nội bộ (`fer://lich-su`, `fer://dau-trang`, `fer://tai-xuong`, `sh_error_page`); `persist.fer`; tìm trong trang; zoom; `sh_raster_scroll`.
+- **Shell**: phần bootstrap Win32 và trampoline `win_call` (`shell-windows/src/win32.fer`, đã có `win_peek/poke_*`, `CreateMutexA` (`:787`), `WriteFile` (`:784`); `WinApi` không có `ReadFile`, chỉ `win_file_read` tự resolve (`:1583`), còn ReadFile cho IPC resolve trong `ipcwin.fer`, 1.2); code vẽ chrome; các trang nội bộ (`fer://lich-su`, `fer://dau-trang`, `fer://tai-xuong`, `sh_error_page`); `persist.fer`; tìm trong trang; zoom; `sh_raster_scroll`.
 
 ---
 
@@ -95,12 +95,12 @@ Renderer cùng exe nhưng chạy với cờ `--type=renderer`, giống Chromium.
 - crash chỉ ảnh hưởng một trang;
 - bfcache ở đợt 5 chỉ cần "giữ renderer cũ ở trạng thái đóng băng".
 
-Mẫu tương ứng: spare process trong `LB:Documentation/ProcessArchitecture.md`, `Pipeline` mỗi document ở Servo.
+Mẫu tương ứng: spare process trong `LB:Documentation/ProcessArchitecture.md`, `Pipeline` mỗi document ở Servo. Ladybird mặc định tắt spare (`LB:Libraries/LibWebView/Settings.h:133`); Đợt 1 bật spare vì cổng example.com ≤ baseline + 100 ms. Giá là RAM của một renderer rảnh.
 
 ### IPC
 
 - **Kênh**: hai anonymous pipe cho mỗi renderer (`CreatePipe`, handle kế thừa, giá trị handle truyền qua dòng lệnh). Ladybird trên Windows làm tương tự: `duplex_pipe` cộng handle broker (`LB:Libraries/LibWebView/Process.cpp:465-470`).
-- **Khung**: `[len: u32][kind: u16][tab_id: u16][seq: u32][payload]`, little-endian. Chuỗi là UTF-8 có tiền tố độ dài. Định tuyến theo `tab_id`, như `endpoint WebContentServer routed by Web::PageId` (`LB:Services/WebContent/WebContentServer.ipc:86`).
+- **Khung**: `[len: u32][kind: i32][payload]`, little-endian; `len` tính cả 8 byte đầu. Kiểu payload: u8, i32, str (i32 n rồi n byte UTF-8). Một ống mỗi renderer nên không cần `tab_id`, `seq`. Ladybird định tuyến theo `Web::PageId` (`LB:Services/WebContent/WebContentServer.ipc:86`). Byte từng message ở 1.1 (`ipc.fer`).
 - **Pixel**: dùng shared memory (`CreateFileMappingW`/`MapViewOfFile`), hai buffer front/back luân phiên, không đi qua pipe. Mẫu: `LB:Libraries/LibWebView/PageBackingStores.cpp`. Từ đợt 3, renderer gửi `DisplayList` qua pipe thay cho pixel.
 - **Đợi**: đợt 1 không cần luồng đọc riêng. Luồng Browser dùng `PeekNamedPipe` không chặn trong vòng lặp sẵn có (đang `Sleep(8)`). Lý do: kênh của Ferra chỉ chở giá trị một slot và `select` chỉ nhận 2 receiver. Xem mục "Ngôn ngữ Ferra cần gì".
 
@@ -111,7 +111,7 @@ Mẫu tương ứng: spare process trong `LB:Documentation/ProcessArchitecture.m
 | Bootstrap và chọn vai | Đọc `--type`, vào `browser_main` hoặc `renderer_main` | `shell-windows/src/main.fer` (rút gọn) | `LB:Libraries/LibWebView/HelperProcess.cpp:405,592,686`; `SV:components/constellation/event_loop.rs:150` (`-M`) |
 | Khởi tạo và quản lý tiến trình | Spawn renderer, giữ spare, phát hiện chết (`WaitForSingleObject`, exit code), kill khi đóng tab, giới hạn crash | `shell-windows/src/proc.fer` | `LB:Libraries/LibWebView/Process.cpp:407`, `ProcessManager.cpp`, `ProcessResponsiveness.cpp`; `SV:components/constellation/process_manager.rs` |
 | IPC | Đóng/mở khung, mã hóa từng message, đọc không chặn | `shell-windows/src/ipc.fer` (codec thuần, test được) và `shell-windows/src/ipcwin.fer` (pipe, shm) | `LB:Libraries/LibIPC/Connection.h`, `Services/WebContent/*.ipc`; `SV:components/shared/constellation/from_script_message.rs:676` |
-| BrowserHost (Hub) | Bảng tab, điều hướng (pending → commit), định tuyến input, sở hữu profile | `shell-windows/src/host.fer` (thay `sh_app_main` và `sh_navigate_inner`) | `LB:Libraries/LibWebView/CanonicalNavigable.cpp:175,243`; `SV:…/constellation.rs:839` `run`, `:4588` `load_url` |
+| BrowserHost (vai UI + Hub của LB) | Bảng tab, điều hướng (pending → commit), định tuyến input, sở hữu profile | `shell-windows/src/host.fer` (thay `sh_app_main` và `sh_navigate_inner`) | `LB:Libraries/LibWebView/CanonicalNavigable.cpp:175,243`; `SV:…/constellation.rs:839` `run`, `:4588` `load_url` |
 | Session history | Entry (url, title, scroll, state, document_id), bước traverse, pending entry, khôi phục cuộn | `shell-windows/src/history.fer` | `LB:Libraries/LibWebView/SessionHistory.h`, `ApplyHistoryStep.cpp:51`, `CanonicalTraversable.cpp:1141`; `SV:components/constellation/session_history.rs` |
 | Renderer main | Vòng lặp renderer: đọc IPC → chạy task → render khi có opportunity → ghi shm | `shell-windows/src/renderer.fer` | `LB:Services/WebContent/PageClient.cpp`, `ConnectionFromClient`; `SV:components/script/event_loop/script_thread.rs` |
 | Event loop | Task queue theo nguồn, microtask checkpoint, update the rendering, rAF thật | `src/eventloop.fer` (tách từ `webhost.fer:3820-3905`) | `LB:Libraries/LibWeb/HTML/EventLoop/EventLoop.cpp:280,1038`, `TaskQueue.cpp:82`; `SV:…/script_thread.rs:1129` |
@@ -119,10 +119,10 @@ Mẫu tương ứng: spare process trong `LB:Documentation/ProcessArchitecture.m
 | Loader | Nhận body theo chunk, chuyển cho parser, xử lý 204/download/trang lỗi | `src/loader.fer` | `LB:Libraries/LibWebView/NavigationLoader.cpp:293,807`; `LB:Libraries/LibWeb/Loader/ResourceLoader.cpp:500` |
 | Compositor (đợt 3) | Raster DisplayList theo tile, cuộn bằng offset, hợp thành chrome | `shell-windows/src/compositor.fer` | `LB:Services/Compositor/*`, `LB:Libraries/LibWeb/Painting/Scrolling.h`; `SV:components/paint/{painter.rs,webview_renderer.rs}` |
 | Network service (đợt 4) | Một client chung, cookie đồng bộ, cache, download thật | `shell-windows/src/netsvc.fer` (bọc `src/net.fer`) | `LB:Services/RequestServer`; `SV:components/net/resource_thread.rs`; Chromium `services/network/README.md` |
-| Profile | Thư mục `%LOCALAPPDATA%\FerBrowser\Default\`: cookie, cache, localStorage, history, bookmark, settings | `shell-windows/src/profile.fer` (gom `persist.fer` và `net_client_*_profile`) | `LB:Libraries/LibWebView/{CookieJar,StorageJar,HistoryStore,Settings}.cpp` |
+| Profile | Thư mục `%LOCALAPPDATA%\FerBrowser\Default\`: cookie, cache, localStorage, history, bookmark, settings | `shell-windows/src/profile.fer` (Đợt 1: chỉ đường dẫn, đọc/ghi file, codec `session.txt`, 1.14; `persist.fer` giữ nguyên; renderer đặt `client.profile_dir = ""` nên `net.fer:1080-1083`, `2289-2291` không ghi profile) | `LB:Libraries/LibWebView/{CookieJar,StorageJar,HistoryStore,Settings}.cpp` |
 | Quyền | Hỏi hoặc nhớ theo origin, mặc định từ chối | `shell-windows/src/perm.fer` | `LB:Libraries/LibWebView/PermissionManager.cpp`; `SV:components/servo/webview_delegate.rs:1049` |
 | Download | Phản hồi `Content-Disposition: attachment` hoặc không render được thì chuyển sang download | `shell-windows/src/download.fer` | `LB:Libraries/LibWebView/FileDownloader.h`, `NavigationLoader.cpp:293` |
-| Trang lỗi và crash | Lỗi mạng, sad-tab, "trang không phản hồi" | giữ `sh_error_page`, thêm `fer://loi-tab` | `LB:Libraries/LibWebView/ErrorHTML.h`; `SV:components/shared/embedder/resources.rs:158` |
+| Trang lỗi và crash | Lỗi mạng, sad-tab, "trang không phản hồi" | giữ `sh_error_page`. Không cần `fer://loi-tab`: renderer đã chết nên host vẽ `sh_draw_sad_tab` (`chrome.fer`, 1.15). "Trang không phản hồi" để sau (ponytail 1.15) | `LB:Libraries/LibWebView/ErrorHTML.h`; `SV:components/shared/embedder/resources.rs:158` |
 | Devtools (đợt 5) | Console và DOM inspector qua TCP localhost | `shell-windows/src/devtools.fer` | `LB:Documentation/DevTools.md`, `LB:Services/WebContent/DevToolsDebugger.cpp` |
 
 ### Ngôn ngữ Ferra cần gì
@@ -131,12 +131,12 @@ Mẫu tương ứng: spare process trong `LB:Documentation/ProcessArchitecture.m
 
 | Cần | Hiện trạng Ferra | Đợt 1 xử lý thế nào | Đề xuất cho ngôn ngữ |
 |---|---|---|---|
-| Tạo tiến trình trên Windows, có argv và pipe | `std::process` chỉ có trên Linux, nhận 1 tham số, không có mảng argv | Gọi `CreateProcessW`, `CreatePipe`, `SetHandleInformation`, `TerminateProcess`, `GetExitCodeProcess`, `PeekNamedPipe` qua `win_call` trong `win32.fer` | `std::process` cho Windows: argv `Vec<String>`, stdin/stdout pipe, `try_wait`, `kill` |
+| Tạo tiến trình trên Windows, có argv và pipe | `std::process` chỉ có trên Linux, nhận 1 tham số, không có mảng argv | Gọi `CreateProcessW`, `CreatePipe`, `SetHandleInformation`, `TerminateProcess`, `GetExitCodeProcess`, `PeekNamedPipe` qua `win_call` trong `ipcwin.fer` | `std::process` cho Windows: argv `Vec<String>`, stdin/stdout pipe, `try_wait`, `kill` |
 | Bộ nhớ dùng chung | Không có | `CreateFileMappingW`/`MapViewOfFile` qua trampoline; đọc ghi bằng `win_peek/poke_*` | `std::shm` hoặc `std::os::windows` |
 | Cô lập lỗi | Panic thoát cả tiến trình (exit 101), không unwind | Chính là lý do tách renderer: browser thấy exit code ≠ 0 thì hiện sad-tab | Chưa cần `catch_unwind` |
 | Message dạng struct giữa các luồng | Chỉ giá trị sở hữu, một slot, `Send` | Đợt 1 không cần luồng mới. Từ đợt 3, tuần tự hóa thành `Vec<u8>` rồi gửi qua `mpsc` | Cho struct `Send` đi qua `mpsc` |
 | Chờ nhiều nguồn | `select` đúng 2 receiver, không chờ được trên handle | Poll `PeekNamedPipe` trong vòng lặp | `select` N kênh, hoặc `WaitForMultipleObjects` trong std |
-| Atomic cho bộ đếm khung trong shm | Chỉ SeqCst, không có `fetch_add`, không có atomic trên địa chỉ thô | Dùng sequence number cộng một Event (`CreateEventW`, `SetEvent`); một bên ghi, một bên đọc | `fetch_add`, `atomic_load/store(addr)` |
+| Atomic cho bộ đếm khung trong shm | Chỉ SeqCst, không có `fetch_add`, không có atomic trên địa chỉ thô | Không cần: ống giữ thứ tự, `FramePresented` đi sau khi vẽ xong. Bỏ `CreateEventW`, `SetEvent` | `fetch_add`, `atomic_load/store(addr)` |
 | Socket không chặn trên Windows | Có, nhưng mới kiểm chứng cấu trúc | Đợt 4 mới cần | Chạy test thật trên Windows |
 
 Không có hạng mục nào chặn đợt 1: mọi thứ đều đi được qua trampoline Win32 sẵn có.
@@ -153,7 +153,7 @@ Không có hạng mục nào chặn đợt 1: mọi thứ đều đi được qu
   - `pushstate.html`;
   - `longscript.html`: `while(true)` sau 2 s;
   - `crash.html`: gọi `console.log('__fbCrash')`, shell panic chỉ khi có `--debug-crash`;
-  - `slowbody.html`: server cục bộ (`tests/pages/slowserver.fer`, Ferra `std::net`) trả body chậm theo `?ms=N`, mặc định 3000.
+  - `slowbody.html`: server cục bộ (`tests/pages/slowserver.fer`, Ferra `std::net`) trả body chậm theo `?ms=N`, mặc định 3000; test Đợt 1 dùng 10000.
 - **Cổng**: có bảng baseline cho example.com, Wikipedia "Web_browser", Hacker News và GitHub, gồm thời gian tới khung đầu tiên, tới load, và tổng thời gian UI bị khóa.
 - **Baseline đã đo (2026-12-23, `shell-windows\scripts\fb-measure.ps1 -Runs 5`, trung vị, ngoặc là min–max; chi tiết và cách đọc ở `tests/pages/README.md`):**
 
@@ -173,11 +173,11 @@ Spec ở phần (d).
 
 **Cổng**:
 - Đổi tab < 50 ms và **không tải lại**. Ở `counter.html`, bấm 3 lần, sang tab khác, quay lại: vẫn là 3.
-- Trong lúc tải Wikipedia hoặc `slowbody.html`, kéo/đóng tab và gõ thanh địa chỉ phản hồi < 100 ms. Luồng UI và luồng Browser không bị chặn quá 50 ms.
+- Trong lúc tải Wikipedia hoặc `slowbody.html`, đổi, mở, đóng tab và gõ thanh địa chỉ phản hồi < 100 ms. Kéo tab chưa có (`main.fer:4548` tại 854925d chỉ là debounce resize), để sau. Luồng UI và luồng Browser không bị chặn quá 50 ms.
 - Trang cũ vẫn hiển thị và cuộn được cho đến `nav-commit`. Esc (Stop) hủy, trang cũ còn nguyên.
 - Back/Forward khôi phục vị trí cuộn lệch ≤ 1 px. `history.pushState` rồi Back thì nhận `popstate`, không có request mạng.
-- `crash.html` chỉ làm tab đó hiện "Tab này đã gặp sự cố", các tab khác vẫn chạy. Bấm Tải lại thì có renderer mới. Crash 5 lần liên tiếp thì ngừng respawn.
-- Cookie còn sau khi khởi động lại. Thử bằng httpbin.org/cookies/set rồi đóng mở lại.
+- `crash.html` chỉ làm tab đó hiện "Tab này đã gặp sự cố", các tab khác vẫn chạy. Bấm Tải lại thì có renderer mới. Đợt 1 không tự respawn: sad-tab có nút Tải lại. Đếm theo tab; crash cách lần điều hướng > 30 s thì đếm lại; đủ 5 thì chặn Tải lại (1.15).
+- Cookie còn sau khi khởi động lại. Thử bằng httpbin.org/cookies/set rồi đóng mở lại. httpbin đặt cookie phiên (K30), nên `cookies.txt` lưu cả cookie phiên (`net_jar_dump(…, true, …)`, 1.13), như LB khi khôi phục phiên (`LB:Libraries/LibWebView/Application.cpp:2894-2898`).
 - example.com tới khung đầu tiên ≤ baseline + 100 ms (có renderer spare sẵn).
 
 ### Đợt 2: tải streaming và event loop theo spec
@@ -307,7 +307,7 @@ Danh sách download lưu ở `profile/downloads.txt`; `fer://tai-xuong` đọc t
 **Profile.**
 - Chromium: `Profile` là một `BrowserContext` với đường dẫn cố định. Incognito là profile OTR dùng chung đường dẫn với profile gốc nhưng không ghi đĩa. Mỗi dịch vụ gắn với profile là một `KeyedService`, tắt theo thứ tự phụ thuộc (`CR:chrome/browser/profiles/profile.h:66-69`, `:84-87`, `:188-191`, `:264-294`; `CR:components/keyed_service/README.md:1-14`). `ProfileManager` nạp profile từ `user_data_dir` và nhớ profile dùng gần nhất (`CR:chrome/browser/profiles/profile_manager.h:56-102`).
 - Ladybird: `<data>/Ladybird/Profiles/<id>`, chọn bằng cờ `--profile` (`LB:Libraries/LibWebView/Profile.cpp:19`, `LB:Libraries/LibWebView/Application.cpp:550`).
-- FerBrowser: thư mục `%LOCALAPPDATA%\FerBrowser\Profiles\<tên>\`, mặc định `Default`, chọn bằng cờ `--profile=`. Cửa sổ ẩn danh dùng một `Profile` có cờ `ephemeral`: cookie và storage chỉ giữ trong RAM, như nhóm private của Servo (`SV:components/storage/storage_thread.rs:32-59`). Mỗi dịch vụ (cookie, storage, history, download, permission) là một struct do `Profile` sở hữu. Đóng profile thì gọi `*_shutdown` theo thứ tự ngược với lúc tạo.
+- FerBrowser: Đợt 1 chỉ có `%LOCALAPPDATA%\FerBrowser\Default\` (theo mục (d)), không có cờ `--profile=`. Nhiều profile (`Profiles\<tên>\`, `--profile=`) để sau, chưa xếp đợt. Cửa sổ ẩn danh dùng một `Profile` có cờ `ephemeral`: cookie và storage chỉ giữ trong RAM, như nhóm private của Servo (`SV:components/storage/storage_thread.rs:32-59`). Mỗi dịch vụ (cookie, storage, history, download, permission) là một struct do `Profile` sở hữu. Đóng profile thì gọi `*_shutdown` theo thứ tự ngược với lúc tạo.
   - Chromium: factory khai báo `DependsOn` (`CR:components/keyed_service/core/keyed_service_base_factory.cc:36`). `DependencyManager` dựng đồ thị phụ thuộc rồi sắp thứ tự tạo (`CR:components/keyed_service/core/dependency_manager.cc:96-113`).
   - Khi hủy, Chromium làm hai pha theo thứ tự ngược: gọi `Shutdown` cho mọi service trước, rồi mới destroy (`:130-135`, `:183-197`). Service chỉ được tạo ở lần gọi đầu tiên (`CR:components/keyed_service/core/keyed_service_templated_factory.cc:114`, `:190`). Mặc định profile ẩn danh không có service; từng factory tự chọn trỏ về profile gốc hay tạo bản riêng (`CR:components/keyed_service/content/browser_context_keyed_service_factory.cc:66-73`).
   - FerBrowser có ít dịch vụ nên dùng thứ tự cố định trong `profile_open` và `profile_close`, không cần đồ thị. Vẫn giữ hai pha như Chromium. `ponytail:` thêm đồ thị khi số dịch vụ vượt khoảng 10.
@@ -368,79 +368,59 @@ Mục tiêu: đổi xương sống, **không đổi engine**. Renderer vẫn g�
 
 | File | Làm gì |
 |---|---|
-| `shell-windows/src/main.fer` | `main()` đọc command line (`GetCommandLineW`). Có `--type=renderer` thì gọi `renderer::renderer_main`. Không có thì giữ luồng UI hiện tại và spawn `host::host_main` thay cho `sh_app_main` (l.5007). Code vẽ chrome trong `sh_frame` chuyển sang `chrome.fer`. |
-| `shell-windows/src/chrome.fer` | Chuyển nguyên phần vẽ thanh tab, thanh địa chỉ, menu, find bar và trang nội bộ từ `main.fer` sang, không đổi logic. Đầu vào là `TabStrip` chứ không phải `Shell`. |
+| `shell-windows/src/main.fer` | `main()` đọc command line bằng `std::env::args()` (K25). Có `--type=renderer` thì gọi `renderer::renderer_main`. Không có thì giữ luồng UI hiện tại và spawn `host::host_main` thay cho `sh_app_main` (l.5007). Code vẽ chrome trong `sh_frame` chuyển sang `chrome.fer`. |
+| `shell-windows/src/chrome.fer` | Chuyển nguyên phần vẽ thanh tab, thanh địa chỉ, menu, find bar và trang nội bộ từ `main.fer` sang, không đổi logic. Giữ `Shell`: 1.6 chỉ cắt-dán và thêm `pub` (K27). |
 | `shell-windows/src/ipc.fer` | Codec khung và message, thuần Ferra, có test round-trip. |
-| `shell-windows/src/ipcwin.fer` | `ipc_pipe_pair`, `ipc_write_frame`, `ipc_try_read_frame` (dùng `PeekNamedPipe` rồi `ReadFile`), `shm_create`, `shm_open`, `shm_map`. |
-| `shell-windows/src/proc.fer` | `proc_spawn_renderer`, `proc_poll_exit`, `proc_kill`, quản lý spare. |
+| `shell-windows/src/ipcwin.fer` | `ipc_pipe_pair`, `ipc_write_frame`, `ipc_try_read_frame` (dùng `PeekNamedPipe` rồi `ReadFile`), `shm_create`/`shm_open` (trả tuple, K17), `shm_name`, `shm_cap_for`, `shm_check`, `shm_close`, `shm_put_px`, `shm_copy_rows` (1.3). |
+| `shell-windows/src/proc.fer` | `proc_spawn_renderer`, `proc_poll_exit`, `proc_kill`, `ProcTable` (1.4). Spare do host quản lý (`h_spare_ensure`, 1.10). |
 | `shell-windows/src/host.fer` | `BrowserHost`, xử lý lệnh từ UI và message từ renderer. |
 | `shell-windows/src/history.fer` | `SessionHistory`, thao tác push/replace/traverse. |
 | `shell-windows/src/renderer.fer` | `renderer_main`: vòng lặp của renderer. |
-| `shell-windows/src/profile.fer` | Đường dẫn profile, nạp và lưu cookie jar (gọi `net_jar_*` serialize), gom `persist.fer`. |
-| `shell-windows/src/win32.fer` | Resolve thêm `CreateProcessW`, `CreatePipe`, `SetHandleInformation`, `PeekNamedPipe`, `TerminateProcess`, `GetExitCodeProcess`, `CreateFileMappingW`, `MapViewOfFile`, `UnmapViewOfFile`, `CreateEventW`, `SetEvent`, `GetCommandLineW`, `CloseHandle`. |
+| `shell-windows/src/profile.fer` | Đợt 1: chỉ đường dẫn profile, đọc/ghi file (`pf_write` atomic), codec `session.txt` (1.14). `persist.fer` giữ nguyên. Cookie jar do host lưu bằng `net_jar_dump`. |
+| `shell-windows/src/win32.fer` (chỉ `win_k32_fn` thành `pub`), `ipcwin.fer` | Không thêm vào `WinApi`: resolve trong `ipcwin.fer` (`IpcApi`; `win_k32_fn` thành `pub`, `win32.fer:1506`). Bỏ `CreateEventW`, `SetEvent`, `GetCommandLineW`. Đã có CloseHandle, WriteFile, WaitForSingleObject, RtlMoveMemory, Sleep (K21). Thêm ReadFile, PeekNamedPipe, CreatePipe, SetHandleInformation, CreateProcessW, TerminateProcess, GetExitCodeProcess, GetStdHandle, CreateJobObjectW, SetInformationJobObject, AssignProcessToJobObject, CreateFileMappingW, OpenFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualQuery, GetModuleFileNameW, GetCurrentProcessId; hằng `STARTF_USESTDHANDLES` (K23), `CREATE_NO_WINDOW` (K14). |
 
 ### Struct
 
 Ferra chỉ cho `Vec` một slot mỗi phần tử, nên danh sách dùng các mảng song song, giống `Shell` hiện tại.
 
 ```fer
-// history.fer — lịch sử phiên của một tab, do BROWSER giữ
+// history.fer: MỘT SessionHistory phẳng cho mọi tab, do BROWSER giữ (R1, K3).
+// Cột dài MAX_TABS * HIST_MAX (HIST_MAX = 32); entry i của tab t ở t * HIST_MAX + i.
 pub struct SessionHistory {
     url: Vec<String>,
     title: Vec<String>,
+    state: Vec<String>,        // pushState đã tuần tự hóa (JSON), "" nếu không có
     scroll_y: Vec<i32>,
-    state: Vec<String>,        // pushState đã tuần tự hóa (structured clone → JSON), "" nếu không có
-    doc_id: Vec<i32>,          // entry cùng doc_id = điều hướng cùng document (pushState, #hash)
-    index: i32,                // entry đang hiển thị
+    doc_id: Vec<i32>,          // entry cùng doc_id = điều hướng cùng document (pushState, #hash); 0 = ô trống
+    len: Vec<i32>,             // theo tab
+    index: Vec<i32>,           // theo tab: entry đang hiển thị
 }
-pub fn sh_hist_push(h: &mut SessionHistory, url: &str, doc_id: i32) // cắt nhánh forward rồi thêm
-pub fn sh_hist_replace(h: &mut SessionHistory, url: &str, state: &str)
-pub fn sh_hist_target(h: &SessionHistory, delta: i32) -> i32       // -1 nếu ra ngoài
-
-// proc.fer
-pub struct RendererProc {
-    pid: i32, hproc: i64,
-    pipe_to: i64, pipe_from: i64,        // handle phía browser
-    shm: i64, shm_addr: i64, shm_bytes: i64,
-    frame_event: i64,
-    crash_count: i32,
-}
-
-// host.fer — mỗi tab một bản (lưu song song trong Vec của BrowserHost)
-pub struct Tab {
-    id: i32,
-    active: RendererProc,      // document đang hiển thị
-    pending: RendererProc,     // document đang tải; pid = 0 nếu không có
-    pending_url: String,
-    pending_nav_id: i32,
-    hist: SessionHistory,
-    title: String, url: String,
-    loading: bool, crashed: bool,
-    last_frame_seq: i32,
-}
-pub struct BrowserHost {
-    tabs: Vec<i32>,            // chỉ số vào kho Tab, giữ thứ tự thanh tab
-    active_tab: i32,
-    spare: RendererProc,
-    jar: CookieJar,            // nguồn sự thật cho cookie (đợt 1)
-    profile_dir: String,
-    next_nav_id: i32, next_doc_id: i32,
-}
+pub fn hist_push(h: &mut SessionHistory, t: i32, url: &str, title: &str, state: &str, doc_id: i32) // cắt nhánh forward rồi thêm
+pub fn hist_replace(h: &mut SessionHistory, t: i32, url: &str, title: &str, state: &str, doc_id: i32)
+pub fn hist_target(h: &SessionHistory, t: i32, delta: i32) -> i32  // -1 nếu ra ngoài
 ```
 
-Kho `Tab`: Ferra không có `Vec<Tab>` vì `Tab` chiếm nhiều slot. Đợt 1 dùng `Vec<Box<Tab>>` nếu trình biên dịch nhận. Nếu không, dùng mảng song song theo `MAX_TABS = 8` như `main.fer:38`.
+Tên `hist_*` có tham số tab; `sh_hist_push` đã có ở `main.fer:1698` (R2) nên không dùng lại tên đó, `sh_hist_target` thành `hist_target`.
+
+Không có `RendererProc` lồng trong `Tab`, và không có `Vec<Tab>`: mọi thứ là cột song song.
+- `proc.fer`: `ProcTable` (1.4) giữ theo slot tiến trình `state`, `pid`, `rid`, handle (`hproc`, `to`, `from`, `shm_h`, `shm_addr`), `shm_cap`, khung cuối (`fr_flags`, `fr_w`, `fr_h`, `fr_scroll`, `fr_doc_h`) và bộ đếm ping. Không có `frame_event`.
+- `host.fer`: `BrowserHost` giữ cột theo tab (`act`, `pend`, `prev` là slot trong `ProcTable`; `pend_nav`, `pend_kind`, `pend_target`, `pend_doc`, `pend_url`, `load_nav`, `crash_count`, `crashed`, `nav_at`), cộng `spare`, `next_rid`, `next_doc`, `job`, `profile_dir` (1.10).
+- `jar`, `hist` và `pt` là biến cục bộ của `host_main`, truyền `&mut`. `nav_id` = `sh.nav_seq`. `crash_count` theo tab.
+
+Kho theo tab: `Vec<Box<Tab>>` (K2) và `Vec<Tab>` (K3) đều đã thử và bị trình biên dịch từ chối. Chốt mảng song song theo `MAX_TABS = 8` như `main.fer:38`.
 
 ### Bộ nhớ dùng chung (mỗi renderer)
 
 ```
 offset 0   : u32 magic 'FBSH', u32 version 1
-offset 8   : u32 front (0|1), u32 seq          // renderer ghi sau khi vẽ xong buffer back
-offset 16  : u32 width, u32 height, i32 scroll_y, u32 doc_h
-offset 64  : buffer 0  (width*height*4, BGRA, khớp DIB hiện tại)
-offset 64+N: buffer 1
+offset 8   : u32 cap                          // byte mỗi buffer
+offset 64  : buffer 0  (cap byte, pixel 32 bit XRGB, khớp DIB hiện tại)
+offset 64+cap: buffer 1                       // buffer b ở 64 + b·cap
 ```
 
-Kích thước tính theo viewport lớn nhất. Khi resize lớn hơn mức đó thì tạo mapping mới và gửi `ShmReplaced`. Renderer vẽ vào buffer back, đổi `front`, tăng `seq`, `SetEvent`, rồi gửi `FramePresented`. Browser chỉ copy từ buffer front vào framebuffer chung với chrome (đường `SH_FB_ADDR` hiện có ở `main.fer:3059`).
+Header chỉ có magic, version, cap. Không có `front`, `seq`, `width`, `height` trong shm: ống giữ thứ tự và `FramePresented` đi sau khi vẽ xong. Buffer đang trình bày nằm ở `FramePresented.flags` bit0; `w`, `h`, `scroll_y`, `doc_h` đi trong `FramePresented` (1.3).
+
+Kích thước cap tính theo viewport lớn nhất (`shm_cap_for`, làm tròn lên bội của 1 MiB). Khi resize lớn hơn mức đó thì tạo mapping mới và gửi `ShmReplaced`. Renderer vẽ vào buffer đang không trình bày rồi gửi `FramePresented`. Không dùng `CreateEventW`, `SetEvent`. Browser chỉ copy từ buffer được `flags` bit0 chỉ ra vào framebuffer chung với chrome (`shm_copy_rows`, `host.fer`).
 
 ### Message IPC
 
@@ -448,57 +428,58 @@ Browser gửi renderer:
 
 | kind | Tên | Payload | Mẫu tham chiếu |
 |---|---|---|---|
-| 1 | `Init` | profile_dir, viewport w/h, scale, dark | `LB:WebContentServer.ipc` `connect_to_*`, `set_viewport` l.174 |
 | 2 | `CookieSnapshot` | jar đã serialize (`net.fer:3208`) | — (đợt 4 đổi thành hỏi đồng bộ) |
-| 3 | `Navigate` | nav_id, url, referrer, kind (`Push`/`Replace`/`Reload`/`Traverse`), restore_scroll_y, restore_state | `SV:from_script_message.rs:128` `LoadData`, `:257` `NavigationHistoryBehavior` |
+| 3 | `Navigate` | nav_id, flags (bit0 = theme tối, bit1 = html dựng sẵn thì không tải mạng), restore_y, url, state, html | `SV:from_script_message.rs:128` `LoadData`, `:257` `NavigationHistoryBehavior` |
 | 4 | `Stop` | nav_id | Chromium navigation.md (cancel) |
-| 5 | `SetViewport` | w, h, scale | `LB:WebContentServer.ipc:174` |
-| 6 | `Input` | loại (mouse/key/wheel/char), x, y, button, mods, key | `LB:WebContentServer.ipc:181-182` |
-| 7 | `ScrollTo` | y | — |
-| 8 | `FindInPage` | text, dir | — |
+| 5 | `SetViewport` | cw, ch, sc, zoom (viewport và theme đi qua đây và `Navigate.flags`, không có `Init`) | `LB:WebContentServer.ipc:174` |
+| 6 | `Input` | loại (mouse/key/char), mods, x, y, key | `LB:WebContentServer.ipc:181-182` |
+| 7 | `ScrollTo` | rel, y (wheel đi bằng `ScrollTo` rel) | — |
+| 8 | `FindInPage` | text | — |
 | 9 | `Ping` | n | `LB:WebContentServer.ipc` `check_responsiveness` |
-| 10 | `Shutdown` | — | — |
+| 11 | `TraverseSameDoc` | scroll_y, url, state | — |
+| 12 | `DumpDom` | path | — |
+
+Bỏ so với bản trước: 1 `Init`; 10 `Shutdown` (kill thẳng); field `referrer`, `kind` (host giữ `pend_kind`), `doc_id_hint` (host cấp `doc_id`), `dir`; `Input` bỏ wheel và button.
 
 Renderer gửi browser:
 
 | kind | Tên | Payload | Mẫu tham chiếu |
 |---|---|---|---|
 | 101 | `Ready` | pid | — |
-| 102 | `NavResponseStarted` | nav_id, status, final_url, mime | `LB:NavigationLoader.cpp:293` |
-| 103 | `NavCommitted` | nav_id, final_url, doc_id_hint, is_error_page | `SV:from_script_message.rs:850` `ActivateDocument` |
-| 104 | `NavFailed` | nav_id, error (browser tự dựng `sh_error_page`) | `LB:ErrorHTML.h` |
-| 105 | `DownloadRequested` | nav_id, url, suggested_name | `LB:NavigationLoader.cpp:293` (nhánh download) |
+| 103 | `NavCommitted` | nav_id, flags (bit0 = trang lỗi), url, title, status | `SV:from_script_message.rs:850` `ActivateDocument` |
 | 106 | `TitleChanged` | title | `LB:WebContentClient.ipc:134` |
-| 107 | `FramePresented` | seq, doc_h, scroll_y | `LB:WebContentClient.ipc:136` `did_first_paint` |
-| 108 | `LoadFinished` | nav_id | `LB:WebContentClient.ipc:130`, `SV:from_script_message.rs:807` |
-| 109 | `RequestNavigate` | url, kind (link, form, `location=`) | `LB:WebContentClient.ipc:105`, `SV:from_script_message.rs:813` `LoadUrl` |
-| 110 | `SameDocNav` | url, kind (`Push`/`Replace`/`Hash`), state | `SV:constellation.rs:5821` `notify_history_changed` |
+| 107 | `FramePresented` | flags (bit0 = buffer trình bày), w, h, scroll_y, doc_h | `LB:WebContentClient.ipc:136` `did_first_paint` |
+| 108 | `LoadFinished` | nav_id, status | `LB:WebContentClient.ipc:130`, `SV:from_script_message.rs:807` |
+| 109 | `RequestNavigate` | url (link, form, `location=`) | `LB:WebContentClient.ipc:105`, `SV:from_script_message.rs:813` `LoadUrl` |
+| 110 | `SameDocNav` | kind (`Push`/`Replace`/`Hash`), url, state | `SV:constellation.rs:5821` `notify_history_changed` |
 | 111 | `HistoryGo` | delta (từ `history.back()`/`go(n)`) | `SV:constellation.rs:4875` |
-| 112 | `ScrollChanged` | scroll_y (để lưu vào entry) | — |
-| 113 | `CookiesChanged` | jar delta đã serialize | `LB:WebContentClient.ipc:205` `did_set_cookie` |
-| 114 | `CursorChanged` | kiểu con trỏ | — |
+| 113 | `CookiesChanged` | ≤ 64 cặp (url, header Set-Cookie), thay "jar delta" | `LB:WebContentClient.ipc:205` `did_set_cookie` |
+| 114 | `CursorChanged` | hand, href | — |
 | 115 | `Pong` | n | — |
-| 116 | `OpenNewTab` | url (`target=_blank`, `window.open`) | `SV:webview_delegate.rs:1045` `request_create_new` |
+| 117 | `FindResult` | số rect rồi từng rect | — |
+| 118 | `ShmReplaced` | tên mapping, cap (đi từ renderer sau khi tạo mapping mới) | — |
+
+Bỏ so với bản trước: 102 `NavResponseStarted` và 104 `NavFailed` (renderer tự dựng trang lỗi, `NavCommitted.flags` bit0); 105 `DownloadRequested` (chưa có download, `main.fer:4801-4806` tại 854925d); 112 `ScrollChanged` (`FramePresented` có `scroll_y`); 116 `OpenNewTab` (engine không mở cửa sổ, `webhost.fer:4839`).
 
 ### Luồng điều hướng (cross-document)
 
-1. Người dùng gõ URL, hoặc renderer gửi `RequestNavigate`. Host tạo `nav_id`, lấy `spare` làm `tab.pending` (spawn spare mới cho lần sau), gửi `Init`, `CookieSnapshot`, `Navigate`. `tab.active` **vẫn hiển thị và nhận input**. Thanh tab hiện spinner.
+1. Người dùng gõ URL, hoặc renderer gửi `RequestNavigate`. Host tạo `nav_id`, lấy `spare` làm `tab.pending` (spawn spare mới cho lần sau), gửi `SetViewport`, `CookieSnapshot`, `Navigate` (1.11 bước 10). `tab.active` **vẫn hiển thị và nhận input**. Thanh tab hiện spinner.
 2. Renderer pending tải trang bằng chuỗi hàm hiện tại. Trong lúc tải, nó chỉ chặn chính tiến trình của nó.
 3. `NavFailed` thì host hiện trang lỗi, hoặc giữ trang cũ nếu người dùng đã bấm Stop.
-   - Ladybird dựng trang lỗi **ngay trong renderer**, làm document của chính URL bị lỗi: thanh địa chỉ vẫn hiện URL đó và Tải lại là thử lại. `load_error_page` điền template `resource://ladybird/templates/error.html` (escape HTML cho URL và thông báo). Có hai kiểu: lỗi mạng (nút Thử lại) và lỗi chứng chỉ (nút Quay lại) (`LB:Libraries/LibFetch/Loader/GeneratedPagesLoader.cpp:19-59`). `populate_navigation_error_document` parse chuỗi đó vào document (`LB:Libraries/LibWeb/HTML/LocalNavigable.cpp:1755`, gọi ở `:1772`). Servo làm tương tự với `neterror.html` (`SV:components/script/dom/servoparser/mod.rs:1570`).
-   - FerBrowser làm theo: gửi `Navigate{url, error}` để renderer pending dựng trang lỗi từ template trong tài nguyên nội bộ, rồi commit với URL gốc. Không dùng `fer://loi?…`.
-4. `NavCommitted` thì host đổi `tab.active = tab.pending`, gửi `Shutdown` và kill renderer cũ (đợt 5 sẽ đóng băng thay vì kill), cập nhật `SessionHistory` (push, replace, hoặc dời index nếu là traverse), cập nhật thanh địa chỉ. Tham chiếu: `SV:constellation.rs:6184`, `:5939` `change_session_history`.
-5. Back/Forward: host lấy entry đích qua `sh_hist_target`, chạy lại bước 1 với kind `Traverse`, kèm `restore_scroll_y` và `restore_state`. Renderer cuộn tới vị trí đó sau `load`. Trường hợp `doc_id` trùng với entry đang hiển thị (pushState hoặc hash) thì **không** tạo renderer mới, chỉ gửi `ScrollTo` và bắn `popstate` trong renderer hiện tại.
+   - Ladybird dựng trang lỗi **ngay trong renderer**, làm document của chính URL bị lỗi: thanh địa chỉ vẫn hiện URL đó và Tải lại là thử lại. `load_error_page` điền template `error.html` (`LB:Base/res/ladybird/templates/error.html`; escape HTML cho URL và thông báo). Có hai kiểu: lỗi mạng (nút Thử lại) và lỗi chứng chỉ (nút Quay lại). Không có `LB:Libraries/LibFetch/Loader/GeneratedPagesLoader.cpp` trong refs (không có `Libraries/LibFetch/`; định nghĩa `load_error_page` cũng không thấy). `populate_navigation_error_document` parse chuỗi đó vào document (`LB:Libraries/LibWeb/HTML/LocalNavigable.cpp:1755` là định nghĩa, `:1772` là lời gọi `load_error_page` bên trong; hàm được gọi ở `:1836`). Servo làm tương tự với `neterror.html` (`SV:components/script/dom/servoparser/mod.rs:1570`).
+   - FerBrowser làm theo: không cần field `error`: renderer pending tự thấy lỗi mạng, dựng trang lỗi như `main.fer:1889-1906` (tại 854925d), rồi commit URL gốc với `flags` bit0 (1.8 bước 4). Không dùng `fer://loi?…`.
+4. `NavCommitted` thì host đổi `tab.active = tab.pending`, renderer cũ thành `prev`, bị kill sau khung đầu của act mới (1.10, 1.11; không có `Shutdown`; đợt 5 sẽ đóng băng thay vì kill), cập nhật `SessionHistory` (push, replace, hoặc dời index nếu là traverse), cập nhật thanh địa chỉ. Tham chiếu: `SV:constellation.rs:6184`, `:5939` `change_session_history`.
+5. Back/Forward: host lấy entry đích qua `hist_target`, chạy lại bước 1 với kind `Traverse`, kèm `restore_y` và `state`. Renderer cuộn tới vị trí đó sau `load`. Cùng `doc_id` với entry đang hiển thị (pushState hoặc hash) thì **không** tạo renderer mới và không tạo pending: gửi `TraverseSameDoc` (kind 11) tới act, renderer cuộn và bắn `popstate` (1.12).
 6. `Stop` (Esc): kill `tab.pending`, giữ nguyên `tab.active`.
 
 Cổng an toàn chống giả URL: thanh địa chỉ chỉ hiện URL đã commit. URL pending chỉ hiện khi người dùng tự gõ (theo "Visible URL" trong Chromium navigation.md).
 
 ### Crash
 
-Mỗi vòng lặp của host gọi `proc_poll_exit` (`WaitForSingleObject(h, 0)`) cho `active` và `pending`. Khi renderer chết:
+Phát hiện chết chủ yếu bằng ống gãy (`ipc_try_read_frame` = −1, K29); `proc_poll_exit` (`WaitForSingleObject(h, 0)`) lấy mã thoát (`h_dead_code` chờ tối đa 20 ms). Host xét mọi slot đang sống: act, pend, prev, spare (1.10 vòng, bước 5). Khi renderer chết:
 
-- Renderer `active` chết: `tab.crashed = true`. Hiện trang nội bộ "Tab này đã gặp sự cố" kèm nút Tải lại. `crash_count += 1`. Từ lần thứ 5 thì không tự respawn nữa (`LB:ViewImplementation.cpp:5476`).
-- Renderer `pending` chết: coi như `NavFailed`.
+- Renderer `active` chết: `tab.crashed = true`. Hiện sad-tab "Tab này đã gặp sự cố" kèm nút Tải lại (`sh_draw_sad_tab`). Đợt 1 không tự respawn. `crash_count` đếm theo tab; crash cách lần điều hướng (`nav_at`) > 30 s thì đếm lại từ 1; đổi URL thì về 0; đủ 5 (`CRASH_MAX`) thì chặn Tải lại, sad-tab hiện "Tab này gặp sự cố nhiều lần" (1.15). Ladybird: `LB:Libraries/LibWebView/ViewImplementation.cpp:5538-5554`.
+- Renderer `pending` chết: coi như `NavFailed` (log `nav-fail`), không tính vào `crash_count` (1.15).
 - Lịch sử của tab vẫn còn vì nằm ở browser.
 
 ### Vòng lặp renderer (`renderer.fer`)
@@ -506,31 +487,34 @@ Mỗi vòng lặp của host gọi `proc_poll_exit` (`WaitForSingleObject(h, 0)`
 ```
 loop {
     while let Some(msg) = ipc_try_read_frame(pipe_in) { handle(msg) }   // Navigate, Input, ...
-    web_page_pump(&mut page.wp, budget_ms = 8)                           // giữ engine hiện tại
+    web_page_pump(&mut page.wp, 0)                                       // mỗi vòng, khi còn timer chờ (K19)
     if page_dirty && now - last_frame >= 16 { render → shm back buffer → swap → FramePresented }
     if jar_changed { gửi CookiesChanged }
-    nếu rảnh: Sleep(1)
+    nếu rảnh: Sleep(4)
 }
 ```
 
-Đợt 1 vẫn bơm timer kiểu cũ, nhưng 8 ms một lần thay vì 100 ms. Event loop theo spec để đợt 2.
+Đợt 1 vẫn bơm timer kiểu cũ, nhưng mỗi vòng thay vì 100 ms một lần (`web_page_pump(&mut wp, 0)`, `webhost.fer:6324`). Event loop theo spec để đợt 2.
 
 ### Vòng lặp host (`host.fer`)
 
-Thay thế `sh_app_main` (`main.fer:4745`): đọc lệnh UI từ khối shared hiện tại (`SH_*`), poll IPC và exit của mọi renderer, chuyển input tới `tab.active`, ghép buffer front của tab đang hiện vào framebuffer, vẽ chrome bằng `chrome.fer`, rồi `Sleep(4)`.
+Thay thế `sh_app_main` (`main.fer:4745`): đọc lệnh UI bằng PeekMessage như cũ: lệnh tới qua `PostThreadMessage` (`main.fer` gọi `post_thread_message`; tại 854925d là `main.fer:5058-5066`), khối `SH_*` chỉ giữ HWND, TID, framebuffer, cờ (`chrome.fer:19-`; tại 854925d là `main.fer:50-59`); poll IPC và exit của mọi renderer, chuyển input tới `act`, ghép buffer đang trình bày của tab đang hiện vào framebuffer, vẽ chrome bằng `chrome.fer`, rồi `Sleep(8)` khi không có việc (`host.fer`, 1.10).
 
 ### Profile (đợt 1)
 
-- `%LOCALAPPDATA%\FerBrowser\Default\` chứa `cookies.txt` (định dạng của `net.fer:3208`), `state.txt` (`persist.fer`, giữ nguyên) và `session.txt` (tab cùng `SessionHistory`, để khôi phục phiên).
-- Host merge `CookiesChanged` vào `jar` rồi lưu, debounce 1 s. Renderer đặt `client.jar` từ `CookieSnapshot`. Lần điều hướng sau trong cùng tab nhận snapshot mới, nên bỏ `net_jar_copy` ở `main.fer:1872`.
+- `%LOCALAPPDATA%\FerBrowser\Default\` chứa `cookies.txt` (định dạng của `net.fer:3208`, gồm cả cookie phiên), `state.txt` (`persist.fer`, giữ nguyên) và `session.txt` (tab cùng `SessionHistory`, để khôi phục phiên).
+- `Default\` tạo bằng `win32::win_mkdir` từng cấp (`pf_write`), vì `std::fs::create_dir_all` luôn lỗi trên Windows (K31; `main.fer:1789` tại 854925d đang hỏng lặng lẽ). Di trú: đọc `FerBrowser\state.txt` cũ khi `Default\state.txt` chưa có.
+- Host merge `CookiesChanged` vào `jar` rồi lưu, debounce 1 s. Renderer đặt `client.jar` từ `CookieSnapshot`. Lần điều hướng sau trong cùng tab nhận snapshot mới, nên bỏ cả `net_jar_copy` ở `main.fer:1872` và `client.jar = prev_jar` ở `:1882` (tại 854925d). Jar có trần `NET_JAR_MAX = 1000` vì renderer không tin được (R7, 1.13).
 - `ponytail:` cookie giữa hai tab cùng mở chỉ nhất quán ở lần điều hướng kế tiếp. Đợt 4 chuyển sang hỏi đồng bộ qua network service.
 
 ### Test bắt buộc của đợt 1
 
-- `ipc.fer`: test round-trip cho từng message (chạy được trên Linux bằng `ferra test`).
+- `ipc.fer`: test round-trip cho từng message (`ferra test` chạy cả trên Windows, K4; test ipc, history, session chạy ngay trên máy dev).
 - `history.fer`: push, cắt nhánh forward, replace, target ngoài biên.
-- Kịch bản tay (ghi vào `tests/pages/README.md`): toàn bộ cổng của đợt 1 ở phần (c).
+- Kịch bản tay (ghi vào `tests/pages/README.md`): toàn bộ cổng của đợt 1 ở phần (c). Renderer tìm `cacert.pem` cạnh exe rồi ở thư mục hiện tại (`main.fer:282-293` tại 854925d; nay `chrome.fer:206-212`), nên test tay phải chép file này vào `shell-windows\target\` (1.16).
 
 ### Ngoài phạm vi đợt 1
 
-Parser streaming, event loop theo spec, compositor và DisplayList qua IPC, network service, bfcache, site isolation, devtools, sandbox (restricted token và job object như `LB:Services/RendererSandboxWindows.cpp`).
+Parser streaming, event loop theo spec, compositor và DisplayList qua IPC, network service, bfcache, site isolation, devtools, sandbox (restricted token như `LB:Services/RendererSandboxWindows.cpp`).
+
+Job object `KILL_ON_JOB_CLOSE` thì **dùng ngay Đợt 1** để dọn renderer khi browser chết (K22, `proc_job_new`).
