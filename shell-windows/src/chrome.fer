@@ -1023,6 +1023,24 @@ pub fn sh_text(
     return wp * 100 / sc;
 }
 
+// Sad-tab page (PLAN 1.15): the tab's renderer died. Button x 40..160,
+// y CHROME_H+100..CHROME_H+136 (h_on_click hit-tests the same box).
+// `many` = crash limit reached: grey button, click does nothing.
+pub fn sh_draw_sad_tab(sh: &mut Shell, font: &ferbrowser::font::Font, many: bool) {
+    let lvw = sh_lvw(&*sh);
+    let lvh = sh_lvh(&*sh);
+    let bg = sh.th.page;
+    let fg = sh.th.text;
+    sh_fill_rect(&mut *sh, 0, theme::CHROME_H, lvw, lvh, bg);
+    let msg = if many { String::from("Tab này gặp sự cố nhiều lần") } else { String::from("Tab này đã gặp sự cố") };
+    let _m = sh_text(&mut *sh, font, 40, theme::CHROME_H + 60, &msg, theme::fs_panel(), theme::W_SEMI, fg);
+    let btn = if many { sh.th.border } else { sh.th.accent };
+    let lc = if many { sh.th.text2 } else { sh.th.on_accent };
+    sh_rrect(&mut *sh, 40, theme::CHROME_H + 100, 120, 36, theme::R_BTN, btn, false);
+    let tw = sh_text_w(font, "Tải lại", theme::fs_panel(), theme::W_MED);
+    let _t = sh_text(&mut *sh, font, 40 + (120 - tw) / 2, theme::CHROME_H + 123, "Tải lại", theme::fs_panel(), theme::W_MED, lc);
+}
+
 // Truncate s with ".." to fit max_w pixels.
 pub fn sh_fit(
     font: &ferbrowser::font::Font,
