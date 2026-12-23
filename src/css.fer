@@ -1397,6 +1397,7 @@ fn css_expand_background(sheet: &mut Stylesheet, value: &str, important: i32) {
     let low = css_lower(&css_trim(value));
     if low == "inherit" || low == "initial" || low == "unset" || low == "revert" {
         css_push_decl(&mut *sheet, "background-color", &low, important);
+        css_push_decl(&mut *sheet, "background-image", &low, important);
         return;
     }
     let layers = css_split_top(value, 44);
