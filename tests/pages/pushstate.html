@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>pushstate</title></head>
+<body>
+<button id="b" style="display:block;width:90%;height:400px;font-size:48px">push</button>
+<div style="height:4000px">spacer</div>
+<script>
+var k = 0;
+document.getElementById('b').addEventListener('click', function () {
+  k = k + 1; history.pushState({k: k}, '', '?step=' + k); document.title = 'pushed=' + k;
+});
+window.addEventListener('popstate', function (e) {
+  document.title = 'pop state=' + JSON.stringify(e.state) + ' url=' + location.href;
+});
+</script>
+</body></html>

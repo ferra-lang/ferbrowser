@@ -1,0 +1,9 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>counter</title></head>
+<body>
+<button id="b" style="display:block;width:90%;height:400px;font-size:48px">0</button>
+<script>
+var n = 0, b = document.getElementById('b');
+b.addEventListener('click', function () { n = n + 1; b.textContent = '' + n; document.title = 'count=' + n; });
+</script>
+</body></html>

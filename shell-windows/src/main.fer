@@ -1778,11 +1778,16 @@ fn sh_load_status(page: &Page, base: &str) -> String {
     return st;
 }
 
-fn sh_print_console(page: &mut Page) {
+// crash_ok (--debug-crash only): a console line containing __fbCrash panics the shell, so tests can crash it.
+// ponytail: console string instead of a native JS function; upgrade: a builtin once the shell can register one.
+fn sh_print_console(page: &mut Page, crash_ok: bool) {
     let lines = ferbrowser::webhost::web_page_console_drain(&mut page.wp);
     let mut i = 0;
     while i < lines.len() {
         println!("ferbrowser: console: {}", lines[i].clone());
+        if crash_ok && ferbrowser::css::css_find(&lines[i], "__fbCrash", 0) >= 0 {
+            panic!("ferbrowser: debug crash");
+        }
         i += 1;
     }
 }
@@ -2124,7 +2129,7 @@ fn sh_navigate_inner(
         final_url,
         sh.tab_title[t].clone(),
     );
-    sh_print_console(&mut *page);
+    sh_print_console(&mut *page, sh.debug_crash);
     sh_update_window_title(&mut *sh);
     // Page-requested navigation (location assignment,
     // meta refresh) recorded by the core.
@@ -2428,7 +2433,7 @@ fn sh_viewport_click(
     let href = sh_ancestor_href(&*page, node);
     page.focus = if ferbrowser::webhost::web_page_is_text_input(&page.wp, node) { node } else { -1 };
     ferbrowser::webhost::web_page_click(&mut page.wp, node);
-    sh_print_console(&mut *page);
+    sh_print_console(&mut *page, sh.debug_crash);
     let nav = ferbrowser::webhost::web_page_take_nav_url(
         &mut page.wp,
     );
@@ -5069,7 +5074,7 @@ fn sh_app_main(shared: i64) -> i32 {
                     &mut page.wp,
                     5,
                 );
-                sh_print_console(&mut page);
+                sh_print_console(&mut page, sh.debug_crash);
                 let nav = ferbrowser::webhost::web_page_take_nav_url(
                     &mut page.wp,
                 );

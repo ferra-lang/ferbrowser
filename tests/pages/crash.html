@@ -1,0 +1,9 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>crash</title></head>
+<body>
+<button id="b" style="display:block;width:90%;height:400px;font-size:48px">Crash</button>
+<script>
+document.getElementById('b').addEventListener('click', function () { console.log('__fbCrash'); });
+if (location.href.indexOf('?auto') >= 0) { setTimeout(function () { console.log('__fbCrash'); }, 500); }
+</script>
+</body></html>
