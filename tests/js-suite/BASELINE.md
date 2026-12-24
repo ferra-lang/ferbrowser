@@ -342,3 +342,64 @@ fn test_while#2 nargs=0 nlocals=2 stack=3 code=68B consts=1
 - 10 test golden `jst_bc_*` trong `src/jstest.fer` (bảng opcode, kiểm ngăn xếp, biểu thức/khai báo, if/vòng lặp, throw_const/this/TDZ, member/call/global, logic/điều kiện/gán/cập nhật, gốc script, ghi fallback, kích thước ngăn xếp + dump).
 - `ferra test` gốc: 248 pass, 0 fail (238 + 10). `shell-windows`: 43/43.
 - Chưa kiểm chứng: chưa chạy bytecode (không có VM nên `use_bc` false); golden opcode đã đối chiếu bằng mắt với dump, chưa so với trình thực thi.
+
+## 12. J4b — phát bytecode đủ (nhánh `dotJ/j4b`, base `b6bec43`)
+
+### 12.1 Số hàm biên dịch / fallback (`jsrun dis <file> --summary`, so với §11.1)
+| File | hàm | biên dịch J4a → J4b | fallback J4a → J4b |
+|---|---|---|---|
+| `main-6KP9QECX.js` (--module) | 3014 | 1225 → **2015** | 1789 → **999** |
+| `yt-webcomponents-sd.js` | 536 | 386 → **524** | 150 → **12** |
+| `test_closure.js` (quickjs/tests) | 34 | 9 → **19** | 25 → **15** |
+| `test_loop.js` (gốc; J4a đo bản patched) | 24 | 4 → **19** | 20 → **5** |
+| `test_language.patched.js` | 113 | – → **63** | – → **50** |
+
+Fallback còn lại theo kind (tất cả thuộc J5; không có STACK_MISMATCH, BAD_JUMP, UNRESOLVED_REF, TOO_BIG, LAZY_FAILED trên cả 5 file):
+| kind | main | yt | closure | loop | language.patched |
+|---|---|---|---|---|---|
+| ARRAY 8 (đích gán là mảng = destructuring assignment) | 2 | – | – | – | 1 |
+| TEMPLATE 21 | 154 | – | – | – | 3 |
+| SPREAD 25 | 45 | – | – | – | 1 |
+| CLASS 28 / CLASSDECL 48 | 12 / 35 | – | – | – | – / 1 |
+| FORIN 38 (for-in/of) | 21 | 12 | – | 4 | – |
+| PAT_ARRAY 52 / PAT_OBJECT 53 | 22 / 283 | – | – | – | 6 / 3 |
+| SUPER_CALL 56 | 16 | – | – | – | 1 |
+| CHAIN 58 (`?.`) | 73 | – | – | – | 4 |
+| IMPORT_CALL 59 (`import()`) / IMPORT 60 | 21 / 1 | – | – | – | – |
+| BYNAME 100 (eval/with/arguments có ánh xạ) | – | – | 15 | 1 | 22 |
+| ASYNC_GEN 101 | 6 | – | – | – | 4 |
+| FIELD_INIT 103 | 308 | – | – | – | 4 |
+
+Kind 59/60 trước đây in là `kind59/kind60`; nay có tên (`jbc_kind_name_all`): `import()` và khai báo `import` của module. Xếp vào J5 (module/async). **Chưa có trong danh sách J5 của brief**; nếu Tech Lead muốn J4b làm `import()` thì cần thêm opcode.
+Số thô: `tests/js-suite/data/j4b-{main,yt,test_closure,test_loop,test_language-patched}.txt`.
+
+### 12.2 `jsrun suite` (tree-walker; J4b không đổi đường chạy, chỉ parser đổi)
+| file | BASELINE (§9.2) | J4b |
+|---|---|---|
+| test_language.js | 19/29 | **21/29** (patched 21/28) |
+| test_closure.js | 6/7 | **6/7** |
+| test_loop.js (gốc) | 0/18 | **16/18** (nhờ sửa parser `for (var k = 2 in o)`) |
+| test_loop.patched.js | 16/18 | **16/18** |
+| test_builtin.js | 2/20 | **2/20** (705 s) |
+Không file nào thấp hơn BASELINE. Thô: `tests/js-suite/data/j4b-suite-*.txt`.
+
+### 12.3 Đã làm
+- Parser (3 sửa): shorthand có default trong pattern (`var {b=1} = {}`), Annex B `for (var k = 2 in o)`, octal cũ `01.a`. Test `jst_parser_j4b_fixes`.
+- Opcode 144–156 (+ `JOK_FN`): `closure`, cell (`new_cell`/`new_cell_tdz`/`get_cell`/`put_cell`/`copy_cell`/`get_cap`/`get_cap_chk`), literal object/array/regexp, `rest`, `define_getter/setter`.
+- Emitter: closure (cell/cap), object (get/set/computed/`__proto__`/method), array (hole), regexp, rest param, try/catch/finally, switch (TDZ, default, fall-through), label + break/continue có nhãn, `for(let…)` có bản sao cell mỗi vòng, hoist hàm khai báo trong khối.
+- Bảng ngoại lệ `fb_ex_*` (start, end, handler, depth; hàng trong xếp trước) + `jbc_stack_check_ex` (kiểm hàng hợp lệ, handler được duyệt với độ sâu `depth+1`, mọi pc trong vùng phải đến được với độ sâu ≥ `depth`). `jsrun dis` in `closure fn#N name ncap=K cell|cap…` và `ex[r]`.
+
+### 12.4 Lệch so với PLAN (cần Tech Lead chấp nhận)
+1. **`finally` được nhân bản (inline) ở mỗi lối ra** (thường, return, break/continue, rethrow), không dùng gosub. Code tăng theo số lối ra; đổi lại không cần opcode/giá trị phụ trên stack. (Đã báo từ trước.)
+2. Giá trị `return` qua `finally` đi qua một local tạm; mỗi site một tạm, không tái sử dụng (`nloc = fs_nloc + nextra`).
+3. Hàm con fallback **không** kéo cha fallback. Emitter vẫn phát `closure` cho nó. **Hợp đồng mở cho J6**: VM phải tạo được closure cho hàm con chạy bằng tree-walker (dựng env từ cell), nếu không phải thêm lan truyền fallback lên cha.
+4. Không suy tên hàm ẩn danh trong codegen (`{f: function(){}}` tree-walker gọi `js_set_fn_name`); J6 phải đặt tên khi `define_field` nhận hàm không tên.
+5. `this` trong arrow phát `push_this`; J6 gắn `this` lúc tạo closure.
+6. Độ sâu stack ở mức câu lệnh luôn 0 nên `ex_depth` = 0; for-of (J5) sẽ cần độ sâu thật.
+7. Handler của try có thân rỗng không bị stack-check (không tới được).
+8. Bỏ `JG_CELLS`, `JG_THIS_ARROW`, `JG_REST_PARAM`, `JG_LABELED_JUMP` (không còn fallback vì lý do đó).
+
+### 12.5 Kiểm thử
+- 6 test golden mới/sửa trong `src/jstest.fer`: `jst_bc_fallback_records_first_unsupported_kind` (sửa), `jst_bc_try_catch_finally`, `jst_bc_jump_through_finally`, `jst_bc_switch_and_label`, `jst_bc_closure_object_array_regexp_rest`, `jst_bc_stack_check_exception_path` (hàng hợp lệ, handler/vùng ngoài code, depth âm, depth lệch → -1).
+- `ferra test` gốc: **254 pass, 0 fail** (36 phút 40 s). `shell-windows`: **43/43**. Thô: `data/j4b-ferra-test*.txt`.
+- **Chưa kiểm chứng**: chưa chạy bytecode (không có VM, `use_bc` false, đường chạy không gọi `jbc_compile_*`); golden opcode đối chiếu bằng mắt với `jsrun dis` và stack-check, chưa so với trình thực thi. Ngữ nghĩa TDZ/finally/closure-per-iteration chỉ được kiểm ở mức hình dạng bytecode.

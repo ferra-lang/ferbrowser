@@ -122,6 +122,21 @@ pub const JOP_NEW: i32 = 114;          // ctor a1..an -> object
 pub const JOP_RET: i32 = 115;
 pub const JOP_RET_UNDEF: i32 = 116;
 pub const JOP_THROW: i32 = 117;
+pub const JOP_REST: i32 = 118;         // rest parameter: array of the arguments from index N on
+
+pub const JOP_CLOSURE: i32 = 144;      // new function object for fs row N (captures: its cp_* rows, read from this frame)
+pub const JOP_NEW_OBJECT: i32 = 145;
+pub const JOP_DEFINE_FIELD: i32 = 146; // obj val -> obj   (CreateDataProperty, name = operand)
+pub const JOP_DEFINE_ELEM: i32 = 147;  // obj key val -> obj
+pub const JOP_SET_PROTO: i32 = 148;    // obj val -> obj   (`__proto__: v`)
+pub const JOP_DEFINE_GETTER: i32 = 149; // obj fn -> obj
+pub const JOP_DEFINE_SETTER: i32 = 150;
+pub const JOP_DEFINE_GETTER_ELEM: i32 = 151; // obj key fn -> obj
+pub const JOP_DEFINE_SETTER_ELEM: i32 = 152;
+pub const JOP_NEW_ARRAY: i32 = 153;
+pub const JOP_ARRAY_PUSH: i32 = 154;   // arr val -> arr
+pub const JOP_ARRAY_HOLE: i32 = 155;   // arr -> arr   (length + 1, no element)
+pub const JOP_REGEXP: i32 = 156;       // pattern flags -> RegExp object
 
 // operand kinds
 pub const JOK_NONE: i32 = 0;
@@ -129,6 +144,7 @@ pub const JOK_U16: i32 = 1;
 pub const JOK_CONST: i32 = 2;
 pub const JOK_I32: i32 = 3;
 pub const JOK_LABEL: i32 = 4;
+pub const JOK_FN: i32 = 5;      // 4 bytes: function scope row (vm.jbc.fs_*)
 // flow classes
 pub const JOF_NORMAL: i32 = 0;
 pub const JOF_GOTO: i32 = 1;    // unconditional jump: no fall-through
@@ -251,6 +267,21 @@ pub fn jop_init(vm: &mut JsVm) {
     jop_def(&mut *t, JOP_RET, "ret", JOK_NONE, 1, 0, JOF_END);
     jop_def(&mut *t, JOP_RET_UNDEF, "ret_undef", JOK_NONE, 0, 0, JOF_END);
     jop_def(&mut *t, JOP_THROW, "throw", JOK_NONE, 1, 0, JOF_END);
+    jop_def(&mut *t, JOP_REST, "rest", JOK_U16, 0, 1, JOF_NORMAL);
+
+    jop_def(&mut *t, JOP_CLOSURE, "closure", JOK_FN, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_NEW_OBJECT, "new_object", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_FIELD, "define_field", JOK_CONST, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_ELEM, "define_elem", JOK_NONE, 3, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_SET_PROTO, "set_proto", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_GETTER, "define_getter", JOK_CONST, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_SETTER, "define_setter", JOK_CONST, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_GETTER_ELEM, "define_getter_elem", JOK_NONE, 3, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_SETTER_ELEM, "define_setter_elem", JOK_NONE, 3, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_NEW_ARRAY, "new_array", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ARRAY_PUSH, "array_push", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ARRAY_HOLE, "array_hole", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_REGEXP, "regexp", JOK_NONE, 2, 1, JOF_NORMAL);
 }
 
 pub fn jop_name(vm: &JsVm, op: i32) -> String {
@@ -261,7 +292,7 @@ pub fn jop_name(vm: &JsVm, op: i32) -> String {
 pub fn jop_operand_len(vm: &JsVm, op: i32) -> i32 {
     let k = vm.jbc.op_kind[op];
     if k == JOK_U16 { return 2; }
-    if k == JOK_CONST || k == JOK_I32 || k == JOK_LABEL { return 4; }
+    if k == JOK_CONST || k == JOK_I32 || k == JOK_LABEL || k == JOK_FN { return 4; }
     return 0;
 }
 fn jop_is_call(op: i32) -> bool { return op == JOP_CALL || op == JOP_CALL_METHOD || op == JOP_NEW; }
@@ -281,6 +312,12 @@ pub fn jbc_rd32(code: &Vec<u8>, at: i32) -> i32 {
 // ss_check: walk every path from pc 0 with the depth known at each instruction; a join must agree.
 // Returns the maximum depth, or -1 on an underflow, a disagreeing join or a bad opcode/target.
 pub fn jbc_stack_check(vm: &JsVm, code: &Vec<u8>) -> i32 {
+    let none: Vec<i32> = Vec::new();
+    return jbc_stack_check_ex(vm, code, &none, &none, &none, &none);
+}
+// Exception rows: a throw inside [start, end) cuts the stack to `depth` and continues at `handler` with the exception pushed, so each
+// handler is a root at depth+1; a row whose start is reached at another depth, or with a bad range/target, fails the check.
+pub fn jbc_stack_check_ex(vm: &JsVm, code: &Vec<u8>, ex_start: &Vec<i32>, ex_end: &Vec<i32>, ex_handler: &Vec<i32>, ex_depth: &Vec<i32>) -> i32 {
     let n = code.len();
     let mut seen: Vec<i32> = Vec::new();
     let mut i = 0;
@@ -289,6 +326,13 @@ pub fn jbc_stack_check(vm: &JsVm, code: &Vec<u8>) -> i32 {
     let mut wl_sp: Vec<i32> = Vec::new();
     wl_pc.push(0); wl_sp.push(0);
     let mut maxd = 0;
+    let mut r = 0;
+    while r < ex_start.len() {
+        if ex_start[r] < 0 || ex_end[r] <= ex_start[r] || ex_end[r] > n || ex_handler[r] < 0 || ex_handler[r] >= n || ex_depth[r] < 0 { return -1; }
+        wl_pc.push(ex_handler[r]); wl_sp.push(ex_depth[r] + 1);
+        if ex_depth[r] + 1 > maxd { maxd = ex_depth[r] + 1; }
+        r += 1;
+    }
     while wl_pc.len() > 0 {
         let mut pc = wl_pc[wl_pc.len() - 1];
         let mut sp = wl_sp[wl_sp.len() - 1];
@@ -321,6 +365,16 @@ pub fn jbc_stack_check(vm: &JsVm, code: &Vec<u8>) -> i32 {
                 pc = pc + 1 + ol;
             }
         }
+    }
+    // every reachable instruction inside a row must hold at least the row's depth, or the cut would grow the stack
+    r = 0;
+    while r < ex_start.len() {
+        let mut p = ex_start[r];
+        while p < ex_end[r] {
+            if seen[p] >= 0 && seen[p] < ex_depth[r] { return -1; }
+            p += 1;
+        }
+        r += 1;
     }
     return maxd;
 }
@@ -357,11 +411,31 @@ pub fn jbc_dis_fb(vm: &JsVm, fb: i32) -> Vec<String> {
         } else if kind == JOK_LABEL {
             out.push(format!("  {}: {} @{}", jop_pad4(at), name, jop_pad4(jbc_rd32(&vm.jbc.code, pc + 1))));
             pc = pc + 5;
+        } else if kind == JOK_FN {
+            // operand = fs row of the inner function; list where each capture is read from in this frame
+            let f = jbc_rd32(&vm.jbc.code, pc + 1);
+            let nm = vm.jbc.fs_name[f];
+            let mut s = format!("  {}: {} fn#{} {} ncap={}", jop_pad4(at), name, f, if nm < 0 { String::from("(anon)") } else { vm.strings[nm].clone() }, vm.jbc.fs_ncap[f]);
+            let mut c = vm.jbc.fs_cp_head[f];
+            while c >= 0 {
+                if vm.jbc.cp_src_kind[c] == 0 { s = format!("{} cell{}", s, vm.jbc.vr_idx[vm.jbc.cp_src[c]]); }
+                else { s = format!("{} cap{}", s, vm.jbc.cp_idx[vm.jbc.cp_src[c]]); }
+                c = vm.jbc.cp_next[c];
+            }
+            out.push(s);
+            pc = pc + 5;
         } else {
             let k = jbc_rd32(&vm.jbc.code, pc + 1);
             out.push(format!("  {}: {} #{} {}", jop_pad4(at), name, k, jbc_const_text(vm, cb + k)));
             pc = pc + 5;
         }
+    }
+    let eb = vm.jbc.fb_ex_base[fb];
+    let mut r = 0;
+    while r < vm.jbc.fb_ex_len[fb] {
+        let x = eb + r;
+        out.push(format!("  ex[{}]: {}..{} -> {} depth={}", r, jop_pad4(vm.jbc.fb_ex_start[x]), jop_pad4(vm.jbc.fb_ex_end[x]), jop_pad4(vm.jbc.fb_ex_handler[x]), vm.jbc.fb_ex_depth[x]));
+        r += 1;
     }
     return out;
 }

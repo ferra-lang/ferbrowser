@@ -15,15 +15,11 @@ pub const JG_BYNAME: i32 = 100;
 pub const JG_ASYNC_GEN: i32 = 101;
 pub const JG_LAZY_FAILED: i32 = 102;
 pub const JG_FIELD_INIT: i32 = 103;
-pub const JG_CELLS: i32 = 104;
-pub const JG_THIS_ARROW: i32 = 105;
 pub const JG_STACK: i32 = 106;
 pub const JG_UNRESOLVED: i32 = 107;
-pub const JG_REST_PARAM: i32 = 109;
 pub const JG_SUPER_MEMBER: i32 = 110;
 pub const JG_PRIVATE_MEMBER: i32 = 111;
 pub const JG_OPTIONAL: i32 = 112;
-pub const JG_LABELED_JUMP: i32 = 113;
 pub const JG_TOO_BIG: i32 = 114;
 pub const JG_STRICT_DELETE: i32 = 115;
 pub const JG_BAD_JUMP: i32 = 116;
@@ -33,7 +29,13 @@ pub struct JbcGen {
     lab_pos: Vec<i32>,
     fx_at: Vec<i32>, fx_lab: Vec<i32>,
     ck_k: Vec<i32>, ck_n: Vec<f64>, ck_o: Vec<i32>,
-    brk: Vec<i32>, cnt: Vec<i32>,
+    // control stack: one entry per enclosing loop (1), switch (2), label (3) and try frame (4).
+    // brk/cnt are jump labels (cnt -1 = not continuable); name = label name; fin = finally block to run when a jump leaves a try
+    // frame; seg = pc where the protected segment of that frame (re)started; hnd = handler label of the frame.
+    ct_kind: Vec<i32>, ct_brk: Vec<i32>, ct_cnt: Vec<i32>, ct_name: Vec<i32>, ct_fin: Vec<i32>, ct_seg: Vec<i32>, ct_hnd: Vec<i32>,
+    pend: Vec<i32>,                       // label names waiting for the loop/statement they label
+    ex_start: Vec<i32>, ex_end: Vec<i32>, ex_lab: Vec<i32>,   // exception rows, inner first (statement level: depth is always 0)
+    nextra: i32,                          // temp locals past fs_nloc (switch discriminant, return value, pending exception)
     hoisted: Vec<i32>,
     fs: i32,
     strict: bool,
@@ -42,7 +44,9 @@ pub struct JbcGen {
 }
 fn jg_new(fs: i32, strict: bool) -> JbcGen {
     return JbcGen { code: Vec::new(), lab_pos: Vec::new(), fx_at: Vec::new(), fx_lab: Vec::new(),
-        ck_k: Vec::new(), ck_n: Vec::new(), ck_o: Vec::new(), brk: Vec::new(), cnt: Vec::new(), hoisted: Vec::new(),
+        ck_k: Vec::new(), ck_n: Vec::new(), ck_o: Vec::new(),
+        ct_kind: Vec::new(), ct_brk: Vec::new(), ct_cnt: Vec::new(), ct_name: Vec::new(), ct_fin: Vec::new(), ct_seg: Vec::new(), ct_hnd: Vec::new(),
+        pend: Vec::new(), ex_start: Vec::new(), ex_end: Vec::new(), ex_lab: Vec::new(), nextra: 0, hoisted: Vec::new(),
         fs: fs, strict: strict, fail: 0, fail_node: -1 };
 }
 
@@ -433,6 +437,52 @@ fn jg_binary(g: &mut JbcGen, vm: &JsVm, n: i32) {
     jg_expr(&mut *g, vm, vm.a_b[n]);
     jg_op(&mut *g, bo);
 }
+// ---- closures, object and array literals ------------------------------------------------------
+// `closure fn#N`: the VM builds the function object from the fs row and the cp_* rows of the callee, reading this frame's cells/captures.
+fn jg_closure(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    let f = if n < vm.jbc.fs_of.len() { vm.jbc.fs_of[n] } else { -1 };
+    if f < 0 { jg_fail(&mut *g, JS_A_FUNC, n); return; }
+    if (vm.jbc.fs_flags[f] & JBC_FS_FAILED) != 0 { jg_fail(&mut *g, JG_LAZY_FAILED, n); return; }
+    jg_op32(&mut *g, JOP_CLOSURE, f);
+}
+// Property list: plain, computed, shorthand, method, getter/setter, `__proto__: v`. Spread properties are J5.
+fn jg_object(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    jg_op(&mut *g, JOP_NEW_OBJECT);
+    let mut e = vm.a_a[n];
+    while e >= 0 {
+        if g.fail != 0 { return; }
+        let fl = vm.a_flags[e];
+        if (fl & 8) != 0 { jg_fail(&mut *g, JS_A_SPREAD, e); return; }
+        let comp = (fl & 1) != 0;
+        let name = vm.a_str[e];
+        if comp { jg_expr(&mut *g, vm, vm.a_a[e]); }
+        jg_expr(&mut *g, vm, vm.a_b[e]);
+        if (fl & 16) != 0 && (fl & 2) != 0 {
+            if comp { jg_op(&mut *g, JOP_DEFINE_GETTER_ELEM); } else { jg_opname(&mut *g, JOP_DEFINE_GETTER, name); }
+        } else if (fl & 16) != 0 && (fl & 4) != 0 {
+            if comp { jg_op(&mut *g, JOP_DEFINE_SETTER_ELEM); } else { jg_opname(&mut *g, JOP_DEFINE_SETTER, name); }
+        } else if comp {
+            jg_op(&mut *g, JOP_DEFINE_ELEM);
+        } else if (fl & 16) == 0 && vm.strings[name] == "__proto__" {
+            jg_op(&mut *g, JOP_SET_PROTO);
+        } else {
+            jg_opname(&mut *g, JOP_DEFINE_FIELD, name);
+        }
+        e = vm.a_next[e];
+    }
+}
+fn jg_array(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    jg_op(&mut *g, JOP_NEW_ARRAY);
+    let mut e = vm.a_a[n];
+    while e >= 0 {
+        if g.fail != 0 { return; }
+        if vm.a_kind[e] == JS_A_SPREAD { jg_fail(&mut *g, JS_A_SPREAD, e); return; }
+        if vm.a_kind[e] == JS_A_UNDEF && vm.a_a[e] == -2 { jg_op(&mut *g, JOP_ARRAY_HOLE); }
+        else { jg_expr(&mut *g, vm, e); jg_op(&mut *g, JOP_ARRAY_PUSH); }
+        e = vm.a_next[e];
+    }
+}
+
 pub fn jg_expr(g: &mut JbcGen, vm: &JsVm, n: i32) {
     if g.fail != 0 { return; }
     if n < 0 { jg_op(&mut *g, JOP_PUSH_UNDEF); return; }
@@ -454,8 +504,20 @@ pub fn jg_expr(g: &mut JbcGen, vm: &JsVm, n: i32) {
     } else if kind == JS_A_IDENT {
         jg_ref_get(&mut *g, vm, n, false);
     } else if kind == JS_A_THIS {
-        if (vm.jbc.fs_flags[g.fs] & JBC_FS_ARROW) != 0 { jg_fail(&mut *g, JG_THIS_ARROW, n); return; }
+        // an arrow has no `this` of its own: the VM binds the enclosing function's `this` when it runs `closure` (J6)
         jg_op(&mut *g, JOP_PUSH_THIS);
+    } else if kind == JS_A_FUNC {
+        jg_closure(&mut *g, vm, n);
+    } else if kind == JS_A_OBJECT {
+        jg_object(&mut *g, vm, n);
+    } else if kind == JS_A_ARRAY {
+        jg_array(&mut *g, vm, n);
+    } else if kind == JS_A_REGEX {
+        let kp = jg_const_str(&mut *g, vm.a_str[n]);
+        jg_op32(&mut *g, JOP_PUSH_CONST, kp);
+        let kf = jg_const_str(&mut *g, vm.a_b[n]);
+        jg_op32(&mut *g, JOP_PUSH_CONST, kf);
+        jg_op(&mut *g, JOP_REGEXP);
     } else if kind == JS_A_UNARY {
         jg_unary(&mut *g, vm, n);
     } else if kind == JS_A_BINARY {
@@ -506,7 +568,19 @@ fn jg_expr_drop(g: &mut JbcGen, vm: &JsVm, n: i32) {
 }
 
 // ---- statements ---------------------------------------------------------------------------
-// TDZ marker for the bindings of the scope opened by `node` (a block, a for head, the function top).
+// Scope entry. Cells first (a captured binding gets a fresh cell each time the scope is entered, so closures made in a loop body see
+// their own), then the TDZ marker of every non-captured let/const/class that some reference checks.
+fn jg_scope_cells(g: &mut JbcGen, vm: &JsVm, bs: i32) {
+    if bs < 0 { return; }
+    let mut b = vm.jbc.bs_vr_head[bs];
+    while b >= 0 {
+        let f = vm.jbc.vr_flags[b];
+        if (f & JBC_V_CAPTURED) != 0 && (f & JBC_V_DYN) == 0 {
+            jg_op16(&mut *g, if (f & JBC_V_TDZ) != 0 && (f & JBC_V_TDZUSE) != 0 { JOP_NEW_CELL_TDZ } else { JOP_NEW_CELL }, vm.jbc.vr_idx[b]);
+        }
+        b = vm.jbc.vr_next[b];
+    }
+}
 fn jg_scope_enter(g: &mut JbcGen, vm: &JsVm, bs: i32) {
     if bs < 0 { return; }
     let mut b = vm.jbc.bs_vr_head[bs];
@@ -516,6 +590,39 @@ fn jg_scope_enter(g: &mut JbcGen, vm: &JsVm, bs: i32) {
             jg_op16(&mut *g, JOP_SET_UNINIT_LOC, vm.jbc.vr_idx[b]);
         }
         b = vm.jbc.vr_next[b];
+    }
+}
+fn jg_find_bind(vm: &JsVm, bs: i32, name: i32) -> i32 {
+    if bs < 0 { return -1; }
+    let mut b = vm.jbc.bs_vr_head[bs];
+    while b >= 0 {
+        if vm.jbc.vr_name[b] == name { return b; }
+        b = vm.jbc.vr_next[b];
+    }
+    return -1;
+}
+// Pop the value on top into binding `b` (initialisation: no TDZ check).
+fn jg_put_bind(g: &mut JbcGen, vm: &JsVm, b: i32) {
+    jg_op16(&mut *g, if (vm.jbc.vr_flags[b] & JBC_V_CAPTURED) != 0 { JOP_PUT_CELL } else { JOP_PUT_LOC }, vm.jbc.vr_idx[b]);
+}
+// Function declarations of a statement list are created on scope entry (the FUNCDECL statement itself emits nothing).
+// bs < 0 is the script root: a global property.
+fn jg_hoist_funcs(g: &mut JbcGen, vm: &JsVm, first: i32, bs: i32) {
+    let mut s = first;
+    while s >= 0 {
+        if g.fail != 0 { return; }
+        if vm.a_kind[s] == JS_A_FUNCDECL {
+            jg_closure(&mut *g, vm, vm.a_a[s]);
+            if g.fail != 0 { return; }
+            if bs < 0 {
+                jg_opname(&mut *g, JOP_INIT_GVAR, vm.a_str[s]);
+            } else {
+                let b = jg_find_bind(vm, bs, vm.a_str[s]);
+                if b < 0 { jg_fail(&mut *g, JG_UNRESOLVED, s); return; }
+                jg_put_bind(&mut *g, vm, b);
+            }
+        }
+        s = vm.a_next[s];
     }
 }
 fn jg_bs_of(vm: &JsVm, node: i32) -> i32 {
@@ -544,13 +651,198 @@ fn jg_stmts(g: &mut JbcGen, vm: &JsVm, first: i32) {
         s = vm.a_next[s];
     }
 }
+
+// ---- control stack, jumps across try/finally ------------------------------------------------
+// kinds: 1 loop, 2 switch, 3 label, 4 try frame
+fn jg_ct_push(g: &mut JbcGen, kind: i32, brk: i32, cnt: i32, name: i32, fin: i32, hnd: i32) {
+    g.ct_kind.push(kind); g.ct_brk.push(brk); g.ct_cnt.push(cnt); g.ct_name.push(name);
+    g.ct_fin.push(fin); g.ct_seg.push(g.code.len()); g.ct_hnd.push(hnd);
+}
+fn jg_ct_trunc(g: &mut JbcGen, n: i32) {
+    g.ct_kind.truncate(n); g.ct_brk.truncate(n); g.ct_cnt.truncate(n); g.ct_name.truncate(n);
+    g.ct_fin.truncate(n); g.ct_seg.truncate(n); g.ct_hnd.truncate(n);
+}
+// Labels written in front of the statement being emitted become label entries (below its loop/switch entry). Returns how many.
+fn jg_take_pend(g: &mut JbcGen, brk: i32, cnt: i32) -> i32 {
+    let n = g.pend.len();
+    let mut i = 0;
+    while i < n { let nm = g.pend[i]; jg_ct_push(&mut *g, 3, brk, cnt, nm, -1, -1); i += 1; }
+    g.pend.clear();
+    return n;
+}
+// Fresh temp local (past the J3 slots); never reused, so nesting needs no bookkeeping. ponytail: one slot per site.
+fn jg_tmp(g: &mut JbcGen, vm: &JsVm) -> i32 {
+    let t = vm.jbc.fs_nloc[g.fs] + g.nextra;
+    g.nextra += 1;
+    return t;
+}
+// The protected segment [seg, pc) of try frame `i` becomes an exception row (inner frames close first, so rows stay inner first).
+fn jg_seg_close(g: &mut JbcGen, i: i32) {
+    let pc = g.code.len();
+    if pc > g.ct_seg[i] { g.ex_start.push(g.ct_seg[i]); g.ex_end.push(pc); g.ex_lab.push(g.ct_hnd[i]); }
+}
+fn jg_try_pop(g: &mut JbcGen) {
+    let top = g.ct_kind.len() - 1;
+    jg_seg_close(&mut *g, top);
+    jg_ct_trunc(&mut *g, top);
+}
+// Does a jump out of everything above entry `to` (-1 = the whole function) have to run a finally block?
+fn jg_needs_unwind(g: &JbcGen, to: i32) -> bool {
+    let mut i = to + 1;
+    while i < g.ct_kind.len() {
+        if g.ct_kind[i] == 4 && g.ct_fin[i] >= 0 { return true; }
+        i += 1;
+    }
+    return false;
+}
+// Leave the entries above `to` the way a jump does: from the innermost try frame outwards close its segment, then emit its finally
+// block inline with the frames below it still active. Afterwards the entries are restored; each try frame restarts its segment here.
+// ponytail: finally is duplicated per exit path (no gosub/ret_sub); a deeply nested finally grows the code per jump.
+fn jg_unwind(g: &mut JbcGen, vm: &JsVm, to: i32) {
+    let mut s_kind: Vec<i32> = Vec::new(); let mut s_brk: Vec<i32> = Vec::new(); let mut s_cnt: Vec<i32> = Vec::new();
+    let mut s_name: Vec<i32> = Vec::new(); let mut s_fin: Vec<i32> = Vec::new(); let mut s_seg: Vec<i32> = Vec::new(); let mut s_hnd: Vec<i32> = Vec::new();
+    let mut i = to + 1;
+    while i < g.ct_kind.len() {
+        s_kind.push(g.ct_kind[i]); s_brk.push(g.ct_brk[i]); s_cnt.push(g.ct_cnt[i]); s_name.push(g.ct_name[i]);
+        s_fin.push(g.ct_fin[i]); s_seg.push(g.ct_seg[i]); s_hnd.push(g.ct_hnd[i]);
+        i += 1;
+    }
+    let mut j = g.ct_kind.len() - 1;
+    while j > to {
+        let fin = g.ct_fin[j];
+        if g.ct_kind[j] == 4 { jg_seg_close(&mut *g, j); }
+        jg_ct_trunc(&mut *g, j);
+        if fin >= 0 && g.fail == 0 { jg_stmt(&mut *g, vm, fin); }
+        j -= 1;
+    }
+    let mut k = 0;
+    while k < s_kind.len() {
+        g.ct_kind.push(s_kind[k]); g.ct_brk.push(s_brk[k]); g.ct_cnt.push(s_cnt[k]); g.ct_name.push(s_name[k]);
+        g.ct_fin.push(s_fin[k]); g.ct_hnd.push(s_hnd[k]);
+        g.ct_seg.push(if s_kind[k] == 4 { g.code.len() } else { s_seg[k] });
+        k += 1;
+    }
+}
 fn jg_loop_jump(g: &mut JbcGen, vm: &JsVm, n: i32, is_break: bool) {
-    if vm.a_str[n] >= 0 { jg_fail(&mut *g, JG_LABELED_JUMP, n); return; }
-    let stk = if is_break { g.brk.len() } else { g.cnt.len() };
-    if stk == 0 { jg_fail(&mut *g, JG_BAD_JUMP, n); return; }
-    let l = if is_break { g.brk[stk - 1] } else { g.cnt[stk - 1] };
+    let name = vm.a_str[n];
+    let mut found = -1;
+    let mut t = g.ct_kind.len() - 1;
+    while t >= 0 && found < 0 {
+        let k = g.ct_kind[t];
+        if name >= 0 { if k == 3 && g.ct_name[t] == name { found = t; } }
+        else if is_break { if k == 1 || k == 2 { found = t; } }
+        else if k == 1 { found = t; }
+        t -= 1;
+    }
+    if found < 0 { jg_fail(&mut *g, JG_BAD_JUMP, n); return; }
+    let l = if is_break { g.ct_brk[found] } else { g.ct_cnt[found] };
+    if l < 0 { jg_fail(&mut *g, JG_BAD_JUMP, n); return; }
+    if jg_needs_unwind(&*g, found) { jg_unwind(&mut *g, vm, found); }
     jg_jump(&mut *g, JOP_GOTO, l);
 }
+fn jg_return(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    let has_val = vm.a_a[n] >= 0;
+    if has_val { jg_expr(&mut *g, vm, vm.a_a[n]); }
+    if jg_needs_unwind(&*g, -1) {
+        // the value waits in a temp while the finally blocks run
+        let t = jg_tmp(&mut *g, vm);
+        if has_val { jg_op16(&mut *g, JOP_PUT_LOC, t); }
+        jg_unwind(&mut *g, vm, -1);
+        if has_val { jg_op16(&mut *g, JOP_GET_LOC, t); }
+    }
+    jg_op(&mut *g, if has_val { JOP_RET } else { JOP_RET_UNDEF });
+}
+
+// try { A } catch (e) { B } finally { C }
+//        A under a try frame --(row)--> lcatch (or lfin without catch);  then C inline, goto lend
+// lcatch: e on the stack; B under a second frame --(row)--> lfin;  then C inline, goto lend
+// lfin:   exception on the stack: put tmp; C; get tmp; throw
+// lend:
+fn jg_try(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    let fin = vm.a_c[n];
+    let has_catch = vm.a_b[n] >= 0;
+    let lcatch = jg_label(&mut *g);
+    let lfin = jg_label(&mut *g);
+    let lend = jg_label(&mut *g);
+    jg_ct_push(&mut *g, 4, -1, -1, -1, fin, if has_catch { lcatch } else { lfin });
+    jg_stmt(&mut *g, vm, vm.a_a[n]);
+    jg_try_pop(&mut *g);
+    if fin >= 0 { jg_stmt(&mut *g, vm, fin); }
+    jg_jump(&mut *g, JOP_GOTO, lend);
+    if has_catch {
+        jg_place(&mut *g, lcatch);
+        if fin >= 0 { jg_ct_push(&mut *g, 4, -1, -1, -1, fin, lfin); }
+        let cbs = jg_bs_of(vm, n);
+        jg_scope_cells(&mut *g, vm, cbs);
+        let pat = vm.a_d[n];
+        if pat < 0 { jg_op(&mut *g, JOP_DROP); }
+        else if vm.a_kind[pat] == JS_A_PAT_IDENT { jg_ref_put(&mut *g, vm, pat, false); }
+        else { jg_fail(&mut *g, vm.a_kind[pat], pat); return; }
+        jg_scope_enter(&mut *g, vm, cbs);
+        jg_stmt(&mut *g, vm, vm.a_b[n]);
+        if fin >= 0 {
+            jg_try_pop(&mut *g);
+            jg_stmt(&mut *g, vm, fin);
+            jg_jump(&mut *g, JOP_GOTO, lend);
+        }
+    }
+    if fin >= 0 {
+        jg_place(&mut *g, lfin);
+        let t = jg_tmp(&mut *g, vm);
+        jg_op16(&mut *g, JOP_PUT_LOC, t);
+        jg_stmt(&mut *g, vm, fin);
+        jg_op16(&mut *g, JOP_GET_LOC, t);
+        jg_op(&mut *g, JOP_THROW);
+    }
+    jg_place(&mut *g, lend);
+}
+// switch: the discriminant waits in a temp; tests run in source order; bodies in source order so fall-through is the natural flow.
+fn jg_switch(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    let td = jg_tmp(&mut *g, vm);
+    jg_expr(&mut *g, vm, vm.a_a[n]);
+    jg_op16(&mut *g, JOP_PUT_LOC, td);
+    let bs = jg_bs_of(vm, n);
+    jg_scope_cells(&mut *g, vm, bs);
+    jg_scope_enter(&mut *g, vm, bs);
+    let mut c = vm.a_b[n];
+    while c >= 0 { jg_hoist_funcs(&mut *g, vm, vm.a_b[c], bs); c = vm.a_next[c]; }
+    let lend = jg_label(&mut *g);
+    let mut labs: Vec<i32> = Vec::new();
+    let mut ldef = -1;
+    c = vm.a_b[n];
+    while c >= 0 {
+        let l = jg_label(&mut *g);
+        labs.push(l);
+        if vm.a_a[c] < 0 { ldef = l; }
+        c = vm.a_next[c];
+    }
+    c = vm.a_b[n];
+    let mut i = 0;
+    while c >= 0 {
+        if g.fail != 0 { return; }
+        if vm.a_a[c] >= 0 {
+            jg_op16(&mut *g, JOP_GET_LOC, td);
+            jg_expr(&mut *g, vm, vm.a_a[c]);
+            jg_op(&mut *g, JOP_SEQ);
+            jg_jump(&mut *g, JOP_IF_TRUE, labs[i]);
+        }
+        i += 1;
+        c = vm.a_next[c];
+    }
+    jg_jump(&mut *g, JOP_GOTO, if ldef >= 0 { ldef } else { lend });
+    jg_ct_push(&mut *g, 2, lend, -1, -1, -1, -1);
+    c = vm.a_b[n];
+    i = 0;
+    while c >= 0 {
+        jg_place(&mut *g, labs[i]);
+        jg_stmts(&mut *g, vm, vm.a_b[c]);
+        i += 1;
+        c = vm.a_next[c];
+    }
+    jg_ct_trunc(&mut *g, g.ct_kind.len() - 1);
+    jg_place(&mut *g, lend);
+}
+fn jg_is_loop(k: i32) -> bool { return k == JS_A_WHILE || k == JS_A_DOWHILE || k == JS_A_FOR || k == JS_A_FORIN; }
 fn jg_stmt(g: &mut JbcGen, vm: &JsVm, n: i32) {
     if g.fail != 0 || n < 0 { return; }
     let kind = vm.a_kind[n];
@@ -558,9 +850,13 @@ fn jg_stmt(g: &mut JbcGen, vm: &JsVm, n: i32) {
         jg_expr_drop(&mut *g, vm, vm.a_a[n]);
     } else if kind == JS_A_VARDECL {
         jg_vardecl(&mut *g, vm, n);
-    } else if kind == JS_A_EMPTY {
+    } else if kind == JS_A_EMPTY || kind == JS_A_FUNCDECL {
+        // FUNCDECL: already created on entry of its scope (jg_hoist_funcs)
     } else if kind == JS_A_BLOCK {
-        jg_scope_enter(&mut *g, vm, jg_bs_of(vm, n));
+        let bs = jg_bs_of(vm, n);
+        jg_scope_cells(&mut *g, vm, bs);
+        jg_scope_enter(&mut *g, vm, bs);
+        jg_hoist_funcs(&mut *g, vm, vm.a_a[n], bs);
         jg_stmts(&mut *g, vm, vm.a_a[n]);
     } else if kind == JS_A_IF {
         let lelse = jg_label(&mut *g);
@@ -579,36 +875,41 @@ fn jg_stmt(g: &mut JbcGen, vm: &JsVm, n: i32) {
     } else if kind == JS_A_WHILE {
         let lcont = jg_label(&mut *g);
         let lbrk = jg_label(&mut *g);
-        g.brk.push(lbrk); g.cnt.push(lcont);
+        let np = jg_take_pend(&mut *g, lbrk, lcont);
+        jg_ct_push(&mut *g, 1, lbrk, lcont, -1, -1, -1);
         jg_place(&mut *g, lcont);
         jg_expr(&mut *g, vm, vm.a_a[n]);
         jg_jump(&mut *g, JOP_IF_FALSE, lbrk);
         jg_stmt(&mut *g, vm, vm.a_b[n]);
         jg_jump(&mut *g, JOP_GOTO, lcont);
         jg_place(&mut *g, lbrk);
-        g.brk.truncate(g.brk.len() - 1); g.cnt.truncate(g.cnt.len() - 1);
+        jg_ct_trunc(&mut *g, g.ct_kind.len() - 1 - np);
     } else if kind == JS_A_DOWHILE {
         let ltop = jg_label(&mut *g);
         let lcont = jg_label(&mut *g);
         let lbrk = jg_label(&mut *g);
-        g.brk.push(lbrk); g.cnt.push(lcont);
+        let np = jg_take_pend(&mut *g, lbrk, lcont);
+        jg_ct_push(&mut *g, 1, lbrk, lcont, -1, -1, -1);
         jg_place(&mut *g, ltop);
         jg_stmt(&mut *g, vm, vm.a_b[n]);
         jg_place(&mut *g, lcont);
         jg_expr(&mut *g, vm, vm.a_a[n]);
         jg_jump(&mut *g, JOP_IF_TRUE, ltop);
         jg_place(&mut *g, lbrk);
-        g.brk.truncate(g.brk.len() - 1); g.cnt.truncate(g.cnt.len() - 1);
+        jg_ct_trunc(&mut *g, g.ct_kind.len() - 1 - np);
     } else if kind == JS_A_FOR {
         let init = vm.a_a[n];
         let ltop = jg_label(&mut *g);
         let lcont = jg_label(&mut *g);
         let lbrk = jg_label(&mut *g);
-        jg_scope_enter(&mut *g, vm, jg_bs_of(vm, n));
+        let np = jg_take_pend(&mut *g, lbrk, lcont);
+        let bs = jg_bs_of(vm, n);
+        jg_scope_cells(&mut *g, vm, bs);
+        jg_scope_enter(&mut *g, vm, bs);
         if init >= 0 {
             if vm.a_kind[init] == JS_A_VARDECL { jg_vardecl(&mut *g, vm, init); } else { jg_expr_drop(&mut *g, vm, init); }
         }
-        g.brk.push(lbrk); g.cnt.push(lcont);
+        jg_ct_push(&mut *g, 1, lbrk, lcont, -1, -1, -1);
         jg_place(&mut *g, ltop);
         if vm.a_b[n] >= 0 {
             jg_expr(&mut *g, vm, vm.a_b[n]);
@@ -616,20 +917,44 @@ fn jg_stmt(g: &mut JbcGen, vm: &JsVm, n: i32) {
         }
         jg_stmt(&mut *g, vm, vm.a_d[n]);
         jg_place(&mut *g, lcont);
+        // for (let ...): every iteration gets its own copy of the captured head bindings, taken before the update runs
+        if bs >= 0 && (vm.jbc.bs_flags[bs] & 1) != 0 {
+            let mut b = vm.jbc.bs_vr_head[bs];
+            while b >= 0 {
+                if (vm.jbc.vr_flags[b] & JBC_V_CAPTURED) != 0 { jg_op16(&mut *g, JOP_COPY_CELL, vm.jbc.vr_idx[b]); }
+                b = vm.jbc.vr_next[b];
+            }
+        }
         jg_expr_drop(&mut *g, vm, vm.a_c[n]);
         jg_jump(&mut *g, JOP_GOTO, ltop);
         jg_place(&mut *g, lbrk);
-        g.brk.truncate(g.brk.len() - 1); g.cnt.truncate(g.cnt.len() - 1);
+        jg_ct_trunc(&mut *g, g.ct_kind.len() - 1 - np);
+    } else if kind == JS_A_LABEL {
+        let st = vm.a_a[n];
+        g.pend.push(vm.a_str[n]);
+        let sk = if st >= 0 { vm.a_kind[st] } else { 0 };
+        if jg_is_loop(sk) || sk == JS_A_LABEL {
+            jg_stmt(&mut *g, vm, st);
+        } else {
+            let lend = jg_label(&mut *g);
+            let np = jg_take_pend(&mut *g, lend, -1);
+            jg_stmt(&mut *g, vm, st);
+            jg_place(&mut *g, lend);
+            jg_ct_trunc(&mut *g, g.ct_kind.len() - np);
+        }
     } else if kind == JS_A_BREAK {
         jg_loop_jump(&mut *g, vm, n, true);
     } else if kind == JS_A_CONTINUE {
         jg_loop_jump(&mut *g, vm, n, false);
     } else if kind == JS_A_RETURN {
-        if vm.a_a[n] >= 0 { jg_expr(&mut *g, vm, vm.a_a[n]); jg_op(&mut *g, JOP_RET); }
-        else { jg_op(&mut *g, JOP_RET_UNDEF); }
+        jg_return(&mut *g, vm, n);
     } else if kind == JS_A_THROW {
         jg_expr(&mut *g, vm, vm.a_a[n]);
         jg_op(&mut *g, JOP_THROW);
+    } else if kind == JS_A_TRY {
+        jg_try(&mut *g, vm, n);
+    } else if kind == JS_A_SWITCH {
+        jg_switch(&mut *g, vm, n);
     } else {
         jg_fail(&mut *g, kind, n);
     }
@@ -664,6 +989,19 @@ fn jg_hoist_stmt(g: &mut JbcGen, vm: &JsVm, s: i32) {
     } else if kind == JS_A_FOR {
         if vm.a_a[s] >= 0 && vm.a_kind[vm.a_a[s]] == JS_A_VARDECL { jg_hoist_stmt(&mut *g, vm, vm.a_a[s]); }
         jg_hoist_stmt(&mut *g, vm, vm.a_d[s]);
+    } else if kind == JS_A_LABEL {
+        jg_hoist_stmt(&mut *g, vm, vm.a_a[s]);
+    } else if kind == JS_A_TRY {
+        jg_hoist_stmt(&mut *g, vm, vm.a_a[s]);
+        jg_hoist_stmt(&mut *g, vm, vm.a_b[s]);
+        jg_hoist_stmt(&mut *g, vm, vm.a_c[s]);
+    } else if kind == JS_A_SWITCH {
+        let mut c = vm.a_b[s];
+        while c >= 0 {
+            let mut t = vm.a_b[c];
+            while t >= 0 { jg_hoist_stmt(&mut *g, vm, t); t = vm.a_next[t]; }
+            c = vm.a_next[c];
+        }
     }
 }
 fn jg_function(g: &mut JbcGen, vm: &JsVm, fs: i32) {
@@ -672,22 +1010,24 @@ fn jg_function(g: &mut JbcGen, vm: &JsVm, fs: i32) {
         let first = vm.jbc.fs_first[fs];
         let mut s = first;
         while s >= 0 { jg_hoist_stmt(&mut *g, vm, s); s = vm.a_next[s]; }
+        jg_hoist_funcs(&mut *g, vm, first, -1);
         jg_stmts(&mut *g, vm, first);
         jg_op(&mut *g, JOP_RET_UNDEF);
         return;
     }
     // prologue: own name, arguments object, parameters, TDZ markers of top-level let/const
     let bs = jg_bs_of(vm, node);
+    jg_scope_cells(&mut *g, vm, bs);
     if bs >= 0 {
         let mut b = vm.jbc.bs_vr_head[bs];
         while b >= 0 {
             let k = vm.jbc.vr_kind[b];
             if k == JBC_K_FNAME && (vm.jbc.vr_flags[b] & JBC_V_USED) != 0 {
                 jg_op(&mut *g, JOP_PUSH_CALLEE);
-                jg_op16(&mut *g, JOP_PUT_LOC, vm.jbc.vr_idx[b]);
+                jg_put_bind(&mut *g, vm, b);
             } else if k == JBC_K_ARGS {
                 jg_op(&mut *g, JOP_PUSH_ARGUMENTS);
-                jg_op16(&mut *g, JOP_PUT_LOC, vm.jbc.vr_idx[b]);
+                jg_put_bind(&mut *g, vm, b);
             }
             b = vm.jbc.vr_next[b];
         }
@@ -697,10 +1037,10 @@ fn jg_function(g: &mut JbcGen, vm: &JsVm, fs: i32) {
     while p >= 0 {
         if g.fail != 0 { return; }
         let pat = vm.a_a[p];
-        if (vm.a_flags[p] & 1) != 0 { jg_fail(&mut *g, JG_REST_PARAM, p); return; }
         if pat < 0 || vm.a_kind[pat] != JS_A_PAT_IDENT { jg_fail(&mut *g, if pat >= 0 { vm.a_kind[pat] } else { JS_A_PARAM }, pat); return; }
-        jg_op16(&mut *g, JOP_GET_ARG, i);
-        if vm.a_b[p] >= 0 {
+        let is_rest = (vm.a_flags[p] & 1) != 0;
+        jg_op16(&mut *g, if is_rest { JOP_REST } else { JOP_GET_ARG }, i);
+        if vm.a_b[p] >= 0 && !is_rest {
             let lhave = jg_label(&mut *g);
             jg_op(&mut *g, JOP_DUP);
             jg_op(&mut *g, JOP_IS_UNDEF);
@@ -715,7 +1055,10 @@ fn jg_function(g: &mut JbcGen, vm: &JsVm, fs: i32) {
     }
     jg_scope_enter(&mut *g, vm, bs);
     let body = vm.a_b[node];
-    if body >= 0 { jg_stmts(&mut *g, vm, vm.a_a[body]); }
+    if body >= 0 {
+        jg_hoist_funcs(&mut *g, vm, vm.a_a[body], bs);
+        jg_stmts(&mut *g, vm, vm.a_a[body]);
+    }
     jg_op(&mut *g, JOP_RET_UNDEF);
 }
 
@@ -750,8 +1093,6 @@ pub fn jbc_compile_fs(vm: &mut JsVm, fs: i32) -> i32 {
     if kind == 0 {
         jg_function(&mut g, &*vm, fs);
         kind = g.fail;
-        // a cell exists only for a binding that an inner function captures; that inner function is reported first
-        if kind == 0 && vm.jbc.fs_ncell[fs] > 0 { kind = JG_CELLS; }
     }
     if kind == 0 {
         // resolve labels (absolute pc, little endian)
@@ -767,9 +1108,21 @@ pub fn jbc_compile_fs(vm: &mut JsVm, fs: i32) -> i32 {
             i += 1;
         }
     }
+    // exception rows: handler labels resolved; the value stack is empty at statement level, so every row cuts to depth 0
+    let mut ex_h: Vec<i32> = Vec::new();
+    let mut ex_d: Vec<i32> = Vec::new();
+    if kind == 0 {
+        let mut i = 0;
+        while i < g.ex_lab.len() {
+            let pos = g.lab_pos[g.ex_lab[i]];
+            if pos < 0 { kind = JG_BAD_JUMP; }
+            ex_h.push(pos); ex_d.push(0);
+            i += 1;
+        }
+    }
     let mut depth = 0;
     if kind == 0 {
-        depth = jbc_stack_check(&*vm, &g.code);
+        depth = jbc_stack_check_ex(&*vm, &g.code, &g.ex_start, &g.ex_end, &ex_h, &ex_d);
         if depth < 0 { kind = JG_STACK; }
     }
     if kind != 0 {
@@ -781,7 +1134,7 @@ pub fn jbc_compile_fs(vm: &mut JsVm, fs: i32) -> i32 {
     let clen = g.code.len();
     let kbase = vm.jbc.ck_k.len();
     let klen = g.ck_k.len();
-    let nloc = vm.jbc.fs_nloc[fs];
+    let nloc = vm.jbc.fs_nloc[fs] + g.nextra;
     let npar = vm.jbc.fs_nparam[fs];
     let fflags = vm.jbc.fs_flags[fs];
     vm.jbc.fb_fs.push(fs);
@@ -793,7 +1146,15 @@ pub fn jbc_compile_fs(vm: &mut JsVm, fs: i32) -> i32 {
     vm.jbc.fb_nargs.push(npar);
     vm.jbc.fb_stack_size.push(depth);
     vm.jbc.fb_flags.push(fflags);
+    vm.jbc.fb_ex_base.push(vm.jbc.fb_ex_start.len());
+    vm.jbc.fb_ex_len.push(g.ex_start.len());
     let mut i = 0;
+    while i < g.ex_start.len() {
+        vm.jbc.fb_ex_start.push(g.ex_start[i]); vm.jbc.fb_ex_end.push(g.ex_end[i]);
+        vm.jbc.fb_ex_handler.push(ex_h[i]); vm.jbc.fb_ex_depth.push(ex_d[i]);
+        i += 1;
+    }
+    i = 0;
     while i < g.code.len() { vm.jbc.code.push(g.code[i]); i += 1; }
     i = 0;
     while i < g.ck_k.len() { vm.jbc.ck_k.push(g.ck_k[i]); vm.jbc.ck_n.push(g.ck_n[i]); vm.jbc.ck_o.push(g.ck_o[i]); i += 1; }
@@ -842,19 +1203,19 @@ pub fn jbc_kind_name_all(k: i32) -> String {
     v.push(String::from("SUPER_CALL")); v.push(String::from("IMPORT_META"));
     if k > 0 && k < v.len() { return v[k].clone(); }
     if k == JS_A_CHAIN { return String::from("CHAIN"); }
+    if k == JS_A_IMPORT_CALL { return String::from("IMPORT_CALL"); }
+    if k == JS_A_IMPORT { return String::from("IMPORT"); }
+    if k == JS_A_EXPORT { return String::from("EXPORT"); }
+    if k == JS_A_MODSPEC { return String::from("MODSPEC"); }
     if k == JG_BYNAME { return String::from("BYNAME"); }
     if k == JG_ASYNC_GEN { return String::from("ASYNC_GEN"); }
     if k == JG_LAZY_FAILED { return String::from("LAZY_FAILED"); }
     if k == JG_FIELD_INIT { return String::from("FIELD_INIT"); }
-    if k == JG_CELLS { return String::from("CELLS"); }
-    if k == JG_THIS_ARROW { return String::from("THIS_IN_ARROW"); }
     if k == JG_STACK { return String::from("STACK_MISMATCH"); }
     if k == JG_UNRESOLVED { return String::from("UNRESOLVED_REF"); }
-    if k == JG_REST_PARAM { return String::from("REST_PARAM"); }
     if k == JG_SUPER_MEMBER { return String::from("SUPER_MEMBER"); }
     if k == JG_PRIVATE_MEMBER { return String::from("PRIVATE_MEMBER"); }
     if k == JG_OPTIONAL { return String::from("OPTIONAL"); }
-    if k == JG_LABELED_JUMP { return String::from("LABELED_JUMP"); }
     if k == JG_TOO_BIG { return String::from("TOO_BIG"); }
     if k == JG_STRICT_DELETE { return String::from("STRICT_DELETE_IDENT"); }
     if k == JG_BAD_JUMP { return String::from("BAD_JUMP"); }

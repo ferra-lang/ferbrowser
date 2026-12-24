@@ -1,0 +1,4 @@
+jsbc-compile: functions=24 compiled=19 fallback=5
+jsbc-fallback-kind 38 FORIN 4
+jsbc-fallback-kind 100 BYNAME 1
+jsrun dis ms=9 file=C:/Users/Nitro V 15/Desktop/Source/browser-refs/quickjs/tests/test_loop.js

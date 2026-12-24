@@ -601,7 +601,8 @@ pub fn jsp_scan_number(p: &mut JsParser) {
             return;
         }
     }
-    let mut seen_dot = false;
+    // legacy octal `01.a`: the dot is member access, not a fraction
+    let mut seen_dot = jsp_peek(&*p, 0) == 48 && jsp_peek(&*p, 1) >= 48 && jsp_peek(&*p, 1) <= 55;
     while p.pos < p.src.len() {
         let ch = p.src[p.pos] as i32;
         if ch == 95 { p.pos += 1; continue; }
@@ -1514,6 +1515,21 @@ pub fn jsp_for(vm: &mut JsVm, p: &mut JsParser) -> i32 {
                     init_e = jsp_assign_expr(&mut *vm, &mut *p);
                     p.allow_in = saved_in;
                 }
+                // annex B: `for (var k = 2 in o) body` == `{ var k = 2; for (var k in o) body }`
+                if decls.len() == 0 && decl_kind == 0 && init_e >= 0 && p.tok == TK_IN && p.strict == 0
+                    && vm.a_kind[first_pat] == JS_A_PAT_IDENT {
+                    jsp_advance(&mut *p);
+                    let obj = jsp_expr(&mut *vm, &mut *p);
+                    jsp_expect_head_rparen(&mut *p);
+                    let body = jsp_stmt(&mut *vm, &mut *p);
+                    let d0 = js_ast(&mut *vm, JS_A_DECLARATOR, first_pat, init_e, -1, -1, -1, 0.0, 0);
+                    let vd0 = js_ast(&mut *vm, JS_A_VARDECL, d0, -1, 0, -1, -1, 0.0, 0);
+                    let d1 = js_ast(&mut *vm, JS_A_DECLARATOR, first_pat, -1, -1, -1, -1, 0.0, 0);
+                    let vd1 = js_ast(&mut *vm, JS_A_VARDECL, d1, -1, 0, -1, -1, 0.0, 0);
+                    let fi = js_ast(&mut *vm, JS_A_FORIN, vd1, obj, body, -1, -1, 0.0, 0);
+                    vm.a_next[vd0] = fi;
+                    return js_ast(&mut *vm, JS_A_BLOCK, vd0, -1, -1, -1, -1, 0.0, 0);
+                }
                 decls.push(js_ast(&mut *vm, JS_A_DECLARATOR, first_pat, init_e, -1, -1, -1, 0.0, 0));
                 if p.tok == TK_COMMA {
                     jsp_advance(&mut *p);
@@ -1695,6 +1711,12 @@ pub fn jsp_pattern_ex(vm: &mut JsVm, p: &mut JsParser, allow_default: bool) -> i
                 sub = jsp_pattern(&mut *vm, &mut *p);
             } else {
                 sub = js_ast(&mut *vm, JS_A_PAT_IDENT, -1, -1, -1, -1, key_name, 0.0, 0);
+                // shorthand with default: `{ b = 1 }`
+                if p.tok == TK_ASSIGN {
+                    jsp_advance(&mut *p);
+                    let def = jsp_assign_expr(&mut *vm, &mut *p);
+                    sub = js_ast(&mut *vm, JS_A_PAT_DEFAULT, sub, def, -1, -1, -1, 0.0, 0);
+                }
             }
             props.push(js_ast(&mut *vm, JS_A_PAT_PROP, key_expr, sub, -1, -1, key_name, 0.0, computed));
             if p.tok == TK_COMMA { jsp_advance(&mut *p); } else { break; }
