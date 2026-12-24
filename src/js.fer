@@ -227,6 +227,7 @@ pub struct JsVm {
     // J2: o_np = rows in the list, o_last_prop = list tail (O(1) append), o_ph = 1 once the object's rows live in the
     // jph_* table (more than JPH_MIN props; a separate column, not an o_flags bit, because dense arrays test o_flags == 1).
     o_np: Vec<i32>, o_last_prop: Vec<i32>, o_ph: Vec<i32>,
+    o_bc: Vec<i32>, use_bc: bool,   // J4a: bytecode function-arena row of a function object (-1 = none); use_bc stays false until J6
     p_prev: Vec<i32>,
     // J2: ONE open-addressing table shared by every big object. Size is a power of two, linear probing,
     // ph_obj: -1 empty / -2 tombstone. ph_live = live entries, ph_used = live + tombstones.
@@ -538,7 +539,7 @@ pub fn js_vm_new() -> JsVm {
         ab_base: Vec::new(),
         ab_cap: Vec::new(),
         ab_free: Vec::new(),
-        o_np: Vec::new(), o_last_prop: Vec::new(), o_ph: Vec::new(), p_prev: Vec::new(),
+        o_np: Vec::new(), o_last_prop: Vec::new(), o_ph: Vec::new(), p_prev: Vec::new(), o_bc: Vec::new(), use_bc: false,
         ph_obj: Vec::new(), ph_name: Vec::new(), ph_prop: Vec::new(), ph_live: 0, ph_used: 0,
         o_el_base: Vec::new(), o_el_cap: Vec::new(),
         el_k: Vec::new(), el_n: Vec::new(), el_o: Vec::new(),
@@ -733,7 +734,7 @@ pub fn js_obj_new(vm: &mut JsVm, kind: i32, proto: i32) -> i32 {
         vm.o_free.truncate(vm.o_free.len() - 1);
         vm.o_kind[id] = kind; vm.o_proto[id] = proto;
         vm.o_first_prop[id] = -1; vm.o_flags[id] = 1;
-        vm.o_np[id] = 0; vm.o_last_prop[id] = -1; vm.o_ph[id] = 0;
+        vm.o_np[id] = 0; vm.o_last_prop[id] = -1; vm.o_ph[id] = 0; vm.o_bc[id] = -1;
         vm.o_len[id] = 0; vm.o_fn[id] = -1; vm.o_env[id] = -1;
         vm.o_native[id] = -1; vm.o_name[id] = -1;
         vm.o_home[id] = -1; vm.o_super[id] = -1;
@@ -747,7 +748,7 @@ pub fn js_obj_new(vm: &mut JsVm, kind: i32, proto: i32) -> i32 {
     }
     vm.o_kind.push(kind); vm.o_proto.push(proto);
     vm.o_first_prop.push(-1); vm.o_flags.push(1);
-    vm.o_np.push(0); vm.o_last_prop.push(-1); vm.o_ph.push(0);
+    vm.o_np.push(0); vm.o_last_prop.push(-1); vm.o_ph.push(0); vm.o_bc.push(-1);
     vm.o_len.push(0); vm.o_fn.push(-1); vm.o_env.push(-1);
     vm.o_native.push(-1); vm.o_name.push(-1);
     vm.o_home.push(-1); vm.o_super.push(-1);
@@ -2565,7 +2566,7 @@ pub fn js_collect_run(vm: &mut JsVm) {
             vm.o_el_cap[i] = -1; vm.o_el_base[i] = 0;
             vm.o_kind[i] = -1;
             vm.o_first_prop[i] = -1;
-            vm.o_np[i] = 0; vm.o_last_prop[i] = -1; vm.o_ph[i] = 0;
+            vm.o_np[i] = 0; vm.o_last_prop[i] = -1; vm.o_ph[i] = 0; vm.o_bc[i] = -1;
             vm.o_first_entry[i] = -1;
             vm.o_free.push(i);
         }

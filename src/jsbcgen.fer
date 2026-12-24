@@ -1,0 +1,927 @@
+// jsbcgen — Dot J / J4a: bytecode emitter (AST + J3 tables -> function arena in vm.jbc) and the dump used by `jsrun dis`.
+//
+// One function = one pass over its body. Expressions leave exactly one value on the stack, `jg_expr_drop` leaves none.
+// Identifiers resolve through the J3 tables (rf_of -> rf row): local slot / cell / capture / by-name / global.
+// A function (or script root) that contains anything the emitter does not know falls back WHOLE: nothing is emitted for it,
+// the first offending AST kind is recorded (fs_fbkind, fb_hist) and the tree-walker stays the only way to run it.
+// Pseudo kinds >= 100 name the other reasons (jbc_kind_name_all). Nothing here is called by js_call (use_bc stays false).
+//
+// ponytail: no peephole, no line table, no short forms; the script completion value is dropped (eval/Function need it: J5).
+// Not compiled yet (fall back, listed by kind in BASELINE §11): function/class/object/array/template/regex/spread/await/yield/
+// destructuring/try/switch/for-in-of/labels/optional chains/super/private names, by-name (eval/with/mapped arguments) functions,
+// async and generator functions, functions that own cells (they have inner functions) and `this` inside arrows.
+
+pub const JG_BYNAME: i32 = 100;
+pub const JG_ASYNC_GEN: i32 = 101;
+pub const JG_LAZY_FAILED: i32 = 102;
+pub const JG_FIELD_INIT: i32 = 103;
+pub const JG_CELLS: i32 = 104;
+pub const JG_THIS_ARROW: i32 = 105;
+pub const JG_STACK: i32 = 106;
+pub const JG_UNRESOLVED: i32 = 107;
+pub const JG_REST_PARAM: i32 = 109;
+pub const JG_SUPER_MEMBER: i32 = 110;
+pub const JG_PRIVATE_MEMBER: i32 = 111;
+pub const JG_OPTIONAL: i32 = 112;
+pub const JG_LABELED_JUMP: i32 = 113;
+pub const JG_TOO_BIG: i32 = 114;
+pub const JG_STRICT_DELETE: i32 = 115;
+pub const JG_BAD_JUMP: i32 = 116;
+
+pub struct JbcGen {
+    code: Vec<u8>,
+    lab_pos: Vec<i32>,
+    fx_at: Vec<i32>, fx_lab: Vec<i32>,
+    ck_k: Vec<i32>, ck_n: Vec<f64>, ck_o: Vec<i32>,
+    brk: Vec<i32>, cnt: Vec<i32>,
+    hoisted: Vec<i32>,
+    fs: i32,
+    strict: bool,
+    fail: i32,
+    fail_node: i32,
+}
+fn jg_new(fs: i32, strict: bool) -> JbcGen {
+    return JbcGen { code: Vec::new(), lab_pos: Vec::new(), fx_at: Vec::new(), fx_lab: Vec::new(),
+        ck_k: Vec::new(), ck_n: Vec::new(), ck_o: Vec::new(), brk: Vec::new(), cnt: Vec::new(), hoisted: Vec::new(),
+        fs: fs, strict: strict, fail: 0, fail_node: -1 };
+}
+
+// ---- emit primitives ----------------------------------------------------------------
+fn jg_fail(g: &mut JbcGen, kind: i32, node: i32) {
+    if g.fail == 0 { g.fail = kind; g.fail_node = node; }
+}
+fn jg_op(g: &mut JbcGen, op: i32) { g.code.push(op as u8); }
+fn jg_w16(g: &mut JbcGen, v: i32) {
+    g.code.push((v & 255) as u8);
+    g.code.push(((v >> 8) & 255) as u8);
+}
+fn jg_w32(g: &mut JbcGen, v: i32) {
+    g.code.push((v & 255) as u8);
+    g.code.push(((v >> 8) & 255) as u8);
+    g.code.push(((v >> 16) & 255) as u8);
+    g.code.push(((v >> 24) & 255) as u8);
+}
+fn jg_op16(g: &mut JbcGen, op: i32, v: i32) {
+    if v < 0 || v > 65535 { jg_fail(&mut *g, JG_TOO_BIG, -1); return; }
+    jg_op(&mut *g, op); jg_w16(&mut *g, v);
+}
+fn jg_op32(g: &mut JbcGen, op: i32, v: i32) { jg_op(&mut *g, op); jg_w32(&mut *g, v); }
+fn jg_label(g: &mut JbcGen) -> i32 { g.lab_pos.push(-1); return g.lab_pos.len() - 1; }
+fn jg_place(g: &mut JbcGen, l: i32) { g.lab_pos[l] = g.code.len(); }
+fn jg_jump(g: &mut JbcGen, op: i32, l: i32) {
+    jg_op(&mut *g, op);
+    g.fx_at.push(g.code.len()); g.fx_lab.push(l);
+    jg_w32(&mut *g, 0);
+}
+// Constant pool (per function; JsVal parts): string id, number, bigint text id.
+fn jg_const_str(g: &mut JbcGen, id: i32) -> i32 {
+    let mut i = 0;
+    while i < g.ck_k.len() {
+        if g.ck_k[i] == 4 && g.ck_o[i] == id { return i; }
+        i += 1;
+    }
+    g.ck_k.push(4); g.ck_n.push(0.0); g.ck_o.push(id);
+    return g.ck_k.len() - 1;
+}
+fn jg_const_num(g: &mut JbcGen, kind: i32, x: f64, id: i32) -> i32 {
+    let mut i = 0;
+    while i < g.ck_k.len() {
+        if g.ck_k[i] == kind && g.ck_o[i] == id && g.ck_n[i] == x && x != 0.0 { return i; }
+        i += 1;
+    }
+    g.ck_k.push(kind); g.ck_n.push(x); g.ck_o.push(id);
+    return g.ck_k.len() - 1;
+}
+fn jg_opname(g: &mut JbcGen, op: i32, name: i32) {
+    let k = jg_const_str(&mut *g, name);
+    jg_op32(&mut *g, op, k);
+}
+
+// ---- identifiers -----------------------------------------------------------------------
+fn jg_rf(vm: &JsVm, node: i32) -> i32 {
+    if node < 0 || node >= vm.jbc.rf_of.len() { return -1; }
+    return vm.jbc.rf_of[node];
+}
+// Read of identifier `node`; typeof_mode: an unresolvable global gives undefined instead of a ReferenceError.
+fn jg_ref_get(g: &mut JbcGen, vm: &JsVm, node: i32, typeof_mode: bool) {
+    let name = vm.a_str[node];
+    let r = jg_rf(vm, node);
+    if r < 0 { jg_fail(&mut *g, JG_UNRESOLVED, node); return; }
+    let b = vm.jbc.rf_vr[r];
+    let fl = vm.jbc.rf_flags[r];
+    let chk = (fl & JBC_R_TDZ) != 0;
+    if b < 0 {
+        if vm.strings[name] == "undefined" { jg_op(&mut *g, JOP_PUSH_UNDEF); return; }
+        jg_opname(&mut *g, if typeof_mode { JOP_GET_GVAR_UNDEF } else { JOP_GET_GVAR }, name);
+        return;
+    }
+    if (fl & JBC_R_DYN) != 0 {
+        jg_opname(&mut *g, if typeof_mode { JOP_GET_DVAR_UNDEF } else { JOP_GET_DVAR }, name);
+        return;
+    }
+    if vm.jbc.rf_cp[r] >= 0 {
+        jg_op16(&mut *g, if chk { JOP_GET_CAP_CHK } else { JOP_GET_CAP }, vm.jbc.cp_idx[vm.jbc.rf_cp[r]]);
+    } else if (vm.jbc.vr_flags[b] & JBC_V_CAPTURED) != 0 {
+        jg_op16(&mut *g, if chk { JOP_GET_CELL_CHK } else { JOP_GET_CELL }, vm.jbc.vr_idx[b]);
+    } else {
+        jg_op16(&mut *g, if chk { JOP_GET_LOC_CHK } else { JOP_GET_LOC }, vm.jbc.vr_idx[b]);
+    }
+}
+// Store the value on top of the stack into identifier `node` (pops it). init_gl: top-level let/const initialisation.
+fn jg_ref_put(g: &mut JbcGen, vm: &JsVm, node: i32, init_gl: bool) {
+    let name = vm.a_str[node];
+    let r = jg_rf(vm, node);
+    if r < 0 { jg_fail(&mut *g, JG_UNRESOLVED, node); return; }
+    let b = vm.jbc.rf_vr[r];
+    let fl = vm.jbc.rf_flags[r];
+    let init = (fl & JBC_R_INIT) != 0;
+    let chk = (fl & JBC_R_TDZ) != 0;
+    if b < 0 { jg_opname(&mut *g, if init_gl { JOP_INIT_GVAR } else { JOP_PUT_GVAR }, name); return; }
+    if (fl & JBC_R_DYN) != 0 { jg_opname(&mut *g, if init && init_gl { JOP_INIT_DVAR } else { JOP_PUT_DVAR }, name); return; }
+    if !init && (vm.jbc.vr_flags[b] & JBC_V_CONST) != 0 {
+        // const (and a function's own name): TypeError, except the own name of a sloppy function, which ignores the write
+        if vm.jbc.vr_kind[b] == JBC_K_FNAME && !g.strict { jg_op(&mut *g, JOP_DROP); }
+        else { jg_opname(&mut *g, JOP_THROW_CONST, name); }
+        return;
+    }
+    if vm.jbc.rf_cp[r] >= 0 {
+        jg_op16(&mut *g, if chk { JOP_PUT_CAP_CHK } else { JOP_PUT_CAP }, vm.jbc.cp_idx[vm.jbc.rf_cp[r]]);
+    } else if (vm.jbc.vr_flags[b] & JBC_V_CAPTURED) != 0 {
+        jg_op16(&mut *g, if chk { JOP_PUT_CELL_CHK } else { JOP_PUT_CELL }, vm.jbc.vr_idx[b]);
+    } else {
+        jg_op16(&mut *g, if chk { JOP_PUT_LOC_CHK } else { JOP_PUT_LOC }, vm.jbc.vr_idx[b]);
+    }
+}
+
+// ---- expressions --------------------------------------------------------------------------
+fn jg_binop(op: i32) -> i32 {
+    if op == JS_OP_ADD { return JOP_ADD; }
+    if op == JS_OP_SUB { return JOP_SUB; }
+    if op == JS_OP_MUL { return JOP_MUL; }
+    if op == JS_OP_DIV { return JOP_DIV; }
+    if op == JS_OP_MOD { return JOP_MOD; }
+    if op == JS_OP_POW { return JOP_POW; }
+    if op == JS_OP_EQ { return JOP_EQ; }
+    if op == JS_OP_NE { return JOP_NEQ; }
+    if op == JS_OP_SEQ { return JOP_SEQ; }
+    if op == JS_OP_SNE { return JOP_SNEQ; }
+    if op == JS_OP_LT { return JOP_LT; }
+    if op == JS_OP_LE { return JOP_LTE; }
+    if op == JS_OP_GT { return JOP_GT; }
+    if op == JS_OP_GE { return JOP_GTE; }
+    if op == JS_OP_BITAND { return JOP_BAND; }
+    if op == JS_OP_BITOR { return JOP_BOR; }
+    if op == JS_OP_BITXOR { return JOP_BXOR; }
+    if op == JS_OP_SHL { return JOP_SHL; }
+    if op == JS_OP_SHR { return JOP_SHR; }
+    if op == JS_OP_USHR { return JOP_USHR; }
+    if op == JS_OP_IN { return JOP_IN; }
+    if op == JS_OP_INSTANCEOF { return JOP_INSTANCEOF; }
+    return -1;
+}
+fn jg_is_update(op: i32) -> bool {
+    return op == JS_OP_PREINC || op == JS_OP_PREDEC || op == JS_OP_POSTINC || op == JS_OP_POSTDEC;
+}
+// A member expression that the emitter can handle; records the reason otherwise.
+fn jg_member_ok(g: &mut JbcGen, vm: &JsVm, n: i32) -> bool {
+    let fl = vm.a_flags[n];
+    if (fl & 4) != 0 { jg_fail(&mut *g, JG_SUPER_MEMBER, n); return false; }
+    if (fl & 8) != 0 { jg_fail(&mut *g, JG_PRIVATE_MEMBER, n); return false; }
+    if (fl & 2) != 0 { jg_fail(&mut *g, JG_OPTIONAL, n); return false; }
+    return true;
+}
+fn jg_computed(vm: &JsVm, n: i32) -> bool { return (vm.a_flags[n] & 1) != 0; }
+
+fn jg_num(g: &mut JbcGen, x: f64) {
+    if x >= -2147483648.0 && x <= 2147483647.0 {
+        let i = x as i32;
+        if (i as f64) == x && !(x == 0.0 && (1.0 / x) < 0.0) {
+            jg_op32(&mut *g, JOP_PUSH_I32, i);
+            return;
+        }
+    }
+    let k = jg_const_num(&mut *g, 3, x, -1);
+    jg_op32(&mut *g, JOP_PUSH_CONST, k);
+}
+// Call/new arguments: returns the count (-1 = failed).
+fn jg_args(g: &mut JbcGen, vm: &JsVm, first: i32) -> i32 {
+    let mut n = 0;
+    let mut a = first;
+    while a >= 0 {
+        if vm.a_kind[a] == JS_A_SPREAD { jg_fail(&mut *g, JS_A_SPREAD, a); return -1; }
+        jg_expr(&mut *g, vm, a);
+        n += 1;
+        a = vm.a_next[a];
+    }
+    if n > 65535 { jg_fail(&mut *g, JG_TOO_BIG, first); return -1; }
+    return n;
+}
+fn jg_call(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    if (vm.a_flags[n] & 1) != 0 { jg_fail(&mut *g, JG_OPTIONAL, n); return; }
+    let callee = vm.a_a[n];
+    if callee >= 0 && vm.a_kind[callee] == JS_A_MEMBER {
+        if !jg_member_ok(&mut *g, vm, callee) { return; }
+        jg_expr(&mut *g, vm, vm.a_a[callee]);
+        if jg_computed(vm, callee) {
+            jg_expr(&mut *g, vm, vm.a_b[callee]);
+            jg_op(&mut *g, JOP_GET_ELEM2);
+        } else {
+            jg_opname(&mut *g, JOP_GET_FIELD2, vm.a_str[callee]);
+        }
+        let argc = jg_args(&mut *g, vm, vm.a_b[n]);
+        if argc >= 0 { jg_op16(&mut *g, JOP_CALL_METHOD, argc); }
+        return;
+    }
+    jg_expr(&mut *g, vm, callee);
+    let argc = jg_args(&mut *g, vm, vm.a_b[n]);
+    if argc >= 0 { jg_op16(&mut *g, JOP_CALL, argc); }
+}
+// Push obj [key]; the property name of a non-computed member is the operand of the later get/put.
+fn jg_member_base(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    jg_expr(&mut *g, vm, vm.a_a[n]);
+    if jg_computed(vm, n) { jg_expr(&mut *g, vm, vm.a_b[n]); }
+}
+fn jg_member_get(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    if jg_computed(vm, n) { jg_op(&mut *g, JOP_GET_ELEM); return; }
+    if vm.strings[vm.a_str[n]] == "length" { jg_op(&mut *g, JOP_GET_LENGTH); return; }
+    jg_opname(&mut *g, JOP_GET_FIELD, vm.a_str[n]);
+}
+fn jg_member_put(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    if jg_computed(vm, n) { jg_op(&mut *g, JOP_PUT_ELEM); return; }
+    jg_opname(&mut *g, JOP_PUT_FIELD, vm.a_str[n]);
+}
+// Before a put: keep a copy of the value below the object (and key).
+fn jg_keep_below(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    if jg_computed(vm, n) { jg_op(&mut *g, JOP_INSERT3); } else { jg_op(&mut *g, JOP_INSERT2); }
+}
+// obj [key] -> obj [key] obj [key]
+fn jg_member_dup(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    if jg_computed(vm, n) { jg_op(&mut *g, JOP_TO_PROPKEY2); jg_op(&mut *g, JOP_DUP2); } else { jg_op(&mut *g, JOP_DUP); }
+}
+
+// a = v, a op= v, a &&= v ... ; keep: leave the result on the stack.
+fn jg_assign(g: &mut JbcGen, vm: &JsVm, n: i32, keep: bool) {
+    let t = vm.a_a[n];
+    let v = vm.a_b[n];
+    let op = vm.a_c[n];
+    let tk = if t >= 0 { vm.a_kind[t] } else { 0 };
+    let logical = op == JS_OP_AND || op == JS_OP_OR || op == JS_OP_NULLISH;
+    if tk == JS_A_IDENT {
+        if op == 0 {
+            jg_expr(&mut *g, vm, v);
+            if keep { jg_op(&mut *g, JOP_DUP); }
+            jg_ref_put(&mut *g, vm, t, false);
+        } else if !logical {
+            let bo = jg_binop(op);
+            if bo < 0 { jg_fail(&mut *g, JS_A_ASSIGN, n); return; }
+            jg_ref_get(&mut *g, vm, t, false);
+            jg_expr(&mut *g, vm, v);
+            jg_op(&mut *g, bo);
+            if keep { jg_op(&mut *g, JOP_DUP); }
+            jg_ref_put(&mut *g, vm, t, false);
+        } else {
+            let lend = jg_label(&mut *g);
+            jg_ref_get(&mut *g, vm, t, false);
+            jg_op(&mut *g, JOP_DUP);
+            if op == JS_OP_NULLISH { jg_op(&mut *g, JOP_IS_NULLISH); jg_jump(&mut *g, JOP_IF_FALSE, lend); }
+            else if op == JS_OP_AND { jg_jump(&mut *g, JOP_IF_FALSE, lend); }
+            else { jg_jump(&mut *g, JOP_IF_TRUE, lend); }
+            jg_op(&mut *g, JOP_DROP);
+            jg_expr(&mut *g, vm, v);
+            jg_op(&mut *g, JOP_DUP);
+            jg_ref_put(&mut *g, vm, t, false);
+            jg_place(&mut *g, lend);
+            if !keep { jg_op(&mut *g, JOP_DROP); }
+        }
+        return;
+    }
+    if tk == JS_A_MEMBER {
+        if !jg_member_ok(&mut *g, vm, t) { return; }
+        jg_member_base(&mut *g, vm, t);
+        if op == 0 {
+            jg_expr(&mut *g, vm, v);
+            if keep { jg_keep_below(&mut *g, vm, t); }
+            jg_member_put(&mut *g, vm, t);
+        } else if !logical {
+            let bo = jg_binop(op);
+            if bo < 0 { jg_fail(&mut *g, JS_A_ASSIGN, n); return; }
+            jg_member_dup(&mut *g, vm, t);
+            jg_member_get(&mut *g, vm, t);
+            jg_expr(&mut *g, vm, v);
+            jg_op(&mut *g, bo);
+            if keep { jg_keep_below(&mut *g, vm, t); }
+            jg_member_put(&mut *g, vm, t);
+        } else {
+            let lskip = jg_label(&mut *g);
+            let lend = jg_label(&mut *g);
+            jg_member_dup(&mut *g, vm, t);
+            jg_member_get(&mut *g, vm, t);
+            jg_op(&mut *g, JOP_DUP);
+            if op == JS_OP_NULLISH { jg_op(&mut *g, JOP_IS_NULLISH); jg_jump(&mut *g, JOP_IF_FALSE, lskip); }
+            else if op == JS_OP_AND { jg_jump(&mut *g, JOP_IF_FALSE, lskip); }
+            else { jg_jump(&mut *g, JOP_IF_TRUE, lskip); }
+            jg_op(&mut *g, JOP_DROP);
+            jg_expr(&mut *g, vm, v);
+            if keep { jg_keep_below(&mut *g, vm, t); }
+            jg_member_put(&mut *g, vm, t);
+            jg_jump(&mut *g, JOP_GOTO, lend);
+            jg_place(&mut *g, lskip);
+            // stack: obj [key] old
+            if keep {
+                jg_op(&mut *g, JOP_NIP);
+                if jg_computed(vm, t) { jg_op(&mut *g, JOP_NIP); }
+            } else {
+                jg_op(&mut *g, JOP_DROP); jg_op(&mut *g, JOP_DROP);
+                if jg_computed(vm, t) { jg_op(&mut *g, JOP_DROP); }
+            }
+            jg_place(&mut *g, lend);
+        }
+        return;
+    }
+    jg_fail(&mut *g, if t >= 0 { tk } else { JS_A_ASSIGN }, t);
+}
+// ++x --x x++ x-- ; keep: leave the result (post: the old value as a number).
+fn jg_update(g: &mut JbcGen, vm: &JsVm, n: i32, keep: bool) {
+    let t = vm.a_a[n];
+    let op = vm.a_c[n];
+    let post = op == JS_OP_POSTINC || op == JS_OP_POSTDEC;
+    let inc = op == JS_OP_PREINC || op == JS_OP_POSTINC;
+    let tk = if t >= 0 { vm.a_kind[t] } else { 0 };
+    if tk == JS_A_IDENT {
+        jg_ref_get(&mut *g, vm, t, false);
+        if post && keep { jg_op(&mut *g, if inc { JOP_POST_INC } else { JOP_POST_DEC }); }
+        else {
+            jg_op(&mut *g, if inc { JOP_INC } else { JOP_DEC });
+            if keep { jg_op(&mut *g, JOP_DUP); }
+        }
+        jg_ref_put(&mut *g, vm, t, false);
+        return;
+    }
+    if tk == JS_A_MEMBER {
+        if !jg_member_ok(&mut *g, vm, t) { return; }
+        jg_member_base(&mut *g, vm, t);
+        jg_member_dup(&mut *g, vm, t);
+        jg_member_get(&mut *g, vm, t);
+        if post && keep {
+            jg_op(&mut *g, if inc { JOP_POST_INC } else { JOP_POST_DEC });
+            // obj [key] old new -> old obj [key] new
+            if jg_computed(vm, t) { jg_op(&mut *g, JOP_PERM4); } else { jg_op(&mut *g, JOP_PERM3); }
+        } else {
+            jg_op(&mut *g, if inc { JOP_INC } else { JOP_DEC });
+            if keep { jg_keep_below(&mut *g, vm, t); }
+        }
+        jg_member_put(&mut *g, vm, t);
+        return;
+    }
+    jg_fail(&mut *g, if t >= 0 { tk } else { JS_A_UNARY }, t);
+}
+fn jg_unary(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    let op = vm.a_c[n];
+    let a = vm.a_a[n];
+    if jg_is_update(op) { jg_update(&mut *g, vm, n, true); return; }
+    if op == JS_OP_TYPEOF {
+        if a >= 0 && vm.a_kind[a] == JS_A_IDENT { jg_ref_get(&mut *g, vm, a, true); } else { jg_expr(&mut *g, vm, a); }
+        jg_op(&mut *g, JOP_TYPEOF);
+        return;
+    }
+    if op == JS_OP_DELETE {
+        let ak = if a >= 0 { vm.a_kind[a] } else { 0 };
+        if ak == JS_A_MEMBER {
+            if !jg_member_ok(&mut *g, vm, a) { return; }
+            jg_expr(&mut *g, vm, vm.a_a[a]);
+            if jg_computed(vm, a) { jg_expr(&mut *g, vm, vm.a_b[a]); }
+            else { let k = jg_const_str(&mut *g, vm.a_str[a]); jg_op32(&mut *g, JOP_PUSH_CONST, k); }
+            jg_op(&mut *g, JOP_DELETE_PROP);
+        } else if ak == JS_A_IDENT {
+            if g.strict { jg_fail(&mut *g, JG_STRICT_DELETE, n); return; }
+            let r = jg_rf(vm, a);
+            if r < 0 { jg_fail(&mut *g, JG_UNRESOLVED, a); return; }
+            if vm.jbc.rf_vr[r] >= 0 && (vm.jbc.rf_flags[r] & JBC_R_DYN) == 0 { jg_op(&mut *g, JOP_PUSH_FALSE); }   // a declared binding is not deletable
+            else { jg_opname(&mut *g, JOP_DELETE_VAR, vm.a_str[a]); }
+        } else {
+            jg_expr(&mut *g, vm, a);
+            jg_op(&mut *g, JOP_DROP);
+            jg_op(&mut *g, JOP_PUSH_TRUE);
+        }
+        return;
+    }
+    jg_expr(&mut *g, vm, a);
+    if op == JS_OP_NEG { jg_op(&mut *g, JOP_NEG); }
+    else if op == JS_OP_POS { jg_op(&mut *g, JOP_PLUS); }
+    else if op == JS_OP_NOT { jg_op(&mut *g, JOP_LNOT); }
+    else if op == JS_OP_BITNOT { jg_op(&mut *g, JOP_BNOT); }
+    else if op == JS_OP_VOID { jg_op(&mut *g, JOP_DROP); jg_op(&mut *g, JOP_PUSH_UNDEF); }
+    else { jg_fail(&mut *g, JS_A_UNARY, n); }
+}
+fn jg_binary(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    let op = vm.a_c[n];
+    if op == JS_OP_AND || op == JS_OP_OR || op == JS_OP_NULLISH {
+        let lend = jg_label(&mut *g);
+        jg_expr(&mut *g, vm, vm.a_a[n]);
+        jg_op(&mut *g, JOP_DUP);
+        if op == JS_OP_NULLISH { jg_op(&mut *g, JOP_IS_NULLISH); jg_jump(&mut *g, JOP_IF_FALSE, lend); }
+        else if op == JS_OP_AND { jg_jump(&mut *g, JOP_IF_FALSE, lend); }
+        else { jg_jump(&mut *g, JOP_IF_TRUE, lend); }
+        jg_op(&mut *g, JOP_DROP);
+        jg_expr(&mut *g, vm, vm.a_b[n]);
+        jg_place(&mut *g, lend);
+        return;
+    }
+    let bo = jg_binop(op);
+    if bo < 0 { jg_fail(&mut *g, JS_A_BINARY, n); return; }
+    jg_expr(&mut *g, vm, vm.a_a[n]);
+    jg_expr(&mut *g, vm, vm.a_b[n]);
+    jg_op(&mut *g, bo);
+}
+pub fn jg_expr(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    if g.fail != 0 { return; }
+    if n < 0 { jg_op(&mut *g, JOP_PUSH_UNDEF); return; }
+    let kind = vm.a_kind[n];
+    if kind == JS_A_NUM {
+        if vm.a_flags[n] == 1 {
+            let k = jg_const_num(&mut *g, 7, 0.0, vm.a_str[n]);
+            jg_op32(&mut *g, JOP_PUSH_CONST, k);
+        } else { jg_num(&mut *g, vm.a_num[n]); }
+    } else if kind == JS_A_STR {
+        let k = jg_const_str(&mut *g, vm.a_str[n]);
+        jg_op32(&mut *g, JOP_PUSH_CONST, k);
+    } else if kind == JS_A_BOOL {
+        jg_op(&mut *g, if vm.a_a[n] != 0 { JOP_PUSH_TRUE } else { JOP_PUSH_FALSE });
+    } else if kind == JS_A_NULL {
+        jg_op(&mut *g, JOP_PUSH_NULL);
+    } else if kind == JS_A_UNDEF {
+        jg_op(&mut *g, JOP_PUSH_UNDEF);
+    } else if kind == JS_A_IDENT {
+        jg_ref_get(&mut *g, vm, n, false);
+    } else if kind == JS_A_THIS {
+        if (vm.jbc.fs_flags[g.fs] & JBC_FS_ARROW) != 0 { jg_fail(&mut *g, JG_THIS_ARROW, n); return; }
+        jg_op(&mut *g, JOP_PUSH_THIS);
+    } else if kind == JS_A_UNARY {
+        jg_unary(&mut *g, vm, n);
+    } else if kind == JS_A_BINARY {
+        jg_binary(&mut *g, vm, n);
+    } else if kind == JS_A_ASSIGN {
+        jg_assign(&mut *g, vm, n, true);
+    } else if kind == JS_A_COND {
+        let lelse = jg_label(&mut *g);
+        let lend = jg_label(&mut *g);
+        jg_expr(&mut *g, vm, vm.a_a[n]);
+        jg_jump(&mut *g, JOP_IF_FALSE, lelse);
+        jg_expr(&mut *g, vm, vm.a_b[n]);
+        jg_jump(&mut *g, JOP_GOTO, lend);
+        jg_place(&mut *g, lelse);
+        jg_expr(&mut *g, vm, vm.a_c[n]);
+        jg_place(&mut *g, lend);
+    } else if kind == JS_A_SEQ {
+        jg_expr_drop(&mut *g, vm, vm.a_a[n]);
+        jg_expr(&mut *g, vm, vm.a_b[n]);
+    } else if kind == JS_A_MEMBER {
+        if !jg_member_ok(&mut *g, vm, n) { return; }
+        jg_member_base(&mut *g, vm, n);
+        jg_member_get(&mut *g, vm, n);
+    } else if kind == JS_A_CALL {
+        jg_call(&mut *g, vm, n);
+    } else if kind == JS_A_NEW {
+        jg_expr(&mut *g, vm, vm.a_a[n]);
+        let argc = jg_args(&mut *g, vm, vm.a_b[n]);
+        if argc >= 0 { jg_op16(&mut *g, JOP_NEW, argc); }
+    } else {
+        jg_fail(&mut *g, kind, n);
+    }
+}
+// Expression whose value is not used.
+fn jg_expr_drop(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    if g.fail != 0 { return; }
+    if n < 0 { return; }
+    let kind = vm.a_kind[n];
+    if kind == JS_A_ASSIGN { jg_assign(&mut *g, vm, n, false); return; }
+    if kind == JS_A_UNARY && jg_is_update(vm.a_c[n]) { jg_update(&mut *g, vm, n, false); return; }
+    if kind == JS_A_SEQ {
+        jg_expr_drop(&mut *g, vm, vm.a_a[n]);
+        jg_expr_drop(&mut *g, vm, vm.a_b[n]);
+        return;
+    }
+    jg_expr(&mut *g, vm, n);
+    jg_op(&mut *g, JOP_DROP);
+}
+
+// ---- statements ---------------------------------------------------------------------------
+// TDZ marker for the bindings of the scope opened by `node` (a block, a for head, the function top).
+fn jg_scope_enter(g: &mut JbcGen, vm: &JsVm, bs: i32) {
+    if bs < 0 { return; }
+    let mut b = vm.jbc.bs_vr_head[bs];
+    while b >= 0 {
+        let f = vm.jbc.vr_flags[b];
+        if (f & JBC_V_TDZ) != 0 && (f & JBC_V_TDZUSE) != 0 && (f & JBC_V_CAPTURED) == 0 && (f & JBC_V_DYN) == 0 {
+            jg_op16(&mut *g, JOP_SET_UNINIT_LOC, vm.jbc.vr_idx[b]);
+        }
+        b = vm.jbc.vr_next[b];
+    }
+}
+fn jg_bs_of(vm: &JsVm, node: i32) -> i32 {
+    if node < 0 || node >= vm.jbc.bs_of.len() { return -1; }
+    return vm.jbc.bs_of[node];
+}
+fn jg_vardecl(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    let lex = vm.a_c[n] != 0;
+    let mut d = vm.a_a[n];
+    while d >= 0 {
+        if g.fail != 0 { return; }
+        let pat = vm.a_a[d];
+        let init = vm.a_b[d];
+        if pat < 0 || vm.a_kind[pat] != JS_A_PAT_IDENT { jg_fail(&mut *g, if pat >= 0 { vm.a_kind[pat] } else { JS_A_DECLARATOR }, pat); return; }
+        if init >= 0 { jg_expr(&mut *g, vm, init); }
+        else if lex { jg_op(&mut *g, JOP_PUSH_UNDEF); }
+        if init >= 0 || lex { jg_ref_put(&mut *g, vm, pat, lex); }
+        d = vm.a_next[d];
+    }
+}
+fn jg_stmts(g: &mut JbcGen, vm: &JsVm, first: i32) {
+    let mut s = first;
+    while s >= 0 {
+        if g.fail != 0 { return; }
+        jg_stmt(&mut *g, vm, s);
+        s = vm.a_next[s];
+    }
+}
+fn jg_loop_jump(g: &mut JbcGen, vm: &JsVm, n: i32, is_break: bool) {
+    if vm.a_str[n] >= 0 { jg_fail(&mut *g, JG_LABELED_JUMP, n); return; }
+    let stk = if is_break { g.brk.len() } else { g.cnt.len() };
+    if stk == 0 { jg_fail(&mut *g, JG_BAD_JUMP, n); return; }
+    let l = if is_break { g.brk[stk - 1] } else { g.cnt[stk - 1] };
+    jg_jump(&mut *g, JOP_GOTO, l);
+}
+fn jg_stmt(g: &mut JbcGen, vm: &JsVm, n: i32) {
+    if g.fail != 0 || n < 0 { return; }
+    let kind = vm.a_kind[n];
+    if kind == JS_A_EXPRSTMT {
+        jg_expr_drop(&mut *g, vm, vm.a_a[n]);
+    } else if kind == JS_A_VARDECL {
+        jg_vardecl(&mut *g, vm, n);
+    } else if kind == JS_A_EMPTY {
+    } else if kind == JS_A_BLOCK {
+        jg_scope_enter(&mut *g, vm, jg_bs_of(vm, n));
+        jg_stmts(&mut *g, vm, vm.a_a[n]);
+    } else if kind == JS_A_IF {
+        let lelse = jg_label(&mut *g);
+        jg_expr(&mut *g, vm, vm.a_a[n]);
+        jg_jump(&mut *g, JOP_IF_FALSE, lelse);
+        jg_stmt(&mut *g, vm, vm.a_b[n]);
+        if vm.a_c[n] >= 0 {
+            let lend = jg_label(&mut *g);
+            jg_jump(&mut *g, JOP_GOTO, lend);
+            jg_place(&mut *g, lelse);
+            jg_stmt(&mut *g, vm, vm.a_c[n]);
+            jg_place(&mut *g, lend);
+        } else {
+            jg_place(&mut *g, lelse);
+        }
+    } else if kind == JS_A_WHILE {
+        let lcont = jg_label(&mut *g);
+        let lbrk = jg_label(&mut *g);
+        g.brk.push(lbrk); g.cnt.push(lcont);
+        jg_place(&mut *g, lcont);
+        jg_expr(&mut *g, vm, vm.a_a[n]);
+        jg_jump(&mut *g, JOP_IF_FALSE, lbrk);
+        jg_stmt(&mut *g, vm, vm.a_b[n]);
+        jg_jump(&mut *g, JOP_GOTO, lcont);
+        jg_place(&mut *g, lbrk);
+        g.brk.truncate(g.brk.len() - 1); g.cnt.truncate(g.cnt.len() - 1);
+    } else if kind == JS_A_DOWHILE {
+        let ltop = jg_label(&mut *g);
+        let lcont = jg_label(&mut *g);
+        let lbrk = jg_label(&mut *g);
+        g.brk.push(lbrk); g.cnt.push(lcont);
+        jg_place(&mut *g, ltop);
+        jg_stmt(&mut *g, vm, vm.a_b[n]);
+        jg_place(&mut *g, lcont);
+        jg_expr(&mut *g, vm, vm.a_a[n]);
+        jg_jump(&mut *g, JOP_IF_TRUE, ltop);
+        jg_place(&mut *g, lbrk);
+        g.brk.truncate(g.brk.len() - 1); g.cnt.truncate(g.cnt.len() - 1);
+    } else if kind == JS_A_FOR {
+        let init = vm.a_a[n];
+        let ltop = jg_label(&mut *g);
+        let lcont = jg_label(&mut *g);
+        let lbrk = jg_label(&mut *g);
+        jg_scope_enter(&mut *g, vm, jg_bs_of(vm, n));
+        if init >= 0 {
+            if vm.a_kind[init] == JS_A_VARDECL { jg_vardecl(&mut *g, vm, init); } else { jg_expr_drop(&mut *g, vm, init); }
+        }
+        g.brk.push(lbrk); g.cnt.push(lcont);
+        jg_place(&mut *g, ltop);
+        if vm.a_b[n] >= 0 {
+            jg_expr(&mut *g, vm, vm.a_b[n]);
+            jg_jump(&mut *g, JOP_IF_FALSE, lbrk);
+        }
+        jg_stmt(&mut *g, vm, vm.a_d[n]);
+        jg_place(&mut *g, lcont);
+        jg_expr_drop(&mut *g, vm, vm.a_c[n]);
+        jg_jump(&mut *g, JOP_GOTO, ltop);
+        jg_place(&mut *g, lbrk);
+        g.brk.truncate(g.brk.len() - 1); g.cnt.truncate(g.cnt.len() - 1);
+    } else if kind == JS_A_BREAK {
+        jg_loop_jump(&mut *g, vm, n, true);
+    } else if kind == JS_A_CONTINUE {
+        jg_loop_jump(&mut *g, vm, n, false);
+    } else if kind == JS_A_RETURN {
+        if vm.a_a[n] >= 0 { jg_expr(&mut *g, vm, vm.a_a[n]); jg_op(&mut *g, JOP_RET); }
+        else { jg_op(&mut *g, JOP_RET_UNDEF); }
+    } else if kind == JS_A_THROW {
+        jg_expr(&mut *g, vm, vm.a_a[n]);
+        jg_op(&mut *g, JOP_THROW);
+    } else {
+        jg_fail(&mut *g, kind, n);
+    }
+}
+
+// ---- functions ----------------------------------------------------------------------------
+// Script root: the `var` names of the top level become global properties (undefined) before the code runs.
+fn jg_hoist_stmt(g: &mut JbcGen, vm: &JsVm, s: i32) {
+    if s < 0 { return; }
+    let kind = vm.a_kind[s];
+    if kind == JS_A_VARDECL && vm.a_c[s] == 0 {
+        let mut d = vm.a_a[s];
+        while d >= 0 {
+            let pat = vm.a_a[d];
+            if pat >= 0 && vm.a_kind[pat] == JS_A_PAT_IDENT {
+                let name = vm.a_str[pat];
+                let mut seen = false;
+                let mut i = 0;
+                while i < g.hoisted.len() { if g.hoisted[i] == name { seen = true; } i += 1; }
+                if !seen { g.hoisted.push(name); jg_opname(&mut *g, JOP_DEFINE_GVAR, name); }
+            }
+            d = vm.a_next[d];
+        }
+    } else if kind == JS_A_BLOCK {
+        let mut c = vm.a_a[s];
+        while c >= 0 { jg_hoist_stmt(&mut *g, vm, c); c = vm.a_next[c]; }
+    } else if kind == JS_A_IF {
+        jg_hoist_stmt(&mut *g, vm, vm.a_b[s]);
+        jg_hoist_stmt(&mut *g, vm, vm.a_c[s]);
+    } else if kind == JS_A_WHILE || kind == JS_A_DOWHILE {
+        jg_hoist_stmt(&mut *g, vm, vm.a_b[s]);
+    } else if kind == JS_A_FOR {
+        if vm.a_a[s] >= 0 && vm.a_kind[vm.a_a[s]] == JS_A_VARDECL { jg_hoist_stmt(&mut *g, vm, vm.a_a[s]); }
+        jg_hoist_stmt(&mut *g, vm, vm.a_d[s]);
+    }
+}
+fn jg_function(g: &mut JbcGen, vm: &JsVm, fs: i32) {
+    let node = vm.jbc.fs_node[fs];
+    if (vm.jbc.fs_flags[fs] & JBC_FS_ROOT) != 0 {
+        let first = vm.jbc.fs_first[fs];
+        let mut s = first;
+        while s >= 0 { jg_hoist_stmt(&mut *g, vm, s); s = vm.a_next[s]; }
+        jg_stmts(&mut *g, vm, first);
+        jg_op(&mut *g, JOP_RET_UNDEF);
+        return;
+    }
+    // prologue: own name, arguments object, parameters, TDZ markers of top-level let/const
+    let bs = jg_bs_of(vm, node);
+    if bs >= 0 {
+        let mut b = vm.jbc.bs_vr_head[bs];
+        while b >= 0 {
+            let k = vm.jbc.vr_kind[b];
+            if k == JBC_K_FNAME && (vm.jbc.vr_flags[b] & JBC_V_USED) != 0 {
+                jg_op(&mut *g, JOP_PUSH_CALLEE);
+                jg_op16(&mut *g, JOP_PUT_LOC, vm.jbc.vr_idx[b]);
+            } else if k == JBC_K_ARGS {
+                jg_op(&mut *g, JOP_PUSH_ARGUMENTS);
+                jg_op16(&mut *g, JOP_PUT_LOC, vm.jbc.vr_idx[b]);
+            }
+            b = vm.jbc.vr_next[b];
+        }
+    }
+    let mut p = vm.a_a[node];
+    let mut i = 0;
+    while p >= 0 {
+        if g.fail != 0 { return; }
+        let pat = vm.a_a[p];
+        if (vm.a_flags[p] & 1) != 0 { jg_fail(&mut *g, JG_REST_PARAM, p); return; }
+        if pat < 0 || vm.a_kind[pat] != JS_A_PAT_IDENT { jg_fail(&mut *g, if pat >= 0 { vm.a_kind[pat] } else { JS_A_PARAM }, pat); return; }
+        jg_op16(&mut *g, JOP_GET_ARG, i);
+        if vm.a_b[p] >= 0 {
+            let lhave = jg_label(&mut *g);
+            jg_op(&mut *g, JOP_DUP);
+            jg_op(&mut *g, JOP_IS_UNDEF);
+            jg_jump(&mut *g, JOP_IF_FALSE, lhave);
+            jg_op(&mut *g, JOP_DROP);
+            jg_expr(&mut *g, vm, vm.a_b[p]);
+            jg_place(&mut *g, lhave);
+        }
+        jg_ref_put(&mut *g, vm, pat, false);
+        i += 1;
+        p = vm.a_next[p];
+    }
+    jg_scope_enter(&mut *g, vm, bs);
+    let body = vm.a_b[node];
+    if body >= 0 { jg_stmts(&mut *g, vm, vm.a_a[body]); }
+    jg_op(&mut *g, JOP_RET_UNDEF);
+}
+
+// Reasons known before emitting anything.
+fn jg_precheck(vm: &JsVm, fs: i32) -> i32 {
+    let f = vm.jbc.fs_flags[fs];
+    if (f & JBC_FS_FIELD) != 0 { return JG_FIELD_INIT; }
+    if (f & JBC_FS_FAILED) != 0 { return JG_LAZY_FAILED; }
+    if (f & (JBC_FS_ASYNC | JBC_FS_GEN)) != 0 { return JG_ASYNC_GEN; }
+    if (f & JBC_FS_DYN) != 0 { return JG_BYNAME; }
+    return 0;
+}
+fn jg_record_fallback(vm: &mut JsVm, fs: i32, kind: i32, node: i32) {
+    vm.jbc.fs_fb[fs] = -2;
+    vm.jbc.fs_fbkind[fs] = kind;
+    vm.jbc.fs_fbnode[fs] = node;
+    while vm.jbc.fb_hist.len() <= kind { vm.jbc.fb_hist.push(0); }
+    vm.jbc.fb_hist[kind] = vm.jbc.fb_hist[kind] + 1;
+}
+fn jg_fit(vm: &mut JsVm) {
+    let n = vm.jbc.fs_node.len();
+    while vm.jbc.fs_fb.len() < n { vm.jbc.fs_fb.push(-1); vm.jbc.fs_fbkind.push(0); vm.jbc.fs_fbnode.push(-1); }
+}
+// Compile function `fs`. Returns its arena row, or -1 when it fell back (reason in fs_fbkind).
+pub fn jbc_compile_fs(vm: &mut JsVm, fs: i32) -> i32 {
+    jop_init(&mut *vm);
+    jg_fit(&mut *vm);
+    if vm.jbc.fs_fb[fs] >= 0 { return vm.jbc.fs_fb[fs]; }
+    if vm.jbc.fs_fb[fs] == -2 { return -1; }
+    let mut kind = jg_precheck(&*vm, fs);
+    let mut g = jg_new(fs, (vm.jbc.fs_flags[fs] & JBC_FS_STRICT) != 0);
+    if kind == 0 {
+        jg_function(&mut g, &*vm, fs);
+        kind = g.fail;
+        // a cell exists only for a binding that an inner function captures; that inner function is reported first
+        if kind == 0 && vm.jbc.fs_ncell[fs] > 0 { kind = JG_CELLS; }
+    }
+    if kind == 0 {
+        // resolve labels (absolute pc, little endian)
+        let mut i = 0;
+        while i < g.fx_at.len() {
+            let pos = g.lab_pos[g.fx_lab[i]];
+            if pos < 0 { kind = JG_BAD_JUMP; break; }
+            let at = g.fx_at[i];
+            g.code[at] = (pos & 255) as u8;
+            g.code[at + 1] = ((pos >> 8) & 255) as u8;
+            g.code[at + 2] = ((pos >> 16) & 255) as u8;
+            g.code[at + 3] = ((pos >> 24) & 255) as u8;
+            i += 1;
+        }
+    }
+    let mut depth = 0;
+    if kind == 0 {
+        depth = jbc_stack_check(&*vm, &g.code);
+        if depth < 0 { kind = JG_STACK; }
+    }
+    if kind != 0 {
+        jg_record_fallback(&mut *vm, fs, kind, g.fail_node);
+        return -1;
+    }
+    let row = vm.jbc.fb_fs.len();
+    let cbase = vm.jbc.code.len();
+    let clen = g.code.len();
+    let kbase = vm.jbc.ck_k.len();
+    let klen = g.ck_k.len();
+    let nloc = vm.jbc.fs_nloc[fs];
+    let npar = vm.jbc.fs_nparam[fs];
+    let fflags = vm.jbc.fs_flags[fs];
+    vm.jbc.fb_fs.push(fs);
+    vm.jbc.fb_code_base.push(cbase);
+    vm.jbc.fb_code_len.push(clen);
+    vm.jbc.fb_consts_base.push(kbase);
+    vm.jbc.fb_consts_len.push(klen);
+    vm.jbc.fb_nlocals.push(nloc);
+    vm.jbc.fb_nargs.push(npar);
+    vm.jbc.fb_stack_size.push(depth);
+    vm.jbc.fb_flags.push(fflags);
+    let mut i = 0;
+    while i < g.code.len() { vm.jbc.code.push(g.code[i]); i += 1; }
+    i = 0;
+    while i < g.ck_k.len() { vm.jbc.ck_k.push(g.ck_k[i]); vm.jbc.ck_n.push(g.ck_n[i]); vm.jbc.ck_o.push(g.ck_o[i]); i += 1; }
+    vm.jbc.fs_fb[fs] = row;
+    return row;
+}
+// Compile every function row; returns how many compiled.
+pub fn jbc_compile_all(vm: &mut JsVm) -> i32 {
+    jop_init(&mut *vm);
+    jg_fit(&mut *vm);
+    let mut ok = 0;
+    let mut fs = 0;
+    while fs < vm.jbc.fs_node.len() {
+        if vm.jbc.fs_fb[fs] == -1 {
+            if jbc_compile_fs(&mut *vm, fs) >= 0 { ok += 1; }
+        }
+        fs += 1;
+    }
+    return ok;
+}
+// Parse, resolve and compile a source text. Returns "" or the parse error.
+pub fn jbc_compile_source(vm: &mut JsVm, src: &str, module: bool, lazy: bool) -> String {
+    let e = jbc_analyze_source(&mut *vm, src, module, lazy);
+    if e.len() > 0 { return e; }
+    let _n = jbc_compile_all(&mut *vm);
+    return String::from("");
+}
+
+// ---- names and the dump ----------------------------------------------------------------------
+pub fn jbc_kind_name_all(k: i32) -> String {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("?")); v.push(String::from("NUM")); v.push(String::from("STR")); v.push(String::from("BOOL"));
+    v.push(String::from("NULL")); v.push(String::from("UNDEF")); v.push(String::from("IDENT")); v.push(String::from("THIS"));
+    v.push(String::from("ARRAY")); v.push(String::from("OBJECT")); v.push(String::from("PROP")); v.push(String::from("FUNC"));
+    v.push(String::from("PARAM")); v.push(String::from("CALL")); v.push(String::from("NEW")); v.push(String::from("MEMBER"));
+    v.push(String::from("UNARY")); v.push(String::from("BINARY")); v.push(String::from("ASSIGN")); v.push(String::from("COND"));
+    v.push(String::from("SEQ")); v.push(String::from("TEMPLATE")); v.push(String::from("TPART")); v.push(String::from("TAGGED"));
+    v.push(String::from("REGEX")); v.push(String::from("SPREAD")); v.push(String::from("AWAIT")); v.push(String::from("YIELD"));
+    v.push(String::from("CLASS")); v.push(String::from("CMEMBER")); v.push(String::from("BLOCK")); v.push(String::from("EXPRSTMT"));
+    v.push(String::from("VARDECL")); v.push(String::from("DECLARATOR")); v.push(String::from("IF")); v.push(String::from("WHILE"));
+    v.push(String::from("DOWHILE")); v.push(String::from("FOR")); v.push(String::from("FORIN")); v.push(String::from("RETURN"));
+    v.push(String::from("BREAK")); v.push(String::from("CONTINUE")); v.push(String::from("THROW")); v.push(String::from("TRY"));
+    v.push(String::from("SWITCH")); v.push(String::from("CASE")); v.push(String::from("LABEL")); v.push(String::from("FUNCDECL"));
+    v.push(String::from("CLASSDECL")); v.push(String::from("WITH")); v.push(String::from("EMPTY")); v.push(String::from("PAT_IDENT"));
+    v.push(String::from("PAT_ARRAY")); v.push(String::from("PAT_OBJECT")); v.push(String::from("PAT_PROP")); v.push(String::from("PAT_DEFAULT"));
+    v.push(String::from("SUPER_CALL")); v.push(String::from("IMPORT_META"));
+    if k > 0 && k < v.len() { return v[k].clone(); }
+    if k == JS_A_CHAIN { return String::from("CHAIN"); }
+    if k == JG_BYNAME { return String::from("BYNAME"); }
+    if k == JG_ASYNC_GEN { return String::from("ASYNC_GEN"); }
+    if k == JG_LAZY_FAILED { return String::from("LAZY_FAILED"); }
+    if k == JG_FIELD_INIT { return String::from("FIELD_INIT"); }
+    if k == JG_CELLS { return String::from("CELLS"); }
+    if k == JG_THIS_ARROW { return String::from("THIS_IN_ARROW"); }
+    if k == JG_STACK { return String::from("STACK_MISMATCH"); }
+    if k == JG_UNRESOLVED { return String::from("UNRESOLVED_REF"); }
+    if k == JG_REST_PARAM { return String::from("REST_PARAM"); }
+    if k == JG_SUPER_MEMBER { return String::from("SUPER_MEMBER"); }
+    if k == JG_PRIVATE_MEMBER { return String::from("PRIVATE_MEMBER"); }
+    if k == JG_OPTIONAL { return String::from("OPTIONAL"); }
+    if k == JG_LABELED_JUMP { return String::from("LABELED_JUMP"); }
+    if k == JG_TOO_BIG { return String::from("TOO_BIG"); }
+    if k == JG_STRICT_DELETE { return String::from("STRICT_DELETE_IDENT"); }
+    if k == JG_BAD_JUMP { return String::from("BAD_JUMP"); }
+    return format!("kind{}", k);
+}
+fn jg_fs_label(vm: &JsVm, fs: i32) -> String {
+    if (vm.jbc.fs_flags[fs] & JBC_FS_ROOT) != 0 { return format!("<root>#{}", fs); }
+    let nm = vm.jbc.fs_name[fs];
+    if nm < 0 { return format!("(anon)#{}", fs); }
+    return format!("{}#{}", vm.strings[nm], fs);
+}
+// Counts line: "jsbc-compile: functions=N compiled=C fallback=F".
+pub fn jbc_compile_counts(vm: &JsVm) -> Vec<i32> {
+    let mut c = 0;
+    let mut f = 0;
+    let mut i = 0;
+    while i < vm.jbc.fs_fb.len() {
+        if vm.jbc.fs_fb[i] >= 0 { c += 1; } else if vm.jbc.fs_fb[i] == -2 { f += 1; }
+        i += 1;
+    }
+    let mut v: Vec<i32> = Vec::new();
+    v.push(vm.jbc.fs_node.len()); v.push(c); v.push(f);
+    return v;
+}
+// `jsrun dis`: per function the code (unless summary) or the fallback line, then the fallback count per kind.
+pub fn jbc_dis_dump(vm: &JsVm, summary: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut fs = 0;
+    while fs < vm.jbc.fs_fb.len() {
+        let fb = vm.jbc.fs_fb[fs];
+        if fb >= 0 {
+            if !summary {
+                out.push(format!("fn {} nargs={} nlocals={} stack={} code={}B consts={}", jg_fs_label(vm, fs), vm.jbc.fb_nargs[fb],
+                    vm.jbc.fb_nlocals[fb], vm.jbc.fb_stack_size[fb], vm.jbc.fb_code_len[fb], vm.jbc.fb_consts_len[fb]));
+                let lines = jbc_dis_fb(vm, fb);
+                let mut i = 0;
+                while i < lines.len() { out.push(lines[i].clone()); i += 1; }
+            }
+        } else if fb == -2 {
+            if !summary {
+                out.push(format!("jsbc-fallback kind={} name={} fn={} node={}", vm.jbc.fs_fbkind[fs], jbc_kind_name_all(vm.jbc.fs_fbkind[fs]),
+                    jg_fs_label(vm, fs), vm.jbc.fs_fbnode[fs]));
+            }
+        }
+        fs += 1;
+    }
+    let c = jbc_compile_counts(vm);
+    out.push(format!("jsbc-compile: functions={} compiled={} fallback={}", c[0], c[1], c[2]));
+    let mut k = 0;
+    while k < vm.jbc.fb_hist.len() {
+        if vm.jbc.fb_hist[k] > 0 { out.push(format!("jsbc-fallback-kind {} {} {}", k, jbc_kind_name_all(k), vm.jbc.fb_hist[k])); }
+        k += 1;
+    }
+    return out;
+}
+// Mnemonic string of the k-th function called `name` ("" = the script root); "fallback:<kind name>" when it fell back.
+pub fn jbc_ops_of(vm: &JsVm, name: &str, k: i32) -> String {
+    let mut fs = -1;
+    if name == "" {
+        let mut i = 0;
+        while i < vm.jbc.fs_node.len() { if (vm.jbc.fs_flags[i] & JBC_FS_ROOT) != 0 && fs < 0 { fs = i; } i += 1; }
+    } else {
+        fs = jbc_find_fs(vm, name, k);
+    }
+    if fs < 0 || fs >= vm.jbc.fs_fb.len() { return String::from("none"); }
+    let fb = vm.jbc.fs_fb[fs];
+    if fb == -2 { return format!("fallback:{}", jbc_kind_name_all(vm.jbc.fs_fbkind[fs])); }
+    if fb < 0 { return String::from("uncompiled"); }
+    return jbc_op_names(vm, fb);
+}

@@ -144,10 +144,24 @@ fn jr_scopes(file: &str, args: &Vec<String>) {
     println!("jsrun scopes ms={} file={}", jr_ms(dt), file);
 }
 
+// J4a: compile every function of a file to bytecode and print it (--summary: fallback counts per kind only).
+fn jr_dis(file: &str, args: &Vec<String>) {
+    let src = jr_read(file);
+    if src.len() == 0 { return; }
+    let mut vm = ferbrowser::jshost::js_new();
+    let t0 = std::time::monotonic_nanos();
+    let err = ferbrowser::jsbcgen::jbc_compile_source(&mut vm, &src, jr_has(args, "--module"), jr_has(args, "--lazy"));
+    let dt = std::time::monotonic_nanos() - t0;
+    if err.len() > 0 { println!("jsrun dis error: {}", err); return; }
+    let lines = ferbrowser::jsbcgen::jbc_dis_dump(&vm, jr_has(args, "--summary"));
+    jr_print(&lines);
+    println!("jsrun dis ms={} file={}", jr_ms(dt), file);
+}
+
 fn main() {
     let args = std::env::args();
     if args.len() < 3 {
-        println!("usage: jsrun run|suite|page <file> [--prof] [args...]");
+        println!("usage: jsrun run|suite|page|scopes|dis <file> [--prof] [args...]");
         return;
     }
     let mode = args[1].clone();
@@ -161,5 +175,6 @@ fn main() {
     else if mode == "page" { jr_page(&file, prof); }
     else if mode == "load" { jr_load(&file); }
     else if mode == "scopes" { jr_scopes(&file, &rest); }
+    else if mode == "dis" { jr_dis(&file, &rest); }
     else { println!("jsrun error: unknown mode {}", mode); }
 }

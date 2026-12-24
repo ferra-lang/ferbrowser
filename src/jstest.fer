@@ -1233,3 +1233,118 @@ fn jst_scopes_module_and_destructuring() {
     assert_eq!(jbc_binding_desc(&vm, f, "y", 0), "cell4");
     assert_eq!(vm.jbc.fs_ncell[f], 5);
 }
+
+// ---- J4a: bytecode emitter + printer (jsop, jsbcgen) ----------
+fn jst_bc(src: &str) -> JsVm {
+    let mut vm = js_new();
+    assert_eq!(jbc_compile_source(&mut vm, src, false, false), "");
+    return vm;
+}
+#[test]
+fn jst_bc_opcode_table_is_consistent() {
+    let mut vm = js_new();
+    jop_init(&mut vm);
+    assert_eq!(jop_name(&vm, JOP_GET_LOC), "get_loc");
+    assert_eq!(jop_name(&vm, JOP_CALL_METHOD), "call_method");
+    assert_eq!(jop_name(&vm, JOP_THROW), "throw");
+    assert_eq!(JOP_GET_LOC, 16);
+    assert_eq!(JOP_GET_FIELD, 48);
+    assert_eq!(JOP_CALL, 112);
+    let mut named = 0;
+    let mut op = 0;
+    while op < 128 {
+        if vm.jbc.op_kind.len() > op && vm.jbc.op_kind[op] >= 0 {
+            assert!(vm.jbc.op_name[op].len() > 0);
+            named += 1;
+        }
+        op += 1;
+    }
+    assert_eq!(named, 98);   // ponytail: count of defined ops, bump when J4b adds more
+}
+#[test]
+fn jst_bc_stack_check_rejects_bad_code() {
+    let mut vm = js_new();
+    jop_init(&mut vm);
+    let mut under: Vec<u8> = Vec::new();
+    under.push(JOP_ADD as u8);
+    assert_eq!(jbc_stack_check(&vm, &under), -1);
+    // push_true; if_false @7; push_undef; ret_undef   -> the join at 7 sees depth 0 and depth 1
+    let mut join: Vec<u8> = Vec::new();
+    join.push(3); join.push(97); join.push(7); join.push(0); join.push(0); join.push(0); join.push(1); join.push(116);
+    assert_eq!(jbc_stack_check(&vm, &join), -1);
+    let mut ok: Vec<u8> = Vec::new();
+    ok.push(1); ok.push(1); ok.push(8); ok.push(115);
+    assert_eq!(jbc_stack_check(&vm, &ok), 2);
+}
+#[test]
+fn jst_bc_expression_and_var_statements() {
+    let vm = jst_bc("function ret(a) { return a; } function ex(a, b) { a + b; } function vars() { var x = 1; let y = 2; const z = 3; return x + y + z; } function neg() { return -1 + 0.5; }");
+    assert_eq!(jbc_ops_of(&vm, "ret", 0), "get_arg put_loc get_loc ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "ex", 0), "get_arg put_loc get_arg put_loc get_loc get_loc add drop ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "vars", 0), "push_i32 put_loc push_i32 put_loc push_i32 put_loc get_loc get_loc add get_loc add ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "neg", 0), "push_i32 neg push_const add ret ret_undef");
+}
+#[test]
+fn jst_bc_if_and_loops() {
+    let vm = jst_bc("function iff(a) { if (a) { return 1; } else { return 2; } } function wh(n) { var i = 0; while (i < n) { i++; } return i; } function dw(n) { var i = 0; do { i += 2; } while (i < n); return i; } function fr(n) { var s = 0; for (var i = 0; i < n; i++) { if (i == 3) continue; if (i > 7) break; s += i; } return s; }");
+    assert_eq!(jbc_ops_of(&vm, "iff", 0), "get_arg put_loc get_loc if_false push_i32 ret goto push_i32 ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "wh", 0), "get_arg put_loc push_i32 put_loc get_loc get_loc lt if_false get_loc inc put_loc goto get_loc ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "dw", 0), "get_arg put_loc push_i32 put_loc get_loc push_i32 add put_loc get_loc get_loc lt if_true get_loc ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "fr", 0), "get_arg put_loc push_i32 put_loc push_i32 put_loc get_loc get_loc lt if_false get_loc push_i32 eq if_false goto get_loc push_i32 gt if_false goto get_loc get_loc add put_loc get_loc inc put_loc goto get_loc ret ret_undef");
+}
+#[test]
+fn jst_bc_throw_const_this_and_tdz() {
+    let vm = jst_bc("function th(e) { throw e; } function th2() { return this.a; } function cw() { const c = 1; c = 2; } function td() { { x; let x = 1; } }");
+    assert_eq!(jbc_ops_of(&vm, "th", 0), "get_arg put_loc get_loc throw ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "th2", 0), "push_this get_field ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "cw", 0), "push_i32 put_loc push_i32 throw_const ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "td", 0), "set_uninit_loc get_loc_chk drop push_i32 put_loc ret_undef");
+}
+#[test]
+fn jst_bc_members_calls_globals() {
+    let vm = jst_bc("function gl(o) { o.x = 1; o.y += 2; o[0]++; g = o.length; return typeof zz + delete o.x; } function cl(o, f) { f(1, 2); o.m(3); new o.K(); return o['k'](); } function ii(o) { return ('k' in o) === (o instanceof Object); }");
+    assert_eq!(jbc_ops_of(&vm, "gl", 0), "get_arg put_loc get_loc push_i32 put_field get_loc dup get_field push_i32 add put_field get_loc push_i32 to_propkey2 dup2 get_elem inc put_elem get_loc get_length put_gvar get_gvar_undef typeof get_loc push_const delete_prop add ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "cl", 0), "get_arg put_loc get_arg put_loc get_loc push_i32 push_i32 call drop get_loc get_field2 push_i32 call_method drop get_loc get_field new drop get_loc push_const get_elem2 call_method ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "ii", 0), "get_arg put_loc push_const get_loc in get_loc get_gvar instanceof seq ret ret_undef");
+}
+#[test]
+fn jst_bc_logic_cond_assign_update() {
+    let vm = jst_bc("function lg(a, b) { return (a && b) || (a ?? b) ? (a, b) : !a; } function asg(o, x) { var r = (x = 3) + (o.p = 4) + x++ + --o.q; return r; } function la(o, x) { x ||= 1; o.k &&= 2; }");
+    assert_eq!(jbc_ops_of(&vm, "lg", 0), "get_arg put_loc get_arg put_loc get_loc dup if_false drop get_loc dup if_true drop get_loc dup is_nullish if_false drop get_loc if_false get_loc drop get_loc goto get_loc lnot ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "asg", 0), "get_arg put_loc get_arg put_loc push_i32 dup put_loc get_loc push_i32 insert2 put_field add get_loc post_inc put_loc add get_loc dup get_field dec insert2 put_field add put_loc get_loc ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "la", 0), "get_arg put_loc get_arg put_loc get_loc dup if_true drop push_i32 dup put_loc drop get_loc dup get_field dup if_false drop push_i32 put_field goto drop drop ret_undef");
+}
+#[test]
+fn jst_bc_script_root() {
+    let vm = jst_bc("var a = 1; a += 2;");
+    assert_eq!(jbc_ops_of(&vm, "", 0), "define_gvar push_i32 put_gvar get_gvar push_i32 add put_gvar ret_undef");
+}
+#[test]
+fn jst_bc_fallback_records_first_unsupported_kind() {
+    let vm = jst_bc("function f1() { return function () {}; } function f2() { try { } catch (e) { } } function f3(...r) { } function f4() { return [1]; } function f5() { eval('1'); } function f6() { return a?.b; } function f7() { return 1; }");
+    assert_eq!(jbc_ops_of(&vm, "f1", 0), "fallback:FUNC");
+    assert_eq!(jbc_ops_of(&vm, "f2", 0), "fallback:TRY");
+    assert_eq!(jbc_ops_of(&vm, "f3", 0), "fallback:REST_PARAM");
+    assert_eq!(jbc_ops_of(&vm, "f4", 0), "fallback:ARRAY");
+    assert_eq!(jbc_ops_of(&vm, "f5", 0), "fallback:BYNAME");
+    assert_eq!(jbc_ops_of(&vm, "f6", 0), "fallback:CHAIN");
+    assert_eq!(jbc_ops_of(&vm, "f7", 0), "push_i32 ret ret_undef");
+    assert_eq!(vm.jbc.fb_hist[JS_A_FUNC], 1);
+    assert_eq!(jbc_ops_of(&vm, "", 0), "fallback:BYNAME");
+    assert_eq!(vm.jbc.fb_hist[JG_BYNAME], 2);   // f5 and the script root that contains it
+    let c = jbc_compile_counts(&vm);
+    assert_eq!(c[0], 1 + 7 + 1);   // root, f1..f7 and the function expression inside f1
+    assert_eq!(c[2], 7);   // root, f1..f6; the empty inner function compiled
+}
+#[test]
+fn jst_bc_stack_size_and_dump() {
+    let vm = jst_bc("function ss(a, b) { return a + b * 2; }");
+    let fs = jst_sc_fs(&vm, "ss");
+    let fb = vm.jbc.fs_fb[fs];
+    assert!(fb >= 0);
+    assert_eq!(vm.jbc.fb_stack_size[fb], 3);
+    assert_eq!(vm.jbc.fb_nargs[fb], 2);
+    let d = jbc_dis_fb(&vm, fb);
+    assert_eq!(d[0], "  0000: get_arg 0");
+    assert_eq!(d[1], "  0003: put_loc 0");
+}

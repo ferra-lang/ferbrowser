@@ -261,3 +261,84 @@ Chưa đổi đường chạy: tree-walker vẫn chạy, `use_bc` vẫn false. J
 ### 10.4 Kiểm thử
 - 10 test mới `jst_scopes_*` trong `src/jstest.fer`: closure1–3 của `test_closure.js`, `for (let …)` / `for…of const` ô mới mỗi vòng, `eval("x")` thấy biến cục bộ (hàm + hàm cha BYNAME, hàm anh em không), `with`, `arguments` ánh xạ (sloppy / strict / không tham số / arrow), TDZ (trước khai báo, closure, switch, for-of, catch), 3 tầng bắt biến ông, class field + method, thân lazy so với eager (cùng `jsbc stats`), module + destructuring.
 - `ferra test` gốc: 238 pass, 0 fail (228 cũ + 10). `shell-windows`: 43/43.
+
+## 11 J4a — bộ phát bytecode + trình in (`src/jsop.fer`, `src/jsbcgen.fer`, tiền tố `jop_*` / `jbc_*` / `jg_*`)
+Nhánh `dotJ/j4a` (nền `d97aa96` = J3 đã merge), đo 2026-12-24. `use_bc` luôn false, tree-walker không đổi.
+
+### 11.1 Số hàm biên dịch / fallback (`jsrun dis <file> --summary`)
+| File | hàm | biên dịch | fallback |
+|---|---|---|---|
+| `main-6KP9QECX.js` (--module) | 3014 | 1225 | 1789 |
+| `yt-webcomponents-sd.js` | 536 | 386 | 150 |
+| `test_closure.js` (quickjs/tests) | 34 | 9 | 25 |
+| `test_loop.patched.js` | 24 | 4 | 20 |
+
+Fallback theo kind (kind AST đầu tiên chưa hỗ trợ; ≥100 là kind giả của emitter):
+| kind | main | yt | closure | loop |
+|---|---|---|---|---|
+| ARRAY 8 | 107 | 40 | – | 3 |
+| OBJECT 9 | 274 | 35 | – | 2 |
+| FUNC 11 | 333 | 42 | 3 | – |
+| TEMPLATE 21 | 108 | – | – | – |
+| REGEX 24 | 17 | 6 | – | – |
+| SPREAD 25 | 18 | – | – | – |
+| CLASS 28 | 12 | – | – | – |
+| FORIN 38 | 11 | 9 | – | 1 |
+| TRY 43 | 56 | 6 | – | 7 |
+| SWITCH 44 | 5 | 4 | – | 2 |
+| LABEL 46 | – | 3 | – | 2 |
+| FUNCDECL 47 | 16 | 5 | 6 | 2 |
+| CLASSDECL 48 | 35 | – | – | – |
+| PAT_ARRAY 52 | 17 | – | – | – |
+| PAT_OBJECT 53 | 270 | – | – | – |
+| SUPER_CALL 56 | 15 | – | – | – |
+| CHAIN 58 | 63 | – | – | – |
+| kind59 | 21 | – | – | – |
+| BYNAME 100 | – | – | 15 | 1 |
+| ASYNC_GEN 101 | 6 | – | – | – |
+| FIELD_INIT 103 | 308 | – | – | – |
+| THIS_IN_ARROW 105 | 85 | – | 1 | – |
+| REST_PARAM 109 | 12 | – | – | – |
+
+Số liệu thô: `tests/js-suite/data/j4a-*.txt`. Không có STACK_MISMATCH (106), UNRESOLVED_REF (107), BAD_JUMP (116) trên 4 file.
+Các kind còn lại (ARRAY/OBJECT/FUNC/TEMPLATE/PAT_*/TRY/SWITCH/FORIN…) là việc của J4b.
+
+### 11.2 Ví dụ `jsrun dis` — vòng `while` (`test_while` trong test_loop.patched.js)
+```
+fn test_while#2 nargs=0 nlocals=2 stack=3 code=68B consts=1
+  0000: push_i32 0
+  0005: put_loc 0
+  0008: push_i32 0
+  0013: put_loc 1
+  0016: get_loc 0
+  0019: push_i32 3
+  0024: lt
+  0025: if_false @0049
+  0030: get_loc 1
+  0033: inc
+  0034: put_loc 1
+  0037: get_loc 0
+  0040: inc
+  0041: put_loc 0
+  0044: goto @0016
+  0049: get_gvar #0 "assert"
+  0054: get_loc 1
+  0057: push_i32 3
+  0062: seq
+  0063: call 1
+  0066: drop
+  0067: ret_undef
+```
+
+### 11.3 Lệch so với PLAN
+- Không có biến môi trường `FERB_JSDIS`; thay bằng lệnh con `jsrun dis <file> [--summary] [--module] [--lazy]`.
+- Không có dạng ngắn (get_loc0, push_i8…): toán hạng cố định (u16 / i32 / nhãn 4 byte tuyệt đối) cho đơn giản; J5 thêm nếu cần đo.
+- Hàm biên dịch trọn hoặc fallback trọn (kind đầu tiên không hỗ trợ được ghi lại); hàm có ô (cell) bị bắt biến → CELLS 104 chưa nhận.
+- `src/jsbc.fer` (J3) sửa nhẹ: thêm cờ V_USED / V_TDZUSE và các cột bảng bytecode vào `JbcTab`; `src/js.fer` thêm `o_bc`, `use_bc`.
+- `src/lib.fer` thêm `mod jsop; mod jsbcgen;` (ngoài danh sách tệp cho phép, vì phải khai báo module).
+- `tests/js-bench/runner/src/main.fer` thêm lệnh con `dis`.
+
+### 11.4 Kiểm thử
+- 10 test golden `jst_bc_*` trong `src/jstest.fer` (bảng opcode, kiểm ngăn xếp, biểu thức/khai báo, if/vòng lặp, throw_const/this/TDZ, member/call/global, logic/điều kiện/gán/cập nhật, gốc script, ghi fallback, kích thước ngăn xếp + dump).
+- `ferra test` gốc: 248 pass, 0 fail (238 + 10). `shell-windows`: 43/43.
+- Chưa kiểm chứng: chưa chạy bytecode (không có VM nên `use_bc` false); golden opcode đã đối chiếu bằng mắt với dump, chưa so với trình thực thi.
