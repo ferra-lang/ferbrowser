@@ -1438,3 +1438,64 @@ fn jst_parser_j4b_fixes() {
     jst_add(&mut s, &mut e, "01.toString === Number.prototype.toString", "true");
     assert_eq!(jst_run(&s, &e), s.len() as i32);
 }
+
+// ---- J6: bytecode VM. Every case runs in the tree-walker and with use_bc on; both must give the expected text. ----
+pub fn jst_run_bc(srcs: &Vec<String>, exps: &Vec<String>, bc: bool) -> i32 {
+    let mut pass = 0;
+    let mut i = 0;
+    while i < srcs.len() {
+        let mut vm = js_new();
+        js_set_step_limit(&mut vm, 20000000 as i64);
+        js_set_use_bc(&mut vm, bc);
+        let got = js_eval_describe(&mut vm, &srcs[i].clone());
+        if got == exps[i] { pass += 1; }
+        else { println!("JS FAIL bc={}: {} => got [{}] want [{}]", bc, srcs[i], got, exps[i]); }
+        i += 1;
+    }
+    println!("JS vm corpus bc={}: {}/{} passed", bc, pass, srcs.len());
+    return pass;
+}
+#[test]
+fn jst_vm_both_modes() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "function f(a, b) { return a * b + 1; } f(6, 7)", "43");
+    jst_add(&mut s, &mut e, "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(15)", "610");
+    // 10^4-deep recursion must not touch the native stack
+    // try/finally: break, continue and return pass through finally
+    jst_add(&mut s, &mut e, "function t() { var r = ''; for (var i = 0; i < 3; i++) { try { if (i == 1) continue; r += 'a' + i; } finally { r += 'f'; } } return r; } t()", "a0ffa2f");
+    jst_add(&mut s, &mut e, "function t() { var r = ''; while (true) { try { break; } finally { r += 'x'; } } return r; } t()", "x");
+    jst_add(&mut s, &mut e, "function t() { try { return 'a'; } finally { t.r = 'fin'; } } t() + t.r", "afin");
+    jst_add(&mut s, &mut e, "function t() { try { try { throw 1; } finally { t.f = 1; } } catch (e) { return 'c' + e + t.f; } } t()", "c11");
+    // TDZ
+    jst_add(&mut s, &mut e, "function t() { try { x; } catch (e) { return e.name; } let x = 1; } t()", "ReferenceError");
+    jst_add(&mut s, &mut e, "function t() { try { return (() => y)(); } catch (e) { return e.name; } let y = 1; } t()", "ReferenceError");
+    // per-iteration closures
+    jst_add(&mut s, &mut e, "function t() { var fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); return fs.map(f => f()).join(','); } t()", "0,1,2");
+    jst_add(&mut s, &mut e, "function t() { var fs = []; for (var i = 0; i < 3; i++) fs.push(() => i); return fs.map(f => f()).join(','); } t()", "3,3,3");
+    // switch and label
+    jst_add(&mut s, &mut e, "function t(x) { switch (x) { case 1: return 'one'; case 2: case 3: return 'few'; default: return 'many'; } } t(1) + t(3) + t(9)", "onefewmany");
+    jst_add(&mut s, &mut e, "function t() { var n = 0; o: for (var i = 0; i < 5; i++) { for (var j = 0; j < 5; j++) { if (j == 2) continue o; if (i == 3) break o; n++; } } return n; } t()", "6");
+    // closures: counters share a cell, captured by a child that falls back to the tree-walker (destructuring)
+    jst_add(&mut s, &mut e, "function mk() { var n = 0; return { inc() { return ++n; }, get() { return n; } }; } var c = mk(); c.inc(); c.inc(); c.get()", "2");
+    jst_add(&mut s, &mut e, "function mk() { var n = 5; return function() { var [a] = [1]; n += a; return n; }; } var g = mk(); g(); g()", "7");
+    jst_add(&mut s, &mut e, "function mk() { var n = 5; var h = function() { var [a] = [1]; n += a; }; h(); return n; } mk()", "6");
+    // arrow this, define_field naming
+    jst_add(&mut s, &mut e, "var o = { v: 3, f() { return [1].map(x => x + this.v)[0]; } }; o.f()", "4");
+    jst_add(&mut s, &mut e, "function t() { var o = { a: function() {}, b: () => 1 }; return o.a.name + o.b.name; } t()", "ab");
+    // exception from a native callback lands in the right catch
+    jst_add(&mut s, &mut e, "function t() { try { [3, 1, 2].sort(function(a, b) { throw new Error('boom'); }); } catch (e) { return e.message; } } t()", "boom");
+    jst_add(&mut s, &mut e, "function t() { try { null.x; } catch (e) { return e instanceof TypeError; } } t()", "true");
+    // fallback function calls a bytecode one and back
+    jst_add(&mut s, &mut e, "function bc(x) { return x + 1; } function fb([a]) { return bc(a) * 2; } function top() { return fb([4]) + bc(1); } top()", "12");
+    jst_add(&mut s, &mut e, "function t() { var a = [1, , 3]; return a.length + ':' + (1 in a); } t()", "3:false");
+    jst_add(&mut s, &mut e, "function C() { this.x = 1; } C.prototype.g = function() { return this.x; }; function t() { var o = new C(); return o.g() + (o instanceof C); } t()", "2");
+    jst_add(&mut s, &mut e, "function t() { var r = 0; for (var i = 0; i < 100000; i++) r = r + (i & 3); return r; } t()", "150000");
+    assert_eq!(jst_run_bc(&s, &e, false), s.len() as i32);
+    assert_eq!(jst_run_bc(&s, &e, true), s.len() as i32);
+    // 10^4-deep recursion: only the VM can do it (the tree-walker stops at depth 900 by design)
+    let mut vm = js_new();
+    js_set_step_limit(&mut vm, 20000000 as i64);
+    js_set_use_bc(&mut vm, true);
+    assert_eq!(js_eval_describe(&mut vm, "function d(n) { return n === 0 ? 0 : 1 + d(n - 1); } d(10000)"), "10000");
+}
