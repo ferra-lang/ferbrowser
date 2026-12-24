@@ -946,9 +946,15 @@ pub fn js_prop_alloc(vm: &mut JsVm) -> i32 {
     vm.p_set.push(-1); vm.p_next.push(-1);
     return vm.p_name.len() - 1;
 }
-// Find own property row of obj by interned name id, or -1.
-pub fn js_prop_find(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
+// Write-path find: a dense array is converted to property form first when `name` is an index.
+pub fn js_prop_find_w(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
     if vm.o_el_cap[obj] >= 0 && jel_name_idx(&mut *vm, name) >= 0 { jel_sparsify(&mut *vm, obj); }
+    return js_prop_find(&mut *vm, obj, name);
+}
+// Find own property row of obj by interned name id, or -1. READ path: never converts a dense
+// array (index cells have no row; readers of an index name check the cells first, see
+// js_get_recv/js_has/js_has_own/js_descriptor_object). Writers needing a row use js_prop_find_w.
+pub fn js_prop_find(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
     if vm.prof_on { return js_prof_find(&mut *vm, obj, name); }
     let mut p = vm.o_first_prop[obj];
     while p >= 0 {
@@ -961,7 +967,7 @@ pub fn js_prop_find(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
 // checks; callers that need JS [[Set]] use js_set).
 pub fn js_prop_define(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, flags: i32) {
     if (obj == vm.proto_array || obj == vm.proto_object) && jel_name_idx(&mut *vm, name) >= 0 { vm.el_proto_idx = true; }
-    let p = js_prop_find(&mut *vm, obj, name);
+    let p = js_prop_find_w(&mut *vm, obj, name);
     if p >= 0 {
         vm.p_k[p] = v.k; vm.p_n[p] = v.n; vm.p_o[p] = v.o;
         vm.p_flags[p] = flags; vm.p_get[p] = -1; vm.p_set[p] = -1;
@@ -2055,7 +2061,7 @@ pub fn js_set_on_receiver(vm: &mut JsVm, recv: i32, name: i32,
         }
         return ok;
     }
-    let prop = js_prop_find(&mut *vm, recv, name);
+    let prop = js_prop_find_w(&mut *vm, recv, name);
     if prop >= 0 {
         if (vm.p_flags[prop] & (JS_P_GET | JS_P_SET)) != 0 ||
            (vm.p_flags[prop] & JS_P_W) == 0 {
