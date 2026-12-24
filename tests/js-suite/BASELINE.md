@@ -122,3 +122,40 @@ Kết luận: ~41 % tổng thời gian JS ivivu nằm trong 2 host call (`insert
 - Chỉ phủ các cửa sổ ngoài cùng (script / call / module); call <1 ms không in nhưng vẫn cộng vào `all_ms`.
 - Overhead cặp đồng hồ đã hiệu chỉnh và trừ cho find/idx và mỗi native; walker/rest là PHẦN DƯ nên chứa sai số.
 - Hai lần chạy cho `insertBefore` 3.66 s và 3.93 s; `all_ms` 7.3 s và 10.1 s (mạng thay đổi) — dùng tỉ lệ, không dùng số tuyệt đối, khi so J10.
+
+## 8. Sau J1 — mảng đặc (nhánh `dotJ/j1`, rebase lên `abf1d72`, đo 2026-12-24)
+Số liệu thô: `tests/js-bench/results-j1.txt` (lần đầu), `results-j1-fix.txt` (sau sửa đường đọc), `tests/js-suite/data/j1fix-suite-*.txt`. Đồng hồ 1 ms nên số nhỏ chỉ là cận trên.
+
+**Sửa sau review:** `js_prop_find` không còn chuyển mảng đặc sang dạng thuộc tính (đường đọc). Hàm mới `js_prop_find_w` (chuyển dạng khi tên là chỉ số) chỉ dùng ở đường ghi: `js_prop_define`, `js_set_on_receiver`, `js_define_property_impl`. `js_descriptor_object` đọc thẳng ô đặc. `js_get_recv`/`js_has`/`js_has_own`/`js_own_keys` đã đọc ô đặc từ trước. Test `jst_dense_reads_stay_dense` (17 thao tác: `a[a.length]`, đọc lỗ/ngoài biên, `in`, `hasOwnProperty`/`hasOwn`, `getOwnPropertyDescriptor`, `keys/values/entries/getOwnPropertyNames`, `JSON.stringify`, `indexOf/includes/lastIndexOf`, `for-in/for-of`, `slice/concat/map/from/spread/destructuring`, chỉ số trên `Array.prototype` xuyên qua lỗ) khẳng định sau mỗi thao tác `o_el_cap >= 0` và kết quả đúng. Trước sửa chỉ `getOwnPropertyDescriptor` làm mảng chuyển dạng.
+
+| bench | J0 ns/op | J1 ns/op | × |
+|---|---|---|---|
+| array_read | 40 000 | 500 | 80 |
+| array_write | 40 000 | 600 | 67 |
+| array_update | 40 000 | 500 | 80 |
+| array_prop_create | 45 000 | 1 000 | 45 |
+| array_slice | 67 000 | 70 | 957 |
+| array_length_decr | 304 000 | 1 000 | 304 |
+| array_hole_length_decr | 26 000 | 1 200 | 22 |
+| array_pop | 56 000 | 2 000 | 28 |
+| array_for | 70 000 | 2 000 | 35 |
+| string_array_join | 200 000 | 520 | 385 |
+| sort_bench | 91 456 | 598 | 153 |
+| array_push | 4 000 | 1 000 | 4 (chi phí gọi native, không phải mảng) |
+| array_for_in | 6 000 | 2 000 | 3 (tạo tên khoá + vòng for-in) |
+| array_for_of | 20 000 | 10 000 | 2 (iterator protocol, J sau) |
+| array_length_read | 1 125 | 500 | 2 |
+
+QuickJS (`jsrun suite`, mỗi `testX();` một VM mới): test_language **19/29**, test_closure **6/7**, test_loop (gốc) **0/18**, test_builtin **2/20** (1 040 s) = 27/74, **`test_loop.patched.js` 16/18** (= BASELINE, không thấp hơn). Trùng J0 từng bộ.
+
+`ferra test`: gốc **224/224** (221 cũ + `jst_dense_arrays`, `jst_dense_arrays_gc_reuse`, `jst_dense_reads_stay_dense`), `shell-windows` **43/43**.
+
+### Load trên shell Windows sau J1 (`fb-measure.ps1 -Runs 3 -Seconds 60` + `fb-load.ps1`)
+Mạng hôm nay chậm/nhiễu hơn lúc đo J0b (ivivu 21.97 s, youtube 7.06 s), nên so bằng **A/B liền kề cùng giờ**: build J1 và build `abf1d72` chạy lần lượt.
+| trang | build | load từng lần | **median** | min–max | "Script step limit" (dòng/lần) | "time limit" |
+|---|---|---|---|---|---|---|
+| ivivu | J1 | 39.06 s, NA, 33.13 s | **36.10 s** (n=2) | 33.13–39.06 | 24 / 0 / 19 (run 2 không có `mark load`) | 1 / 0 / 1 |
+| ivivu | abf1d72 | 38.46 s, NA, 50.36 s | **44.41 s** (n=2) | 38.46–50.36 | 19 / 19 / 22 | 2 / 1 / 1 |
+| youtube | J1 | 11.92, 12.72, 11.43 s | **11.92 s** | 11.43–12.72 | 0 / 0 / 0 | 0 / 0 / 0 |
+| youtube | abf1d72 | 16.01 s, NA, 13.18 s | **14.60 s** (n=2) | 13.18–16.01 | 0 / 0 / 0 | 0 / 0 / 0 |
+Kết luận: J1 không chậm hơn `abf1d72` trong cùng điều kiện; step limit ivivu giữ mức 19–24 (J0b: 19–22), youtube 0. Chênh lệch tuyệt đối với J0b là do mạng, không so được. Mỗi bên mất 1 lần `mark load` (NA) nên n=2 ở ba hàng.

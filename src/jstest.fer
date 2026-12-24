@@ -830,3 +830,92 @@ fn jst_block_no_alloc_without_lexical() {
     assert_eq!(js_eval_describe(&mut vm, "var o = 1; { let o = 2; } o"), "1");
     assert_eq!(js_eval_describe(&mut vm, "var fs = []; for (var k = 0; k < 3; k++) { fs.push(function () { return k; }); } fs[0]()"), "3");
 }
+
+// J1 dense arrays: sparse/holes, length, delete, accessors, enumeration order, freeze/seal, builtins on holes.
+#[test]
+fn jst_dense_arrays() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "let a = []; a[0] = 1; a[1] = 2; a[3] = 4; a.length + ',' + (2 in a) + ',' + a.join('|')", "4,false,1|2||4");
+    jst_add(&mut s, &mut e, "let a = []; a[5000] = 1; a.length + ',' + Object.keys(a).join() + ',' + a[5000] + ',' + a[4999]", "5001,5000,1,undefined");
+    jst_add(&mut s, &mut e, "let a = [1,2,3]; a.length = 0; a.length + ',' + a[0] + ',' + (0 in a) + ',' + Object.keys(a).length", "0,undefined,false,0");
+    jst_add(&mut s, &mut e, "let a = [1,2,3,4]; a.length = 2; a.length = 4; a.join()", "1,2,,");
+    jst_add(&mut s, &mut e, "let a = [1,2,3]; delete a[0]; a.length + ',' + (0 in a) + ',' + a[0] + ',' + Object.keys(a).join()", "3,false,undefined,1,2");
+    jst_add(&mut s, &mut e, "let a = [1,2,3]; Object.defineProperty(a, 1, {get() { return 'g'; }, enumerable: true}); a.join() + ',' + a[1]", "1,g,3,g");
+    jst_add(&mut s, &mut e, "let a = [1,2,3]; Object.defineProperty(a, 1, {value: 9, writable: false}); a[1] = 5; a[1] + ',' + Object.getOwnPropertyDescriptor(a, 1).writable", "9,false");
+    jst_add(&mut s, &mut e, "let a = [3,1,2]; a.x = 1; a.y = 2; a[7] = 0; let r = []; for (let k in a) r.push(k); r.join()", "0,1,2,7,x,y");
+    jst_add(&mut s, &mut e, "let a = ['a','b']; a.k = 1; Object.keys(a).join() + ';' + JSON.stringify(Object.entries(a))", "0,1,k;[[\"0\",\"a\"],[\"1\",\"b\"],[\"k\",1]]");
+    jst_add(&mut s, &mut e, "'use strict'; let a = Object.freeze([1,2]); let r = ''; try { a[0] = 9 } catch (x) { r += x.name } r + a.join()", "TypeError1,2");
+    jst_add(&mut s, &mut e, "let a = Object.seal([1,2]); a[0] = 7; a[5] = 1; delete a[1]; a.join() + ',' + a.length", "7,2,2");
+    jst_add(&mut s, &mut e, "let a = [1,2]; Object.preventExtensions(a); a[2] = 3; a[0] = 5; a.join() + ',' + a.length", "5,2,2");
+    jst_add(&mut s, &mut e, "let a = []; for (let i = 0; i < 100; i++) a.push(i); a.pop(); a.shift(); a.unshift(-1, -2); a.length + ',' + a[0] + ',' + a[1] + ',' + a[2] + ',' + a[a.length - 1]", "100,-1,-2,1,98");
+    jst_add(&mut s, &mut e, "let a = [1,2,3,4,5]; let r = a.splice(1, 2, 'x', 'y', 'z'); r.join() + ';' + a.join() + ';' + a.slice(2, 4).join() + ';' + a.indexOf('z')", "2,3;1,x,y,z,4,5;y,z;3");
+    jst_add(&mut s, &mut e, "let a = [,1,,2]; let c = 0; a.forEach(() => c++); c + ',' + a.map(x => x * 2).join() + ',' + a.filter(x => true).length + ',' + a.length", "2,,2,,4,2,4");
+    jst_add(&mut s, &mut e, "[5,1,10,2].sort().join() + ';' + [5,1,10,2].sort((x, y) => x - y).join() + ';' + [3,,1].sort().length", "1,10,2,5;1,2,5,10;3");
+    jst_add(&mut s, &mut e, "let a = new Array(5); a[2] = 1; a.length + ',' + Object.keys(a).join() + ',' + (0 in a)", "5,2,false");
+    jst_add(&mut s, &mut e, "let a = [1,2,3]; a['1'] = 'x'; a[1.0] = 'y'; a.join() + ',' + a['2'] + ',' + a[-1] + ',' + a[1.5]", "1,y,3,3,undefined,undefined");
+    jst_add(&mut s, &mut e, "let a = [1,2,3]; a[-1] = 'n'; a['foo'] = 'f'; Object.keys(a).join() + ',' + a.length + ',' + a[-1]", "0,1,2,-1,foo,3,n");
+    jst_add(&mut s, &mut e, "let a = [1,2,3]; a[1] += 10; a[2]++; a[0] = a[1] + a[2]; a.join()", "16,12,4");
+    jst_add(&mut s, &mut e, "let a = [1,2,3]; let o = []; for (const v of a) o.push(v * 2); let [p, , q, ...r] = [1,2,3,4,5]; o.join() + ',' + p + q + r.join()", "2,4,6,134,5");
+    jst_add(&mut s, &mut e, "function f() { return arguments.length + ',' + arguments[1] + ',' + Array.prototype.slice.call(arguments).join(); } f(7, 8, 9)", "3,8,7,8,9");
+    jst_add(&mut s, &mut e, "Array.prototype[1] = 'p'; let a = [0,,2]; let r = a[1] + ',' + a.join(); a[1] = 'own'; delete Array.prototype[1]; r + ',' + a[1]", "p,0,p,2,own");
+    jst_add(&mut s, &mut e, "let a = [[1,2],[3,[4]]]; JSON.stringify(a) + JSON.stringify(JSON.parse('[1,[2,3],{\"a\":[4]}]')) + a.flat(2).join()", "[[1,2],[3,[4]]][1,[2,3],{\"a\":[4]}]1,2,3,4");
+    let pass = jst_run(&s, &e);
+    assert!(pass == s.len());
+}
+
+// J1: 10^5 short-lived arrays reuse element slots (el_k does not grow without bound).
+#[test]
+fn jst_dense_arrays_gc_reuse() {
+    let mut vm = js_new();
+    let got = js_eval_describe(&mut vm, "var keep = 0; for (let i = 0; i < 100000; i++) { let a = [i, i + 1, i + 2]; keep += a[1] - i; if (i % 10000 == 0) a.push(1, 2, 3, 4, 5, 6, 7, 8, 9); } keep");
+    assert_eq!(got, "100000");
+    js_collect(&mut vm);
+    let big = vm.el_k.len();
+    let got2 = js_eval_describe(&mut vm, "keep = 0; for (let i = 0; i < 100000; i++) { let a = [i, i + 1, i + 2]; keep += a[2] - i; } keep");
+    assert_eq!(got2, "200000");
+    js_collect(&mut vm);
+    assert!(vm.el_k.len() <= big + 4096);
+}
+
+// J1: read paths never leave dense form (no js_prop_find -> sparsify on a plain read).
+// Each op runs on `a = [1,2,3,4]` with a hole at 2; result is checked, then the array must still be dense.
+#[test]
+fn jst_dense_reads_stay_dense() {
+    let mut ops: Vec<String> = Vec::new();
+    let mut exps: Vec<String> = Vec::new();
+    jst_add(&mut ops, &mut exps, "String(a[a.length])", "undefined");
+    jst_add(&mut ops, &mut exps, "String(a[2])", "undefined");
+    jst_add(&mut ops, &mut exps, "String(a[100])", "undefined");
+    jst_add(&mut ops, &mut exps, "String(a['3'])", "4");
+    jst_add(&mut ops, &mut exps, "(1 in a) + ',' + (2 in a) + ',' + (9 in a)", "true,false,false");
+    jst_add(&mut ops, &mut exps, "a.hasOwnProperty(0) + ',' + a.hasOwnProperty(2) + ',' + a.hasOwnProperty('x')", "true,false,false");
+    jst_add(&mut ops, &mut exps, "Object.prototype.hasOwnProperty.call(a, 3) + ',' + Object.hasOwn(a, 2)", "true,false");
+    jst_add(&mut ops, &mut exps, "let d = Object.getOwnPropertyDescriptor(a, 0); let h = Object.getOwnPropertyDescriptor(a, 2); d.value + ',' + d.writable + ',' + d.enumerable + ',' + d.configurable + ',' + h", "1,true,true,true,undefined");
+    jst_add(&mut ops, &mut exps, "Object.keys(a).join() + ';' + Object.values(a).join() + ';' + JSON.stringify(Object.entries(a))", "0,1,3;1,2,4;[[\"0\",1],[\"1\",2],[\"3\",4]]");
+    jst_add(&mut ops, &mut exps, "Object.getOwnPropertyNames(a).join()", "0,1,3,length");
+    jst_add(&mut ops, &mut exps, "JSON.stringify(a)", "[1,2,null,4]");
+    jst_add(&mut ops, &mut exps, "a.indexOf(4) + ',' + a.indexOf(9) + ',' + a.includes(3) + ',' + a.lastIndexOf(1)", "3,-1,false,0");
+    jst_add(&mut ops, &mut exps, "let r = []; for (let k in a) r.push(k); for (const v of a) r.push(v); r.join()", "0,1,3,1,2,,4");
+    jst_add(&mut ops, &mut exps, "a.slice(1).join() + ';' + a.concat([5]).join() + ';' + a.map(x => x).join()", "2,,4;1,2,,4,5;1,2,,4");
+    jst_add(&mut ops, &mut exps, "String(Array.isArray(a)) + a.at(-1) + a.find(x => x === 2) + a.findIndex(x => x === 4)", "true423");
+    jst_add(&mut ops, &mut exps, "let [p, q, r, t] = a; p + ',' + q + ',' + r + ',' + t", "1,2,undefined,4");
+    jst_add(&mut ops, &mut exps, "Array.from(a).join() + ';' + [...a].join() + ';' + Math.max.apply(null, [1,2].concat(a.filter(x => true)))", "1,2,,4;1,2,,4;4");
+    // index property on Array.prototype must show through a hole, still without converting.
+    jst_add(&mut ops, &mut exps, "Array.prototype[2] = 'p'; let r = a[2] + ',' + (2 in a) + ',' + a.hasOwnProperty(2) + ',' + a.join(); delete Array.prototype[2]; r", "p,true,false,1,2,p,4");
+    let mut i = 0;
+    while i < ops.len() {
+        let mut vm = js_new();
+        js_set_step_limit(&mut vm, 2000000 as i64);
+        let src = format!("var a = [1,2,3,4]; delete a[2]; {}", ops[i]);
+        let got = js_eval_describe(&mut vm, &src);
+        if got != exps[i] { println!("DENSE FAIL: {} => got [{}] want [{}]", ops[i], got, exps[i]); }
+        assert_eq!(got, exps[i]);
+        let g = js_current_global_obj(&mut vm);
+        let av = js_get_named(&mut vm, g, "a");
+        assert!(av.k == 5);
+        if vm.o_el_cap[av.o] < 0 { println!("SPARSIFIED by: {}", ops[i]); }
+        assert!(vm.o_el_cap[av.o] >= 0);
+        i += 1;
+    }
+}

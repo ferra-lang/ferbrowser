@@ -1,0 +1,15 @@
+﻿array_read 1000 1000.00
+array_write 2000 400.00
+array_update 2000 500.00
+array_prop_create 10 1000.00
+array_slice 100 120.00
+array_length_read 2000 1250.00
+array_length_decr 10 1600.00
+array_hole_length_decr 5 2400.00
+array_push 20 1000.00
+array_pop 10 2000.00
+array_for 50 2000.00
+array_for_in 50 3500.00
+array_for_of 20 5000.00
+string_array_join 500 400.00
+sort_bench 1 733.00

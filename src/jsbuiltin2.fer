@@ -45,6 +45,7 @@ pub fn js_nat_array(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32
                 }
                 let arr = js_obj_new(&mut *vm, JS_O_ARRAY, proto_parent);
                 vm.o_len[arr] = u as i32;
+                if u > 0.0 && u <= 65536.0 { jel_grow(&mut *vm, arr, u as i32); }
                 return js_objv(arr);
             }
         }
@@ -124,6 +125,32 @@ pub fn js_nat_array(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32
         return js_objv(arr);
     }
     // Prototype methods: generic array-like.
+    if (id == 311 || id == 312) && this_v.k == 5 {
+        let ao = this_v.o;
+        if vm.o_kind[ao] == JS_O_ARRAY && vm.o_el_cap[ao] >= 0 && vm.o_flags[ao] == 1 && !vm.el_proto_idx {
+            if id == 311 {
+                let mut i = 0;
+                while i < argc {
+                    let v = js_arg_at(&mut *vm, base, i, argc);
+                    let n = vm.o_len[ao];
+                    if !jel_store(&mut *vm, ao, n, &v) { js_set_index(&mut *vm, ao, n, &v); }
+                    i += 1;
+                }
+                return js_num(vm.o_len[ao] as f64);
+            }
+            let n = vm.o_len[ao];
+            if n == 0 { return js_undef(); }
+            if n <= vm.o_el_cap[ao] {
+                let b = vm.o_el_base[ao] + n - 1;
+                if vm.el_k[b] >= 0 {
+                    let r = JsVal { k: vm.el_k[b], n: vm.el_n[b], o: vm.el_o[b] };
+                    vm.el_k[b] = -2; vm.el_o[b] = -1;
+                    vm.o_len[ao] = n - 1;
+                    return r;
+                }
+            }
+        }
+    }
     let ov = js_to_object(&mut *vm, this_v);
     if vm.flow == JS_F_THROW { return js_undef(); }
     let obj = ov.o;

@@ -221,6 +221,16 @@ pub struct JsVm {
     ab_base: Vec<i32>,
     ab_cap: Vec<i32>,
     ab_free: Vec<i32>,
+    // J1 dense arrays: o_el_cap = -1 means property form; >= 0 means dense (0 = no storage yet). A dense array owns a slot
+    // (o_el_base, o_el_cap = power of 2 >= 4) in el_k/el_n/el_o (JsVal triples, el_k = -2 is a hole; every slot is initialised).
+    // Index >= o_el_cap reads as a hole. Free slots chain through el_o[base], one list head per log2(cap) in el_fhead.
+    o_el_base: Vec<i32>,
+    o_el_cap: Vec<i32>,
+    el_k: Vec<i32>, el_n: Vec<f64>, el_o: Vec<i32>,
+    el_fhead: Vec<i32>,
+    el_proto_idx: bool,    // an index-named property was defined on Array.prototype / Object.prototype
+    idx_nm: Vec<i32>,      // index -> interned name id for 0..4095 (-1 = not interned yet)
+    str_ix: Vec<i32>,      // per string id: array index value, -1 = not an index, -3 = not computed yet
     ta_ctor: Vec<i32>,
     // Property arena.
     p_name: Vec<i32>,
@@ -520,6 +530,9 @@ pub fn js_vm_new() -> JsVm {
         ab_base: Vec::new(),
         ab_cap: Vec::new(),
         ab_free: Vec::new(),
+        o_el_base: Vec::new(), o_el_cap: Vec::new(),
+        el_k: Vec::new(), el_n: Vec::new(), el_o: Vec::new(),
+        el_fhead: Vec::new(), str_ix: Vec::new(), el_proto_idx: false, idx_nm: Vec::new(),
         ta_ctor: Vec::new(),
         p_name: p_name,
         p_k: p_k,
@@ -677,7 +690,7 @@ pub fn js_vm_new() -> JsVm {
 
 // ---- strings -------------------------------------------------
 pub fn js_str_new(vm: &mut JsVm, s: String) -> i32 {
-    vm.strings.push(s);
+    vm.strings.push(s); vm.str_ix.push(-3);
     return vm.strings.len() - 1;
 }
 pub fn js_intern(vm: &mut JsVm, s: &str) -> i32 {
@@ -717,6 +730,8 @@ pub fn js_obj_new(vm: &mut JsVm, kind: i32, proto: i32) -> i32 {
         vm.o_num[id] = 0.0; vm.o_box_k[id] = 0;
         vm.o_box_n[id] = 0.0; vm.o_box_o[id] = -1;
         vm.o_str[id] = -1; vm.o_str2[id] = -1; vm.o_mark[id] = 0;
+        vm.o_el_base[id] = 0;
+        vm.o_el_cap[id] = if kind == JS_O_ARRAY { 0 } else { -1 };
         return id;
     }
     vm.o_kind.push(kind); vm.o_proto.push(proto);
@@ -728,6 +743,8 @@ pub fn js_obj_new(vm: &mut JsVm, kind: i32, proto: i32) -> i32 {
     vm.o_num.push(0.0); vm.o_box_k.push(0);
     vm.o_box_n.push(0.0); vm.o_box_o.push(-1);
     vm.o_str.push(-1); vm.o_str2.push(-1); vm.o_mark.push(0);
+    vm.o_el_base.push(0);
+    vm.o_el_cap.push(if kind == JS_O_ARRAY { 0 } else { -1 });
     return vm.o_kind.len() - 1;
 }
 pub fn js_plain(vm: &mut JsVm) -> i32 {
@@ -736,7 +753,186 @@ pub fn js_plain(vm: &mut JsVm) -> i32 {
 pub fn js_array_new(vm: &mut JsVm, len: i32) -> i32 {
     let id = js_obj_new(&mut *vm, JS_O_ARRAY, vm.proto_array);
     vm.o_len[id] = len;
+    if len > 0 && len <= 65536 { jel_grow(&mut *vm, id, len); }
     return id;
+}
+
+// ---- J1 dense array elements (jel_*) ----------------------------
+// ponytail: an index property defined on Array.prototype/Object.prototype (el_proto_idx) turns every dense array
+// into property form on its next write; fine for the rare polyfill, add a per-array proto check if it ever matters.
+pub const JEL_MAX: i32 = 4194304;
+
+fn jel_class_of(cap: i32) -> i32 {
+    let mut c = 0;
+    let mut x = cap;
+    while x > 1 { x = x / 2; c += 1; }
+    return c;
+}
+// New slot of exactly `cap` cells (power of 2, >= 4), every cell a hole. Returns its base.
+pub fn jel_slot_alloc(vm: &mut JsVm, cap: i32) -> i32 {
+    if vm.el_fhead.len() == 0 {
+        let mut c = 0;
+        while c < 32 { vm.el_fhead.push(-1); c += 1; }
+    }
+    let c = jel_class_of(cap);
+    let head = vm.el_fhead[c];
+    if head >= 0 {
+        vm.el_fhead[c] = vm.el_o[head];
+        let mut i = 0;
+        while i < cap { vm.el_k[head + i] = -2; vm.el_o[head + i] = -1; i += 1; }
+        return head;
+    }
+    let base = vm.el_k.len();
+    let mut i = 0;
+    while i < cap { vm.el_k.push(-2); vm.el_n.push(0.0); vm.el_o.push(-1); i += 1; }
+    return base;
+}
+pub fn jel_slot_free(vm: &mut JsVm, base: i32, cap: i32) {
+    if cap <= 0 { return; }
+    let c = jel_class_of(cap);
+    vm.el_o[base] = vm.el_fhead[c];
+    vm.el_fhead[c] = base;
+}
+// Make sure a dense array has room for `need` cells. False when need > JEL_MAX.
+pub fn jel_grow(vm: &mut JsVm, obj: i32, need: i32) -> bool {
+    let oc = vm.o_el_cap[obj];
+    if need <= oc { return true; }
+    if need > JEL_MAX { return false; }
+    let mut nc = if oc < 4 { 4 } else { oc * 2 };
+    while nc < need { nc = nc * 2; }
+    let nb = jel_slot_alloc(&mut *vm, nc);
+    let ob = vm.o_el_base[obj];
+    let mut i = 0;
+    while i < oc {
+        vm.el_k[nb + i] = vm.el_k[ob + i];
+        vm.el_n[nb + i] = vm.el_n[ob + i];
+        vm.el_o[nb + i] = vm.el_o[ob + i];
+        i += 1;
+    }
+    jel_slot_free(&mut *vm, ob, oc);
+    vm.o_el_base[obj] = nb;
+    vm.o_el_cap[obj] = nc;
+    return true;
+}
+// Array index value of an interned property name, or -1. Cached per string id.
+pub fn jel_name_idx(vm: &mut JsVm, name: i32) -> i32 {
+    let c = vm.str_ix[name];
+    if c != -3 { return c; }
+    let mut r = js_array_index(&vm.strings[name].clone());
+    if r < 0 { r = -1; }
+    vm.str_ix[name] = r;
+    return r;
+}
+// Write cell i of a dense array without touching its length. False => convert to property form.
+pub fn jel_put(vm: &mut JsVm, obj: i32, i: i32, v: &JsVal) -> bool {
+    let cap = vm.o_el_cap[obj];
+    if i >= cap {
+        let lim = if vm.o_len[obj] > cap { vm.o_len[obj] } else { cap };
+        if i > lim + 1024 { return false; }
+        if !jel_grow(&mut *vm, obj, i + 1) { return false; }
+    }
+    let b = vm.o_el_base[obj] + i;
+    vm.el_k[b] = v.k; vm.el_n[b] = v.n; vm.el_o[b] = v.o;
+    return true;
+}
+// jel_put plus the length bump of an ordinary index store.
+pub fn jel_store(vm: &mut JsVm, obj: i32, i: i32, v: &JsVal) -> bool {
+    if !jel_put(&mut *vm, obj, i, &*v) { return false; }
+    if i >= vm.o_len[obj] { vm.o_len[obj] = i + 1; }
+    return true;
+}
+pub fn jel_present(vm: &JsVm, obj: i32, i: i32) -> bool {
+    return vm.o_el_cap[obj] > i && vm.el_k[vm.o_el_base[obj] + i] != -2;
+}
+// Holes over [new_len, old length) before a shrinking `length =`.
+pub fn jel_truncate(vm: &mut JsVm, obj: i32, new_len: i32) {
+    let cap = vm.o_el_cap[obj];
+    let mut end = vm.o_len[obj];
+    if end > cap { end = cap; }
+    let base = vm.o_el_base[obj];
+    let mut i = new_len;
+    while i < end { vm.el_k[base + i] = -2; vm.el_o[base + i] = -1; i += 1; }
+}
+// One-way switch to property form (convert_fast_array_to_array): every present cell becomes a
+// default data property, before the array's other properties; the slot is released.
+pub fn jel_sparsify(vm: &mut JsVm, obj: i32) {
+    let cap = vm.o_el_cap[obj];
+    if cap < 0 { return; }
+    let base = vm.o_el_base[obj];
+    let mut head = -1;
+    let mut tail = -1;
+    let mut i = 0;
+    while i < cap {
+        if vm.el_k[base + i] != -2 {
+            let np = js_prop_alloc(&mut *vm);
+            let nm = js_index_name(&mut *vm, i);
+            vm.p_name[np] = nm; vm.p_k[np] = vm.el_k[base + i]; vm.p_n[np] = vm.el_n[base + i];
+            vm.p_o[np] = vm.el_o[base + i]; vm.p_flags[np] = JS_P_DEF;
+            vm.p_get[np] = -1; vm.p_set[np] = -1; vm.p_next[np] = -1;
+            if tail >= 0 { vm.p_next[tail] = np; } else { head = np; }
+            tail = np;
+        }
+        i += 1;
+    }
+    if head >= 0 {
+        vm.p_next[tail] = vm.o_first_prop[obj];
+        vm.o_first_prop[obj] = head;
+    }
+    jel_slot_free(&mut *vm, base, cap);
+    vm.o_el_cap[obj] = -1;
+    vm.o_el_base[obj] = 0;
+}
+// Element access by integer index (ToPropertyKey skipped): dense cell, else the generic name path.
+pub fn js_get_idx(vm: &mut JsVm, obj: i32, i: i32) -> JsVal {
+    if i >= 0 && vm.o_el_cap[obj] > i {
+        let b = vm.o_el_base[obj] + i;
+        let k = vm.el_k[b];
+        if k >= 0 { return JsVal { k: k, n: vm.el_n[b], o: vm.el_o[b] }; }
+    }
+    let name = js_index_name(&mut *vm, i);
+    return js_get(&mut *vm, obj, name);
+}
+pub fn js_set_idx(vm: &mut JsVm, obj: i32, i: i32, v: &JsVal, strict: bool) -> bool {
+    if i >= 0 && vm.o_el_cap[obj] >= 0 {
+        let fl = vm.o_flags[obj];
+        if fl == 1 && !vm.el_proto_idx {
+            if jel_store(&mut *vm, obj, i, &*v) { return true; }
+        }
+        jel_sparsify(&mut *vm, obj);
+    }
+    let name = js_index_name(&mut *vm, i);
+    return js_set(&mut *vm, obj, name, v, strict);
+}
+pub fn js_has_idx(vm: &mut JsVm, obj: i32, i: i32) -> bool {
+    if vm.o_el_cap[obj] > i && vm.el_k[vm.o_el_base[obj] + i] != -2 { return true; }
+    let name = js_index_name(&mut *vm, i);
+    return js_has(&mut *vm, obj, name);
+}
+pub fn js_delete_idx(vm: &mut JsVm, obj: i32, i: i32) {
+    if vm.o_el_cap[obj] >= 0 && i < 0 { return; }
+    if vm.o_el_cap[obj] >= 0 {
+        if i < vm.o_el_cap[obj] {
+            let b = vm.o_el_base[obj] + i;
+            vm.el_k[b] = -2; vm.el_o[b] = -1;
+        }
+        return;
+    }
+    let name = js_index_name(&mut *vm, i);
+    js_delete(&mut *vm, obj, name, false);
+}
+// Define element i with default flags (array literals, arguments, rest, JSON.parse...).
+pub fn js_arr_def(vm: &mut JsVm, arr: i32, i: i32, v: &JsVal) {
+    if vm.o_el_cap[arr] >= 0 && vm.o_flags[arr] == 1 && jel_store(&mut *vm, arr, i, &*v) { return; }
+    jel_sparsify(&mut *vm, arr);
+    let name = js_index_name(&mut *vm, i);
+    js_prop_define(&mut *vm, arr, name, v, JS_P_DEF);
+    if i >= vm.o_len[arr] { vm.o_len[arr] = i + 1; }
+}
+// Append v at the end of a dense array (array literals, arguments, rest, spread).
+pub fn js_arr_push(vm: &mut JsVm, arr: i32, v: &JsVal) {
+    let n = vm.o_len[arr];
+    if vm.o_el_cap[arr] >= 0 && jel_store(&mut *vm, arr, n, &*v) { return; }
+    js_set_idx(&mut *vm, arr, n, v, false);
 }
 
 pub fn js_prop_alloc(vm: &mut JsVm) -> i32 {
@@ -750,7 +946,14 @@ pub fn js_prop_alloc(vm: &mut JsVm) -> i32 {
     vm.p_set.push(-1); vm.p_next.push(-1);
     return vm.p_name.len() - 1;
 }
-// Find own property row of obj by interned name id, or -1.
+// Write-path find: a dense array is converted to property form first when `name` is an index.
+pub fn js_prop_find_w(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
+    if vm.o_el_cap[obj] >= 0 && jel_name_idx(&mut *vm, name) >= 0 { jel_sparsify(&mut *vm, obj); }
+    return js_prop_find(&mut *vm, obj, name);
+}
+// Find own property row of obj by interned name id, or -1. READ path: never converts a dense
+// array (index cells have no row; readers of an index name check the cells first, see
+// js_get_recv/js_has/js_has_own/js_descriptor_object). Writers needing a row use js_prop_find_w.
 pub fn js_prop_find(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
     if vm.prof_on { return js_prof_find(&mut *vm, obj, name); }
     let mut p = vm.o_first_prop[obj];
@@ -763,7 +966,8 @@ pub fn js_prop_find(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
 // Create or replace own data property row (no setter/freeze
 // checks; callers that need JS [[Set]] use js_set).
 pub fn js_prop_define(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, flags: i32) {
-    let p = js_prop_find(&mut *vm, obj, name);
+    if (obj == vm.proto_array || obj == vm.proto_object) && jel_name_idx(&mut *vm, name) >= 0 { vm.el_proto_idx = true; }
+    let p = js_prop_find_w(&mut *vm, obj, name);
     if p >= 0 {
         vm.p_k[p] = v.k; vm.p_n[p] = v.n; vm.p_o[p] = v.o;
         vm.p_flags[p] = flags; vm.p_get[p] = -1; vm.p_set[p] = -1;
@@ -794,6 +998,7 @@ pub fn js_prop_define_accessor(vm: &mut JsVm, obj: i32, name: i32, get: i32, set
     vm.p_get[p] = get; vm.p_set[p] = set;
 }
 pub fn js_prop_delete(vm: &mut JsVm, obj: i32, name: i32) -> bool {
+    if vm.o_el_cap[obj] >= 0 && jel_name_idx(&mut *vm, name) >= 0 { jel_sparsify(&mut *vm, obj); }
     let mut prev = -1;
     let mut p = vm.o_first_prop[obj];
     while p >= 0 {
@@ -1402,6 +1607,17 @@ pub fn js_array_index(s: &str) -> i32 {
 }
 pub fn js_index_name(vm: &mut JsVm, idx: i32) -> i32 {
     if vm.prof_on { return js_prof_index(&mut *vm, idx); }
+    if idx >= 0 && idx < 4096 {
+        if vm.idx_nm.len() == 0 {
+            let mut q = 0;
+            while q < 4096 { vm.idx_nm.push(-1); q += 1; }
+        }
+        if vm.idx_nm[idx] >= 0 { return vm.idx_nm[idx]; }
+        let s = format!("{}", idx);
+        let id = js_intern(&mut *vm, &s);
+        vm.idx_nm[idx] = id;
+        return id;
+    }
     let s = format!("{}", idx);
     return js_intern(&mut *vm, &s);
 }
@@ -1495,6 +1711,18 @@ pub fn js_get_recv(vm: &mut JsVm, obj: i32, name: i32, recv: &JsVal) -> JsVal {
         }
         if cur != obj && vm.o_kind[cur] == JS_O_MODNS {
             return js_modns_get(&mut *vm, cur, name);
+        }
+        if vm.o_el_cap[cur] >= 0 {
+            let ix = jel_name_idx(&mut *vm, name);
+            if ix >= 0 {
+                if ix < vm.o_el_cap[cur] {
+                    let b = vm.o_el_base[cur] + ix;
+                    if vm.el_k[b] >= 0 { return JsVal { k: vm.el_k[b], n: vm.el_n[b], o: vm.el_o[b] }; }
+                }
+                cur = vm.o_proto[cur];
+                depth += 1;
+                continue;
+            }
         }
         let p = js_prop_find(&mut *vm, cur, name);
         if p >= 0 {
@@ -1609,6 +1837,15 @@ pub fn js_has(vm: &mut JsVm, obj: i32, name: i32) -> bool {
         if cur != obj && vm.o_kind[cur] == JS_O_MODNS {
             return js_modns_has(&mut *vm, cur, name);
         }
+        if vm.o_el_cap[cur] >= 0 {
+            let ix = jel_name_idx(&mut *vm, name);
+            if ix >= 0 {
+                if jel_present(&*vm, cur, ix) { return true; }
+                cur = vm.o_proto[cur];
+                depth += 1;
+                continue;
+            }
+        }
         if js_prop_find(&mut *vm, cur, name) >= 0 { return true; }
         cur = vm.o_proto[cur];
         depth += 1;
@@ -1635,6 +1872,10 @@ pub fn js_has_own(vm: &mut JsVm, obj: i32, name: i32) -> bool {
             let s = vm.strings[vm.o_str[obj]].clone();
             if idx < js_str_cp_len(&s) { return true; }
         }
+    }
+    if vm.o_el_cap[obj] >= 0 {
+        let ix = jel_name_idx(&mut *vm, name);
+        if ix >= 0 { return jel_present(&*vm, obj, ix); }
     }
     return js_prop_find(&mut *vm, obj, name) >= 0;
 }
@@ -1684,7 +1925,8 @@ pub fn js_set_recv(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, recv: &JsVal, 
             return false;
         }
         let new_len = u as i32;
-        if new_len < vm.o_len[obj] {
+        if new_len < vm.o_len[obj] && vm.o_el_cap[obj] >= 0 { jel_truncate(&mut *vm, obj, new_len); }
+        else if new_len < vm.o_len[obj] {
             // Delete indices >= new_len (best effort).
             let mut p = vm.o_first_prop[obj];
             let mut doomed: Vec<i32> = Vec::new();
@@ -1701,6 +1943,13 @@ pub fn js_set_recv(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, recv: &JsVal, 
         }
         vm.o_len[obj] = new_len;
         return true;
+    }
+    if vm.o_el_cap[obj] >= 0 {
+        let ix = jel_name_idx(&mut *vm, name);
+        if ix >= 0 {
+            if recv.k == 5 && recv.o == obj && vm.o_flags[obj] == 1 && !vm.el_proto_idx && jel_store(&mut *vm, obj, ix, &*v) { return true; }
+            jel_sparsify(&mut *vm, obj);
+        }
     }
     // Own property?
     let own = js_prop_find(&mut *vm, obj, name);
@@ -1812,7 +2061,7 @@ pub fn js_set_on_receiver(vm: &mut JsVm, recv: i32, name: i32,
         }
         return ok;
     }
-    let prop = js_prop_find(&mut *vm, recv, name);
+    let prop = js_prop_find_w(&mut *vm, recv, name);
     if prop >= 0 {
         if (vm.p_flags[prop] & (JS_P_GET | JS_P_SET)) != 0 ||
            (vm.p_flags[prop] & JS_P_W) == 0 {
@@ -1879,6 +2128,10 @@ pub fn js_delete(vm: &mut JsVm, obj: i32, name: i32, strict: bool) -> bool {
         if strict { js_throw_type(&mut *vm, "Cannot delete property 'length'"); }
         return false;
     }
+    if vm.o_el_cap[obj] >= 0 {
+        let ix = jel_name_idx(&mut *vm, name);
+        if ix >= 0 { js_delete_idx(&mut *vm, obj, ix); return true; }
+    }
     let ok = js_prop_delete(&mut *vm, obj, name);
     if !ok && strict {
         js_throw_type(&mut *vm, "Cannot delete property");
@@ -1913,6 +2166,18 @@ pub fn js_own_keys(vm: &mut JsVm, obj: i32, mode: i32) -> Vec<i32> {
             i += 1;
         }
         if mode != 0 && mode != 3 { str_names.push(vm.nm_length); }
+    }
+    if vm.o_el_cap[obj] > 0 {
+        let cap = vm.o_el_cap[obj];
+        let base = vm.o_el_base[obj];
+        let mut i = 0;
+        while i < cap {
+            if vm.el_k[base + i] != -2 {
+                idx_names.push(js_index_name(&mut *vm, i));
+                idx_vals.push(i);
+            }
+            i += 1;
+        }
     }
     let mut p = vm.o_first_prop[obj];
     while p >= 0 {
@@ -2149,6 +2414,15 @@ pub fn js_collect_run(vm: &mut JsVm) {
             if vm.p_set[p] >= 0 { stack.push(vm.p_set[p]); }
             p = vm.p_next[p];
         }
+        if vm.o_el_cap[obj] > 0 {
+            let n = if vm.o_len[obj] < vm.o_el_cap[obj] { vm.o_len[obj] } else { vm.o_el_cap[obj] };
+            let eb = vm.o_el_base[obj];
+            let mut q = 0;
+            while q < n {
+                if vm.el_k[eb + q] == 5 { js_gc_root_obj(&*vm, &mut stack, vm.el_o[eb + q]); }
+                q += 1;
+            }
+        }
         // Entries: map/set pairs, promise reactions. Weak
         // collections do not mark keys (values are marked —
         // a documented simplification).
@@ -2186,6 +2460,8 @@ pub fn js_collect_run(vm: &mut JsVm) {
             if vm.o_kind[i] == JS_O_ABUF && vm.o_fn[i] >= 0 {
                 vm.ab_free.push(vm.o_fn[i]);
             }
+            if vm.o_el_cap[i] > 0 { jel_slot_free(&mut *vm, vm.o_el_base[i], vm.o_el_cap[i]); }
+            vm.o_el_cap[i] = -1; vm.o_el_base[i] = 0;
             vm.o_kind[i] = -1;
             vm.o_first_prop[i] = -1;
             vm.o_first_entry[i] = -1;

@@ -589,8 +589,7 @@ pub fn js_args_array(vm: &mut JsVm, base: i32, argc: i32) -> JsVal {
     let mut i = 0;
     while i < argc {
         let v = js_arg_at(&mut *vm, base, i, argc);
-        let name = js_index_name(&mut *vm, i);
-        js_prop_define(&mut *vm, arr, name, &v, JS_P_DEF);
+        js_arr_def(&mut *vm, arr, i, &v);
         i += 1;
     }
     return js_objv(arr);
@@ -724,6 +723,7 @@ pub fn js_obj_set_integrity(vm: &mut JsVm, obj: i32, level: i32) -> bool {
         }
         return true;
     }
+    jel_sparsify(&mut *vm, obj);
     vm.o_flags[obj] = vm.o_flags[obj] & (0 - 1 - 1);
     if level == 2 && vm.o_kind[obj] == JS_O_ARRAY {
         vm.o_flags[obj] = vm.o_flags[obj] | 512; // length non-writable
@@ -858,8 +858,7 @@ pub fn js_list_from_array_like(vm: &mut JsVm, v: &JsVal) -> i32 {
     while i < len {
         let item = js_get_index(&mut *vm, v.o, i);
         if vm.flow == JS_F_THROW { return -1; }
-        let name = js_index_name(&mut *vm, i);
-        js_prop_define(&mut *vm, arr, name, &item, JS_P_DEF);
+        js_arr_def(&mut *vm, arr, i, &item);
         i += 1;
     }
     return arr;
