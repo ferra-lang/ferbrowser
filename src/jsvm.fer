@@ -9,7 +9,9 @@
 // gets an env chain whose env objects ARE those cell objects, so both engines read and write the same slot (BASELINE §12.4 #1).
 //
 // ponytail: the script root is NOT run here (its completion value is part of js_run's contract): only functions are. Root-level
-// define_gvar/init_gvar/get_gvar are implemented anyway. Anonymous-function naming through plain assignment is not done in the VM.
+// define_gvar/init_gvar/get_gvar are implemented anyway.
+// ponytail: "x is not a function" names the VALUE (e.g. "undefined is not a function"), the tree-walker names the callee text (js_callee_text, needs the
+// call node; bytecode has none). Upgrade: codegen records a callee-text constant per call site (J6b).
 
 pub struct JvmTab {
     vs_k: Vec<i32>, vs_n: Vec<f64>, vs_o: Vec<i32>,
@@ -279,10 +281,31 @@ fn jvm_closure(vm: &mut JsVm, st: &mut JvmSt, cfs: i32) {
     vm.en_this_k[env] = st.tk + 0; vm.en_this_n[env] = st.tn + 0.0; vm.en_this_o[env] = st.to + 0;
     vm.en_home[env] = vm.o_home[st.fnobj]; vm.en_super[env] = vm.o_super[st.fnobj];
     vm.root_envs.push(env);
+    // Env chain order = scope order (BASELINE §12.4 #1): outermost binding scope first, so that of two same-named bindings the
+    // inner one is found first. Capture order is first-use order and says nothing about nesting, hence the sort by scope depth.
+    let mut depths: Vec<i32> = Vec::new();
+    let mut cq = vm.jbc.fs_cp_head[cfs];
+    while cq >= 0 {
+        let mut d = 0;
+        let mut bs = vm.jbc.vr_bs[vm.jbc.cp_vr[cq]];
+        while bs >= 0 { d += 1; bs = vm.jbc.bs_parent[bs]; }
+        depths.push(d);
+        cq = vm.jbc.cp_next[cq];
+    }
+    let mut done: Vec<bool> = Vec::new();
     let mut i = 0;
-    while i < cells.len() {
-        env = js_env_new(&mut *vm, env, cells[i], 0);
-        i += 1;
+    while i < cells.len() { done.push(false); i += 1; }
+    let mut left = cells.len();
+    while left > 0 {
+        let mut best = -1;
+        let mut j = 0;
+        while j < cells.len() {
+            if !done[j] && (best < 0 || depths[j] < depths[best]) { best = j; }
+            j += 1;
+        }
+        done[best] = true;
+        env = js_env_new(&mut *vm, env, cells[best], 0);
+        left -= 1;
     }
     vm.root_envs.truncate(vm.root_envs.len() - 1);
     let f = js_make_function(&mut *vm, node, env, -1, -1);
@@ -800,6 +823,10 @@ fn jvm_g9(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
         let h = JsVal { k: -2, n: 0.0, o: -1 };
         if vm.o_el_cap[arr] >= 0 && jel_store(&mut *vm, arr, n, &h) { vm.o_len[arr] = n + 1; }
         else { vm.o_len[arr] = n + 1; }
+    }
+    else if op == JOP_SET_FN_NAME {
+        let v = vm.vx.vs_o[sp - 1];
+        if vm.vx.vs_k[sp - 1] == 5 { let nm = jvm_name(&*vm, &*st, a); js_set_fn_name(&mut *vm, v, nm); }
     }
     else if op == JOP_REGEXP {
         let p = jv_get(&*vm, sp - 2); let f = jv_get(&*vm, sp - 1);

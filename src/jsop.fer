@@ -137,6 +137,7 @@ pub const JOP_NEW_ARRAY: i32 = 153;
 pub const JOP_ARRAY_PUSH: i32 = 154;   // arr val -> arr
 pub const JOP_ARRAY_HOLE: i32 = 155;   // arr -> arr   (length + 1, no element)
 pub const JOP_REGEXP: i32 = 156;       // pattern flags -> RegExp object
+pub const JOP_SET_FN_NAME: i32 = 157;  // fn -> fn   (name inference for `var f = function(){}` / `f = () => {}`; no-op when the function has a name)
 
 // operand kinds
 pub const JOK_NONE: i32 = 0;
@@ -272,6 +273,7 @@ pub fn jop_init(vm: &mut JsVm) {
     jop_def(&mut *t, JOP_CLOSURE, "closure", JOK_FN, 0, 1, JOF_NORMAL);
     jop_def(&mut *t, JOP_NEW_OBJECT, "new_object", JOK_NONE, 0, 1, JOF_NORMAL);
     jop_def(&mut *t, JOP_DEFINE_FIELD, "define_field", JOK_CONST, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_SET_FN_NAME, "set_fn_name", JOK_CONST, 1, 1, JOF_NORMAL);
     jop_def(&mut *t, JOP_DEFINE_ELEM, "define_elem", JOK_NONE, 3, 1, JOF_NORMAL);
     jop_def(&mut *t, JOP_SET_PROTO, "set_proto", JOK_NONE, 2, 1, JOF_NORMAL);
     jop_def(&mut *t, JOP_DEFINE_GETTER, "define_getter", JOK_CONST, 2, 1, JOF_NORMAL);
