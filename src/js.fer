@@ -1045,7 +1045,7 @@ fn jph_enter(vm: &mut JsVm, obj: i32) {
     vm.o_ph[obj] = 1;
 }
 // Own-row lookup without profiling: table for big objects, list walk otherwise.
-fn js_prop_lookup(vm: &JsVm, obj: i32, name: i32) -> i32 {
+pub fn js_prop_lookup(vm: &JsVm, obj: i32, name: i32) -> i32 {
     if vm.o_ph[obj] != 0 { return jph_find(&*vm, obj, name); }
     let mut p = vm.o_first_prop[obj];
     while p >= 0 {

@@ -19,6 +19,7 @@ pub struct JvmTab {
     fr_tk: Vec<i32>, fr_tn: Vec<f64>, fr_to: Vec<i32>, fr_nt: Vec<i32>, fr_ret: Vec<i32>,
     cn_base: Vec<i32>, cn_name: Vec<i32>, cn_flags: Vec<i32>,
     fb_ok: Vec<i32>,    // per fb row: 0 unknown, 1 runs in the VM, 2 has an op the VM lacks
+    dx_op: Vec<i32>, dx_a: Vec<i32>, dx_b: Vec<i32>, dx_c: Vec<i32>, dx_len: Vec<i32>,   // pre-decoded fast table, indexed like jbc.code (jvm_dx_build)
 }
 pub fn jvm_tab_new() -> JvmTab {
     return JvmTab {
@@ -27,6 +28,7 @@ pub fn jvm_tab_new() -> JvmTab {
         fr_tk: Vec::new(), fr_tn: Vec::new(), fr_to: Vec::new(), fr_nt: Vec::new(), fr_ret: Vec::new(),
         cn_base: Vec::new(), cn_name: Vec::new(), cn_flags: Vec::new(),
         fb_ok: Vec::new(),
+        dx_op: Vec::new(), dx_a: Vec::new(), dx_b: Vec::new(), dx_c: Vec::new(), dx_len: Vec::new(),
     };
 }
 
@@ -112,6 +114,87 @@ fn jvm_prep(vm: &mut JsVm, st: &mut JvmSt, fobj: i32, fb: i32, this_v: &JsVal, a
     st.pc = 0; st.opc = 0; st.sp = st.opbase;
 }
 
+// ---- pre-decoded fast table (VM-private; the bytecode is untouched) -----------------------------------
+// dx_op[cb+pc] != 0 gives, for the instruction starting there, a fast-path id with its operands already decoded (dx_a/dx_b/dx_c) and its
+// byte length (dx_len). 0 = no fast path (decode the bytes). A fused id (200..) covers a whole sequence (get_loc,get_loc,lt,if_false ...)
+// whose guard (operands are numbers) failing falls back to executing just the first instruction the normal way. A sequence is
+// only fused when no jump target / exception boundary falls inside it.
+pub const JDX_CMPJ: i32 = 200;      // 200 + cmp*2 + cond : get_loc a; get_loc b; cmp; if_false/if_true c
+pub const JDX_CMPJI: i32 = 210;     // 210 + cmp*2 + cond : get_loc a; push_i32 b; cmp; if_false/if_true c
+pub const JDX_INCLOC: i32 = 220;    // 220 inc / 221 dec : get_loc a; inc; put_loc a
+pub const JDX_ARITH: i32 = 224;     // 224 + (add,sub,mul,div) : get_loc a; get_loc b; op; put_loc c
+pub const JDX_GETLOC: i32 = 230; pub const JDX_PUTLOC: i32 = 231; pub const JDX_PUSHI: i32 = 232; pub const JDX_GETARG: i32 = 233;
+pub const JDX_GOTO: i32 = 234; pub const JDX_IFF: i32 = 235; pub const JDX_IFT: i32 = 236;
+pub const JDX_GETFIELD: i32 = 237; pub const JDX_GETFIELD2: i32 = 238; pub const JDX_GETELEM: i32 = 239; pub const JDX_GETGVAR: i32 = 240;
+fn jvm_dx_cmp(op: i32) -> i32 { return op - JOP_LT; }   // LT, LTE, GT, GTE are 84..87
+fn jvm_dx_build(vm: &mut JsVm, fb: i32) {
+    let cb = vm.jbc.fb_code_base[fb];
+    let len = vm.jbc.fb_code_len[fb];
+    while vm.vx.dx_op.len() < cb + len + 1 {
+        vm.vx.dx_op.push(0); vm.vx.dx_a.push(0); vm.vx.dx_b.push(0); vm.vx.dx_c.push(0); vm.vx.dx_len.push(0);
+    }
+    // instruction table
+    let mut offs: Vec<i32> = Vec::new(); let mut ops: Vec<i32> = Vec::new(); let mut args: Vec<i32> = Vec::new();
+    let mut tgt: Vec<bool> = Vec::new();
+    let mut i = 0; while i <= len { tgt.push(false); i += 1; }
+    let mut pc = 0;
+    while pc < len {
+        let at = cb + pc;
+        let op = vm.jbc.code[at] as i32;
+        let kind = vm.jbc.op_kind[op];
+        let mut a = 0; let mut sz = 1;
+        if kind == JOK_U16 { a = jbc_rd16(&vm.jbc.code, at + 1); sz = 3; }
+        else if kind > JOK_U16 { a = jbc_rd32(&vm.jbc.code, at + 1); sz = 5; }
+        if kind == JOK_LABEL && a >= 0 && a <= len { tgt[a] = true; }
+        offs.push(pc); ops.push(op); args.push(a);
+        pc += sz;
+    }
+    offs.push(len);
+    let eb = vm.jbc.fb_ex_base[fb]; let en = vm.jbc.fb_ex_len[fb];
+    let mut x = 0;
+    while x < en {
+        let s = vm.jbc.fb_ex_start[eb + x]; let e = vm.jbc.fb_ex_end[eb + x]; let h = vm.jbc.fb_ex_handler[eb + x];
+        if s >= 0 && s <= len { tgt[s] = true; } if e >= 0 && e <= len { tgt[e] = true; } if h >= 0 && h <= len { tgt[h] = true; }
+        x += 1;
+    }
+    let n = ops.len();
+    let mut k = 0;
+    while k < n {
+        let op = ops[k];
+        let at = cb + offs[k];
+        let mut id = 0; let mut da = 0; let mut db = 0; let mut dc = 0; let mut nn = 1;
+        let ok1 = k + 1 < n && !tgt[offs[k + 1]];
+        let ok2 = ok1 && k + 2 < n && !tgt[offs[k + 2]];
+        let ok3 = ok2 && k + 3 < n && !tgt[offs[k + 3]];
+        if op == JOP_GET_LOC && ok3 && ops[k + 1] == JOP_GET_LOC && ops[k + 2] >= JOP_LT && ops[k + 2] <= JOP_GTE && (ops[k + 3] == JOP_IF_FALSE || ops[k + 3] == JOP_IF_TRUE) {
+            id = JDX_CMPJ + jvm_dx_cmp(ops[k + 2]) * 2 + (if ops[k + 3] == JOP_IF_TRUE { 1 } else { 0 });
+            da = args[k]; db = args[k + 1]; dc = args[k + 3]; nn = 4;
+        } else if op == JOP_GET_LOC && ok3 && ops[k + 1] == JOP_PUSH_I32 && ops[k + 2] >= JOP_LT && ops[k + 2] <= JOP_GTE && (ops[k + 3] == JOP_IF_FALSE || ops[k + 3] == JOP_IF_TRUE) {
+            id = JDX_CMPJI + jvm_dx_cmp(ops[k + 2]) * 2 + (if ops[k + 3] == JOP_IF_TRUE { 1 } else { 0 });
+            da = args[k]; db = args[k + 1]; dc = args[k + 3]; nn = 4;
+        } else if op == JOP_GET_LOC && ok2 && (ops[k + 1] == JOP_INC || ops[k + 1] == JOP_DEC) && ops[k + 2] == JOP_PUT_LOC && args[k + 2] == args[k] {
+            id = JDX_INCLOC + (if ops[k + 1] == JOP_DEC { 1 } else { 0 }); da = args[k]; nn = 3;
+        } else if op == JOP_GET_LOC && ok3 && ops[k + 1] == JOP_GET_LOC && ops[k + 2] >= JOP_ADD && ops[k + 2] <= JOP_DIV && ops[k + 3] == JOP_PUT_LOC {
+            id = JDX_ARITH + (ops[k + 2] - JOP_ADD); da = args[k]; db = args[k + 1]; dc = args[k + 3]; nn = 4;
+        } else if op == JOP_GET_LOC { id = JDX_GETLOC; da = args[k]; }
+        else if op == JOP_PUT_LOC { id = JDX_PUTLOC; da = args[k]; }
+        else if op == JOP_PUSH_I32 { id = JDX_PUSHI; da = args[k]; }
+        else if op == JOP_GET_ARG { id = JDX_GETARG; da = args[k]; }
+        else if op == JOP_GOTO { id = JDX_GOTO; da = args[k]; }
+        else if op == JOP_IF_FALSE { id = JDX_IFF; da = args[k]; }
+        else if op == JOP_IF_TRUE { id = JDX_IFT; da = args[k]; }
+        else if op == JOP_GET_FIELD { id = JDX_GETFIELD; da = args[k]; }
+        else if op == JOP_GET_FIELD2 { id = JDX_GETFIELD2; da = args[k]; }
+        else if op == JOP_GET_ELEM { id = JDX_GETELEM; }
+        else if op == JOP_GET_GVAR { id = JDX_GETGVAR; da = args[k]; }
+        else if op == JOP_INC || op == JOP_DEC || (op >= JOP_ADD && op <= JOP_DIV) || (op >= JOP_LT && op <= JOP_GTE) { id = op; }
+        if id != 0 {
+            vm.vx.dx_op[at] = id; vm.vx.dx_a[at] = da; vm.vx.dx_b[at] = db; vm.vx.dx_c[at] = dc; vm.vx.dx_len[at] = offs[k + nn] - offs[k];
+        }
+        k += 1;
+    }
+}
+
 // ---- eligibility -----------------------------------------------------------------------------------
 // whitelist of the opcodes jvm_run implements: any other opcode (by-name variables 40..44; an undefined number; an opcode a
 // later stage adds before the VM learns it) makes the whole function fall back to the tree-walker instead of hitting "bad opcode".
@@ -139,7 +222,7 @@ pub fn jvm_scan(vm: &JsVm, fb: i32) -> bool {
 }
 fn jvm_ok_fb(vm: &mut JsVm, fb: i32) -> bool {
     while vm.vx.fb_ok.len() <= fb { vm.vx.fb_ok.push(0); }
-    if vm.vx.fb_ok[fb] == 0 { vm.vx.fb_ok[fb] = if jvm_scan(&*vm, fb) { 1 } else { 2 }; }
+    if vm.vx.fb_ok[fb] == 0 { vm.vx.fb_ok[fb] = if jvm_scan(&*vm, fb) { 1 } else { 2 }; if vm.vx.fb_ok[fb] == 1 { jvm_dx_build(&mut *vm, fb); } }
     return vm.vx.fb_ok[fb] == 1;
 }
 // fb row of function scope `fs` when the VM can run it, else -1
@@ -444,19 +527,211 @@ pub fn jvm_call(vm: &mut JsVm, fobj: i32, this_v: &JsVal, base: i32, argc: i32, 
 }
 
 // ---- the loop --------------------------------------------------------------------------------------
+// jump to tg; a backward jump counts a step (and may throw: then unwind). false = the entry frame was left
+fn jvm_jump(vm: &mut JsVm, st: &mut JvmSt, tg: i32) -> bool {
+    if tg <= st.pc {
+        st.opc = st.pc; vm.vs_top = st.sp + 0;
+        js_step(&mut *vm);
+        st.pc = tg;
+        if vm.flow == JS_F_THROW { return jvm_unwind(&mut *vm, &mut *st); }
+        return true;
+    }
+    st.pc = tg;
+    return true;
+}
+fn jvm_cmp(cmp: i32, x: f64, y: f64) -> bool {
+    if cmp == 0 { return x < y; }
+    if cmp == 1 { return x <= y; }
+    if cmp == 2 { return x > y; }
+    return x >= y;
+}
+// own data-property row of a plain object/function (no virtual props, no accessor); -1 = take the general path
+fn jvm_pown(vm: &JsVm, obj: i32, name: i32) -> i32 {
+    let k = vm.o_kind[obj];
+    if (k != JS_O_PLAIN && k != JS_O_FUNC) || vm.o_el_cap[obj] >= 0 { return -1; }
+    let p = js_prop_lookup(&*vm, obj, name);
+    if p >= 0 && (vm.p_flags[p] & JS_P_GET) != 0 { return -1; }
+    return p;
+}
+// same, walking the prototype chain (method / inherited reads); -1 = not found on a plain chain, take the general path
+fn jvm_pfind(vm: &JsVm, obj: i32, name: i32) -> i32 {
+    let mut cur = obj; let mut d = 0;
+    while cur >= 0 && d < 8 {
+        let k = vm.o_kind[cur];
+        if (k != JS_O_PLAIN && k != JS_O_FUNC) || vm.o_el_cap[cur] >= 0 { return -1; }
+        let p = js_prop_lookup(&*vm, cur, name);
+        if p >= 0 {
+            if (vm.p_flags[p] & JS_P_GET) != 0 { return -1; }
+            return p;
+        }
+        cur = vm.o_proto[cur]; d += 1;
+    }
+    return -1;
+}
+// global binding read: own data row in the declarative/global env, -1 = general path (TDZ, getter, with-env, missing)
+fn jvm_gfind(vm: &JsVm, name: i32) -> i32 {
+    if vm.prof_on { return -1; }
+    let mut e = if vm.decl_env >= 0 { vm.decl_env } else { vm.global_env };
+    let mut d = 0;
+    while e >= 0 && d < 4 {
+        if (vm.en_flags[e] & 8) != 0 { return -1; }
+        let p = jvm_pown(&*vm, vm.en_obj[e], name);
+        if p >= 0 {
+            if (vm.p_flags[p] & JS_P_TDZ) != 0 { return -1; }
+            return p;
+        }
+        e = vm.en_parent[e]; d += 1;
+    }
+    return -1;
+}
 fn jvm_run(vm: &mut JsVm, st: &mut JvmSt) {
     while st.done == 0 {
+        let at = st.cb + st.pc;
+        let id = vm.vx.dx_op[at];
+        st.steps += 1;
+        if (st.steps & 63) == 0 { st.opc = st.pc; vm.vs_top = st.sp + 0; js_step(&mut *vm); if vm.flow == JS_F_THROW { if !jvm_unwind(&mut *vm, &mut *st) { return; } continue; } }
+        // ---- fast paths: pre-decoded hot ops (jvm_dx_build), none of which can throw or allocate ----
+        if id == JDX_GETLOC {
+            let i = st.base + vm.vx.dx_a[at]; let sp = st.sp;
+            vm.vx.vs_k[sp] = vm.vx.vs_k[i]; vm.vx.vs_n[sp] = vm.vx.vs_n[i]; vm.vx.vs_o[sp] = vm.vx.vs_o[i];
+            st.sp = sp + 1; st.pc += 3; continue;
+        }
+        if id == JDX_PUTLOC {
+            let i = st.base + vm.vx.dx_a[at]; let sp = st.sp - 1;
+            vm.vx.vs_k[i] = vm.vx.vs_k[sp]; vm.vx.vs_n[i] = vm.vx.vs_n[sp]; vm.vx.vs_o[i] = vm.vx.vs_o[sp];
+            st.sp = sp; st.pc += 3; continue;
+        }
+        if id == JDX_PUSHI {
+            let sp = st.sp;
+            vm.vx.vs_k[sp] = 3; vm.vx.vs_n[sp] = vm.vx.dx_a[at] as f64; vm.vx.vs_o[sp] = -1;
+            st.sp = sp + 1; st.pc += 5; continue;
+        }
+        if id == JOP_INC || id == JOP_DEC {
+            let i = st.sp - 1;
+            if vm.vx.vs_k[i] == 3 {
+                if id == JOP_INC { vm.vx.vs_n[i] = vm.vx.vs_n[i] + 1.0; } else { vm.vx.vs_n[i] = vm.vx.vs_n[i] - 1.0; }
+                st.pc += 1; continue;
+            }
+        }
+        if id >= JOP_ADD && id <= JOP_GTE {
+            let sp = st.sp;
+            if vm.vx.vs_k[sp - 1] == 3 && vm.vx.vs_k[sp - 2] == 3 {
+                let x = vm.vx.vs_n[sp - 2]; let y = vm.vx.vs_n[sp - 1];
+                if id < JOP_LT {
+                    vm.vx.vs_n[sp - 2] = if id == JOP_ADD { x + y } else if id == JOP_SUB { x - y } else if id == JOP_MUL { x * y } else { x / y };
+                } else {
+                    vm.vx.vs_k[sp - 2] = 2; vm.vx.vs_n[sp - 2] = if jvm_cmp(id - JOP_LT, x, y) { 1.0 } else { 0.0 };
+                }
+                st.sp = sp - 1; st.pc += 1; continue;
+            }
+        }
+        if id == JDX_GETELEM {
+            let sp = st.sp;
+            if vm.vx.vs_k[sp - 1] == 3 && vm.vx.vs_k[sp - 2] == 5 {
+                let kn = vm.vx.vs_n[sp - 1];
+                if kn >= 0.0 && kn < 2147483647.0 {
+                    let i = kn as i32;
+                    let o = vm.vx.vs_o[sp - 2];
+                    if (i as f64) == kn && vm.o_el_cap[o] > i {
+                        let b = vm.o_el_base[o] + i; let ek = vm.el_k[b];
+                        if ek >= 0 {
+                            vm.vx.vs_k[sp - 2] = ek; vm.vx.vs_n[sp - 2] = vm.el_n[b]; vm.vx.vs_o[sp - 2] = vm.el_o[b];
+                            st.sp = sp - 1; st.pc += 1; continue;
+                        }
+                    }
+                }
+            }
+        }
+        if id == JDX_GETFIELD || id == JDX_GETFIELD2 {
+            let sp = st.sp;
+            if vm.vx.vs_k[sp - 1] == 5 && !vm.prof_on {
+                let p = jvm_pfind(&*vm, vm.vx.vs_o[sp - 1], vm.jbc.ck_o[st.kb + vm.vx.dx_a[at]]);
+                if p >= 0 {
+                    if id == JDX_GETFIELD { vm.vx.vs_k[sp - 1] = vm.p_k[p]; vm.vx.vs_n[sp - 1] = vm.p_n[p]; vm.vx.vs_o[sp - 1] = vm.p_o[p]; }
+                    else { vm.vx.vs_k[sp] = vm.p_k[p]; vm.vx.vs_n[sp] = vm.p_n[p]; vm.vx.vs_o[sp] = vm.p_o[p]; st.sp = sp + 1; }
+                    st.pc += vm.vx.dx_len[at]; continue;
+                }
+            }
+        }
+        if id == JDX_GETGVAR {
+            let p = jvm_gfind(&*vm, vm.jbc.ck_o[st.kb + vm.vx.dx_a[at]]);
+            if p >= 0 {
+                let sp = st.sp;
+                vm.vx.vs_k[sp] = vm.p_k[p]; vm.vx.vs_n[sp] = vm.p_n[p]; vm.vx.vs_o[sp] = vm.p_o[p];
+                st.sp = sp + 1; st.pc += vm.vx.dx_len[at]; continue;
+            }
+        }
+        if id >= JDX_CMPJ && id < JDX_CMPJ + 8 {
+            // get_loc a; get_loc b; cmp; if_false/if_true c   (numbers only)
+            let ia = st.base + vm.vx.dx_a[at]; let ib = st.base + vm.vx.dx_b[at];
+            if vm.vx.vs_k[ia] == 3 && vm.vx.vs_k[ib] == 3 {
+                let t = jvm_cmp((id - JDX_CMPJ) >> 1, vm.vx.vs_n[ia], vm.vx.vs_n[ib]);
+                if (((id - JDX_CMPJ) & 1) == 1) == t {
+                    let tg = vm.vx.dx_c[at];
+                    let okj = jvm_jump(&mut *vm, &mut *st, tg); if !okj { return; }
+                } else { st.pc += vm.vx.dx_len[at]; }
+                continue;
+            }
+        }
+        if id >= JDX_CMPJI && id < JDX_CMPJI + 8 {
+            let ia = st.base + vm.vx.dx_a[at];
+            if vm.vx.vs_k[ia] == 3 {
+                let t = jvm_cmp((id - JDX_CMPJI) >> 1, vm.vx.vs_n[ia], vm.vx.dx_b[at] as f64);
+                if (((id - JDX_CMPJI) & 1) == 1) == t {
+                    let tg = vm.vx.dx_c[at];
+                    let okj = jvm_jump(&mut *vm, &mut *st, tg); if !okj { return; }
+                } else { st.pc += vm.vx.dx_len[at]; }
+                continue;
+            }
+        }
+        if id == JDX_INCLOC || id == JDX_INCLOC + 1 {
+            let ia = st.base + vm.vx.dx_a[at];
+            if vm.vx.vs_k[ia] == 3 {
+                if id == JDX_INCLOC { vm.vx.vs_n[ia] = vm.vx.vs_n[ia] + 1.0; } else { vm.vx.vs_n[ia] = vm.vx.vs_n[ia] - 1.0; }
+                st.pc += vm.vx.dx_len[at]; continue;
+            }
+        }
+        if id >= JDX_ARITH && id < JDX_ARITH + 4 {
+            let ia = st.base + vm.vx.dx_a[at]; let ib = st.base + vm.vx.dx_b[at];
+            if vm.vx.vs_k[ia] == 3 && vm.vx.vs_k[ib] == 3 {
+                let x = vm.vx.vs_n[ia]; let y = vm.vx.vs_n[ib];
+                let r = if id == JDX_ARITH { x + y } else if id == JDX_ARITH + 1 { x - y } else if id == JDX_ARITH + 2 { x * y } else { x / y };
+                let ic = st.base + vm.vx.dx_c[at];
+                vm.vx.vs_k[ic] = 3; vm.vx.vs_n[ic] = r; vm.vx.vs_o[ic] = -1;
+                st.pc += vm.vx.dx_len[at]; continue;
+            }
+        }
+        if id == JDX_GETARG {
+            let a = vm.vx.dx_a[at]; let sp = st.sp;
+            if a < st.argc { let i = st.argbase + a; vm.vx.vs_k[sp] = vm.vx.vs_k[i]; vm.vx.vs_n[sp] = vm.vx.vs_n[i]; vm.vx.vs_o[sp] = vm.vx.vs_o[i]; }
+            else { vm.vx.vs_k[sp] = 0; vm.vx.vs_n[sp] = 0.0; vm.vx.vs_o[sp] = -1; }
+            st.sp = sp + 1; st.pc += 3; continue;
+        }
+        if id == JDX_GOTO {
+            let tg = vm.vx.dx_a[at];
+            let okj = jvm_jump(&mut *vm, &mut *st, tg); if !okj { return; }
+            continue;
+        }
+        if id == JDX_IFF || id == JDX_IFT {
+            let i = st.sp - 1;
+            if vm.vx.vs_k[i] == 2 {
+                st.sp = i;
+                if (id == JDX_IFT) == (vm.vx.vs_n[i] != 0.0) {
+                    let tg = vm.vx.dx_a[at];
+                    let okj = jvm_jump(&mut *vm, &mut *st, tg); if !okj { return; }
+                } else { st.pc += 5; }
+                continue;
+            }
+        }
+        // ---- general path ----
+        let op = vm.jbc.code[at] as i32;
         vm.vs_top = st.sp + 0;
         st.opc = st.pc;
-        let at = st.cb + st.pc;
-        let op = vm.jbc.code[at] as i32;
         let kind = vm.jbc.op_kind[op];
         let mut a = 0;
         if kind == JOK_U16 { a = jbc_rd16(&vm.jbc.code, at + 1); st.pc += 3; }
         else if kind > JOK_U16 { a = jbc_rd32(&vm.jbc.code, at + 1); st.pc += 5; }
         else { st.pc += 1; }
-        st.steps += 1;
-        if (st.steps & 63) == 0 { js_step(&mut *vm); }
         let g = op >> 4;
         if g == 0 { jvm_g0(&mut *vm, &mut *st, op, a); }
         if g == 1 { jvm_g1(&mut *vm, &mut *st, op, a); }
