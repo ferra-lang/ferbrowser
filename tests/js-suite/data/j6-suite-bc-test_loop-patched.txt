@@ -1,0 +1,20 @@
+jsrun suite PASS test_while() ms=6
+jsrun suite PASS test_while_break() ms=11
+jsrun suite PASS test_do_while() ms=7
+jsrun suite PASS test_for() ms=11
+jsrun suite PASS test_for_break() ms=8
+jsrun suite PASS test_switch1() ms=6
+jsrun suite PASS test_switch2() ms=6
+jsrun suite FAIL test_for_in() ms=1 error=Error: assertion failed: got |1,y,x|, expected |1,y| (for_in)
+jsrun suite PASS test_for_in2() ms=1
+jsrun suite FAIL test_for_in_proxy() ms=1 error=Error: assertion failed: got |false|, expected |true|
+jsrun suite PASS test_try_catch1() ms=1
+jsrun suite PASS test_try_catch2() ms=1
+jsrun suite PASS test_try_catch3() ms=1
+jsrun suite PASS test_try_catch4() ms=1
+jsrun suite PASS test_try_catch5() ms=1
+jsrun suite PASS test_try_catch6() ms=1
+jsrun suite PASS test_try_catch7() ms=1
+jsrun suite PASS test_try_catch8() ms=1
+jsrun suite js-suite/test_loop.patched.js 16/18 ms=259
+jsrun suite bc (sum over tests; each test = fresh VM) vm_entries=16 calls_to_tree=16 fn_objs_vm=16 fn_objs_fallback=23

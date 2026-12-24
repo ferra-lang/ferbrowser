@@ -1259,7 +1259,7 @@ fn jst_bc_opcode_table_is_consistent() {
         }
         op += 1;
     }
-    assert_eq!(named, 112);   // ponytail: count of defined ops, bump when more are added
+    assert_eq!(named, 113);   // ponytail: count of defined ops (113 since J6 set_fn_name), bump when more are added
 }
 #[test]
 fn jst_bc_stack_check_rejects_bad_code() {
@@ -1501,6 +1501,18 @@ fn jst_vm_both_modes() {
     // calling a non-function: same error class; the VM message names the value ("1 is not a function"), not the callee text ("u is not a function") — ponytail in jsvm.fer
     jst_add(&mut s, &mut e, "function t() { var o = {}; try { o.zz(); } catch (e) { return e.name; } } t()", "TypeError");
     jst_add(&mut s, &mut e, "function t() { var u = 1; try { u(); } catch (e) { return e.name + (e.message.indexOf('not a function') > 0); } } t()", "TypeErrortrue");
+    // jvm_scan is a whitelist: any opcode the VM lacks (by-name 40, an undefined number, a future J5 opcode) sends the function to the tree-walker
+    let mut sv = js_new();
+    js_set_use_bc(&mut sv, true);
+    assert_eq!(js_eval_describe(&mut sv, "function t() { return 1 + 2; } t()"), "3");
+    let last = sv.jbc.fb_code_base.len() as i32 - 1;
+    let pc0 = sv.jbc.fb_code_base[last];
+    assert!(jvm_scan(&sv, last));
+    let keep = sv.jbc.code[pc0];
+    sv.jbc.code[pc0] = JOP_GET_DVAR as u8; assert!(!jvm_scan(&sv, last));
+    sv.jbc.code[pc0] = 200 as u8; assert!(!jvm_scan(&sv, last));
+    sv.jbc.code[pc0] = 160 as u8; assert!(!jvm_scan(&sv, last));
+    sv.jbc.code[pc0] = keep; assert!(jvm_scan(&sv, last));
     assert_eq!(jst_run_bc(&s, &e, false), s.len() as i32);
     assert_eq!(jst_run_bc(&s, &e, true), s.len() as i32);
     // 10^4-deep recursion: only the VM can do it (the tree-walker stops at depth 900 by design)

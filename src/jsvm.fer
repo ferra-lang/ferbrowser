@@ -113,13 +113,25 @@ fn jvm_prep(vm: &mut JsVm, st: &mut JvmSt, fobj: i32, fb: i32, this_v: &JsVal, a
 }
 
 // ---- eligibility -----------------------------------------------------------------------------------
-// ops the VM does not implement: by-name variables (a function using them falls back to the tree-walker)
-fn jvm_scan(vm: &JsVm, fb: i32) -> bool {
+// whitelist of the opcodes jvm_run implements: any other opcode (by-name variables 40..44; an undefined number; an opcode a
+// later stage adds before the VM learns it) makes the whole function fall back to the tree-walker instead of hitting "bad opcode".
+// ponytail: ranges mirror the jop_def table in jsop.fer; add a range here when the VM implements a new opcode (J6b).
+fn jvm_op_ok(op: i32) -> bool {
+    if op >= 0 && op <= 39 { return true; }
+    if op == JOP_DEFINE_GVAR || op == JOP_THROW_CONST { return true; }
+    if op >= JOP_GET_FIELD && op <= JOP_TO_PROPKEY2 { return true; }
+    if op >= JOP_NEG && op <= JOP_IS_UNDEF { return true; }
+    if op >= JOP_GOTO && op <= JOP_IF_TRUE { return true; }
+    if op >= JOP_CALL && op <= JOP_REST { return true; }
+    if op >= JOP_CLOSURE && op <= JOP_SET_FN_NAME { return true; }
+    return false;
+}
+pub fn jvm_scan(vm: &JsVm, fb: i32) -> bool {
     let mut pc = vm.jbc.fb_code_base[fb];
     let end = pc + vm.jbc.fb_code_len[fb];
     while pc < end {
         let op = vm.jbc.code[pc] as i32;
-        if (op >= JOP_GET_DVAR && op <= JOP_DELETE_VAR) { return false; }
+        if !jvm_op_ok(op) { return false; }
         let kind = vm.jbc.op_kind[op];
         pc += 1 + (if kind <= 0 { 0 } else if kind == JOK_U16 { 2 } else { 4 });
     }
