@@ -1,0 +1,3 @@
+jsbc-compile: functions=34 compiled=19 fallback=15
+jsbc-fallback-kind 100 BYNAME 15
+jsrun dis ms=5 file=C:/Users/Nitro V 15/Desktop/Source/browser-refs/quickjs/tests/test_closure.js

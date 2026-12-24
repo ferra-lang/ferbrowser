@@ -1,0 +1,3 @@
+jsbc-compile: functions=536 compiled=524 fallback=12
+jsbc-fallback-kind 38 FORIN 12
+jsrun dis ms=140 file=tests/fixtures/js/yt-webcomponents-sd.js

@@ -1321,20 +1321,95 @@ fn jst_bc_script_root() {
 }
 #[test]
 fn jst_bc_fallback_records_first_unsupported_kind() {
-    let vm = jst_bc("function f1() { return function () {}; } function f2() { try { } catch (e) { } } function f3(...r) { } function f4() { return [1]; } function f5() { eval('1'); } function f6() { return a?.b; } function f7() { return 1; }");
-    assert_eq!(jbc_ops_of(&vm, "f1", 0), "fallback:FUNC");
-    assert_eq!(jbc_ops_of(&vm, "f2", 0), "fallback:TRY");
-    assert_eq!(jbc_ops_of(&vm, "f3", 0), "fallback:REST_PARAM");
-    assert_eq!(jbc_ops_of(&vm, "f4", 0), "fallback:ARRAY");
+    let vm = jst_bc("function f1() { return function () {}; } function f2() { try { } catch (e) { } } function f3(...r) { } function f4() { return [1]; } function f5() { eval('1'); } function f6() { return a?.b; } function f7() { return 1; } function f8() { return `a${1}`; } function f9() { return [...f7]; }");
+    assert!(jbc_ops_of(&vm, "f1", 0) != "fallback:FUNC");   // J4b: closures compile
+    assert_eq!(jbc_ops_of(&vm, "f2", 0), "goto put_loc ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "f3", 0), "rest put_loc ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "f4", 0), "new_array push_i32 array_push ret ret_undef");
     assert_eq!(jbc_ops_of(&vm, "f5", 0), "fallback:BYNAME");
     assert_eq!(jbc_ops_of(&vm, "f6", 0), "fallback:CHAIN");
     assert_eq!(jbc_ops_of(&vm, "f7", 0), "push_i32 ret ret_undef");
-    assert_eq!(vm.jbc.fb_hist[JS_A_FUNC], 1);
+    assert_eq!(jbc_ops_of(&vm, "f8", 0), "fallback:TEMPLATE");
+    assert_eq!(jbc_ops_of(&vm, "f9", 0), "fallback:SPREAD");
     assert_eq!(jbc_ops_of(&vm, "", 0), "fallback:BYNAME");
+    assert_eq!(vm.jbc.fb_hist[JS_A_FUNC], 0);
+    assert_eq!(vm.jbc.fb_hist[JS_A_TRY], 0);
     assert_eq!(vm.jbc.fb_hist[JG_BYNAME], 2);   // f5 and the script root that contains it
-    let c = jbc_compile_counts(&vm);
-    assert_eq!(c[0], 1 + 7 + 1);   // root, f1..f7 and the function expression inside f1
-    assert_eq!(c[2], 7);   // root, f1..f6; the empty inner function compiled
+}
+fn jst_bc_count(ops: &String, op: &str) -> i32 {
+    let mut n = 0;
+    for w in ops.split(" ") { if w == op { n += 1; } }
+    return n;
+}
+#[test]
+fn jst_bc_try_catch_finally() {
+    let vm = jst_bc("function tf(a) { try { a(); } catch (e) { return e; } finally { a = 1; } return 2; } function tc(a) { try { a(); } catch { } } function tn(a) { try { a(); } finally { a = 2; } }");
+    // finally is inlined on the normal path, in the catch return path and in the rethrow path
+    assert_eq!(jbc_ops_of(&vm, "tf", 0), "get_arg put_loc get_loc call drop push_i32 put_loc goto put_loc get_loc put_loc push_i32 put_loc get_loc ret push_i32 put_loc goto put_loc push_i32 put_loc get_loc throw push_i32 ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "tc", 0), "get_arg put_loc get_loc call drop goto drop ret_undef");
+    let fs = jst_sc_fs(&vm, "tf");
+    let fb = vm.jbc.fs_fb[fs];
+    assert_eq!(vm.jbc.fb_ex_len[fb], 3);
+    assert_eq!(vm.jbc.fb_nlocals[fb], 4);   // a, e, return temp, rethrow temp
+    let tn = vm.jbc.fb_ex_len[vm.jbc.fs_fb[jst_sc_fs(&vm, "tn")]];
+    assert_eq!(tn, 1);
+}
+#[test]
+fn jst_bc_jump_through_finally() {
+    let vm = jst_bc("function bf(n) { for (var i = 0; i < n; i++) { try { if (i) break; else continue; } finally { n--; } } } function rf(a) { try { return a; } finally { a = 0; } }");
+    // break and continue each inline the finally (get_loc n dec put_loc) before the jump
+    let b = jbc_ops_of(&vm, "bf", 0);
+    assert_eq!(jst_bc_count(&b, "dec"), 4);   // normal path, break, continue, rethrow
+    // return value goes to a temp, finally runs, then the temp is returned
+    assert_eq!(jbc_ops_of(&vm, "rf", 0), "get_arg put_loc get_loc put_loc push_i32 put_loc get_loc ret push_i32 put_loc goto put_loc push_i32 put_loc get_loc throw ret_undef");
+}
+#[test]
+fn jst_bc_switch_and_label() {
+    let vm = jst_bc("function sw(x) { switch (x) { case 1: return 'a'; default: return 'b'; } } function sf(x) { switch (x) { case 1: case 2: x++; case 3: x--; break; } return x; } function lb(n) { o: for (var i = 0; i < n; i++) { for (;;) { continue o; } } } function lk(n) { a: { if (n) break a; n = 1; } return n; } function st(x) { switch (x) { case 0: y; case 1: let y = 1; } }");
+    assert_eq!(jbc_ops_of(&vm, "sw", 0), "get_arg put_loc get_loc put_loc get_loc push_i32 seq if_true goto push_const ret push_const ret ret_undef");
+    let s = jbc_ops_of(&vm, "sf", 0);
+    assert_eq!(jst_bc_count(&s, "seq"), 3);   // one strict test per case
+    assert_eq!(jbc_ops_of(&vm, "lb", 0), "get_arg put_loc push_i32 put_loc get_loc get_loc lt if_false goto goto get_loc inc put_loc goto ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "lk", 0), "get_arg put_loc get_loc if_false goto push_i32 put_loc get_loc ret ret_undef");
+    // `let` in a case body lives in the switch scope: uninitialised on entry
+    assert!(jbc_ops_of(&vm, "st", 0).contains("set_uninit_loc"));
+}
+#[test]
+fn jst_bc_closure_object_array_regexp_rest() {
+    let vm = jst_bc("function cl(x) { return function () { return x; }; } function ob(a) { return { p: 1, [a]: 2, get g() { return 1; } }; } function ar(a) { return [1, , a]; } function rg() { return /a+/g; } function rs(a, ...r) { return r; } function fl(n) { var f = []; for (let i = 0; i < n; i++) f.push(() => i); return f; }");
+    assert_eq!(jbc_ops_of(&vm, "cl", 0), "new_cell get_arg put_cell closure ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "ob", 0), "get_arg put_loc new_object push_i32 define_field get_loc push_i32 define_elem closure define_getter ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "ar", 0), "get_arg put_loc new_array push_i32 array_push array_hole get_loc array_push ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "rg", 0), "push_const push_const regexp ret ret_undef");
+    assert_eq!(jbc_ops_of(&vm, "rs", 0), "get_arg put_loc rest put_loc get_loc ret ret_undef");
+    // per-iteration binding: the captured `let i` gets a fresh cell copy before the update
+    assert_eq!(jbc_ops_of(&vm, "fl", 0), "get_arg put_loc new_array put_loc new_cell_tdz push_i32 put_cell get_cell get_loc lt if_false get_loc get_field2 closure call_method drop copy_cell get_cell inc put_cell goto get_loc ret ret_undef");
+    let d = jbc_dis_fb(&vm, vm.jbc.fs_fb[jst_sc_fs(&vm, "cl")]);
+    assert_eq!(d[3], "  0009: closure fn#2 (anon) ncap=1 cell0");
+}
+#[test]
+fn jst_bc_stack_check_exception_path() {
+    let vm = jst_bc("function tf(a) { try { a(); } catch (e) { return e; } return 2; }");
+    let fb = vm.jbc.fs_fb[jst_sc_fs(&vm, "tf")];
+    assert!(fb >= 0);
+    let cb = vm.jbc.fb_code_base[fb];
+    let mut code: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < vm.jbc.fb_code_len[fb] { code.push(vm.jbc.code[cb + i]); i += 1; }
+    let eb = vm.jbc.fb_ex_base[fb];
+    assert_eq!(vm.jbc.fb_ex_len[fb], 1);
+    let s0 = vec![vm.jbc.fb_ex_start[eb]]; let e0 = vec![vm.jbc.fb_ex_end[eb]];
+    let h0 = vec![vm.jbc.fb_ex_handler[eb]]; let d0 = vec![0];
+    assert!(jbc_stack_check_ex(&vm, &code, &s0, &e0, &h0, &d0) >= 0);
+    let n = code.len();
+    let bad_h = vec![n + 5];
+    assert_eq!(jbc_stack_check_ex(&vm, &code, &s0, &e0, &bad_h, &d0), -1);   // handler outside the code
+    let bad_e = vec![n + 1];
+    assert_eq!(jbc_stack_check_ex(&vm, &code, &s0, &bad_e, &h0, &d0), -1);   // range outside the code
+    let neg = vec![-1];
+    assert_eq!(jbc_stack_check_ex(&vm, &code, &s0, &e0, &h0, &neg), -1);   // negative depth
+    let deep = vec![3];
+    assert_eq!(jbc_stack_check_ex(&vm, &code, &s0, &e0, &h0, &deep), -1);   // the try range is reached at depth 0 < 3
 }
 #[test]
 fn jst_bc_stack_size_and_dump() {
