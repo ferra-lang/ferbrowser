@@ -34,7 +34,7 @@ pub fn js_env_lookup(vm: &mut JsVm, env: i32, name: i32) -> i32 {
             if js_has(&mut *vm, obj, name) {
                 return e;
             }
-        } else if js_prop_find(&*vm, obj, name) >= 0 {
+        } else if js_prop_find(&mut *vm, obj, name) >= 0 {
             return e;
         }
         e = vm.en_parent[e];
@@ -54,7 +54,7 @@ pub fn js_get_var(vm: &mut JsVm, env: i32, name: i32) -> JsVal {
         return js_undef();
     }
     let obj = vm.en_obj[e];
-    let p = js_prop_find(&*vm, obj, name);
+    let p = js_prop_find(&mut *vm, obj, name);
     if p >= 0 && (vm.p_flags[p] & JS_P_TDZ) != 0 {
         let nm = js_str_of(&*vm, name);
         let mut buf: Vec<u8> = Vec::new();
@@ -83,7 +83,7 @@ pub fn js_set_var(vm: &mut JsVm, env: i32, name: i32, v: &JsVal, strict: bool) -
         return js_set(&mut *vm, g, name, v, false);
     }
     let obj = vm.en_obj[e];
-    let p = js_prop_find(&*vm, obj, name);
+    let p = js_prop_find(&mut *vm, obj, name);
     if p >= 0 {
         if (vm.p_flags[p] & JS_P_TDZ) != 0 {
             js_throw_ref(&mut *vm, "Cannot access binding before initialization");
@@ -173,7 +173,7 @@ pub fn js_var_env(vm: &mut JsVm, env: i32) -> i32 {
 pub fn js_declare_var(vm: &mut JsVm, env: i32, name: i32) {
     let ve = js_var_env(&mut *vm, env);
     let obj = vm.en_obj[ve];
-    let fp = js_prop_find(&*vm, obj, name);
+    let fp = js_prop_find(&mut *vm, obj, name);
     if fp < 0 || (vm.p_flags[fp] & JS_P_FNAME) != 0 {
         let undef = js_undef();
         let flags = if js_is_global_env(&*vm, ve) { JS_P_W | JS_P_E } else { JS_P_DEF };
@@ -182,7 +182,7 @@ pub fn js_declare_var(vm: &mut JsVm, env: i32, name: i32) {
 }
 pub fn js_declare_lexical(vm: &mut JsVm, env: i32, name: i32, is_const: bool) {
     let obj = vm.en_obj[env];
-    let fp = js_prop_find(&*vm, obj, name);
+    let fp = js_prop_find(&mut *vm, obj, name);
     // A named function expression's own-name binding (JS_P_FNAME) lives in the same env row set as params/locals; a declaration of the same name shadows it.
     if fp < 0 || (vm.p_flags[fp] & JS_P_FNAME) != 0 {
         let undef = js_undef();
@@ -193,7 +193,7 @@ pub fn js_declare_lexical(vm: &mut JsVm, env: i32, name: i32, is_const: bool) {
 }
 pub fn js_init_binding(vm: &mut JsVm, env: i32, name: i32, v: &JsVal) {
     let obj = vm.en_obj[env];
-    let p = js_prop_find(&*vm, obj, name);
+    let p = js_prop_find(&mut *vm, obj, name);
     if p >= 0 {
         vm.p_k[p] = v.k; vm.p_n[p] = v.n; vm.p_o[p] = v.o;
         vm.p_flags[p] = vm.p_flags[p] & (0 - 1 - JS_P_TDZ);
@@ -829,11 +829,11 @@ pub fn js_make_class(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
             let f = js_make_function(&mut *vm, vm.a_a[m], class_env, target, mname);
             vm.o_super[f] = super_ctor;
             if (flags & 2) != 0 {
-                let existing = js_prop_find(&*vm, target, mname);
+                let existing = js_prop_find(&mut *vm, target, mname);
                 let set_id = if existing >= 0 { vm.p_set[existing] } else { -1 };
                 js_prop_define_accessor(&mut *vm, target, mname, f, set_id, JS_P_C);
             } else if (flags & 4) != 0 {
-                let existing = js_prop_find(&*vm, target, mname);
+                let existing = js_prop_find(&mut *vm, target, mname);
                 let get_id = if existing >= 0 { vm.p_get[existing] } else { -1 };
                 js_prop_define_accessor(&mut *vm, target, mname, get_id, f, JS_P_C);
             } else {
@@ -880,6 +880,7 @@ pub fn js_eval_class_field(vm: &mut JsVm, member: i32, env: i32, this_v: &JsVal,
 
 // ---- calls ---------------------------------------------------------
 pub fn js_call(vm: &mut JsVm, f: &JsVal, this_v: &JsVal, base: i32, argc: i32, new_target: i32) -> JsVal {
+    if vm.prof_on && vm.prof_depth == 0 { return js_prof_call(&mut *vm, f, this_v, base, argc, new_target); }
     if vm.flow == JS_F_THROW { return js_undef(); }
     if f.k != 5 {
         let s = js_describe(&mut *vm, f);
@@ -1126,7 +1127,7 @@ pub fn js_bind_params(vm: &mut JsVm, params: i32, env: i32, base: i32, argc: i32
         let av = js_objv(args_obj);
         let an = js_intern(&mut *vm, "arguments");
         let env_obj = vm.en_obj[env];
-        if js_prop_find(&*vm, env_obj, an) < 0 {
+        if js_prop_find(&mut *vm, env_obj, an) < 0 {
             js_prop_define(&mut *vm, env_obj, an, &av, JS_P_DEF);
         }
     }
@@ -1466,6 +1467,7 @@ pub fn js_exec_stmt(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
     js_step(&mut *vm);
     if vm.flow == JS_F_THROW { return js_undef(); }
     let kind = vm.a_kind[node];
+    if vm.prof_on { vm.prof_kind[kind] = vm.prof_kind[kind] + 1; }
     if kind == JS_A_EMPTY || kind == JS_A_FUNCDECL ||
        kind == JS_A_IMPORT {
         return js_undef();
@@ -1953,6 +1955,7 @@ pub fn js_eval(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
     js_step(&mut *vm);
     if vm.flow == JS_F_THROW { return js_undef(); }
     let kind = vm.a_kind[node];
+    if vm.prof_on { vm.prof_kind[kind] = vm.prof_kind[kind] + 1; }
     if kind == JS_A_NUM {
         if vm.a_flags[node] == 1 { return JsVal { k: 7, n: 0.0, o: vm.a_str[node] }; }
         return js_num(vm.a_num[node]);
@@ -2041,11 +2044,11 @@ pub fn js_eval(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
                     // Method / getter / setter.
                     let f = js_make_function(&mut *vm, vm.a_b[e], env, obj, name);
                     if (flags & 2) != 0 {
-                        let existing = js_prop_find(&*vm, obj, name);
+                        let existing = js_prop_find(&mut *vm, obj, name);
                         let set_id = if existing >= 0 { vm.p_set[existing] } else { -1 };
                         js_prop_define_accessor(&mut *vm, obj, name, f, set_id, JS_P_C | JS_P_E);
                     } else if (flags & 4) != 0 {
-                        let existing = js_prop_find(&*vm, obj, name);
+                        let existing = js_prop_find(&mut *vm, obj, name);
                         let get_id = if existing >= 0 { vm.p_get[existing] } else { -1 };
                         js_prop_define_accessor(&mut *vm, obj, name, get_id, f, JS_P_C | JS_P_E);
                     } else {
@@ -2819,6 +2822,7 @@ pub fn js_apply_binary_values(vm: &mut JsVm, op: i32, a: &JsVal, b: &JsVal) -> J
 }
 // Parse + run code in env (script, eval, Function constructor).
 pub fn js_eval_code(vm: &mut JsVm, src: &str, env: i32, direct: bool) -> JsVal {
+    if vm.prof_on && vm.prof_depth == 0 { return js_prof_script(&mut *vm, src, env, direct); }
     let mut p = js_parser_new(src.clone());
     if !direct && env == vm.global_env && src.len() > 8192 { p.lazy = 1; }
     if js_env_strict(&mut *vm, env) {

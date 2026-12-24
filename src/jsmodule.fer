@@ -1074,7 +1074,7 @@ pub fn js_module_instantiate_one(vm: &mut JsVm, mod_idx: i32) -> bool {
                  vm.a_kind[vm.a_a[s]] == JS_A_CLASSDECL);
             if needs_default {
                 let local = js_intern(&mut *vm, "*default*");
-                if js_prop_find(&*vm, env_obj, local) < 0 {
+                if js_prop_find(&mut *vm, env_obj, local) < 0 {
                     js_declare_lexical(&mut *vm, env, local, true);
                 }
             }

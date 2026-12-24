@@ -26,6 +26,7 @@ pub struct JsResult {
 pub fn js_new() -> JsVm {
     let mut vm = js_vm_new();
     js_install_builtins(&mut vm);
+    js_prof_env(&mut vm);
     return vm;
 }
 // Run a script in the global scope, then drain microtasks.
@@ -149,4 +150,149 @@ pub fn js_host_dispatch(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc:
     let msg = byt_to_string(&buf);
     js_throw_type(&mut *vm, &msg);
     return js_undef();
+}
+
+// ---- J0 profiler (FERB_JSPROF=1) -----------------------------
+// Off by default: every hook is `if vm.prof_on`, no output and no
+// behaviour change when off. Ferra core has no env access, so
+// js_new reads FERB_JSPROF through net_env (/proc/self/environ,
+// Linux build); other hosts call js_prof_set(&mut vm, true).
+// ponytail: Windows shell cannot read the env var from the core;
+// add a js_prof_set call next to win_env_w in the shell if needed.
+// Counters: runs per a_kind (js_exec_stmt/js_eval entries), calls
+// and rows walked in js_prop_find, calls to js_index_name, wall
+// time inside those two (timer-pair overhead is calibrated and
+// subtracted). One `ferbrowser: jsprof ...` line per outermost
+// script (js_eval_code) or callback (js_call, only if >= 1 ms).
+pub fn js_prof_set(vm: &mut JsVm, on: bool) {
+    if !on { vm.prof_on = false; return; }
+    if vm.prof_on { return; }
+    let mut kinds: Vec<i64> = Vec::new();
+    let mut snap: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < 64 { kinds.push(0 as i64); i += 1; }
+    i = 0;
+    while i < 72 { snap.push(0 as i64); i += 1; }
+    vm.prof_kind = kinds;
+    vm.prof_snap = snap;
+    let mut sum: i64 = 0;
+    i = 0;
+    while i < 2000 {
+        let a = std::time::monotonic_nanos();
+        let b = std::time::monotonic_nanos();
+        sum += b - a;
+        i += 1;
+    }
+    vm.prof_ovh_ns = sum / 2000;
+    vm.prof_on = true;
+}
+pub fn js_prof_env(vm: &mut JsVm) {
+    if net_env("FERB_JSPROF") == "1" { js_prof_set(&mut *vm, true); }
+}
+pub fn js_prof_find(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
+    let t0 = std::time::monotonic_nanos();
+    let mut p = vm.o_first_prop[obj];
+    let mut walk: i64 = 0;
+    let mut hit: i32 = -1;
+    while p >= 0 {
+        walk += 1;
+        if vm.p_name[p] == name { hit = p; p = -1; } else { p = vm.p_next[p]; }
+    }
+    vm.prof_find_n += 1;
+    vm.prof_find_walk += walk;
+    vm.prof_find_ns += std::time::monotonic_nanos() - t0;
+    return hit;
+}
+pub fn js_prof_index(vm: &mut JsVm, idx: i32) -> i32 {
+    let t0 = std::time::monotonic_nanos();
+    let s = format!("{}", idx);
+    let id = js_intern(&mut *vm, &s);
+    vm.prof_idx_n += 1;
+    vm.prof_idx_ns += std::time::monotonic_nanos() - t0;
+    return id;
+}
+pub fn js_prof_begin(vm: &mut JsVm) {
+    vm.prof_depth += 1;
+    if vm.prof_depth != 1 { return; }
+    vm.prof_t0 = std::time::monotonic_nanos();
+    vm.prof_snap[2] = vm.steps;
+    vm.prof_snap[3] = vm.prof_find_n;
+    vm.prof_snap[4] = vm.prof_find_walk;
+    vm.prof_snap[5] = vm.prof_find_ns;
+    vm.prof_snap[6] = vm.prof_idx_n;
+    vm.prof_snap[7] = vm.prof_idx_ns;
+    let mut i = 0;
+    while i < 64 { vm.prof_snap[8 + i] = vm.prof_kind[i]; i += 1; }
+}
+// "12345678 ns" -> "12.345"
+pub fn js_prof_ms(ns: i64) -> String {
+    let us = if ns < 0 { 0 as i64 } else { ns / 1000 };
+    let rem = us % 1000;
+    let mut r = format!("{}.", us / 1000);
+    if rem < 100 { r = format!("{}0", r); }
+    if rem < 10 { r = format!("{}0", r); }
+    return format!("{}{}", r, rem);
+}
+pub fn js_prof_kind_name(k: i32) -> String {
+    let names = "_ NUM STR BOOL NULL UNDEF IDENT THIS ARRAY OBJECT PROP FUNC PARAM CALL NEW MEMBER UNARY BINARY ASSIGN COND SEQ TEMPLATE TPART TAGGED REGEX SPREAD AWAIT YIELD CLASS CMEMBER BLOCK EXPRSTMT VARDECL DECLARATOR IF WHILE DOWHILE FOR FORIN RETURN BREAK CONTINUE THROW TRY SWITCH CASE LABEL FUNCDECL CLASSDECL WITH EMPTY PAT_IDENT PAT_ARRAY PAT_OBJECT PAT_PROP PAT_DEFAULT SUPER_CALL IMPORT_META CHAIN IMPORT_CALL IMPORT EXPORT MODSPEC";
+    let mut idx = 0;
+    let mut start = 0;
+    let mut i = 0;
+    while i <= names.len() {
+        if i == names.len() || (names[i] as i32) == 32 {
+            if idx == k { return byt_substr(names, start, i); }
+            idx += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return format!("K{}", k);
+}
+pub fn js_prof_end(vm: &mut JsVm, label: &str, len: i32) {
+    vm.prof_depth -= 1;
+    if vm.prof_depth != 0 { return; }
+    let dt = std::time::monotonic_nanos() - vm.prof_t0;
+    let steps = vm.steps - vm.prof_snap[2];
+    if label == "call" && dt < 1000000 { return; }
+    vm.prof_snap[0] += dt;
+    vm.prof_snap[1] += 1;
+    let fn_ = vm.prof_find_n - vm.prof_snap[3];
+    let fw = vm.prof_find_walk - vm.prof_snap[4];
+    let fns = vm.prof_find_ns - vm.prof_snap[5] - fn_ * vm.prof_ovh_ns;
+    let inn = vm.prof_idx_n - vm.prof_snap[6];
+    let ins = vm.prof_idx_ns - vm.prof_snap[7] - inn * vm.prof_ovh_ns;
+    let mut top = String::from("");
+    let mut used: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < 64 { used.push(false); i += 1; }
+    let mut r = 0;
+    while r < 10 {
+        let mut best = -1;
+        let mut bn: i64 = 0;
+        i = 0;
+        while i < 64 {
+            let d = vm.prof_kind[i] - vm.prof_snap[8 + i];
+            if !used[i] && d > bn { bn = d; best = i; }
+            i += 1;
+        }
+        if best < 0 { r = 10; } else {
+            used[best] = true;
+            if top.len() > 0 { top = format!("{},", top); }
+            top = format!("{}{}:{}", top, js_prof_kind_name(best), bn);
+            r += 1;
+        }
+    }
+    println!("ferbrowser: jsprof {} len={} ms={} steps={} find={} walk={} find_ms={} idx={} idx_ms={} cum_ms={} cum_n={} top={}", label, len, js_prof_ms(dt), steps, fn_, fw, js_prof_ms(fns), inn, js_prof_ms(ins), js_prof_ms(vm.prof_snap[0]), vm.prof_snap[1], top);
+}
+pub fn js_prof_script(vm: &mut JsVm, src: &str, env: i32, direct: bool) -> JsVal {
+    js_prof_begin(&mut *vm);
+    let r = js_eval_code(&mut *vm, src, env, direct);
+    js_prof_end(&mut *vm, "script", src.len());
+    return r;
+}
+pub fn js_prof_call(vm: &mut JsVm, f: &JsVal, this_v: &JsVal, base: i32, argc: i32, new_target: i32) -> JsVal {
+    js_prof_begin(&mut *vm);
+    let r = js_call(&mut *vm, f, this_v, base, argc, new_target);
+    js_prof_end(&mut *vm, "call", 0);
+    return r;
 }

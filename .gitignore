@@ -2,3 +2,6 @@
 examples/*/target
 
 tests/pages/*.exe
+tests/js-bench/*.exe
+tests/js-bench/runner/target/
+tests/js-bench/runner/ferra.lock
