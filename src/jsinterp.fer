@@ -880,7 +880,9 @@ pub fn js_eval_class_field(vm: &mut JsVm, member: i32, env: i32, this_v: &JsVal,
 
 // ---- calls ---------------------------------------------------------
 pub fn js_call(vm: &mut JsVm, f: &JsVal, this_v: &JsVal, base: i32, argc: i32, new_target: i32) -> JsVal {
-    if vm.prof_on && vm.prof_depth == 0 { return js_prof_call(&mut *vm, f, this_v, base, argc, new_target); }
+    if vm.prof_on {
+        if vm.prof_skip { vm.prof_skip = false; } else { return js_prof_call(&mut *vm, f, this_v, base, argc, new_target); }
+    }
     if vm.flow == JS_F_THROW { return js_undef(); }
     if f.k != 5 {
         let s = js_describe(&mut *vm, f);
@@ -2822,13 +2824,25 @@ pub fn js_apply_binary_values(vm: &mut JsVm, op: i32, a: &JsVal, b: &JsVal) -> J
 }
 // Parse + run code in env (script, eval, Function constructor).
 pub fn js_eval_code(vm: &mut JsVm, src: &str, env: i32, direct: bool) -> JsVal {
+    if vm.prof_on && vm.prof_depth > 0 {
+        let saved = js_prof_nest_begin(&mut *vm);
+        let t0 = std::time::monotonic_nanos();
+        let r = js_eval_code_run(&mut *vm, src, env, direct);
+        js_prof_nest_end(&mut *vm, saved, t0);
+        return r;
+    }
+    return js_eval_code_run(&mut *vm, src, env, direct);
+}
+pub fn js_eval_code_run(vm: &mut JsVm, src: &str, env: i32, direct: bool) -> JsVal {
     if vm.prof_on && vm.prof_depth == 0 { return js_prof_script(&mut *vm, src, env, direct); }
     let mut p = js_parser_new(src.clone());
     if !direct && env == vm.global_env && src.len() > 8192 { p.lazy = 1; }
     if js_env_strict(&mut *vm, env) {
         p.strict = 1;
     }
+    let pt0 = if vm.prof_on { std::time::monotonic_nanos() } else { 0 as i64 };
     let first = jsp_parse_script(&mut *vm, &mut p);
+    if vm.prof_on { js_prof_parse_add(&mut *vm, std::time::monotonic_nanos() - pt0); }
     if p.error.len() > 0 {
         let msg = p.error.clone();
         // Strip "SyntaxError: " prefix for the error object.

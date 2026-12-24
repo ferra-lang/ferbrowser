@@ -286,6 +286,12 @@ pub struct JsVm {
     prof_ovh_ns: i64,      // calibrated cost of one timer pair
     prof_depth: i32, prof_t0: i64,
     prof_snap: Vec<i64>,   // counters at script start (n_scripts, ns, steps, find_n, walk, find_ns, idx_n, idx_ns)
+    // J0b: time per native. Index = (o_name+1)*4 + cls (cls 0 = builtin, 1..3 = host id 1..3);
+    // self time = call time minus time of nested js_call. *_sub_ns = lookup/parse/gc time spent while a native is on top.
+    prof_skip: bool, prof_cur_nat: bool, prof_stk: Vec<i64>,
+    prof_nat_n: Vec<i64>, prof_nat_ns: Vec<i64>, prof_nat_touch: Vec<i32>,
+    prof_nat_name: Vec<i32>, prof_nat_sub_ns: i64, prof_parse_ns: i64, prof_gc_ns: i64,
+    prof_all_ns: i64, prof_r_find_ns: i64, prof_r_idx_ns: i64, prof_fetch_ns: i64,
     deadline_page_ns: i64, // 0 = none; page-wide ceiling over the per-script caps
     script_cap_ns: i64, // per-script wall-clock cap (web_exec_traced)
     alloc_since_gc: i32,
@@ -566,6 +572,7 @@ pub fn js_vm_new() -> JsVm {
         arg_n: arg_n,
         strings: strings, intern: intern, console_buf: console_buf, load_fired_ms: load_fired_ms,
         prof_on: false, prof_kind: Vec::new(), prof_find_n: 0, prof_find_walk: 0, prof_find_ns: 0, prof_idx_n: 0, prof_idx_ns: 0, prof_ovh_ns: 0, prof_depth: 0, prof_t0: 0, prof_snap: Vec::new(),
+        prof_skip: false, prof_cur_nat: false, prof_stk: Vec::new(), prof_nat_n: Vec::new(), prof_nat_ns: Vec::new(), prof_nat_touch: Vec::new(), prof_nat_name: Vec::new(), prof_nat_sub_ns: 0, prof_parse_ns: 0, prof_gc_ns: 0, prof_all_ns: 0, prof_r_find_ns: 0, prof_r_idx_ns: 0, prof_fetch_ns: 0,
         flow: 0, comp_k: 0, comp_n: 0.0, steps: 0, rng_state: 0, step_limit: 200000000, deadline_ns: 0, deadline_page_ns: 0, script_cap_ns: 0,
         parse_error: String::from(""), last_result_k: 0, last_result_n: 0.0,
         console_print: false,
@@ -2035,6 +2042,16 @@ pub fn js_describe(vm: &mut JsVm, v: &JsVal) -> String {
 // stack, root env stack, completion value, microtask queue,
 // last result. Marking is iterative (explicit work stack).
 pub fn js_collect(vm: &mut JsVm) {
+    if vm.prof_on {
+        let t0 = std::time::monotonic_nanos();
+        js_collect_run(&mut *vm);
+        let dt = std::time::monotonic_nanos() - t0;
+        js_prof_gc_add(&mut *vm, dt);
+        return;
+    }
+    js_collect_run(&mut *vm);
+}
+pub fn js_collect_run(vm: &mut JsVm) {
     let mut i = 0;
     while i < vm.o_mark.len() { vm.o_mark[i] = 0; i += 1; }
     i = 0;
