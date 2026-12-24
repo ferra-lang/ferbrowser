@@ -969,7 +969,8 @@ pub fn js_call(vm: &mut JsVm, f: &JsVal, this_v: &JsVal, base: i32, argc: i32, n
         return js_undef();
     }
     vm.call_depth += 1;
-    let r = js_call_user(&mut *vm, f.o, this_v, base, argc, new_target);
+    let bcrow = if vm.use_bc { jvm_row(&mut *vm, f.o) } else { -1 };
+    let r = if bcrow >= 0 { jvm_call(&mut *vm, f.o, this_v, base, argc, new_target) } else { js_call_user(&mut *vm, f.o, this_v, base, argc, new_target) };
     vm.call_depth -= 1;
     if (vm.o_flags[f.o] & 64) != 0 && new_target < 0 {
         // Async function: wrap completion in a promise.
@@ -2853,6 +2854,7 @@ pub fn js_eval_code_run(vm: &mut JsVm, src: &str, env: i32, direct: bool) -> JsV
         return js_undef();
     }
     let strict_script = js_script_is_strict(&mut *vm, first);
+    if vm.use_bc && !direct && env == vm.global_env { let _root = jbc_analyze_script(&mut *vm, first, strict_script, false); }
     if strict_script {
         vm.strict_depth += 1;
     }

@@ -101,6 +101,12 @@ fn jg_opname(g: &mut JbcGen, op: i32, name: i32) {
     jg_op32(&mut *g, op, k);
 }
 
+// Name inference (tree-walker js_name_infer): an anonymous function literal bound to an identifier takes its name.
+// ponytail: only function literals; the tree-walker also names any other unnamed function value (e.g. `var f = g` with g anonymous).
+fn jg_name_infer(g: &mut JbcGen, vm: &JsVm, v: i32, name: i32) {
+    if v >= 0 && name >= 0 && vm.a_kind[v] == JS_A_FUNC { jg_opname(&mut *g, JOP_SET_FN_NAME, name); }
+}
+
 // ---- identifiers -----------------------------------------------------------------------
 fn jg_rf(vm: &JsVm, node: i32) -> i32 {
     if node < 0 || node >= vm.jbc.rf_of.len() { return -1; }
@@ -273,6 +279,7 @@ fn jg_assign(g: &mut JbcGen, vm: &JsVm, n: i32, keep: bool) {
     if tk == JS_A_IDENT {
         if op == 0 {
             jg_expr(&mut *g, vm, v);
+            jg_name_infer(&mut *g, vm, v, vm.a_str[t]);
             if keep { jg_op(&mut *g, JOP_DUP); }
             jg_ref_put(&mut *g, vm, t, false);
         } else if !logical {
@@ -637,7 +644,7 @@ fn jg_vardecl(g: &mut JbcGen, vm: &JsVm, n: i32) {
         let pat = vm.a_a[d];
         let init = vm.a_b[d];
         if pat < 0 || vm.a_kind[pat] != JS_A_PAT_IDENT { jg_fail(&mut *g, if pat >= 0 { vm.a_kind[pat] } else { JS_A_DECLARATOR }, pat); return; }
-        if init >= 0 { jg_expr(&mut *g, vm, init); }
+        if init >= 0 { jg_expr(&mut *g, vm, init); jg_name_infer(&mut *g, vm, init, vm.a_str[pat]); }
         else if lex { jg_op(&mut *g, JOP_PUSH_UNDEF); }
         if init >= 0 || lex { jg_ref_put(&mut *g, vm, pat, lex); }
         d = vm.a_next[d];

@@ -113,6 +113,7 @@ mod jsinterp;
 mod jsbc;
 mod jsop;
 mod jsbcgen;
+mod jsvm;
 mod jsbuiltins;
 mod jsbuiltin2;
 mod jsbuiltin3;

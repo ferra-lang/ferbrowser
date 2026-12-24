@@ -420,3 +420,13 @@ pub fn js_prof_call(vm: &mut JsVm, f: &JsVal, this_v: &JsVal, base: i32, argc: i
     js_prof_end(&mut *vm, "call", 0);
     return r;
 }
+
+// J6: bytecode VM switch (default off until J9) and call counters (functions run by the VM vs the tree-walker).
+pub fn js_set_use_bc(vm: &mut JsVm, on: bool) { vm.use_bc = on; }
+// which: 0 calls entered into the VM from native code, 1 calls the VM made out to the tree-walker, 2 function objects run by the VM, 3 function objects that fell back
+pub fn js_bc_n(vm: &JsVm, which: i32) -> i32 {
+    if which == 0 { return vm.vm_calls_bc; }
+    if which == 1 { return vm.vm_calls_tw; }
+    return if which == 2 { vm.vm_fn_bc } else { vm.vm_fn_tw };
+}
+pub fn js_bc_counts(vm: &JsVm) -> String { return format!("vm_entries={} calls_to_tree={} fn_objs_vm={} fn_objs_fallback={}", vm.vm_calls_bc, vm.vm_calls_tw, vm.vm_fn_bc, vm.vm_fn_tw); }

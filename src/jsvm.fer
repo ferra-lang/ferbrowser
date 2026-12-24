@@ -1,0 +1,909 @@
+// jsvm — J6: bytecode interpreter for the functions jsbcgen compiles (see docs/PLAN.md "J6", tests/js-suite/BASELINE.md §12.4).
+//
+// Frames live on one value stack (vs_k/vs_n/vs_o, a GC root up to vm.vs_top): [args | locals | cells | operands]. A VM->VM call does
+// not recurse natively: the caller's scalars are saved as a row of the fr_* columns, so 10^4 deep JS recursion costs rows, not Ferra stack.
+// A call out to a native / non-bytecode function goes through js_call (which may enter the VM again: native boundary).
+// Exceptions travel as vm.flow == JS_F_THROW (like the tree-walker); after each instruction the loop looks for a handler row.
+//
+// Cells (captured bindings) are plain objects with ONE property named after the binding: a function that fell back to the tree-walker
+// gets an env chain whose env objects ARE those cell objects, so both engines read and write the same slot (BASELINE §12.4 #1).
+//
+// ponytail: the script root is NOT run here (its completion value is part of js_run's contract): only functions are. Root-level
+// define_gvar/init_gvar/get_gvar are implemented anyway.
+// ponytail: "x is not a function" names the VALUE (e.g. "undefined is not a function"), the tree-walker names the callee text (js_callee_text, needs the
+// call node; bytecode has none). Upgrade: codegen records a callee-text constant per call site (J6b).
+
+pub struct JvmTab {
+    vs_k: Vec<i32>, vs_n: Vec<f64>, vs_o: Vec<i32>,
+    fr_fn: Vec<i32>, fr_fb: Vec<i32>, fr_pc: Vec<i32>, fr_opc: Vec<i32>, fr_argbase: Vec<i32>, fr_argc: Vec<i32>, fr_base: Vec<i32>,
+    fr_tk: Vec<i32>, fr_tn: Vec<f64>, fr_to: Vec<i32>, fr_nt: Vec<i32>, fr_ret: Vec<i32>,
+    cn_base: Vec<i32>, cn_name: Vec<i32>, cn_flags: Vec<i32>,
+    fb_ok: Vec<i32>,    // per fb row: 0 unknown, 1 runs in the VM, 2 has an op the VM lacks
+}
+pub fn jvm_tab_new() -> JvmTab {
+    return JvmTab {
+        vs_k: Vec::new(), vs_n: Vec::new(), vs_o: Vec::new(),
+        fr_fn: Vec::new(), fr_fb: Vec::new(), fr_pc: Vec::new(), fr_opc: Vec::new(), fr_argbase: Vec::new(), fr_argc: Vec::new(), fr_base: Vec::new(),
+        fr_tk: Vec::new(), fr_tn: Vec::new(), fr_to: Vec::new(), fr_nt: Vec::new(), fr_ret: Vec::new(),
+        cn_base: Vec::new(), cn_name: Vec::new(), cn_flags: Vec::new(),
+        fb_ok: Vec::new(),
+    };
+}
+
+pub const JVM_MAX_FRAMES: i32 = 20000;
+
+struct JvmSt {
+    fb: i32, fnobj: i32, cb: i32, kb: i32, pc: i32, opc: i32, sp: i32,
+    argbase: i32, argc: i32, base: i32, cellbase: i32, opbase: i32, nt: i32, ret: i32,
+    tk: i32, tn: f64, to: i32, strict: bool, capb: i32,
+    entry: i32, done: i32, rk: i32, rn: f64, ro: i32, steps: i32,
+}
+
+// ---- value stack ---------------------------------------------------------------------------------
+fn jv_get(vm: &JsVm, i: i32) -> JsVal { return JsVal { k: vm.vx.vs_k[i], n: vm.vx.vs_n[i], o: vm.vx.vs_o[i] }; }
+fn jv_set(vm: &mut JsVm, i: i32, v: &JsVal) { vm.vx.vs_k[i] = v.k; vm.vx.vs_n[i] = v.n; vm.vx.vs_o[i] = v.o; }
+fn jv_setk(vm: &mut JsVm, i: i32, k: i32, n: f64, o: i32) { vm.vx.vs_k[i] = k; vm.vx.vs_n[i] = n; vm.vx.vs_o[i] = o; }
+fn jv_copy(vm: &mut JsVm, dst: i32, src: i32) {
+    vm.vx.vs_k[dst] = vm.vx.vs_k[src]; vm.vx.vs_n[dst] = vm.vx.vs_n[src]; vm.vx.vs_o[dst] = vm.vx.vs_o[src];
+}
+fn jv_push(vm: &mut JsVm, st: &mut JvmSt, v: &JsVal) { jv_set(&mut *vm, st.sp, v); st.sp += 1; }
+fn jv_pushk(vm: &mut JsVm, st: &mut JvmSt, k: i32, n: f64, o: i32) { jv_setk(&mut *vm, st.sp, k, n, o); st.sp += 1; }
+fn jv_ensure(vm: &mut JsVm, n: i32) {
+    while vm.vx.vs_k.len() < n { vm.vx.vs_k.push(0); vm.vx.vs_n.push(0.0); vm.vx.vs_o.push(-1); }
+}
+fn jv_swap(vm: &mut JsVm, i: i32, j: i32) {
+    let a = jv_get(&*vm, i); let b = jv_get(&*vm, j);
+    jv_set(&mut *vm, i, &b); jv_set(&mut *vm, j, &a);
+}
+
+// ---- frames --------------------------------------------------------------------------------------
+fn jvm_save(vm: &mut JsVm, st: &mut JvmSt) {
+    vm.vx.fr_fn.push(st.fnobj); vm.vx.fr_fb.push(st.fb); vm.vx.fr_pc.push(st.pc); vm.vx.fr_opc.push(st.opc);
+    vm.vx.fr_argbase.push(st.argbase); vm.vx.fr_argc.push(st.argc); vm.vx.fr_base.push(st.base);
+    vm.vx.fr_tk.push(st.tk); vm.vx.fr_tn.push(st.tn); vm.vx.fr_to.push(st.to); vm.vx.fr_nt.push(st.nt); vm.vx.fr_ret.push(st.ret);
+}
+fn jvm_setfb(vm: &mut JsVm, st: &mut JvmSt, fb: i32) {
+    st.fb = fb;
+    st.cb = vm.jbc.fb_code_base[fb] + 0; st.kb = vm.jbc.fb_consts_base[fb] + 0;
+    st.strict = (vm.jbc.fb_flags[fb] & JBC_FS_STRICT) != 0;
+    st.cellbase = st.base + vm.jbc.fb_nlocals[fb];
+    let cfs = vm.jbc.fb_fs[fb]; st.opbase = st.cellbase + vm.jbc.fs_ncell[cfs];
+    st.capb = vm.o_cap[st.fnobj] + 0;
+}
+// Pop the caller's scalars back (the callee frame is finished).
+fn jvm_restore(vm: &mut JsVm, st: &mut JvmSt) {
+    let n = vm.vx.fr_fn.len() - 1;
+    st.fnobj = vm.vx.fr_fn[n] + 0; st.pc = vm.vx.fr_pc[n] + 0; st.opc = vm.vx.fr_opc[n] + 0;
+    st.argbase = vm.vx.fr_argbase[n] + 0; st.argc = vm.vx.fr_argc[n] + 0; st.base = vm.vx.fr_base[n] + 0;
+    st.tk = vm.vx.fr_tk[n] + 0; st.tn = vm.vx.fr_tn[n] + 0.0; st.to = vm.vx.fr_to[n] + 0; st.nt = vm.vx.fr_nt[n] + 0; st.ret = vm.vx.fr_ret[n] + 0;
+    let fb = vm.vx.fr_fb[n];
+    vm.vx.fr_fn.truncate(n); vm.vx.fr_fb.truncate(n); vm.vx.fr_pc.truncate(n); vm.vx.fr_opc.truncate(n);
+    vm.vx.fr_argbase.truncate(n); vm.vx.fr_argc.truncate(n); vm.vx.fr_base.truncate(n);
+    vm.vx.fr_tk.truncate(n); vm.vx.fr_tn.truncate(n); vm.vx.fr_to.truncate(n); vm.vx.fr_nt.truncate(n); vm.vx.fr_ret.truncate(n);
+    st.fb = fb;
+    st.cb = vm.jbc.fb_code_base[fb] + 0; st.kb = vm.jbc.fb_consts_base[fb] + 0;
+    st.strict = (vm.jbc.fb_flags[fb] & JBC_FS_STRICT) != 0;
+    st.cellbase = st.base + vm.jbc.fb_nlocals[fb];
+    let cfs = vm.jbc.fb_fs[fb]; st.opbase = st.cellbase + vm.jbc.fs_ncell[cfs];
+    st.capb = vm.o_cap[st.fnobj] + 0;
+}
+// Start a frame for `fobj` (fb row `fb`) whose arguments already sit at vs[argbase .. argbase+argc).
+fn jvm_prep(vm: &mut JsVm, st: &mut JvmSt, fobj: i32, fb: i32, this_v: &JsVal, argbase: i32, argc: i32, nt: i32, ret: i32) {
+    st.fnobj = fobj; st.argbase = argbase; st.argc = argc; st.nt = nt; st.ret = ret;
+    st.base = argbase + argc;
+    jvm_setfb(&mut *vm, &mut *st, fb);
+    let fl = vm.o_flags[fobj];
+    let mut t = js_clone(this_v);
+    if (fl & 32) != 0 {
+        if (fl & 256) != 0 { t = JsVal { k: vm.o_box_k[fobj], n: vm.o_box_n[fobj], o: vm.o_box_o[fobj] }; }
+        else { let oe = vm.o_env[fobj]; t = js_this(&mut *vm, oe); }
+    } else if nt >= 0 && t.k != 5 {
+        let pr = js_get(&mut *vm, nt, vm.nm_prototype);
+        let proto = if pr.k == 5 { pr.o } else { vm.proto_object };
+        t = js_objv(js_obj_new(&mut *vm, JS_O_PLAIN, proto));
+    } else if !st.strict {
+        if t.k == 0 || t.k == 1 { let g = js_current_global_obj(&mut *vm); t = js_objv(g); }
+        else if t.k != 5 { t = js_box_primitive(&mut *vm, &t); }
+    }
+    st.tk = t.k; st.tn = t.n; st.to = t.o;
+    let need = st.opbase + vm.jbc.fb_stack_size[fb] + 8; jv_ensure(&mut *vm, need);
+    let mut i = st.base;
+    while i < st.opbase { jv_setk(&mut *vm, i, 0, 0.0, -1); i += 1; }
+    st.pc = 0; st.opc = 0; st.sp = st.opbase;
+}
+
+// ---- eligibility -----------------------------------------------------------------------------------
+// whitelist of the opcodes jvm_run implements: any other opcode (by-name variables 40..44; an undefined number; an opcode a
+// later stage adds before the VM learns it) makes the whole function fall back to the tree-walker instead of hitting "bad opcode".
+// ponytail: ranges mirror the jop_def table in jsop.fer; add a range here when the VM implements a new opcode (J6b).
+fn jvm_op_ok(op: i32) -> bool {
+    if op >= 0 && op <= 39 { return true; }
+    if op == JOP_DEFINE_GVAR || op == JOP_THROW_CONST { return true; }
+    if op >= JOP_GET_FIELD && op <= JOP_TO_PROPKEY2 { return true; }
+    if op >= JOP_NEG && op <= JOP_IS_UNDEF { return true; }
+    if op >= JOP_GOTO && op <= JOP_IF_TRUE { return true; }
+    if op >= JOP_CALL && op <= JOP_REST { return true; }
+    if op >= JOP_CLOSURE && op <= JOP_SET_FN_NAME { return true; }
+    return false;
+}
+pub fn jvm_scan(vm: &JsVm, fb: i32) -> bool {
+    let mut pc = vm.jbc.fb_code_base[fb];
+    let end = pc + vm.jbc.fb_code_len[fb];
+    while pc < end {
+        let op = vm.jbc.code[pc] as i32;
+        if !jvm_op_ok(op) { return false; }
+        let kind = vm.jbc.op_kind[op];
+        pc += 1 + (if kind <= 0 { 0 } else if kind == JOK_U16 { 2 } else { 4 });
+    }
+    return true;
+}
+fn jvm_ok_fb(vm: &mut JsVm, fb: i32) -> bool {
+    while vm.vx.fb_ok.len() <= fb { vm.vx.fb_ok.push(0); }
+    if vm.vx.fb_ok[fb] == 0 { vm.vx.fb_ok[fb] = if jvm_scan(&*vm, fb) { 1 } else { 2 }; }
+    return vm.vx.fb_ok[fb] == 1;
+}
+// fb row of function scope `fs` when the VM can run it, else -1
+fn jvm_fs_row(vm: &mut JsVm, fs: i32) -> i32 {
+    let fb = jbc_compile_fs(&mut *vm, fs);
+    if fb < 0 { return -1; }
+    if !jvm_ok_fb(&mut *vm, fb) { return -1; }
+    return fb;
+}
+// bytecode row of a function object made by the tree-walker or the VM; -1 = run it in the tree-walker
+// first classification of a function object counts it as a VM function or a tree-walker (fallback) one (js_bc_counts)
+pub fn jvm_row(vm: &mut JsVm, fobj: i32) -> i32 {
+    let first = vm.o_bc[fobj] == -1;
+    let r = jvm_row0(&mut *vm, fobj);
+    if first { if r >= 0 { vm.vm_fn_bc += 1; } else { vm.vm_fn_tw += 1; } }
+    return r;
+}
+fn jvm_row0(vm: &mut JsVm, fobj: i32) -> i32 {
+    let c = vm.o_bc[fobj];
+    if c >= 0 { return c; }
+    if c == -2 { return -1; }
+    vm.o_bc[fobj] = -2;
+    let node = vm.o_fn[fobj];
+    if node < 0 || node >= vm.jbc.fs_of.len() { return -1; }
+    let fs = vm.jbc.fs_of[node];
+    if fs < 0 || vm.jbc.fs_ncap[fs] != 0 { return -1; }
+    if (vm.o_flags[fobj] & (16 + 64 + 128)) != 0 { return -1; }
+    let mut p = vm.jbc.fs_parent[fs];
+    while p >= 0 {
+        // a script root is DYN/ANC as soon as any function below it uses eval/with, but its names are global (by name) in the VM anyway
+        if (vm.jbc.fs_flags[p] & (JBC_FS_ROOT + JBC_FS_MODULE + JBC_FS_EVAL + JBC_FS_WITH)) == JBC_FS_ROOT { break; }
+        if (vm.jbc.fs_flags[p] & (JBC_FS_DYN + JBC_FS_EVAL + JBC_FS_WITH + JBC_FS_ANC)) != 0 { return -1; }
+        p = vm.jbc.fs_parent[p];
+    }
+    let fb = jvm_fs_row(&mut *vm, fs);
+    if fb < 0 { return -1; }
+    vm.o_bc[fobj] = fb;
+    return fb;
+}
+
+// ---- cells -----------------------------------------------------------------------------------------
+fn jvm_cn_build(vm: &mut JsVm, fb: i32) {
+    while vm.vx.cn_base.len() <= fb { vm.vx.cn_base.push(-1); }
+    let fs = vm.jbc.fb_fs[fb];
+    let ncell = vm.jbc.fs_ncell[fs];
+    let base = vm.vx.cn_name.len();
+    let mut i = 0;
+    while i < ncell { vm.vx.cn_name.push(-1); vm.vx.cn_flags.push(0); i += 1; }
+    let mut b = vm.jbc.fs_bs_head[fs];
+    while b >= 0 {
+        let mut r = vm.jbc.bs_vr_head[b];
+        while r >= 0 {
+            let f = vm.jbc.vr_flags[r];
+            if (f & JBC_V_CAPTURED) != 0 && (f & JBC_V_DYN) == 0 {
+                let idx = vm.jbc.vr_idx[r];
+                if idx >= 0 && idx < ncell {
+                    vm.vx.cn_name[base + idx] = vm.jbc.vr_name[r];
+                    vm.vx.cn_flags[base + idx] = if (f & JBC_V_CONST) != 0 { JS_P_CONST } else { 0 };
+                }
+            }
+            r = vm.jbc.vr_next[r];
+        }
+        b = vm.jbc.bs_next[b];
+    }
+    vm.vx.cn_base[fb] = base;
+}
+fn jvm_cell_make(vm: &mut JsVm, name: i32, pflags: i32, v: &JsVal) -> i32 {
+    let c = js_obj_new(&mut *vm, JS_O_PLAIN, -1);
+    js_prop_define(&mut *vm, c, name, v, pflags);
+    return c;
+}
+fn jvm_cell_new(vm: &mut JsVm, st: &mut JvmSt, idx: i32, tdz: bool) {
+    if vm.vx.cn_base.len() <= st.fb || vm.vx.cn_base[st.fb] < 0 { jvm_cn_build(&mut *vm, st.fb); }
+    let at = vm.vx.cn_base[st.fb] + idx;
+    let mut fl = JS_P_W | JS_P_E | vm.vx.cn_flags[at];
+    if tdz { fl = fl | JS_P_TDZ; }
+    let u = js_undef();
+    let cnm = vm.vx.cn_name[at]; let c = jvm_cell_make(&mut *vm, cnm, fl, &u);
+    jv_setk(&mut *vm, st.cellbase + idx, 5, 0.0, c);
+}
+fn jvm_cell_throw_tdz(vm: &mut JsVm, name: i32) {
+    let nm = if name >= 0 { js_str_of(&*vm, name) } else { String::from("variable") };
+    let msg = format!("Cannot access '{}' before initialization", nm);
+    js_throw_ref(&mut *vm, &msg);
+}
+// 0 = fine, 1 = threw
+fn jvm_cell_get(vm: &mut JsVm, st: &mut JvmSt, cell: i32, chk: bool) {
+    let p = vm.o_first_prop[cell];
+    if chk && (vm.p_flags[p] & JS_P_TDZ) != 0 { let pn0 = vm.p_name[p]; jvm_cell_throw_tdz(&mut *vm, pn0); return; }
+    let (pk, pn, po) = (vm.p_k[p], vm.p_n[p], vm.p_o[p]); jv_pushk(&mut *vm, &mut *st, pk, pn, po);
+}
+fn jvm_cell_put(vm: &mut JsVm, cell: i32, v: &JsVal, chk: bool) {
+    let p = vm.o_first_prop[cell];
+    if chk && (vm.p_flags[p] & JS_P_TDZ) != 0 { let pn0 = vm.p_name[p]; jvm_cell_throw_tdz(&mut *vm, pn0); return; }
+    vm.p_k[p] = v.k; vm.p_n[p] = v.n; vm.p_o[p] = v.o;
+    vm.p_flags[p] = vm.p_flags[p] & (0 - 1 - JS_P_TDZ);
+}
+fn jvm_loc_name(vm: &JsVm, fb: i32, idx: i32) -> i32 {
+    let fs = vm.jbc.fb_fs[fb];
+    let mut b = vm.jbc.fs_bs_head[fs];
+    while b >= 0 {
+        let mut r = vm.jbc.bs_vr_head[b];
+        while r >= 0 {
+            if vm.jbc.vr_idx[r] == idx && (vm.jbc.vr_flags[r] & JBC_V_CAPTURED) == 0 { return vm.jbc.vr_name[r]; }
+            r = vm.jbc.vr_next[r];
+        }
+        b = vm.jbc.bs_next[b];
+    }
+    return -1;
+}
+fn jvm_cap_cell(vm: &mut JsVm, st: &mut JvmSt, idx: i32) -> i32 {
+    let v = js_get_idx(&mut *vm, st.capb, idx);
+    return v.o;
+}
+
+// ---- closures --------------------------------------------------------------------------------------
+fn jvm_closure(vm: &mut JsVm, st: &mut JvmSt, cfs: i32) {
+    let node = vm.jbc.fs_node[cfs];
+    let cfb = jvm_fs_row(&mut *vm, cfs);
+    let genv = if vm.decl_env >= 0 { vm.decl_env } else { vm.global_env };
+    // the chain of capture cells, in capture order
+    let ncap = vm.jbc.fs_ncap[cfs];
+    let mut cells: Vec<i32> = Vec::new();
+    let mut cp = vm.jbc.fs_cp_head[cfs];
+    while cp >= 0 {
+        let src = vm.jbc.cp_src[cp];
+        let cell = if vm.jbc.cp_src_kind[cp] == 0 { vm.vx.vs_o[st.cellbase + vm.jbc.vr_idx[src]] }
+                   else { let ci = vm.jbc.cp_idx[src]; jvm_cap_cell(&mut *vm, &mut *st, ci) };
+        cells.push(cell);
+        cp = vm.jbc.cp_next[cp];
+    }
+    let _ = ncap;
+    if cfb >= 0 {
+        let f = js_make_function(&mut *vm, node, genv, -1, -1);
+        vm.o_bc[f] = cfb; vm.vm_fn_bc += 1;
+        if cells.len() > 0 {
+            let arr = js_array_new(&mut *vm, 0);
+            let mut i = 0;
+            let mut cp2 = vm.jbc.fs_cp_head[cfs];
+            while i < cells.len() {
+                let cv = js_objv(cells[i]);
+                let ci2 = vm.jbc.cp_idx[cp2]; js_arr_def(&mut *vm, arr, ci2, &cv);
+                cp2 = vm.jbc.cp_next[cp2];
+                i += 1;
+            }
+            vm.o_cap[f] = arr;
+        }
+        if (vm.o_flags[f] & 32) != 0 {
+            vm.o_flags[f] = vm.o_flags[f] | 256;
+            vm.o_box_k[f] = st.tk + 0; vm.o_box_n[f] = st.tn + 0.0; vm.o_box_o[f] = st.to + 0;
+        }
+        let sp0 = st.sp; jv_setk(&mut *vm, sp0, 5, 0.0, f); st.sp = sp0 + 1;
+        return;
+    }
+    // fallback child: tree-walker closure over an env chain made of the cells (BASELINE §12.4 #1)
+    let eo = js_plain(&mut *vm);
+    let mut ef = 1 + 2;
+    if st.strict { ef += 4; }
+    let mut env = js_env_new(&mut *vm, genv, eo, ef);
+    vm.en_this_k[env] = st.tk + 0; vm.en_this_n[env] = st.tn + 0.0; vm.en_this_o[env] = st.to + 0;
+    vm.en_home[env] = vm.o_home[st.fnobj]; vm.en_super[env] = vm.o_super[st.fnobj];
+    vm.root_envs.push(env);
+    // Env chain order = scope order (BASELINE §12.4 #1): outermost binding scope first, so that of two same-named bindings the
+    // inner one is found first. Capture order is first-use order and says nothing about nesting, hence the sort by scope depth.
+    let mut depths: Vec<i32> = Vec::new();
+    let mut cq = vm.jbc.fs_cp_head[cfs];
+    while cq >= 0 {
+        let mut d = 0;
+        let mut bs = vm.jbc.vr_bs[vm.jbc.cp_vr[cq]];
+        while bs >= 0 { d += 1; bs = vm.jbc.bs_parent[bs]; }
+        depths.push(d);
+        cq = vm.jbc.cp_next[cq];
+    }
+    let mut done: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < cells.len() { done.push(false); i += 1; }
+    let mut left = cells.len();
+    while left > 0 {
+        let mut best = -1;
+        let mut j = 0;
+        while j < cells.len() {
+            if !done[j] && (best < 0 || depths[j] < depths[best]) { best = j; }
+            j += 1;
+        }
+        done[best] = true;
+        env = js_env_new(&mut *vm, env, cells[best], 0);
+        left -= 1;
+    }
+    vm.root_envs.truncate(vm.root_envs.len() - 1);
+    let f = js_make_function(&mut *vm, node, env, -1, -1);
+    vm.o_bc[f] = -2; vm.vm_fn_tw += 1;
+    let sp0 = st.sp; jv_setk(&mut *vm, sp0, 5, 0.0, f); st.sp = sp0 + 1;
+}
+
+// ---- exceptions ------------------------------------------------------------------------------------
+// true = a handler took it; false = the entry frame was left with vm.flow == JS_F_THROW (st.done = 2)
+// 0 = handler found, 1 = pop this frame and retry, 2 = entry frame left with the throw
+fn jvm_unwind1(vm: &mut JsVm, st: &mut JvmSt, ex: &JsVal) -> i32 {
+    let fb = st.fb;
+    let eb = vm.jbc.fb_ex_base[fb];
+    let en = vm.jbc.fb_ex_len[fb];
+    let mut i = 0;
+    while i < en {
+        if st.opc >= vm.jbc.fb_ex_start[eb + i] && st.opc < vm.jbc.fb_ex_end[eb + i] {
+            st.sp = st.opbase + vm.jbc.fb_ex_depth[eb + i];
+            jv_push(&mut *vm, &mut *st, ex);
+            st.pc = vm.jbc.fb_ex_handler[eb + i] + 0;
+            vm.flow = JS_F_NORMAL;
+            return 0;
+        }
+        i += 1;
+    }
+    if vm.vx.fr_fn.len() <= st.entry { st.done = 2; return 2; }
+    jvm_restore(&mut *vm, &mut *st);
+    return 1;
+}
+fn jvm_unwind(vm: &mut JsVm, st: &mut JvmSt) -> bool {
+    let ex = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
+    loop {
+        let r = jvm_unwind1(&mut *vm, &mut *st, &ex);
+        if r == 0 { return true; }
+        if r == 2 { return false; }
+    }
+    return false;
+}
+fn jvm_ret(vm: &mut JsVm, st: &mut JvmSt, v: &JsVal) {
+    let mut r = js_clone(v);
+    if st.nt >= 0 && r.k != 5 { r = JsVal { k: st.tk, n: st.tn, o: st.to }; }
+    if vm.vx.fr_fn.len() <= st.entry {
+        st.done = 1; st.rk = r.k; st.rn = r.n; st.ro = r.o;
+        return;
+    }
+    let ret = st.ret;
+    jvm_restore(&mut *vm, &mut *st);
+    jv_set(&mut *vm, ret, &r);
+    st.sp = ret + 1;
+}
+
+// ---- calls -----------------------------------------------------------------------------------------
+// kind 0 call, 1 call_method, 2 new. Stack: [this] fn a1..an
+fn jvm_call_op(vm: &mut JsVm, st: &mut JvmSt, argc: i32, kind: i32) {
+    let fi = st.sp - argc - 1;
+    let f = jv_get(&*vm, fi);
+    let ab = fi + 1;
+    let ret = if kind == 1 { fi - 1 } else { fi };
+    js_step(&mut *vm);
+    if vm.flow == JS_F_THROW { return; }
+    if f.k == 5 && vm.o_kind[f.o] == JS_O_FUNC && !vm.prof_on {
+        let fb = jvm_row(&mut *vm, f.o);
+        if fb >= 0 && (vm.o_flags[f.o] & 16) == 0 {
+            if vm.vx.fr_fn.len() >= JVM_MAX_FRAMES {
+                js_throw_range(&mut *vm, "Maximum call stack size exceeded");
+                return;
+            }
+            let tv = if kind == 1 { jv_get(&*vm, fi - 1) } else { js_undef() };
+            jvm_save(&mut *vm, &mut *st);
+            jvm_prep(&mut *vm, &mut *st, f.o, fb, &tv, ab, argc, if kind == 2 { f.o } else { -1 }, ret);
+            vm.vm_calls_bc += 1;
+            return;
+        }
+    }
+    let tv = if kind == 1 { jv_get(&*vm, fi - 1) } else { js_undef() };
+    let base = vm.arg_k.len();
+    let mut i = 0;
+    while i < argc {
+        vm.arg_k.push(vm.vx.vs_k[ab + i]); vm.arg_n.push(vm.vx.vs_n[ab + i]); vm.arg_o.push(vm.vx.vs_o[ab + i]);
+        i += 1;
+    }
+    vm.vm_calls_tw += 1;
+    let r = if kind == 2 { js_construct(&mut *vm, &f, base, argc) } else { js_call(&mut *vm, &f, &tv, base, argc, -1) };
+    vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
+    if vm.flow == JS_F_THROW { return; }
+    jv_set(&mut *vm, ret, &r);
+    st.sp = ret + 1;
+}
+
+// native -> VM entry (called from js_call_user's place in js_call)
+pub fn jvm_call(vm: &mut JsVm, fobj: i32, this_v: &JsVal, base: i32, argc: i32, nt: i32) -> JsVal {
+    let fb = vm.o_bc[fobj];
+    let top = vm.vs_top;
+    jv_ensure(&mut *vm, top + argc + 8);
+    let mut i = 0;
+    while i < argc {
+        let v = js_arg_at(&mut *vm, base, i, argc);
+        jv_set(&mut *vm, top + i, &v);
+        i += 1;
+    }
+    let mut st = JvmSt {
+        fb: fb, fnobj: fobj, cb: 0, kb: 0, pc: 0, opc: 0, sp: top, argbase: top, argc: argc, base: top, cellbase: top, opbase: top,
+        nt: nt, ret: top, tk: 0, tn: 0.0, to: -1, strict: false, capb: -1,
+        entry: vm.vx.fr_fn.len(), done: 0, rk: 0, rn: 0.0, ro: -1, steps: 0,
+    };
+    vm.vm_calls_bc += 1;
+    jvm_prep(&mut *vm, &mut st, fobj, fb, this_v, top, argc, nt, top);
+    let saved_flow = vm.flow;
+    vm.flow = JS_F_NORMAL;
+    jvm_run(&mut *vm, &mut st);
+    vm.vs_top = top;
+    if st.done == 2 { return js_undef(); }
+    vm.flow = saved_flow;
+    return JsVal { k: st.rk, n: st.rn, o: st.ro };
+}
+
+// ---- the loop --------------------------------------------------------------------------------------
+fn jvm_run(vm: &mut JsVm, st: &mut JvmSt) {
+    while st.done == 0 {
+        vm.vs_top = st.sp + 0;
+        st.opc = st.pc;
+        let at = st.cb + st.pc;
+        let op = vm.jbc.code[at] as i32;
+        let kind = vm.jbc.op_kind[op];
+        let mut a = 0;
+        if kind == JOK_U16 { a = jbc_rd16(&vm.jbc.code, at + 1); st.pc += 3; }
+        else if kind > JOK_U16 { a = jbc_rd32(&vm.jbc.code, at + 1); st.pc += 5; }
+        else { st.pc += 1; }
+        st.steps += 1;
+        if (st.steps & 63) == 0 { js_step(&mut *vm); }
+        let g = op >> 4;
+        if g == 0 { jvm_g0(&mut *vm, &mut *st, op, a); }
+        if g == 1 { jvm_g1(&mut *vm, &mut *st, op, a); }
+        if g == 2 { jvm_g2(&mut *vm, &mut *st, op, a); }
+        if g == 3 { jvm_g3(&mut *vm, &mut *st, op, a); }
+        if g == 4 { jvm_g4(&mut *vm, &mut *st, op); }
+        if g == 5 { jvm_g5(&mut *vm, &mut *st, op); }
+        if g == 6 { jvm_g6(&mut *vm, &mut *st, op, a); }
+        if g == 7 { jvm_g7(&mut *vm, &mut *st, op, a); }
+        if g == 9 { jvm_g9(&mut *vm, &mut *st, op, a); }
+        if g == 8 || g > 9 { js_throw_type(&mut *vm, "internal: bad opcode"); }
+        if vm.flow == JS_F_THROW {
+            if !jvm_unwind(&mut *vm, &mut *st) { return; }
+        }
+    }
+}
+
+fn jvm_const(vm: &mut JsVm, st: &mut JvmSt, a: i32) -> JsVal {
+    let i = st.kb + a;
+    if vm.jbc.ck_k[i] == 7 { let t = vm.strings[vm.jbc.ck_o[i]].clone(); return jbi_val(&mut *vm, &t); }
+    return JsVal { k: vm.jbc.ck_k[i], n: vm.jbc.ck_n[i], o: vm.jbc.ck_o[i] };
+}
+fn jvm_name(vm: &JsVm, st: &JvmSt, a: i32) -> i32 { return vm.jbc.ck_o[st.kb + a]; }
+
+// group 0: stack and constants
+fn jvm_g0(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
+    let sp = st.sp;
+    if op == JOP_PUSH_UNDEF { jv_pushk(&mut *vm, &mut *st, 0, 0.0, -1); }
+    else if op == JOP_PUSH_NULL { jv_pushk(&mut *vm, &mut *st, 1, 0.0, -1); }
+    else if op == JOP_PUSH_TRUE { jv_pushk(&mut *vm, &mut *st, 2, 1.0, -1); }
+    else if op == JOP_PUSH_FALSE { jv_pushk(&mut *vm, &mut *st, 2, 0.0, -1); }
+    else if op == JOP_PUSH_I32 { jv_pushk(&mut *vm, &mut *st, 3, a as f64, -1); }
+    else if op == JOP_PUSH_CONST { let v = jvm_const(&mut *vm, &mut *st, a); jv_push(&mut *vm, &mut *st, &v); }
+    else if op == JOP_PUSH_THIS { jv_pushk(&mut *vm, &mut *st, st.tk, st.tn, st.to); }
+    else if op == JOP_DROP { st.sp = sp - 1; }
+    else if op == JOP_DUP { jv_copy(&mut *vm, sp, sp - 1); st.sp = sp + 1; }
+    else if op == JOP_DUP2 { jv_copy(&mut *vm, sp, sp - 2); jv_copy(&mut *vm, sp + 1, sp - 1); st.sp = sp + 2; }
+    else if op == JOP_SWAP { jv_swap(&mut *vm, sp - 1, sp - 2); }
+    else if op == JOP_INSERT2 { jv_copy(&mut *vm, sp, sp - 1); jv_swap(&mut *vm, sp - 2, sp - 1); st.sp = sp + 1; }
+    else if op == JOP_INSERT3 {
+        jv_copy(&mut *vm, sp, sp - 1);
+        let c = jv_get(&*vm, sp - 1);
+        jv_copy(&mut *vm, sp - 1, sp - 2); jv_copy(&mut *vm, sp - 2, sp - 3); jv_set(&mut *vm, sp - 3, &c);
+        st.sp = sp + 1;
+    }
+    else if op == JOP_NIP { jv_copy(&mut *vm, sp - 2, sp - 1); st.sp = sp - 1; }
+    else if op == JOP_PERM3 { jv_swap(&mut *vm, sp - 3, sp - 2); }
+}
+
+// group 1: locals, cells, arguments
+fn jvm_g1(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
+    if op == JOP_GET_LOC { let i = st.base + a; let (pk, pn, po) = (vm.vx.vs_k[i], vm.vx.vs_n[i], vm.vx.vs_o[i]); jv_pushk(&mut *vm, &mut *st, pk, pn, po); }
+    else if op == JOP_PUT_LOC { st.sp -= 1; jv_copy(&mut *vm, st.base + a, st.sp); }
+    else if op == JOP_GET_LOC_CHK {
+        let i = st.base + a;
+        if vm.vx.vs_k[i] == -3 { let tn = jvm_loc_name(&*vm, st.fb, a); jvm_cell_throw_tdz(&mut *vm, tn); return; }
+        let (pk, pn, po) = (vm.vx.vs_k[i], vm.vx.vs_n[i], vm.vx.vs_o[i]); jv_pushk(&mut *vm, &mut *st, pk, pn, po);
+    }
+    else if op == JOP_PUT_LOC_CHK {
+        let i = st.base + a;
+        if vm.vx.vs_k[i] == -3 { let tn = jvm_loc_name(&*vm, st.fb, a); jvm_cell_throw_tdz(&mut *vm, tn); return; }
+        st.sp -= 1; jv_copy(&mut *vm, i, st.sp);
+    }
+    else if op == JOP_SET_UNINIT_LOC { vm.vx.vs_k[st.base + a] = -3; }
+    else if op == JOP_GET_CELL { let cc = vm.vx.vs_o[st.cellbase + a]; jvm_cell_get(&mut *vm, &mut *st, cc, false); }
+    else if op == JOP_GET_CELL_CHK { let cc = vm.vx.vs_o[st.cellbase + a]; jvm_cell_get(&mut *vm, &mut *st, cc, true); }
+    else if op == JOP_PUT_CELL || op == JOP_PUT_CELL_CHK {
+        let v = jv_get(&*vm, st.sp - 1);
+        let cc = vm.vx.vs_o[st.cellbase + a]; jvm_cell_put(&mut *vm, cc, &v, op == JOP_PUT_CELL_CHK);
+        st.sp -= 1;
+    }
+    else if op == JOP_NEW_CELL { jvm_cell_new(&mut *vm, &mut *st, a, false); }
+    else if op == JOP_NEW_CELL_TDZ { jvm_cell_new(&mut *vm, &mut *st, a, true); }
+    else if op == JOP_COPY_CELL {
+        let old = vm.vx.vs_o[st.cellbase + a];
+        let p = vm.o_first_prop[old];
+        let v = JsVal { k: vm.p_k[p], n: vm.p_n[p], o: vm.p_o[p] };
+        let (pn1, pf1) = (vm.p_name[p], vm.p_flags[p]); let c = jvm_cell_make(&mut *vm, pn1, pf1, &v);
+        jv_setk(&mut *vm, st.cellbase + a, 5, 0.0, c);
+    }
+    else if op == JOP_GET_ARG {
+        if a < st.argc { let i = st.argbase + a; let (pk, pn, po) = (vm.vx.vs_k[i], vm.vx.vs_n[i], vm.vx.vs_o[i]); jv_pushk(&mut *vm, &mut *st, pk, pn, po); }
+        else { jv_pushk(&mut *vm, &mut *st, 0, 0.0, -1); }
+    }
+    else if op == JOP_PUSH_CALLEE { jv_pushk(&mut *vm, &mut *st, 5, 0.0, st.fnobj); }
+    else if op == JOP_PUSH_ARGUMENTS {
+        let arr = js_array_new(&mut *vm, st.argc);
+        let mut i = 0;
+        while i < st.argc { let v = jv_get(&*vm, st.argbase + i); js_arr_def(&mut *vm, arr, i, &v); i += 1; }
+        jv_pushk(&mut *vm, &mut *st, 5, 0.0, arr);
+    }
+    else if op == JOP_PERM4 {
+        let sp = st.sp;
+        let c = jv_get(&*vm, sp - 2);
+        jv_copy(&mut *vm, sp - 2, sp - 3); jv_copy(&mut *vm, sp - 3, sp - 4); jv_set(&mut *vm, sp - 4, &c);
+    }
+}
+
+fn jvm_genv(vm: &JsVm) -> i32 { return if vm.decl_env >= 0 { vm.decl_env } else { vm.global_env }; }
+
+// group 2: captures, globals
+fn jvm_g2(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
+    if op == JOP_GET_CAP || op == JOP_GET_CAP_CHK {
+        let c = jvm_cap_cell(&mut *vm, &mut *st, a);
+        jvm_cell_get(&mut *vm, &mut *st, c, op == JOP_GET_CAP_CHK);
+    }
+    else if op == JOP_PUT_CAP || op == JOP_PUT_CAP_CHK {
+        let c = jvm_cap_cell(&mut *vm, &mut *st, a);
+        let v = jv_get(&*vm, st.sp - 1);
+        jvm_cell_put(&mut *vm, c, &v, op == JOP_PUT_CAP_CHK);
+        st.sp -= 1;
+    }
+    else if op == JOP_GET_GVAR {
+        let nm = jvm_name(&*vm, &*st, a); let genv = jvm_genv(&*vm);
+        let v = js_get_var(&mut *vm, genv, nm);
+        jv_push(&mut *vm, &mut *st, &v);
+    }
+    else if op == JOP_GET_GVAR_UNDEF {
+        let nm = jvm_name(&*vm, &*st, a); let genv = jvm_genv(&*vm);
+        let e = js_env_lookup(&mut *vm, genv, nm);
+        let v = if e < 0 { js_undef() } else { js_get_var(&mut *vm, genv, nm) };
+        jv_push(&mut *vm, &mut *st, &v);
+    }
+    else if op == JOP_PUT_GVAR {
+        let nm = jvm_name(&*vm, &*st, a); let genv = jvm_genv(&*vm);
+        let v = jv_get(&*vm, st.sp - 1);
+        st.sp -= 1;
+        js_set_var(&mut *vm, genv, nm, &v, st.strict);
+    }
+    else if op == JOP_INIT_GVAR {
+        let nm = jvm_name(&*vm, &*st, a); let genv = jvm_genv(&*vm);
+        let v = jv_get(&*vm, st.sp - 1);
+        st.sp -= 1;
+        let de = vm.decl_env;
+        let deo = if de >= 0 { vm.en_obj[de] } else { -1 }; if de >= 0 && js_prop_find(&mut *vm, deo, nm) >= 0 { js_init_binding(&mut *vm, de, nm, &v); }
+        else { js_prop_define(&mut *vm, vm.global_obj, nm, &v, JS_P_DEF); }
+    }
+    else if op == JOP_DEFINE_GVAR { let nm = jvm_name(&*vm, &*st, a); js_declare_var(&mut *vm, vm.global_env, nm); }
+    else if op == JOP_THROW_CONST { js_throw_type(&mut *vm, "Assignment to constant variable."); }
+    else { js_throw_type(&mut *vm, "internal: by-name variable op in the VM"); }
+}
+
+fn jvm_idx_of(v: &JsVal) -> i32 {
+    if v.k == 3 && v.n >= 0.0 && v.n < 2147483647.0 {
+        let i = v.n as i32;
+        if (i as f64) == v.n { return i; }
+    }
+    return -1;
+}
+fn jvm_get_elem(vm: &mut JsVm, o: &JsVal, key: &JsVal) -> JsVal {
+    if o.k == 5 && vm.o_el_cap[o.o] >= 0 {
+        let i = jvm_idx_of(key);
+        if i >= 0 { return js_get_idx(&mut *vm, o.o, i); }
+    }
+    let nm = js_to_prop_key(&mut *vm, key);
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    return js_get_value(&mut *vm, o, nm);
+}
+fn jvm_put_elem(vm: &mut JsVm, o: &JsVal, key: &JsVal, v: &JsVal, strict: bool) {
+    if o.k == 5 && vm.o_el_cap[o.o] >= 0 {
+        let i = jvm_idx_of(key);
+        if i >= 0 { js_set_idx(&mut *vm, o.o, i, v, strict); return; }
+    }
+    let nm = js_to_prop_key(&mut *vm, key);
+    if vm.flow == JS_F_THROW { return; }
+    js_set_value(&mut *vm, o, nm, v, strict);
+}
+
+// group 3: properties
+fn jvm_g3(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
+    let sp = st.sp;
+    if op == JOP_GET_FIELD {
+        let o = jv_get(&*vm, sp - 1);
+        let fnm = jvm_name(&*vm, &*st, a); let r = js_get_value(&mut *vm, &o, fnm);
+        jv_set(&mut *vm, sp - 1, &r);
+    }
+    else if op == JOP_GET_FIELD2 {
+        let o = jv_get(&*vm, sp - 1);
+        let fnm = jvm_name(&*vm, &*st, a); let r = js_get_value(&mut *vm, &o, fnm);
+        jv_push(&mut *vm, &mut *st, &r);
+    }
+    else if op == JOP_PUT_FIELD {
+        let o = jv_get(&*vm, sp - 2); let v = jv_get(&*vm, sp - 1);
+        st.sp = sp - 2;
+        let fnm = jvm_name(&*vm, &*st, a); js_set_value(&mut *vm, &o, fnm, &v, st.strict);
+    }
+    else if op == JOP_GET_ELEM {
+        let o = jv_get(&*vm, sp - 2); let k = jv_get(&*vm, sp - 1);
+        let r = jvm_get_elem(&mut *vm, &o, &k);
+        st.sp = sp - 1;
+        jv_set(&mut *vm, sp - 2, &r);
+    }
+    else if op == JOP_GET_ELEM2 {
+        let o = jv_get(&*vm, sp - 2); let k = jv_get(&*vm, sp - 1);
+        let r = jvm_get_elem(&mut *vm, &o, &k);
+        jv_set(&mut *vm, sp - 1, &r);
+    }
+    else if op == JOP_PUT_ELEM {
+        let o = jv_get(&*vm, sp - 3); let k = jv_get(&*vm, sp - 2); let v = jv_get(&*vm, sp - 1);
+        st.sp = sp - 3;
+        jvm_put_elem(&mut *vm, &o, &k, &v, st.strict);
+    }
+    else if op == JOP_GET_LENGTH {
+        let o = jv_get(&*vm, sp - 1);
+        if o.k == 5 && vm.o_kind[o.o] == JS_O_ARRAY && vm.o_el_cap[o.o] >= 0 { let ln = vm.o_len[o.o] as f64; jv_setk(&mut *vm, sp - 1, 3, ln, -1); }
+        else { let r = js_get_value(&mut *vm, &o, vm.nm_length); jv_set(&mut *vm, sp - 1, &r); }
+    }
+    else if op == JOP_DELETE_PROP {
+        let o = jv_get(&*vm, sp - 2); let k = jv_get(&*vm, sp - 1);
+        st.sp = sp - 1;
+        if o.k == 0 || o.k == 1 { js_throw_type(&mut *vm, "Cannot convert undefined or null to object"); return; }
+        let mut r = true;
+        if o.k == 5 {
+            let nm = js_to_prop_key(&mut *vm, &k);
+            if vm.flow == JS_F_THROW { return; }
+            r = js_delete(&mut *vm, o.o, nm, st.strict);
+        }
+        let rv = js_bool(r);
+        jv_set(&mut *vm, sp - 2, &rv);
+    }
+    else if op == JOP_IN {
+        let k = jv_get(&*vm, sp - 2); let o = jv_get(&*vm, sp - 1);
+        st.sp = sp - 1;
+        if o.k != 5 { js_throw_type(&mut *vm, "Cannot use 'in' operator to search for a key in a non-object"); return; }
+        let nm = js_to_prop_key(&mut *vm, &k);
+        if vm.flow == JS_F_THROW { return; }
+        let r = js_bool(js_has(&mut *vm, o.o, nm));
+        jv_set(&mut *vm, sp - 2, &r);
+    }
+    else if op == JOP_INSTANCEOF {
+        let x = jv_get(&*vm, sp - 2); let c = jv_get(&*vm, sp - 1);
+        st.sp = sp - 1;
+        let r = js_instanceof(&mut *vm, &x, &c);
+        if vm.flow == JS_F_THROW { return; }
+        let rv = js_bool(r);
+        jv_set(&mut *vm, sp - 2, &rv);
+    }
+    else if op == JOP_TYPEOF {
+        let v = jv_get(&*vm, sp - 1);
+        let t = js_typeof(&*vm, &v);
+        let r = js_str_val(&mut *vm, t);
+        jv_set(&mut *vm, sp - 1, &r);
+    }
+    else if op == JOP_TO_PROPKEY2 {
+        let k = jv_get(&*vm, sp - 1);
+        if k.k != 3 && k.k != 4 && k.k != 6 {
+            let nm = js_to_prop_key(&mut *vm, &k);
+            if vm.flow == JS_F_THROW { return; }
+            let r = js_strv(nm);
+            jv_set(&mut *vm, sp - 1, &r);
+        }
+    }
+}
+
+fn jvm_binop_id(op: i32) -> i32 {
+    if op == JOP_ADD { return JS_OP_ADD; }
+    if op == JOP_SUB { return JS_OP_SUB; }
+    if op == JOP_MUL { return JS_OP_MUL; }
+    if op == JOP_DIV { return JS_OP_DIV; }
+    if op == JOP_MOD { return JS_OP_MOD; }
+    if op == JOP_POW { return JS_OP_POW; }
+    if op == JOP_SHL { return JS_OP_SHL; }
+    if op == JOP_SHR { return JS_OP_SHR; }
+    if op == JOP_USHR { return JS_OP_USHR; }
+    if op == JOP_BAND { return JS_OP_BITAND; }
+    if op == JOP_BOR { return JS_OP_BITOR; }
+    return JS_OP_BITXOR;
+}
+
+// group 4: unary and arithmetic (op 80..: group 5 continues the binary ops)
+fn jvm_g4(vm: &mut JsVm, st: &mut JvmSt, op: i32) {
+    let sp = st.sp;
+    if op >= JOP_ADD { jvm_binary(&mut *vm, &mut *st, op); return; }
+    let v = jv_get(&*vm, sp - 1);
+    if op == JOP_NEG {
+        if v.k == 7 { let t = jbi_neg(&vm.strings[v.o].clone()); let r = jbi_val(&mut *vm, &t); jv_set(&mut *vm, sp - 1, &r); return; }
+        let n = js_to_number(&mut *vm, &v);
+        jv_setk(&mut *vm, sp - 1, 3, 0.0 - n, -1);
+    }
+    else if op == JOP_PLUS { let n = js_to_number(&mut *vm, &v); jv_setk(&mut *vm, sp - 1, 3, n, -1); }
+    else if op == JOP_LNOT { let b = !js_to_bool(&*vm, &v); jv_setk(&mut *vm, sp - 1, 2, if b { 1.0 } else { 0.0 }, -1); }
+    else if op == JOP_BNOT { let n = js_to_number(&mut *vm, &v); jv_setk(&mut *vm, sp - 1, 3, (0 - 1 - js_to_int32(n)) as f64, -1); }
+    else if op == JOP_INC || op == JOP_DEC {
+        let n = js_to_number(&mut *vm, &v);
+        jv_setk(&mut *vm, sp - 1, 3, if op == JOP_INC { n + 1.0 } else { n - 1.0 }, -1);
+    }
+    else if op == JOP_POST_INC || op == JOP_POST_DEC {
+        let n = js_to_number(&mut *vm, &v);
+        jv_setk(&mut *vm, sp - 1, 3, n, -1);
+        jv_pushk(&mut *vm, &mut *st, 3, if op == JOP_POST_INC { n + 1.0 } else { n - 1.0 }, -1);
+    }
+}
+fn jvm_binary(vm: &mut JsVm, st: &mut JvmSt, op: i32) {
+    let sp = st.sp;
+    let a = jv_get(&*vm, sp - 2); let b = jv_get(&*vm, sp - 1);
+    st.sp = sp - 1;
+    if a.k == 3 && b.k == 3 {
+        if op == JOP_ADD { jv_setk(&mut *vm, sp - 2, 3, a.n + b.n, -1); return; }
+        if op == JOP_SUB { jv_setk(&mut *vm, sp - 2, 3, a.n - b.n, -1); return; }
+        if op == JOP_MUL { jv_setk(&mut *vm, sp - 2, 3, a.n * b.n, -1); return; }
+        if op == JOP_DIV { jv_setk(&mut *vm, sp - 2, 3, a.n / b.n, -1); return; }
+        if op == JOP_LT { jv_setk(&mut *vm, sp - 2, 2, if a.n < b.n { 1.0 } else { 0.0 }, -1); return; }
+        if op == JOP_LTE { jv_setk(&mut *vm, sp - 2, 2, if a.n <= b.n { 1.0 } else { 0.0 }, -1); return; }
+        if op == JOP_GT { jv_setk(&mut *vm, sp - 2, 2, if a.n > b.n { 1.0 } else { 0.0 }, -1); return; }
+        if op == JOP_GTE { jv_setk(&mut *vm, sp - 2, 2, if a.n >= b.n { 1.0 } else { 0.0 }, -1); return; }
+    }
+    if op < JOP_LT {
+        let r = js_apply_binary_values(&mut *vm, jvm_binop_id(op), &a, &b);
+        if vm.flow == JS_F_THROW { return; }
+        jv_set(&mut *vm, sp - 2, &r);
+        return;
+    }
+    let mut res = false;
+    if op == JOP_LT { res = js_relational(&mut *vm, &a, &b, JS_OP_LT); }
+    else if op == JOP_LTE { res = js_relational(&mut *vm, &a, &b, JS_OP_LE); }
+    else if op == JOP_GT { res = js_relational(&mut *vm, &a, &b, JS_OP_GT); }
+    else if op == JOP_GTE { res = js_relational(&mut *vm, &a, &b, JS_OP_GE); }
+    else if op == JOP_EQ { res = js_abstract_eq(&mut *vm, &a, &b); }
+    else if op == JOP_NEQ { res = !js_abstract_eq(&mut *vm, &a, &b); }
+    else if op == JOP_SEQ { res = js_strict_eq(&*vm, &a, &b); }
+    else if op == JOP_SNEQ { res = !js_strict_eq(&*vm, &a, &b); }
+    if vm.flow == JS_F_THROW { return; }
+    jv_setk(&mut *vm, sp - 2, 2, if res { 1.0 } else { 0.0 }, -1);
+}
+// group 5: shifts, bit ops, comparisons, nullish tests
+fn jvm_g5(vm: &mut JsVm, st: &mut JvmSt, op: i32) {
+    if op == JOP_IS_NULLISH || op == JOP_IS_UNDEF {
+        let i = st.sp - 1;
+        let k = vm.vx.vs_k[i];
+        let r = if op == JOP_IS_NULLISH { k == 0 || k == 1 } else { k == 0 };
+        jv_setk(&mut *vm, i, 2, if r { 1.0 } else { 0.0 }, -1);
+        return;
+    }
+    jvm_binary(&mut *vm, &mut *st, op);
+}
+
+// group 6: jumps
+fn jvm_g6(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
+    if op == JOP_GOTO {
+        if a <= st.opc { js_step(&mut *vm); }
+        st.pc = a;
+        return;
+    }
+    st.sp -= 1;
+    let v = jv_get(&*vm, st.sp);
+    let t = js_to_bool(&*vm, &v);
+    if (op == JOP_IF_TRUE) == t {
+        if a <= st.opc { js_step(&mut *vm); }
+        st.pc = a;
+    }
+}
+
+// group 7: calls, return, throw, rest
+fn jvm_g7(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
+    if op == JOP_CALL { jvm_call_op(&mut *vm, &mut *st, a, 0); }
+    else if op == JOP_CALL_METHOD { jvm_call_op(&mut *vm, &mut *st, a, 1); }
+    else if op == JOP_NEW { jvm_call_op(&mut *vm, &mut *st, a, 2); }
+    else if op == JOP_RET { let v = jv_get(&*vm, st.sp - 1); jvm_ret(&mut *vm, &mut *st, &v); }
+    else if op == JOP_RET_UNDEF { let v = js_undef(); jvm_ret(&mut *vm, &mut *st, &v); }
+    else if op == JOP_THROW { let v = jv_get(&*vm, st.sp - 1); st.sp -= 1; js_throw_val(&mut *vm, &v); }
+    else if op == JOP_REST {
+        let arr = js_array_new(&mut *vm, 0);
+        let mut i = a;
+        let mut j = 0;
+        while i < st.argc { let v = jv_get(&*vm, st.argbase + i); js_arr_def(&mut *vm, arr, j, &v); i += 1; j += 1; }
+        vm.o_len[arr] = j;
+        jv_pushk(&mut *vm, &mut *st, 5, 0.0, arr);
+    }
+}
+
+// group 9: closures and literals
+fn jvm_g9(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
+    let sp = st.sp;
+    if op == JOP_CLOSURE { jvm_closure(&mut *vm, &mut *st, a); }
+    else if op == JOP_NEW_OBJECT { let o = js_plain(&mut *vm); jv_pushk(&mut *vm, &mut *st, 5, 0.0, o); }
+    else if op == JOP_NEW_ARRAY { let o = js_array_new(&mut *vm, 0); jv_pushk(&mut *vm, &mut *st, 5, 0.0, o); }
+    else if op == JOP_ARRAY_PUSH {
+        let arr = vm.vx.vs_o[sp - 2]; let v = jv_get(&*vm, sp - 1);
+        js_arr_push(&mut *vm, arr, &v);
+        st.sp = sp - 1;
+    }
+    else if op == JOP_ARRAY_HOLE {
+        let arr = vm.vx.vs_o[sp - 1];
+        let n = vm.o_len[arr];
+        let h = JsVal { k: -2, n: 0.0, o: -1 };
+        if vm.o_el_cap[arr] >= 0 && jel_store(&mut *vm, arr, n, &h) { vm.o_len[arr] = n + 1; }
+        else { vm.o_len[arr] = n + 1; }
+    }
+    else if op == JOP_SET_FN_NAME {
+        let v = vm.vx.vs_o[sp - 1];
+        if vm.vx.vs_k[sp - 1] == 5 { let nm = jvm_name(&*vm, &*st, a); js_set_fn_name(&mut *vm, v, nm); }
+    }
+    else if op == JOP_REGEXP {
+        let p = jv_get(&*vm, sp - 2); let f = jv_get(&*vm, sp - 1);
+        let r = js_regexp_new(&mut *vm, p.o, f.o);
+        st.sp = sp - 1;
+        jv_set(&mut *vm, sp - 2, &r);
+    }
+    else if op == JOP_DEFINE_FIELD {
+        let o = vm.vx.vs_o[sp - 2]; let v = jv_get(&*vm, sp - 1);
+        let nm = jvm_name(&*vm, &*st, a); let genv = jvm_genv(&*vm);
+        jvm_define(&mut *vm, o, nm, &v);
+        st.sp = sp - 1;
+        jv_copy(&mut *vm, sp - 2, sp - 2);
+    }
+    else if op == JOP_DEFINE_ELEM {
+        let o = vm.vx.vs_o[sp - 3]; let k = jv_get(&*vm, sp - 2); let v = jv_get(&*vm, sp - 1);
+        let nm = js_to_prop_key(&mut *vm, &k);
+        if vm.flow == JS_F_THROW { return; }
+        jvm_define(&mut *vm, o, nm, &v);
+        st.sp = sp - 2;
+    }
+    else if op == JOP_SET_PROTO {
+        let o = vm.vx.vs_o[sp - 2]; let v = jv_get(&*vm, sp - 1);
+        if v.k == 5 { vm.o_proto[o] = v.o; } else if v.k == 1 { vm.o_proto[o] = -1; }
+        st.sp = sp - 1;
+    }
+    else if op == JOP_DEFINE_GETTER || op == JOP_DEFINE_SETTER {
+        let o = vm.vx.vs_o[sp - 2]; let f = vm.vx.vs_o[sp - 1];
+        let fnm = jvm_name(&*vm, &*st, a); jvm_accessor(&mut *vm, o, fnm, f, op == JOP_DEFINE_GETTER);
+        st.sp = sp - 1;
+    }
+    else if op == JOP_DEFINE_GETTER_ELEM || op == JOP_DEFINE_SETTER_ELEM {
+        let o = vm.vx.vs_o[sp - 3]; let k = jv_get(&*vm, sp - 2); let f = vm.vx.vs_o[sp - 1];
+        let nm = js_to_prop_key(&mut *vm, &k);
+        if vm.flow == JS_F_THROW { return; }
+        jvm_accessor(&mut *vm, o, nm, f, op == JOP_DEFINE_GETTER_ELEM);
+        st.sp = sp - 2;
+    }
+}
+// CreateDataProperty with the tree-walker's naming and home-object rules
+fn jvm_define(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal) {
+    if v.k == 5 {
+        if vm.o_kind[v.o] == JS_O_FUNC {
+            js_set_fn_name(&mut *vm, v.o, name);
+            let nd = vm.o_fn[v.o];
+            if nd >= 0 && (vm.a_flags[nd] & 8) != 0 { vm.o_home[v.o] = obj; }
+        } else { js_set_fn_name(&mut *vm, v.o, name); }
+    }
+    js_prop_define(&mut *vm, obj, name, v, JS_P_DEF);
+}
+fn jvm_accessor(vm: &mut JsVm, obj: i32, name: i32, f: i32, is_get: bool) {
+    vm.o_home[f] = obj;
+    let p = js_prop_find(&mut *vm, obj, name);
+    let mut g = -1;
+    let mut s = -1;
+    if p >= 0 { g = vm.p_get[p]; s = vm.p_set[p]; }
+    if is_get { g = f; } else { s = f; }
+    js_prop_define_accessor(&mut *vm, obj, name, g, s, JS_P_C | JS_P_E);
+}

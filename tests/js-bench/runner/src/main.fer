@@ -36,23 +36,25 @@ fn jr_print(lines: &Vec<String>) {
 
 fn jr_ms(ns: i64) -> i64 { return ns / 1000000; }
 
-fn jr_run(file: &str, args: &Vec<String>, prof: bool) {
+fn jr_run(file: &str, args: &Vec<String>, prof: bool, bc: bool) {
     let src = jr_read(file);
     if src.len() == 0 { return; }
     let mut sa = String::from("var scriptArgs = [\"x\"");
     let mut i = 0;
     while i < args.len() {
-        if args[i] != "--prof" { sa = format!("{}, \"{}\"", sa, args[i]); }
+        if args[i] != "--prof" && args[i] != "--bc" { sa = format!("{}, \"{}\"", sa, args[i]); }
         i += 1;
     }
     sa = format!("{}];\n", sa);
     let mut vm = ferbrowser::jshost::js_new();
     if prof { ferbrowser::jshost::js_prof_set(&mut vm, true); }
+    ferbrowser::jshost::js_set_use_bc(&mut vm, bc);
     ferbrowser::jshost::js_set_step_limit(&mut vm, 2000000000 as i64);
     let t0 = std::time::monotonic_nanos();
     let r = ferbrowser::jshost::js_run(&mut vm, &format!("{}{}", sa, src));
     let dt = std::time::monotonic_nanos() - t0;
     let ls = ferbrowser::jshost::js_console_drain(&mut vm); jr_print(&ls);
+    println!("jsrun bc {}", ferbrowser::jshost::js_bc_counts(&vm));
     if r.ok { println!("jsrun run ok ms={}", jr_ms(dt)); }
     else { println!("jsrun run FAIL ms={} error={}", jr_ms(dt), r.error); }
 }
@@ -73,7 +75,7 @@ fn jr_is_call(line: &str) -> bool {
     return true;
 }
 
-fn jr_suite(file: &str, prof: bool) {
+fn jr_suite(file: &str, prof: bool, bc: bool) {
     let src = jr_read(file);
     if src.len() == 0 { return; }
     let mut body = String::from("");
@@ -93,16 +95,19 @@ fn jr_suite(file: &str, prof: bool) {
         i += 1;
     }
     let mut pass = 0;
+    let mut tot0 = 0; let mut tot1 = 0; let mut tot2 = 0; let mut tot3 = 0;
     let mut k = 0;
     let t_all = std::time::monotonic_nanos();
     while k < calls.len() {
         let mut vm = ferbrowser::jshost::js_new();
         if prof { ferbrowser::jshost::js_prof_set(&mut vm, true); }
+        ferbrowser::jshost::js_set_use_bc(&mut vm, bc);
         ferbrowser::jshost::js_set_step_limit(&mut vm, 400000000 as i64);
         let t0 = std::time::monotonic_nanos();
         let r = ferbrowser::jshost::js_run(&mut vm, &format!("{}{};\n", body, calls[k]));
         let dt = std::time::monotonic_nanos() - t0;
         let ls = ferbrowser::jshost::js_console_drain(&mut vm); jr_print(&ls);
+        tot0 += ferbrowser::jshost::js_bc_n(&vm, 0); tot1 += ferbrowser::jshost::js_bc_n(&vm, 1); tot2 += ferbrowser::jshost::js_bc_n(&vm, 2); tot3 += ferbrowser::jshost::js_bc_n(&vm, 3);
         if r.ok {
             pass += 1;
             println!("jsrun suite PASS {} ms={}", calls[k], jr_ms(dt));
@@ -112,6 +117,7 @@ fn jr_suite(file: &str, prof: bool) {
         k += 1;
     }
     println!("jsrun suite {} {}/{} ms={}", file, pass, calls.len(), jr_ms(std::time::monotonic_nanos() - t_all));
+    if bc { println!("jsrun suite bc (sum over tests; each test = fresh VM) vm_entries={} calls_to_tree={} fn_objs_vm={} fn_objs_fallback={}", tot0, tot1, tot2, tot3); }
 }
 
 fn jr_page(file: &str, prof: bool) {
@@ -170,8 +176,8 @@ fn main() {
     let mut i = 3;
     while i < args.len() { rest.push(args[i].clone()); i += 1; }
     let prof = jr_has(&rest, "--prof");
-    if mode == "run" { jr_run(&file, &rest, prof); }
-    else if mode == "suite" { jr_suite(&file, prof); }
+    if mode == "run" { jr_run(&file, &rest, prof, jr_has(&rest, "--bc")); }
+    else if mode == "suite" { jr_suite(&file, prof, jr_has(&rest, "--bc")); }
     else if mode == "page" { jr_page(&file, prof); }
     else if mode == "load" { jr_load(&file); }
     else if mode == "scopes" { jr_scopes(&file, &rest); }

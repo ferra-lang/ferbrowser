@@ -403,3 +403,55 @@ Không file nào thấp hơn BASELINE. Thô: `tests/js-suite/data/j4b-suite-*.tx
 - 6 test golden mới/sửa trong `src/jstest.fer`: `jst_bc_fallback_records_first_unsupported_kind` (sửa), `jst_bc_try_catch_finally`, `jst_bc_jump_through_finally`, `jst_bc_switch_and_label`, `jst_bc_closure_object_array_regexp_rest`, `jst_bc_stack_check_exception_path` (hàng hợp lệ, handler/vùng ngoài code, depth âm, depth lệch → -1).
 - `ferra test` gốc: **254 pass, 0 fail** (36 phút 40 s). `shell-windows`: **43/43**. Thô: `data/j4b-ferra-test*.txt`.
 - **Chưa kiểm chứng**: chưa chạy bytecode (không có VM, `use_bc` false, đường chạy không gọi `jbc_compile_*`); golden opcode đối chiếu bằng mắt với `jsrun dis` và stack-check, chưa so với trình thực thi. Ngữ nghĩa TDZ/finally/closure-per-iteration chỉ được kiểm ở mức hình dạng bytecode.
+
+## 13. J6 — VM bytecode (nhánh `dotJ/j6`, base `2588096`, đo 2026-12-25; `use_bc` mặc định **false**)
+
+### 13.1 Thiết kế (`src/jsvm.fer`, tiền tố `jvm_*`)
+- **Stack giá trị dùng chung** ba cột `vs_k/vs_n/vs_o` (gốc GC tới `vm.vs_top`). Frame = `[args | locals | cells | operands]`. Mỗi lời gọi JS→JS chép vô hướng của frame gọi vào một hàng cột `fr_*` (`fr_fn, fr_fb, fr_pc, fr_opc, fr_argbase, fr_argc, fr_base, fr_tk/tn/to (this), fr_nt (new.target), fr_ret`) rồi chạy tiếp trong cùng vòng `jvm_run` — không đệ quy Ferra (JR3). Giới hạn **20000 frame** (`JVM_MAX_FRAMES`): vượt thì `RangeError: Maximum call stack size exceeded`. Tree-walker vẫn dừng ở độ sâu 900; VM chạy `d(10000)` (có test).
+- **Cell** (binding bị bắt) là đối tượng thường có **một** thuộc tính mang tên binding. Hàm con phải fallback sang tree-walker nhận chuỗi env mà các env-object chính là các cell đó theo đúng thứ tự scope, nên hai engine đọc/ghi cùng một ô (BASELINE §12.4 #3 được thực hiện bằng cách này, cha không bị kéo fallback).
+- **Ngoại lệ** đi qua `vm.flow == JS_F_THROW` như tree-walker. Sau mỗi lệnh, nếu có throw thì tìm hàng `fb_ex_*` của frame hiện tại (start/end/handler/depth), không có thì bỏ frame và tìm tiếp; tới frame mà native đã vào VM (`st.entry`) thì trả về native gọi mình với flow = throw nên code builtins cũ không đổi. `js_call` khi `use_bc` bật và hàm có bytecode thì vào `jvm_run`.
+- **Chọn hàm chạy trong VM**: `jvm_scan` là **whitelist** (`jvm_op_ok`): mọi opcode chưa cài (by-name 40–44, số chưa định nghĩa, opcode stage sau thêm) làm cả hàm fallback tree-walker, không bao giờ vào "bad opcode". Test `jst_vm_both_modes` vá byte đầu của một hàm thành 40 / 200 / 160 và kiểm `jvm_scan` = false, trả lại thì = true. Gốc script (giá trị hoàn thành thuộc hợp đồng `js_run`) luôn chạy ở tree-walker; chỉ hàm vào VM. Chữ ký `js_run/js_call/js_run_microtasks/js_collect` giữ nguyên; `webhost.fer` không đổi.
+- **Bộ đếm** (in ở dòng `jsrun suite bc …` / `jsrun bc …`): `vm_entries` (số lần vào `jvm_run` từ native), `calls_to_tree` (lời gọi từ VM ra hàm không có bytecode), `fn_objs_vm` / `fn_objs_fallback` (hàm được tạo ở dạng chạy VM / dạng fallback).
+- **Công cụ**: `jsrun run|suite … --bc`, `tests/js-bench/run.ps1 -Bc`.
+
+### 13.2 `jsrun suite`: tree vs `--bc` (cùng binary, cùng tập pass/fail từng test)
+| file | BASELINE §12.2 | tree (J6 HEAD) | `--bc` | vm_entries / calls_to_tree / fn_objs_vm / fn_objs_fallback |
+|---|---|---|---|---|
+| test_builtin.js | 2/20 | 2/20 (696 s) | **2/20** (749 s) | 577 / 156713 / 582 / 11 |
+| test_closure.js | 6/7 | 6/7 | **6/7** | 157 / 4 / 46 / 30 |
+| test_language.patched.js | 21/28 | 21/28 | **21/28** | 28 / 113 / 29 / 63 |
+| test_loop.patched.js | 16/18 | 16/18 | **16/18** | 16 / 16 / 16 / 23 |
+| test_loop.js (gốc) | 16/18 | 16/18 | **16/18** | 16 / 16 / 16 / 23 |
+So từng dòng `PASS/FAIL <test>()` (bỏ ms): **giống hệt** ở cả 5 file (`diff` rỗng). Không file nào thấp hơn BASELINE. Thô: `data/j6-suite-{tree,bc}-*.txt`.
+Nhận xét: `test_language`/`test_loop` có phần lớn hàm rơi fallback (destructuring, class, for-in/of, generator… chưa cài): chạy VM chỉ ~30–40 % số hàm, nên số suite chủ yếu chứng minh **fallback đúng**, chưa chứng minh VM chạy hết ngữ nghĩa. `test_builtin` bc chậm hơn tree 7 % (749 vs 696 s); `test_rope` chiếm 745 s (bc) / 693 s (tree), 156 k lời gọi VM→tree. Nguyên nhân chênh chưa phân tích (nghi phí chuyển engine, chưa đo).
+
+### 13.3 Microbench (`tests/js-bench/results-j6.txt` = `--bc`; `results-j6-tree.txt` = tree cùng binary/cùng lượt; ns/lượt, thấp là tốt)
+- **Trung bình nhân bc vs J0** (`results.txt`, 69 bench có số ở cả hai): **4,46×** nhanh hơn. Vs J2 (`results-j2.txt`, 69): **1,07×**. Vs tree hiện tại (72): **1,91×**. Tree hiện tại vs J0: 2,35× (69).
+- **Chưa đạt cổng J10 (≥10× so với J0, không bench nào chậm hơn)**. Số này là mốc đầu: VM mới có đường nhanh cho số học/mảng/local/call, còn bench bị chặn bởi native (chuỗi, map, regexp, typed array, toString số) không đổi hoặc không nhanh hơn tree.
+- Nhanh nhất vs J0: `array_slice` 670×, `string_array_join` 667×, `array_length_decr` 608×, `string_concat` 500×, `array_read/array_write` 200×, `array_for` 140×, `sort_bench` 131× (phần lớn từ J1/J2, không riêng VM).
+- Hàm/biến: `func_call` 5000→500 (10×), `func_closure_call` 4000→500, `global_func_call` 5000→1000, `int_arith` 2000→500, `float_arith` 2500→500, `prop_read` 500→250, `global_read_big` 1000 (tree)→250.
+- **Chậm hơn tree** (cùng lượt; độ phân giải đo thô, vài mục là nhiễu): `float_toExponential` ×1,40, `typed_array_read` ×1,33, `prop_create` ×1,33, `string_template` ×1,25; còn `prop_create_big`, `map_set_bigint`, `map_set_string`, `regexp_replace`, `sort_bench` ×1,01–1,02 (nhiễu). **Chậm hơn J0**: `int_toString` (×2 chậm hơn: 16667→33333), `prop_clone` (500→750), `float_toExponential` (3333→4667).
+- **Chậm hơn J2** (33/69 bench, đa số 1,3–2×): các bench bị chặn bởi native (string_build*, map_*, regexp_*, weak_map_*, typed_array_read, int/float toString). Tree ở lượt này cũng chậm hơn J2 tương tự (vd. `string_build1` 29000 vs J2 18000), nên chênh này chưa quy được cho VM — có thể do tải máy khác lượt đo; **chưa kiểm chứng**, cần đo lại J2 và J6 trên cùng lượt.
+- Không có số: `date_parse` (lỗi ở cả J0/tree/bc), `string_build_large1/2` (TIMEOUT>120 s mọi chế độ), `bigint*_arith` ("BigInt operator is not supported" từ J0; dòng FAIL ở bc/tree chỉ là dòng thống kê khớp regex của runner).
+
+### 13.4 Opcode VM **chưa cài** (hàm chứa chúng fallback tree-walker)
+By-name `get_dvar/put_dvar/get_dvar_undef/init_dvar/delete_var` (40–44; dùng bởi eval/with/arguments có ánh xạ); mọi opcode số > 157 và số chưa định nghĩa (47, 60–63, 94–95, 99–111, 119–143). Kind chưa phát bytecode nên không bao giờ tới VM (xem §12.1 bảng): destructuring, class/super/field init, spread, for-in/of, template tag, optional chain, generator/async, import. J5 sẽ thêm ~55 opcode: khi merge, chúng chưa cài ở VM thì tự fallback (whitelist), lấp dần ở J6b.
+
+### 13.5 Lệch so với PLAN (cần Tech Lead chấp nhận)
+1. Gốc script không chạy trong VM (hợp đồng giá trị hoàn thành `js_run`); chỉ hàm. Gốc có `eval` không còn ép fallback hàm khác.
+2. `x is not a function` nêu **giá trị** ("1 is not a function"), tree-walker nêu **văn bản callee** ("u is not a function"): bytecode không giữ node gọi. J6b: codegen ghi hằng tên callee mỗi site.
+3. `var f = g` (g là hàm đã có tên hoặc không) không đặt tên: theo spec NamedEvaluation chỉ áp cho function/class/arrow literal ẩn danh, nên **VM đúng spec, tree-walker lệch spec** ở chỗ nó đặt tên cho mọi giá trị hàm không tên khi bind; VM chỉ cần `set_fn_name` cho literal.
+4. Fallback có `vm.prof_on` thì chạy tree-walker (profiler chỉ biết tree-walker).
+5. Gốc GC của VM là `vs_*` tới `vm.vs_top` (cập nhật mỗi lệnh); chưa chạy thử GC ép buộc trong VM — J8 làm (`FERB_JSGC_STRESS`).
+
+### 13.6 Ferra 4.11: `+ 0` khi chép số từ cột của `vm` vào trường của struct trạng thái `JvmSt`
+Ở các hàm nhận cả `vm: &mut JsVm` và `st: &mut JvmSt` (`jvm_setfb`, `jvm_restore`, `jvm_prep`, vài nhánh `jvm_g*`), mọi phép chép `st.x = vm.…[i]` được viết `… + 0` (`+ 0.0` cho f64): đây là cách né lỗi borrow-checker gặp lúc viết VM ở phần 1. **Chưa tái hiện được lỗi**: thử lại hôm nay một chương trình nhỏ (`b.x = a.v[0]` với hai `&mut`) và bỏ `+ 0` ở `jvm_setfb` đều biên dịch và test pass. Điều kiện kích hoạt thật chưa xác định; giữ nguyên `+ 0` (không đo thấy chi phí) và cần gỡ thử từng chỗ ở J6b.
+
+### 13.7 Kiểm thử
+- `jst_vm_both_modes`: ~38 case × 2 chế độ (tree/bc) cùng kết quả + `d(10000)` chỉ VM + whitelist `jvm_scan` (3 opcode vá).
+- Thêm: `jst_bc_opcode_table_is_consistent` đếm 113 opcode (112 + `set_fn_name`; lượt `ferra test` đầu fail đúng chỗ này, đã sửa).
+
+### 13.8 `ferra test`
+- Gốc: **255 passed; 0 failed** (lượt 2 sau sửa số đếm opcode; lượt 1 là 254/1 fail `jst_bc_opcode_table_is_consistent`). Thô: `data/j6-ferra-test-run1.txt`, `data/j6-ferra-test-root.txt`.
+- `shell-windows`: **43 passed; 0 failed** (6 phút 56 s). Thô: `data/j6-ferra-test-shell-windows.txt`.
+- **Chưa kiểm chứng**: GC ép buộc trong VM (J8); `FERB_JSDUAL`; trang thật (ivivu/youtube) ở `--bc`; opcode J5 (nhánh `dotJ/j5` chưa vào main lúc đo, `origin/main` = `2588096`).
