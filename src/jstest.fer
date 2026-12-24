@@ -222,8 +222,9 @@ fn jst_host_console_gc() {
     assert!(r3.ok);
     assert_eq!(js_eval_describe(&mut vm, "typeof hostPing"), "function");
     // GC: reachable graph survives, churn does not corrupt.
-    let src = "globalThis.keep = {n: 0}; for (let i = 0; i < 5000; i++) { let junk = {a: [i, {b: i}]}; keep.n += junk.a[1].b % 7; } keep.n;";
-    let got = js_eval_describe(&mut vm, src);
+    let mut src = String::new();
+    src.push_str("globalThis.keep = {n: 0}; for (let i = 0; i < 5000; i++) { let junk = {a: [i, {b: i}]}; keep.n += junk.a[1].b % 7; } keep.n;");
+    let got = js_eval_describe(&mut vm, &src);
     let mut expect = 0;
     let mut i = 0;
     while i < 5000 { expect += i % 7; i += 1; }
@@ -918,4 +919,120 @@ fn jst_dense_reads_stay_dense() {
         assert!(vm.o_el_cap[av.o] >= 0);
         i += 1;
     }
+}
+
+// ---- J2: property hash table (jph_*) ----------------------------
+// Invariant: the table holds exactly the rows of every live object flagged o_ph, and each row is found again.
+fn jst_ph_check(vm: &mut JsVm) {
+    let mut want = 0;
+    let mut o = 0;
+    while o < vm.o_kind.len() {
+        if vm.o_kind[o] >= 0 {
+            let mut n = 0;
+            let mut p = vm.o_first_prop[o];
+            let mut last = -1;
+            while p >= 0 {
+                n += 1;
+                assert_eq!(vm.p_prev[p], last);
+                if vm.o_ph[o] != 0 { assert_eq!(jph_find(&*vm, o, vm.p_name[p]), p); }
+                last = p;
+                p = vm.p_next[p];
+            }
+            assert_eq!(n, vm.o_np[o]);
+            assert_eq!(last, vm.o_last_prop[o]);
+            if vm.o_ph[o] != 0 { want += n; } else { assert!(n <= JPH_MIN); }
+        }
+        o += 1;
+    }
+    assert_eq!(vm.ph_live, want);
+}
+#[test]
+fn jst_prophash_big_object() {
+    let mut vm = js_new();
+    js_set_step_limit(&mut vm, 200000000 as i64);
+    let mut src = String::new();
+    src.push_str("var o = {}; for (var i = 0; i < 10000; i++) o['k' + i] = i;\n");
+    src.push_str("var s = 0; for (var i = 0; i < 10000; i++) s += o['k' + i];\n");
+    src.push_str("for (var i = 0; i < 10000; i++) o['k' + i] = o['k' + i] + 1;\n");
+    src.push_str("var t = 0; for (var i = 0; i < 10000; i++) t += o['k' + i];\n");
+    src.push_str("for (var i = 0; i < 10000; i += 2) delete o['k' + i];\n");
+    src.push_str("for (var i = 0; i < 10000; i += 4) o['k' + i] = -i;\n");
+    src.push_str("var ks = Object.keys(o); var ok = ks.length == 7500;\n");
+    src.push_str("for (var j = 0; j < 5000; j++) if (ks[j] != 'k' + (2 * j + 1)) ok = false;\n");
+    src.push_str("for (var j = 0; j < 2500; j++) if (ks[5000 + j] != 'k' + (4 * j)) ok = false;\n");
+    src.push_str("var forin = []; for (var k in o) forin.push(k);\n");
+    src.push_str("var ok2 = forin.length == 7500 && forin[0] == 'k1' && forin[7499] == 'k9996' && forin[5000] == 'k0';\n");
+    src.push_str("s + ',' + t + ',' + ok + ',' + ok2 + ',' + ('k2' in o) + ',' + o.k4 + ',' + o.k3 + ',' + o.k9999 + ',' + o.k2");
+    let got = js_eval_describe(&mut vm, &src);
+    assert_eq!(got, "49995000,50005000,true,true,false,-4,4,10000,undefined");
+    jst_ph_check(&mut vm);
+    js_collect(&mut vm);
+    jst_ph_check(&mut vm);
+}
+#[test]
+fn jst_prophash_threshold_flags_accessors() {
+    let mut vm = js_new();
+    let mut src = String::new();
+    src.push_str("var o = {a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8};\n");
+    src.push_str("var r = [];\n");
+    src.push_str("o.i = 9; r.push(o.a + o.i);                 // crosses 8 props\n");
+    src.push_str("Object.defineProperty(o, 'fixed', {value: 1, configurable: false, enumerable: false});\n");
+    src.push_str("Object.defineProperty(o, 'acc', {get: function () { return this.a + 100; }, enumerable: true, configurable: true});\n");
+    src.push_str("r.push(delete o.fixed, o.fixed, o.acc);\n");
+    src.push_str("r.push(delete o.acc, o.acc, delete o.zzz);\n");
+    src.push_str("for (var n = 0; n < 12; n++) o['x' + n] = n;\n");
+    src.push_str("for (var n = 0; n < 12; n++) delete o['x' + n];\n");
+    src.push_str("for (var n = 0; n < 12; n++) delete o['x' + n];\n");
+    src.push_str("r.push(Object.keys(o).join(''));\n");
+    src.push_str("o.a = 'A'; o.a2 = 1; delete o.a; o.a = 'B';\n");
+    src.push_str("r.push(Object.keys(o).join(''), o.a);\n");
+    src.push_str("r.push(JSON.stringify(Object.getOwnPropertyDescriptor(o, 'b')));\n");
+    src.push_str("Object.freeze(o); o.b = 99; o.newp = 1; r.push(o.b, o.newp, delete o.b);\n");
+    src.push_str("r.join('|')");
+    let got = js_eval_describe(&mut vm, &src);
+    assert_eq!(got, "10|false|1|101|true||true|abcdefghi|bcdefghia2a|B|{\"value\":2,\"writable\":true,\"enumerable\":true,\"configurable\":true}|2||false");
+    jst_ph_check(&mut vm);
+}
+#[test]
+fn jst_prophash_global_and_proto_and_arrays() {
+    let mut vm = js_new();
+    js_set_step_limit(&mut vm, 200000000 as i64);
+    let mut src = String::new();
+    src.push_str("for (var i = 0; i < 3000; i++) globalThis['g' + i] = i;\n");
+    src.push_str("var s = 0; for (var i = 0; i < 3000; i++) s += globalThis['g' + i];\n");
+    src.push_str("for (var i = 0; i < 3000; i += 3) delete globalThis['g' + i];\n");
+    src.push_str("var miss = 0; for (var i = 0; i < 3000; i++) if (typeof globalThis['g' + i] == 'undefined') miss++;\n");
+    src.push_str("class C { m0() { return 0; } m1() { return 1; } m2() { return 2; } m3() { return 3; } m4() { return 4; }\n");
+    src.push_str("m5() { return 5; } m6() { return 6; } m7() { return 7; } m8() { return 8; } m9() { return 9; } }\n");
+    src.push_str("var c = new C(); var cm = c.m3() + c.m9() + (c.toString === Object.prototype.toString ? 100 : 0);\n");
+    src.push_str("var a = []; for (var i = 0; i < 20000; i++) a.push(i);\n");
+    src.push_str("a.x = 1; delete a[5]; a.y = 2; a[30000] = 7;      // sparsify: 20k index rows enter the table\n");
+    src.push_str("var ok = a[19999] == 19999 && a[5] === undefined && a.length == 30001 && Object.keys(a).length == 20001 + 2 - 1 + 0 && a.x + a.y == 3;\n");
+    src.push_str("var b = [1, 2, 3]; for (var i = 0; i < 12; i++) b['p' + i] = i; b.push(4);   // many named props, stays an array\n");
+    src.push_str("s + ',' + miss + ',' + cm + ',' + ok + ',' + b.length + ',' + b.p11 + ',' + b[3]");
+    let got = js_eval_describe(&mut vm, &src);
+    assert_eq!(got, "4498500,1000,112,true,4,11,4");
+    jst_ph_check(&mut vm);
+    js_collect(&mut vm);
+    jst_ph_check(&mut vm);
+}
+#[test]
+fn jst_prophash_gc_reclaims_rows() {
+    let mut vm = js_new();
+    js_set_step_limit(&mut vm, 400000000 as i64);
+    let mut src = String::new();
+    src.push_str("var keep = []; for (var i = 0; i < 10000; i++) { var o = {}; for (var j = 0; j < 20; j++) o['p' + j] = j; if (i % 1000 == 0) keep.push(o); } keep.length");
+    assert_eq!(js_eval_describe(&mut vm, &src), "10");
+    js_collect(&mut vm);
+    jst_ph_check(&mut vm);
+    let big = vm.ph_obj.len();
+    let live = vm.ph_live;
+    let mut src2 = String::new();
+    src2.push_str("keep = []; for (var i = 0; i < 10000; i++) { var o = {}; for (var j = 0; j < 30; j++) o['q' + j] = j; } keep.length");
+    assert_eq!(js_eval_describe(&mut vm, &src2), "0");
+    js_collect(&mut vm);
+    jst_ph_check(&mut vm);
+    assert!(vm.ph_obj.len() <= big);
+    assert!(vm.ph_live <= live);
+    assert!(vm.ph_obj.len() <= 16384);
 }
