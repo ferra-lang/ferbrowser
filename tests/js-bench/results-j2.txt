@@ -1,0 +1,75 @@
+﻿empty_loop 20000 500.00
+empty_down_loop 20000 500.00
+empty_down_loop2 20000 400.00
+empty_do_loop 50000 400.00
+date_now 10000 1000.00
+date_parse FAIL Date.parse error for 0
+prop_read 5000 500.00
+prop_write 5000 500.00
+prop_update 5000 500.00
+prop_create 50 10000.00
+prop_clone 1000 500.00
+prop_delete 50 10000.00
+array_read 2000 500.00
+array_write 2000 400.00
+array_update 2000 400.00
+array_prop_create 10 1000.00
+array_slice 200 75.00
+array_length_read 5000 500.00
+array_length_decr 10 1100.00
+array_hole_length_decr 10 1100.00
+array_push 20 1000.00
+array_pop 20 1800.00
+typed_array_read 50 20000.00
+typed_array_write 50 20000.00
+arguments_read 500 2500.00
+arguments_strict_read 1000 4500.00
+global_read 5000 750.00
+global_write 5000 500.00
+global_write_strict 5000 375.00
+local_destruct 1000 1500.00
+global_destruct 1000 2000.00
+global_destruct_strict 1000 2250.00
+global_func_call 1000 4250.00
+func_call 1000 3750.00
+func_closure_call 1000 2500.00
+int_arith 10 1000.00
+float_arith 5 1500.00
+map_set_string 1 80000.00
+map_set_int 1 18000.00
+map_set_bigint 1 75000.00
+map_delete 1 70000.00
+weak_map_set 1 12000.00
+weak_map_delete 1 14000.00
+array_for 100 1000.00
+array_for_in 50 2000.00
+array_for_of 50 2600.00
+math_min 10 1000.00
+regexp_ascii 1 25000.00
+regexp_utf16 1 24000.00
+regexp_replace 1 50000.00
+string_length 5000 500.00
+string_build1 1 18000.00
+string_build1x 1 18000.00
+string_build2c 1 33000.00
+string_build2 1 18000.00
+string_build3 1 18000.00
+string_build4 1 18000.00
+string_build_large1 TIMEOUT>120s
+string_build_large2 TIMEOUT>120s
+string_concat 500 440.00
+string_array_join 1000 220.00
+string_template 2000 150.00
+int_to_string 100 33333.33
+int_toString 200 16666.67
+float_to_string 200 16666.67
+float_toString 100 16666.67
+float_toFixed 1000 3333.33
+float_toPrecision 1000 3333.33
+float_toExponential 1000 3333.33
+string_to_int 5000 2000.00
+string_to_float 5000 2000.00
+bigint32_arith FAIL jsrun run FAIL ms=8 error=TypeError: BigInt operator is not supported
+bigint64_arith FAIL jsrun run FAIL ms=8 error=TypeError: BigInt operator is not supported
+bigint256_arith FAIL jsrun run FAIL ms=12 error=TypeError: BigInt operator is not supported
+sort_bench 1 479.00

@@ -287,6 +287,7 @@ pub fn js_prof_find(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
     let mut p = vm.o_first_prop[obj];
     let mut walk: i64 = 0;
     let mut hit: i32 = -1;
+    if vm.o_ph[obj] != 0 { walk = 1; hit = jph_find(&*vm, obj, name); p = -1; }
     while p >= 0 {
         walk += 1;
         if vm.p_name[p] == name { hit = p; p = -1; } else { p = vm.p_next[p]; }

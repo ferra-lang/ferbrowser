@@ -224,6 +224,13 @@ pub struct JsVm {
     // J1 dense arrays: o_el_cap = -1 means property form; >= 0 means dense (0 = no storage yet). A dense array owns a slot
     // (o_el_base, o_el_cap = power of 2 >= 4) in el_k/el_n/el_o (JsVal triples, el_k = -2 is a hole; every slot is initialised).
     // Index >= o_el_cap reads as a hole. Free slots chain through el_o[base], one list head per log2(cap) in el_fhead.
+    // J2: o_np = rows in the list, o_last_prop = list tail (O(1) append), o_ph = 1 once the object's rows live in the
+    // jph_* table (more than JPH_MIN props; a separate column, not an o_flags bit, because dense arrays test o_flags == 1).
+    o_np: Vec<i32>, o_last_prop: Vec<i32>, o_ph: Vec<i32>,
+    p_prev: Vec<i32>,
+    // J2: ONE open-addressing table shared by every big object. Size is a power of two, linear probing,
+    // ph_obj: -1 empty / -2 tombstone. ph_live = live entries, ph_used = live + tombstones.
+    ph_obj: Vec<i32>, ph_name: Vec<i32>, ph_prop: Vec<i32>, ph_live: i32, ph_used: i32,
     o_el_base: Vec<i32>,
     o_el_cap: Vec<i32>,
     el_k: Vec<i32>, el_n: Vec<f64>, el_o: Vec<i32>,
@@ -530,6 +537,8 @@ pub fn js_vm_new() -> JsVm {
         ab_base: Vec::new(),
         ab_cap: Vec::new(),
         ab_free: Vec::new(),
+        o_np: Vec::new(), o_last_prop: Vec::new(), o_ph: Vec::new(), p_prev: Vec::new(),
+        ph_obj: Vec::new(), ph_name: Vec::new(), ph_prop: Vec::new(), ph_live: 0, ph_used: 0,
         o_el_base: Vec::new(), o_el_cap: Vec::new(),
         el_k: Vec::new(), el_n: Vec::new(), el_o: Vec::new(),
         el_fhead: Vec::new(), str_ix: Vec::new(), el_proto_idx: false, idx_nm: Vec::new(),
@@ -723,6 +732,7 @@ pub fn js_obj_new(vm: &mut JsVm, kind: i32, proto: i32) -> i32 {
         vm.o_free.truncate(vm.o_free.len() - 1);
         vm.o_kind[id] = kind; vm.o_proto[id] = proto;
         vm.o_first_prop[id] = -1; vm.o_flags[id] = 1;
+        vm.o_np[id] = 0; vm.o_last_prop[id] = -1; vm.o_ph[id] = 0;
         vm.o_len[id] = 0; vm.o_fn[id] = -1; vm.o_env[id] = -1;
         vm.o_native[id] = -1; vm.o_name[id] = -1;
         vm.o_home[id] = -1; vm.o_super[id] = -1;
@@ -736,6 +746,7 @@ pub fn js_obj_new(vm: &mut JsVm, kind: i32, proto: i32) -> i32 {
     }
     vm.o_kind.push(kind); vm.o_proto.push(proto);
     vm.o_first_prop.push(-1); vm.o_flags.push(1);
+    vm.o_np.push(0); vm.o_last_prop.push(-1); vm.o_ph.push(0);
     vm.o_len.push(0); vm.o_fn.push(-1); vm.o_env.push(-1);
     vm.o_native.push(-1); vm.o_name.push(-1);
     vm.o_home.push(-1); vm.o_super.push(-1);
@@ -861,6 +872,7 @@ pub fn jel_sparsify(vm: &mut JsVm, obj: i32) {
     let base = vm.o_el_base[obj];
     let mut head = -1;
     let mut tail = -1;
+    let mut made = 0;
     let mut i = 0;
     while i < cap {
         if vm.el_k[base + i] != -2 {
@@ -868,15 +880,23 @@ pub fn jel_sparsify(vm: &mut JsVm, obj: i32) {
             let nm = js_index_name(&mut *vm, i);
             vm.p_name[np] = nm; vm.p_k[np] = vm.el_k[base + i]; vm.p_n[np] = vm.el_n[base + i];
             vm.p_o[np] = vm.el_o[base + i]; vm.p_flags[np] = JS_P_DEF;
-            vm.p_get[np] = -1; vm.p_set[np] = -1; vm.p_next[np] = -1;
+            vm.p_get[np] = -1; vm.p_set[np] = -1; vm.p_next[np] = -1; vm.p_prev[np] = tail;
             if tail >= 0 { vm.p_next[tail] = np; } else { head = np; }
             tail = np;
+            made += 1;
         }
         i += 1;
     }
     if head >= 0 {
-        vm.p_next[tail] = vm.o_first_prop[obj];
+        let old = vm.o_first_prop[obj];
+        vm.p_next[tail] = old;
+        if old >= 0 { vm.p_prev[old] = tail; } else { vm.o_last_prop[obj] = tail; }
         vm.o_first_prop[obj] = head;
+        vm.o_np[obj] += made;
+        if vm.o_ph[obj] != 0 {
+            let mut q = head;
+            while q != old { jph_insert(&mut *vm, obj, vm.p_name[q], q); q = vm.p_next[q]; }
+        } else if vm.o_np[obj] > JPH_MIN { jph_enter(&mut *vm, obj); }
     }
     jel_slot_free(&mut *vm, base, cap);
     vm.o_el_cap[obj] = -1;
@@ -943,8 +963,94 @@ pub fn js_prop_alloc(vm: &mut JsVm) -> i32 {
     }
     vm.p_name.push(-1); vm.p_k.push(0); vm.p_n.push(0.0);
     vm.p_o.push(-1); vm.p_flags.push(0); vm.p_get.push(-1);
-    vm.p_set.push(-1); vm.p_next.push(-1);
+    vm.p_set.push(-1); vm.p_next.push(-1); vm.p_prev.push(-1);
     return vm.p_name.len() - 1;
+}
+// ---- J2: shared property hash table (jph_*) ---------------------
+// Only objects with more than JPH_MIN own props have rows here; the linked list (p_next) stays the source
+// of enumeration order. ponytail: no shapes / inline caches; add after J10 if prop lookup is still top-3.
+pub const JPH_MIN: i32 = 8;
+fn jph_slot(obj: i32, name: i32, mask: i32) -> i32 {
+    let mut x: i64 = (obj as i64) * 2246822 + (name as i64) * 3266489;
+    x = x ^ (x >> 13);
+    x = (x & 4294967295) * 668265263;
+    x = x ^ (x >> 16);
+    return (x & (mask as i64)) as i32;
+}
+pub fn jph_find(vm: &JsVm, obj: i32, name: i32) -> i32 {
+    let mask = vm.ph_obj.len() - 1;
+    let mut i = jph_slot(obj, name, mask);
+    loop {
+        let o = vm.ph_obj[i];
+        if o == obj && vm.ph_name[i] == name { return vm.ph_prop[i]; }
+        if o == -1 { return -1; }
+        i = (i + 1) & mask;
+    }
+}
+// Rebuild with room for `extra` more rows: size = power of two >= 4 * (live + extra), min 64, so a table
+// that held many dead objects shrinks again (tombstones are dropped).
+fn jph_rebuild(vm: &mut JsVm, extra: i32) {
+    let mut size = 64;
+    while size < 4 * (vm.ph_live + extra) { size = size * 2; }
+    let mut no: Vec<i32> = Vec::new();
+    let mut nn: Vec<i32> = Vec::new();
+    let mut np: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < size { no.push(-1); nn.push(-1); np.push(-1); i += 1; }
+    let mask = size - 1;
+    i = 0;
+    while i < vm.ph_obj.len() {
+        if vm.ph_obj[i] >= 0 {
+            let mut j = jph_slot(vm.ph_obj[i], vm.ph_name[i], mask);
+            while no[j] != -1 { j = (j + 1) & mask; }
+            no[j] = vm.ph_obj[i]; nn[j] = vm.ph_name[i]; np[j] = vm.ph_prop[i];
+        }
+        i += 1;
+    }
+    vm.ph_obj = no; vm.ph_name = nn; vm.ph_prop = np;
+    vm.ph_used = vm.ph_live;
+}
+// Add a row; the caller knows (obj, name) is absent.
+pub fn jph_insert(vm: &mut JsVm, obj: i32, name: i32, prop: i32) {
+    if (vm.ph_used + 1) * 2 > vm.ph_obj.len() { jph_rebuild(&mut *vm, 1); }
+    let mask = vm.ph_obj.len() - 1;
+    let mut i = jph_slot(obj, name, mask);
+    while vm.ph_obj[i] >= 0 { i = (i + 1) & mask; }
+    if vm.ph_obj[i] == -1 { vm.ph_used += 1; }
+    vm.ph_obj[i] = obj; vm.ph_name[i] = name; vm.ph_prop[i] = prop;
+    vm.ph_live += 1;
+}
+pub fn jph_remove(vm: &mut JsVm, obj: i32, name: i32) {
+    if vm.ph_obj.len() == 0 { return; }
+    let mask = vm.ph_obj.len() - 1;
+    let mut i = jph_slot(obj, name, mask);
+    loop {
+        let o = vm.ph_obj[i];
+        if o == -1 { return; }
+        if o == obj && vm.ph_name[i] == name {
+            vm.ph_obj[i] = -2; vm.ph_name[i] = -1; vm.ph_prop[i] = -1;
+            vm.ph_live -= 1;
+            return;
+        }
+        i = (i + 1) & mask;
+    }
+}
+// Move every row of obj into the table (called when it crosses JPH_MIN props).
+fn jph_enter(vm: &mut JsVm, obj: i32) {
+    if vm.ph_obj.len() == 0 || (vm.ph_used + vm.o_np[obj] + 1) * 2 > vm.ph_obj.len() { jph_rebuild(&mut *vm, vm.o_np[obj] + 1); }
+    let mut p = vm.o_first_prop[obj];
+    while p >= 0 { jph_insert(&mut *vm, obj, vm.p_name[p], p); p = vm.p_next[p]; }
+    vm.o_ph[obj] = 1;
+}
+// Own-row lookup without profiling: table for big objects, list walk otherwise.
+fn js_prop_lookup(vm: &JsVm, obj: i32, name: i32) -> i32 {
+    if vm.o_ph[obj] != 0 { return jph_find(&*vm, obj, name); }
+    let mut p = vm.o_first_prop[obj];
+    while p >= 0 {
+        if vm.p_name[p] == name { return p; }
+        p = vm.p_next[p];
+    }
+    return -1;
 }
 // Write-path find: a dense array is converted to property form first when `name` is an index.
 pub fn js_prop_find_w(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
@@ -956,12 +1062,7 @@ pub fn js_prop_find_w(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
 // js_get_recv/js_has/js_has_own/js_descriptor_object). Writers needing a row use js_prop_find_w.
 pub fn js_prop_find(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
     if vm.prof_on { return js_prof_find(&mut *vm, obj, name); }
-    let mut p = vm.o_first_prop[obj];
-    while p >= 0 {
-        if vm.p_name[p] == name { return p; }
-        p = vm.p_next[p];
-    }
-    return -1;
+    return js_prop_lookup(&*vm, obj, name);
 }
 // Create or replace own data property row (no setter/freeze
 // checks; callers that need JS [[Set]] use js_set).
@@ -977,15 +1078,15 @@ pub fn js_prop_define(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, flags: i32)
     vm.p_name[np] = name; vm.p_k[np] = v.k; vm.p_n[np] = v.n;
     vm.p_o[np] = v.o; vm.p_flags[np] = flags;
     vm.p_get[np] = -1; vm.p_set[np] = -1;
-    // Append at end to preserve insertion order for enumeration.
+    // Append at the tail (O(1)) to preserve insertion order for enumeration.
     vm.p_next[np] = -1;
-    if vm.o_first_prop[obj] < 0 {
-        vm.o_first_prop[obj] = np;
-    } else {
-        let mut q = vm.o_first_prop[obj];
-        while vm.p_next[q] >= 0 { q = vm.p_next[q]; }
-        vm.p_next[q] = np;
-    }
+    let last = vm.o_last_prop[obj];
+    vm.p_prev[np] = last;
+    if last < 0 { vm.o_first_prop[obj] = np; } else { vm.p_next[last] = np; }
+    vm.o_last_prop[obj] = np;
+    vm.o_np[obj] += 1;
+    if vm.o_ph[obj] != 0 { jph_insert(&mut *vm, obj, name, np); }
+    else if vm.o_np[obj] > JPH_MIN { jph_enter(&mut *vm, obj); }
 }
 pub fn js_prop_define_accessor(vm: &mut JsVm, obj: i32, name: i32, get: i32, set: i32, flags: i32) {
     let undef = js_undef();
@@ -999,20 +1100,17 @@ pub fn js_prop_define_accessor(vm: &mut JsVm, obj: i32, name: i32, get: i32, set
 }
 pub fn js_prop_delete(vm: &mut JsVm, obj: i32, name: i32) -> bool {
     if vm.o_el_cap[obj] >= 0 && jel_name_idx(&mut *vm, name) >= 0 { jel_sparsify(&mut *vm, obj); }
-    let mut prev = -1;
-    let mut p = vm.o_first_prop[obj];
-    while p >= 0 {
-        if vm.p_name[p] == name {
-            if (vm.p_flags[p] & JS_P_C) == 0 { return false; }
-            if prev < 0 { vm.o_first_prop[obj] = vm.p_next[p]; }
-            else { vm.p_next[prev] = vm.p_next[p]; }
-            vm.p_name[p] = -1;
-            vm.p_free.push(p);
-            return true;
-        }
-        prev = p;
-        p = vm.p_next[p];
-    }
+    let p = js_prop_lookup(&*vm, obj, name);
+    if p < 0 { return true; }
+    if (vm.p_flags[p] & JS_P_C) == 0 { return false; }
+    let pv = vm.p_prev[p];
+    let nx = vm.p_next[p];
+    if pv < 0 { vm.o_first_prop[obj] = nx; } else { vm.p_next[pv] = nx; }
+    if nx < 0 { vm.o_last_prop[obj] = pv; } else { vm.p_prev[nx] = pv; }
+    if vm.o_ph[obj] != 0 { jph_remove(&mut *vm, obj, name); }
+    vm.o_np[obj] -= 1;
+    vm.p_name[p] = -1;
+    vm.p_free.push(p);
     return true;
 }
 pub fn js_entry_alloc(vm: &mut JsVm) -> i32 {
@@ -2445,8 +2543,10 @@ pub fn js_collect_run(vm: &mut JsVm) {
     while i < vm.o_kind.len() {
         if vm.o_mark[i] == 0 && vm.o_kind[i] >= 0 {
             let mut p = vm.o_first_prop[i];
+            let hashed = vm.o_ph[i] != 0;
             while p >= 0 {
                 let nx = vm.p_next[p];
+                if hashed { jph_remove(&mut *vm, i, vm.p_name[p]); }
                 vm.p_name[p] = -1;
                 vm.p_free.push(p);
                 p = nx;
@@ -2464,11 +2564,13 @@ pub fn js_collect_run(vm: &mut JsVm) {
             vm.o_el_cap[i] = -1; vm.o_el_base[i] = 0;
             vm.o_kind[i] = -1;
             vm.o_first_prop[i] = -1;
+            vm.o_np[i] = 0; vm.o_last_prop[i] = -1; vm.o_ph[i] = 0;
             vm.o_first_entry[i] = -1;
             vm.o_free.push(i);
         }
         i += 1;
     }
+    if vm.ph_obj.len() > 64 && vm.ph_live * 8 < vm.ph_obj.len() { jph_rebuild(&mut *vm, 0); }
     vm.en_free.truncate(0);
     i = 0;
     while i < vm.en_parent.len() {
