@@ -1,0 +1,387 @@
+// jsop — Dot J / J4a: bytecode format (opcodes, operand kinds, stack effects) and the printer (jbc_dis_*).
+//
+// Format (a design of our own, in the spirit of QuickJS quickjs-opcode.h; not a port of its numbering):
+//   code is a flat Vec<u8>; one opcode byte followed by its operand (little endian):
+//     U16 = 2 bytes (local/cell/capture/argument index, argc)   CONST = 4 bytes (index into the function's constant table)
+//     I32 = 4 bytes (push_i32)                                  LABEL = 4 bytes (absolute pc of the target, patched after emit)
+//   Opcodes come in groups of 16 (J0 spike: J6 can dispatch on `op >> 4` and then a small match, instead of one 120-way match).
+//     0   stack          16  locals, cells, arguments      32  captures, globals, by-name
+//     48  properties     64  unary, arithmetic            80  shifts/bit/compare
+//     96  jumps          112 calls, return, throw         128 try/catch/finally, iteration  (J4b)
+//     144 closures, object/array/regexp literals, class   (J4b / J5)
+//   Stack effect is a (pop, push) pair per opcode; call/call_method/new add the argc operand. `jbc_stack_check` runs it over the
+//   finished code, joins at labels must agree, and gives fb_stack_size.
+//   Values: locals live in frame slots (undefined at entry, `set_uninit_loc` writes the TDZ marker k = -3 where a check is needed);
+//   `_chk` forms throw ReferenceError on the marker. Own cells (captured bindings) and captures are J4b territory: the ops exist and are
+//   printed, the J4a compiler never emits `new_cell*` because a function with a cell has an inner function and so falls back.
+//
+// ponytail: no line table, no peephole (goto chains, push+drop), no short forms (get_loc0..3, push_0..7): J6 measures first.
+
+pub const JOP_NOP: i32 = 0;
+pub const JOP_PUSH_UNDEF: i32 = 1;
+pub const JOP_PUSH_NULL: i32 = 2;
+pub const JOP_PUSH_TRUE: i32 = 3;
+pub const JOP_PUSH_FALSE: i32 = 4;
+pub const JOP_PUSH_I32: i32 = 5;
+pub const JOP_PUSH_CONST: i32 = 6;
+pub const JOP_PUSH_THIS: i32 = 7;
+pub const JOP_DROP: i32 = 8;
+pub const JOP_DUP: i32 = 9;
+pub const JOP_DUP2: i32 = 10;
+pub const JOP_SWAP: i32 = 11;
+pub const JOP_INSERT2: i32 = 12;   // a b -> b a b
+pub const JOP_INSERT3: i32 = 13;   // a b c -> c a b c
+pub const JOP_NIP: i32 = 14;       // a b -> b
+pub const JOP_PERM3: i32 = 15;     // a b c -> b a c
+
+pub const JOP_GET_LOC: i32 = 16;
+pub const JOP_PUT_LOC: i32 = 17;
+pub const JOP_GET_LOC_CHK: i32 = 18;
+pub const JOP_PUT_LOC_CHK: i32 = 19;
+pub const JOP_SET_UNINIT_LOC: i32 = 20;
+pub const JOP_GET_CELL: i32 = 21;
+pub const JOP_PUT_CELL: i32 = 22;
+pub const JOP_GET_CELL_CHK: i32 = 23;
+pub const JOP_PUT_CELL_CHK: i32 = 24;
+pub const JOP_NEW_CELL: i32 = 25;
+pub const JOP_NEW_CELL_TDZ: i32 = 26;
+pub const JOP_COPY_CELL: i32 = 27;
+pub const JOP_GET_ARG: i32 = 28;
+pub const JOP_PUSH_CALLEE: i32 = 29;
+pub const JOP_PUSH_ARGUMENTS: i32 = 30;
+pub const JOP_PERM4: i32 = 31;     // a b c d -> c a b d
+
+pub const JOP_GET_CAP: i32 = 32;
+pub const JOP_PUT_CAP: i32 = 33;
+pub const JOP_GET_CAP_CHK: i32 = 34;
+pub const JOP_PUT_CAP_CHK: i32 = 35;
+pub const JOP_GET_GVAR: i32 = 36;      // global object property by name; ReferenceError when missing
+pub const JOP_PUT_GVAR: i32 = 37;
+pub const JOP_GET_GVAR_UNDEF: i32 = 38; // typeof x: undefined when missing
+pub const JOP_INIT_GVAR: i32 = 39;      // top-level let/const/class initialisation
+pub const JOP_GET_DVAR: i32 = 40;      // by name through the env chain (by-name functions, J3)
+pub const JOP_PUT_DVAR: i32 = 41;
+pub const JOP_GET_DVAR_UNDEF: i32 = 42;
+pub const JOP_INIT_DVAR: i32 = 43;
+pub const JOP_DELETE_VAR: i32 = 44;
+pub const JOP_DEFINE_GVAR: i32 = 45;   // hoisted top-level `var`: create as undefined unless present
+pub const JOP_THROW_CONST: i32 = 46;   // TypeError "Assignment to constant variable"; operand = name
+
+pub const JOP_GET_FIELD: i32 = 48;     // obj -> val
+pub const JOP_PUT_FIELD: i32 = 49;     // obj val ->
+pub const JOP_GET_FIELD2: i32 = 50;    // obj -> obj val (method call)
+pub const JOP_GET_ELEM: i32 = 51;      // obj key -> val
+pub const JOP_PUT_ELEM: i32 = 52;      // obj key val ->
+pub const JOP_GET_ELEM2: i32 = 53;     // obj key -> obj val
+pub const JOP_GET_LENGTH: i32 = 54;
+pub const JOP_DELETE_PROP: i32 = 55;   // obj key -> bool
+pub const JOP_IN: i32 = 56;
+pub const JOP_INSTANCEOF: i32 = 57;
+pub const JOP_TYPEOF: i32 = 58;
+pub const JOP_TO_PROPKEY2: i32 = 59;   // obj key -> obj key' (ToPropertyKey once for compound assignment)
+
+pub const JOP_NEG: i32 = 64;
+pub const JOP_PLUS: i32 = 65;
+pub const JOP_LNOT: i32 = 66;
+pub const JOP_BNOT: i32 = 67;
+pub const JOP_INC: i32 = 68;
+pub const JOP_DEC: i32 = 69;
+pub const JOP_POST_INC: i32 = 70;      // v -> ToNumeric(v) ToNumeric(v)+1
+pub const JOP_POST_DEC: i32 = 71;
+pub const JOP_ADD: i32 = 72;
+pub const JOP_SUB: i32 = 73;
+pub const JOP_MUL: i32 = 74;
+pub const JOP_DIV: i32 = 75;
+pub const JOP_MOD: i32 = 76;
+pub const JOP_POW: i32 = 77;
+pub const JOP_SHL: i32 = 78;
+pub const JOP_SHR: i32 = 79;
+
+pub const JOP_USHR: i32 = 80;
+pub const JOP_BAND: i32 = 81;
+pub const JOP_BOR: i32 = 82;
+pub const JOP_BXOR: i32 = 83;
+pub const JOP_LT: i32 = 84;
+pub const JOP_LTE: i32 = 85;
+pub const JOP_GT: i32 = 86;
+pub const JOP_GTE: i32 = 87;
+pub const JOP_EQ: i32 = 88;
+pub const JOP_NEQ: i32 = 89;
+pub const JOP_SEQ: i32 = 90;
+pub const JOP_SNEQ: i32 = 91;
+pub const JOP_IS_NULLISH: i32 = 92;    // v -> bool (null or undefined)
+pub const JOP_IS_UNDEF: i32 = 93;      // v -> bool
+
+pub const JOP_GOTO: i32 = 96;
+pub const JOP_IF_FALSE: i32 = 97;
+pub const JOP_IF_TRUE: i32 = 98;
+
+pub const JOP_CALL: i32 = 112;         // fn a1..an -> result (this = undefined)
+pub const JOP_CALL_METHOD: i32 = 113;  // this fn a1..an -> result
+pub const JOP_NEW: i32 = 114;          // ctor a1..an -> object
+pub const JOP_RET: i32 = 115;
+pub const JOP_RET_UNDEF: i32 = 116;
+pub const JOP_THROW: i32 = 117;
+
+// operand kinds
+pub const JOK_NONE: i32 = 0;
+pub const JOK_U16: i32 = 1;
+pub const JOK_CONST: i32 = 2;
+pub const JOK_I32: i32 = 3;
+pub const JOK_LABEL: i32 = 4;
+// flow classes
+pub const JOF_NORMAL: i32 = 0;
+pub const JOF_GOTO: i32 = 1;    // unconditional jump: no fall-through
+pub const JOF_COND: i32 = 2;    // conditional jump: falls through too
+pub const JOF_END: i32 = 3;     // return / throw: no fall-through, no target
+
+fn jop_def(t: &mut JbcTab, op: i32, name: &str, kind: i32, pop: i32, push: i32, flow: i32) {
+    while t.op_name.len() <= op {
+        t.op_name.push(String::from("")); t.op_kind.push(-1); t.op_pop.push(0); t.op_push.push(0); t.op_flow.push(0);
+    }
+    t.op_name[op] = String::from(name); t.op_kind[op] = kind; t.op_pop[op] = pop; t.op_push[op] = push; t.op_flow[op] = flow;
+}
+
+// Build the opcode tables once (they are columns of JbcTab).
+pub fn jop_init(vm: &mut JsVm) {
+    if vm.jbc.op_name.len() > 0 { return; }
+    let t = &mut vm.jbc;
+    jop_def(&mut *t, JOP_NOP, "nop", JOK_NONE, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUSH_UNDEF, "push_undef", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUSH_NULL, "push_null", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUSH_TRUE, "push_true", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUSH_FALSE, "push_false", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUSH_I32, "push_i32", JOK_I32, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUSH_CONST, "push_const", JOK_CONST, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUSH_THIS, "push_this", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DROP, "drop", JOK_NONE, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DUP, "dup", JOK_NONE, 1, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DUP2, "dup2", JOK_NONE, 2, 4, JOF_NORMAL);
+    jop_def(&mut *t, JOP_SWAP, "swap", JOK_NONE, 2, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_INSERT2, "insert2", JOK_NONE, 2, 3, JOF_NORMAL);
+    jop_def(&mut *t, JOP_INSERT3, "insert3", JOK_NONE, 3, 4, JOF_NORMAL);
+    jop_def(&mut *t, JOP_NIP, "nip", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PERM3, "perm3", JOK_NONE, 3, 3, JOF_NORMAL);
+
+    jop_def(&mut *t, JOP_GET_LOC, "get_loc", JOK_U16, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUT_LOC, "put_loc", JOK_U16, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_LOC_CHK, "get_loc_chk", JOK_U16, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUT_LOC_CHK, "put_loc_chk", JOK_U16, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_SET_UNINIT_LOC, "set_uninit_loc", JOK_U16, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_CELL, "get_cell", JOK_U16, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUT_CELL, "put_cell", JOK_U16, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_CELL_CHK, "get_cell_chk", JOK_U16, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUT_CELL_CHK, "put_cell_chk", JOK_U16, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_NEW_CELL, "new_cell", JOK_U16, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_NEW_CELL_TDZ, "new_cell_tdz", JOK_U16, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_COPY_CELL, "copy_cell", JOK_U16, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_ARG, "get_arg", JOK_U16, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUSH_CALLEE, "push_callee", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUSH_ARGUMENTS, "push_arguments", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PERM4, "perm4", JOK_NONE, 4, 4, JOF_NORMAL);
+
+    jop_def(&mut *t, JOP_GET_CAP, "get_cap", JOK_U16, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUT_CAP, "put_cap", JOK_U16, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_CAP_CHK, "get_cap_chk", JOK_U16, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUT_CAP_CHK, "put_cap_chk", JOK_U16, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_GVAR, "get_gvar", JOK_CONST, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUT_GVAR, "put_gvar", JOK_CONST, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_GVAR_UNDEF, "get_gvar_undef", JOK_CONST, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_INIT_GVAR, "init_gvar", JOK_CONST, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_DVAR, "get_dvar", JOK_CONST, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUT_DVAR, "put_dvar", JOK_CONST, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_DVAR_UNDEF, "get_dvar_undef", JOK_CONST, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_INIT_DVAR, "init_dvar", JOK_CONST, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DELETE_VAR, "delete_var", JOK_CONST, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_GVAR, "define_gvar", JOK_CONST, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_THROW_CONST, "throw_const", JOK_CONST, 0, 0, JOF_END);
+
+    jop_def(&mut *t, JOP_GET_FIELD, "get_field", JOK_CONST, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUT_FIELD, "put_field", JOK_CONST, 2, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_FIELD2, "get_field2", JOK_CONST, 1, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_ELEM, "get_elem", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUT_ELEM, "put_elem", JOK_NONE, 3, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_ELEM2, "get_elem2", JOK_NONE, 2, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_LENGTH, "get_length", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DELETE_PROP, "delete_prop", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_IN, "in", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_INSTANCEOF, "instanceof", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_TYPEOF, "typeof", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_TO_PROPKEY2, "to_propkey2", JOK_NONE, 2, 2, JOF_NORMAL);
+
+    jop_def(&mut *t, JOP_NEG, "neg", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PLUS, "plus", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_LNOT, "lnot", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_BNOT, "bnot", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_INC, "inc", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEC, "dec", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_POST_INC, "post_inc", JOK_NONE, 1, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_POST_DEC, "post_dec", JOK_NONE, 1, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ADD, "add", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_SUB, "sub", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_MUL, "mul", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DIV, "div", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_MOD, "mod", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_POW, "pow", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_SHL, "shl", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_SHR, "shr", JOK_NONE, 2, 1, JOF_NORMAL);
+
+    jop_def(&mut *t, JOP_USHR, "ushr", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_BAND, "band", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_BOR, "bor", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_BXOR, "bxor", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_LT, "lt", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_LTE, "lte", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GT, "gt", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GTE, "gte", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_EQ, "eq", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_NEQ, "neq", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_SEQ, "seq", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_SNEQ, "sneq", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_IS_NULLISH, "is_nullish", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_IS_UNDEF, "is_undef", JOK_NONE, 1, 1, JOF_NORMAL);
+
+    jop_def(&mut *t, JOP_GOTO, "goto", JOK_LABEL, 0, 0, JOF_GOTO);
+    jop_def(&mut *t, JOP_IF_FALSE, "if_false", JOK_LABEL, 1, 0, JOF_COND);
+    jop_def(&mut *t, JOP_IF_TRUE, "if_true", JOK_LABEL, 1, 0, JOF_COND);
+
+    jop_def(&mut *t, JOP_CALL, "call", JOK_U16, 1, 1, JOF_NORMAL);          // + argc
+    jop_def(&mut *t, JOP_CALL_METHOD, "call_method", JOK_U16, 2, 1, JOF_NORMAL); // + argc
+    jop_def(&mut *t, JOP_NEW, "new", JOK_U16, 1, 1, JOF_NORMAL);            // + argc
+    jop_def(&mut *t, JOP_RET, "ret", JOK_NONE, 1, 0, JOF_END);
+    jop_def(&mut *t, JOP_RET_UNDEF, "ret_undef", JOK_NONE, 0, 0, JOF_END);
+    jop_def(&mut *t, JOP_THROW, "throw", JOK_NONE, 1, 0, JOF_END);
+}
+
+pub fn jop_name(vm: &JsVm, op: i32) -> String {
+    if op < 0 || op >= vm.jbc.op_name.len() || vm.jbc.op_kind[op] < 0 { return format!("op{}", op); }
+    return vm.jbc.op_name[op].clone();
+}
+// Bytes taken by the operand of `op`.
+pub fn jop_operand_len(vm: &JsVm, op: i32) -> i32 {
+    let k = vm.jbc.op_kind[op];
+    if k == JOK_U16 { return 2; }
+    if k == JOK_CONST || k == JOK_I32 || k == JOK_LABEL { return 4; }
+    return 0;
+}
+fn jop_is_call(op: i32) -> bool { return op == JOP_CALL || op == JOP_CALL_METHOD || op == JOP_NEW; }
+
+pub fn jbc_rd16(code: &Vec<u8>, at: i32) -> i32 {
+    return (code[at] as i32) + (code[at + 1] as i32) * 256;
+}
+pub fn jbc_rd32(code: &Vec<u8>, at: i32) -> i32 {
+    // little endian, two's complement (push_i32 carries negative numbers)
+    let hi = code[at + 3] as i32;
+    let lo = (code[at] as i32) + (code[at + 1] as i32) * 256 + (code[at + 2] as i32) * 65536;
+    if hi >= 128 { return lo + (hi - 256) * 16777216; }
+    return lo + hi * 16777216;
+}
+
+// ---- stack depth ------------------------------------------------------------------------------
+// ss_check: walk every path from pc 0 with the depth known at each instruction; a join must agree.
+// Returns the maximum depth, or -1 on an underflow, a disagreeing join or a bad opcode/target.
+pub fn jbc_stack_check(vm: &JsVm, code: &Vec<u8>) -> i32 {
+    let n = code.len();
+    let mut seen: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i <= n { seen.push(-1); i += 1; }
+    let mut wl_pc: Vec<i32> = Vec::new();
+    let mut wl_sp: Vec<i32> = Vec::new();
+    wl_pc.push(0); wl_sp.push(0);
+    let mut maxd = 0;
+    while wl_pc.len() > 0 {
+        let mut pc = wl_pc[wl_pc.len() - 1];
+        let mut sp = wl_sp[wl_sp.len() - 1];
+        wl_pc.truncate(wl_pc.len() - 1); wl_sp.truncate(wl_sp.len() - 1);
+        let mut live = true;
+        while live {
+            if pc >= n { return -1; }
+            if seen[pc] >= 0 {
+                if seen[pc] != sp { return -1; }
+                live = false;
+            } else {
+                seen[pc] = sp;
+                let op = code[pc] as i32;
+                if op >= vm.jbc.op_kind.len() || vm.jbc.op_kind[op] < 0 { return -1; }
+                let mut pop = vm.jbc.op_pop[op];
+                let push = vm.jbc.op_push[op];
+                let ol = jop_operand_len(vm, op);
+                if jop_is_call(op) { pop = pop + jbc_rd16(code, pc + 1); }
+                // a dup2/insert style op reads `pop` values and writes `push`
+                if sp < pop { return -1; }
+                sp = sp - pop + push;
+                if sp > maxd { maxd = sp; }
+                let flow = vm.jbc.op_flow[op];
+                if flow == JOF_GOTO || flow == JOF_COND {
+                    let t = jbc_rd32(code, pc + 1);
+                    if t < 0 || t >= n { return -1; }
+                    wl_pc.push(t); wl_sp.push(sp);
+                }
+                if flow == JOF_GOTO || flow == JOF_END { live = false; }
+                pc = pc + 1 + ol;
+            }
+        }
+    }
+    return maxd;
+}
+
+// ---- printer ------------------------------------------------------------------------------------
+fn jbc_const_text(vm: &JsVm, k: i32) -> String {
+    let kk = vm.jbc.ck_k[k];
+    if kk == 4 { return format!("\"{}\"", vm.strings[vm.jbc.ck_o[k]]); }
+    if kk == 3 { return format!("{}", vm.jbc.ck_n[k]); }
+    if kk == 7 { return format!("{}n", vm.strings[vm.jbc.ck_o[k]]); }
+    return String::from("?");
+}
+// One line per instruction: "pc: name operand".
+pub fn jbc_dis_fb(vm: &JsVm, fb: i32) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let base = vm.jbc.fb_code_base[fb];
+    let end = base + vm.jbc.fb_code_len[fb];
+    let cb = vm.jbc.fb_consts_base[fb];
+    let mut pc = base;
+    while pc < end {
+        let op = vm.jbc.code[pc] as i32;
+        let name = jop_name(vm, op);
+        let kind = if op < vm.jbc.op_kind.len() { vm.jbc.op_kind[op] } else { -1 };
+        let at = pc - base;
+        if kind == JOK_NONE || kind < 0 {
+            out.push(format!("  {}: {}", jop_pad4(at), name));
+            pc = pc + 1;
+        } else if kind == JOK_U16 {
+            out.push(format!("  {}: {} {}", jop_pad4(at), name, jbc_rd16(&vm.jbc.code, pc + 1)));
+            pc = pc + 3;
+        } else if kind == JOK_I32 {
+            out.push(format!("  {}: {} {}", jop_pad4(at), name, jbc_rd32(&vm.jbc.code, pc + 1)));
+            pc = pc + 5;
+        } else if kind == JOK_LABEL {
+            out.push(format!("  {}: {} @{}", jop_pad4(at), name, jop_pad4(jbc_rd32(&vm.jbc.code, pc + 1))));
+            pc = pc + 5;
+        } else {
+            let k = jbc_rd32(&vm.jbc.code, pc + 1);
+            out.push(format!("  {}: {} #{} {}", jop_pad4(at), name, k, jbc_const_text(vm, cb + k)));
+            pc = pc + 5;
+        }
+    }
+    return out;
+}
+// Mnemonics only, space separated (golden tests).
+pub fn jbc_op_names(vm: &JsVm, fb: i32) -> String {
+    let mut s = String::from("");
+    let base = vm.jbc.fb_code_base[fb];
+    let end = base + vm.jbc.fb_code_len[fb];
+    let mut pc = base;
+    while pc < end {
+        let op = vm.jbc.code[pc] as i32;
+        if s.len() > 0 { s = format!("{} ", s); }
+        s = format!("{}{}", s, jop_name(vm, op));
+        pc = pc + 1 + jop_operand_len(vm, op);
+    }
+    return s;
+}
+// Zero padded to 4 digits (the format macro has no width).
+fn jop_pad4(n: i32) -> String {
+    let mut s = format!("{}", n);
+    while s.len() < 4 { s = format!("0{}", s); }
+    return s;
+}

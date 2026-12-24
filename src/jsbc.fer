@@ -55,6 +55,8 @@ pub const JBC_V_CAPTURED: i32 = 1;
 pub const JBC_V_TDZ: i32 = 2;
 pub const JBC_V_DYN: i32 = 4;
 pub const JBC_V_CONST: i32 = 8;
+pub const JBC_V_USED: i32 = 16;    // J4a: referenced at least once (the own-name prologue is skipped otherwise)
+pub const JBC_V_TDZUSE: i32 = 32;  // J4a: some reference needs a TDZ check, so the slot must hold the marker on scope entry
 
 pub const JBC_B_FN: i32 = 0;
 pub const JBC_B_BLOCK: i32 = 1;
@@ -81,6 +83,19 @@ pub struct JbcTab {
     fs_of: Vec<i32>,   // AST node (FUNC, or CMEMBER for a field initialiser) -> fs row, -1 none
     rf_of: Vec<i32>,   // AST node (IDENT/PAT_IDENT) -> rf row, -1 none
     nm_top: Vec<i32>,  // transient: string id -> innermost visible binding (all -1 between runs)
+    // J4a: opcode table (jsop), indexed by opcode; op_kind -1 = unused number
+    op_name: Vec<String>, op_kind: Vec<i32>, op_pop: Vec<i32>, op_push: Vec<i32>, op_flow: Vec<i32>,
+    // J4a: function arena. One row per compiled function (fb_fs = its fs row); code/consts of all rows share one Vec each.
+    fb_fs: Vec<i32>, fb_code_base: Vec<i32>, fb_code_len: Vec<i32>, fb_consts_base: Vec<i32>, fb_consts_len: Vec<i32>,
+    fb_nlocals: Vec<i32>, fb_nargs: Vec<i32>, fb_stack_size: Vec<i32>, fb_flags: Vec<i32>,
+    code: Vec<u8>,
+    ck_k: Vec<i32>, ck_n: Vec<f64>, ck_o: Vec<i32>,   // constant pool (JsVal parts: k 3 number / 4 string / 7 bigint text)
+    fs_fb: Vec<i32>,       // fs row -> fb row, -1 not compiled, -2 fell back to the tree-walker
+    fs_fbkind: Vec<i32>,   // fs row -> kind that made it fall back (AST kind, or 100+ pseudo kind), 0 compiled
+    fb_hist: Vec<i32>,     // fallback count per kind (index = kind)
+    fs_fbnode: Vec<i32>,   // fs row -> AST node that made it fall back (-1 none)
+    bs_of: Vec<i32>,       // AST node that opened a scope (BLOCK, FOR, FUNC, ...) -> bs row, -1 none
+    fs_first: Vec<i32>,    // first statement of a script root (-1 for functions: their body is the FUNC node's block)
 }
 pub fn jbc_tab_new() -> JbcTab {
     return JbcTab {
@@ -94,6 +109,11 @@ pub fn jbc_tab_new() -> JbcTab {
         cp_fs: Vec::new(), cp_vr: Vec::new(), cp_src_kind: Vec::new(), cp_src: Vec::new(), cp_idx: Vec::new(), cp_next: Vec::new(),
         rf_node: Vec::new(), rf_fs: Vec::new(), rf_vr: Vec::new(), rf_cp: Vec::new(), rf_flags: Vec::new(),
         fs_of: Vec::new(), rf_of: Vec::new(), nm_top: Vec::new(),
+        op_name: Vec::new(), op_kind: Vec::new(), op_pop: Vec::new(), op_push: Vec::new(), op_flow: Vec::new(),
+        fb_fs: Vec::new(), fb_code_base: Vec::new(), fb_code_len: Vec::new(), fb_consts_base: Vec::new(), fb_consts_len: Vec::new(),
+        fb_nlocals: Vec::new(), fb_nargs: Vec::new(), fb_stack_size: Vec::new(), fb_flags: Vec::new(),
+        code: Vec::new(), ck_k: Vec::new(), ck_n: Vec::new(), ck_o: Vec::new(),
+        fs_fb: Vec::new(), fs_fbkind: Vec::new(), fb_hist: Vec::new(), fs_fbnode: Vec::new(), bs_of: Vec::new(), fs_first: Vec::new(),
     };
 }
 
@@ -113,6 +133,7 @@ fn jbc_fs_new(vm: &mut JsVm, node: i32, parent: i32, flags: i32, name: i32) -> i
     vm.jbc.fs_node.push(node); vm.jbc.fs_parent.push(parent); vm.jbc.fs_flags.push(flags); vm.jbc.fs_name.push(name);
     vm.jbc.fs_nparam.push(0); vm.jbc.fs_nloc.push(0); vm.jbc.fs_ncell.push(0); vm.jbc.fs_ncap.push(0);
     vm.jbc.fs_bs_head.push(-1); vm.jbc.fs_bs_tail.push(-1); vm.jbc.fs_cp_head.push(-1); vm.jbc.fs_cp_tail.push(-1);
+    vm.jbc.fs_first.push(-1);
     let id = vm.jbc.fs_node.len() - 1;
     if node >= 0 {
         jbc_fit_node(&mut vm.jbc.fs_of, node);
@@ -125,6 +146,10 @@ fn jbc_scope_push(vm: &mut JsVm, st: &mut JbcSt, kind: i32, node: i32, flags: i3
     vm.jbc.bs_node.push(node); vm.jbc.bs_flags.push(flags);
     vm.jbc.bs_vr_head.push(-1); vm.jbc.bs_vr_tail.push(-1); vm.jbc.bs_next.push(-1);
     let id = vm.jbc.bs_fs.len() - 1;
+    if node >= 0 {
+        jbc_fit_node(&mut vm.jbc.bs_of, node);
+        vm.jbc.bs_of[node] = id;
+    }
     let tail = vm.jbc.fs_bs_tail[st.fs];
     if tail < 0 { vm.jbc.fs_bs_head[st.fs] = id; } else { vm.jbc.bs_next[tail] = id; }
     vm.jbc.fs_bs_tail[st.fs] = id;
@@ -513,10 +538,14 @@ fn jbc_ref(vm: &mut JsVm, st: &mut JbcSt, node: i32, name: i32, rf: i32) {
         } else if bfs != st.fs {
             cp = jbc_cap_get(&mut *vm, st.fs, b);
         }
+        vm.jbc.vr_flags[b] = vm.jbc.vr_flags[b] | JBC_V_USED;
         if (vm.jbc.vr_flags[b] & JBC_V_TDZ) != 0 && (rf & JBC_R_INIT) == 0 {
             let d = vm.jbc.vr_decl[b];
             let in_switch = vm.jbc.bs_kind[vm.jbc.vr_bs[b]] == JBC_B_SWITCH;
-            if in_switch || !(bfs == st.fs && d >= 0 && node > d) { flags = flags | JBC_R_TDZ; }
+            if in_switch || !(bfs == st.fs && d >= 0 && node > d) {
+                flags = flags | JBC_R_TDZ;
+                vm.jbc.vr_flags[b] = vm.jbc.vr_flags[b] | JBC_V_TDZUSE;
+            }
         }
     }
     vm.jbc.rf_node.push(node); vm.jbc.rf_fs.push(st.fs); vm.jbc.rf_vr.push(b);
@@ -766,6 +795,7 @@ pub fn jbc_analyze_script(vm: &mut JsVm, first: i32, strict: bool, module: bool)
     let nk = vm.a_kind.len();
     jbc_fit_node(&mut vm.jbc.fs_of, nk);
     let root = jbc_fs_new(&mut *vm, -1, -1, rf, -1);
+    vm.jbc.fs_first[root] = first;
     let mut s = first;
     while s >= 0 {
         jbc_pre(&mut *vm, s, root, nm_eval, nm_args);

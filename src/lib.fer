@@ -111,6 +111,8 @@ mod js;
 mod jsparse;
 mod jsinterp;
 mod jsbc;
+mod jsop;
+mod jsbcgen;
 mod jsbuiltins;
 mod jsbuiltin2;
 mod jsbuiltin3;
