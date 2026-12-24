@@ -1,0 +1,11 @@
+[package]
+name = "jsrun"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+ferbrowser = { path = "../../.." }
+
+[[bin]]
+name = "jsrun"
+path = "src/main.fer"

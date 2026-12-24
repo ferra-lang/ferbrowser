@@ -929,7 +929,7 @@ pub fn js_descriptor_object(vm: &mut JsVm, obj: i32, name: i32) -> JsVal {
     if vm.o_kind[obj] == JS_O_MODNS {
         return js_modns_descriptor(&mut *vm, obj, name);
     }
-    let p = js_prop_find(&*vm, obj, name);
+    let p = js_prop_find(&mut *vm, obj, name);
     if p < 0 {
         if vm.o_kind[obj] == JS_O_ARRAY && name == vm.nm_length {
             let d = js_plain(&mut *vm);
@@ -986,7 +986,7 @@ pub fn js_define_property_impl(vm: &mut JsVm, obj: i32, name: i32, desc: &JsVal)
     let conf_v = js_get_named(&mut *vm, desc.o, "configurable");
     let has_conf = js_has_named(&mut *vm, desc.o, "configurable");
     let has_enum = js_has_named(&mut *vm, desc.o, "enumerable");
-    let existing = js_prop_find(&*vm, obj, name);
+    let existing = js_prop_find(&mut *vm, obj, name);
     // Validate against the current descriptor / extensibility
     // (ValidateAndApplyPropertyDescriptor subset): adding to a
     // non-extensible object, or changing a non-configurable

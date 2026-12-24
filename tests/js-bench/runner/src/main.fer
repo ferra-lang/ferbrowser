@@ -1,0 +1,150 @@
+// jsrun — Dot J / J0 measurement runner (tests/js-bench, tests/js-suite).
+//   jsrun run <file.js> [--prof] [arg...]   run one script; args become scriptArgs; console printed
+//   jsrun suite <file.js> [--prof]          QuickJS test file: each top-level `testX();` call runs in a fresh VM
+//   jsrun load <url>                        web_page_load over the network (use FERB_JSPROF=1 on Linux)
+//   jsrun page <file.html> [--prof]         load a local page through the browser host, time the scripts
+// --prof turns the J0 profiler on (the env var FERB_JSPROF=1 does the same on Linux builds).
+// Output lines: `jsrun ...` (results) and `ferbrowser: jsprof ...` (profiler).
+
+fn jr_has(args: &Vec<String>, flag: &str) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn jr_read(path: &str) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(s) => { return s; }
+        Err(_) => {
+            println!("jsrun error: cannot read {}", path);
+            return String::from("");
+        }
+    }
+}
+
+fn jr_print(lines: &Vec<String>) {
+    let mut i = 0;
+    while i < lines.len() {
+        println!("{}", lines[i]);
+        i += 1;
+    }
+}
+
+fn jr_ms(ns: i64) -> i64 { return ns / 1000000; }
+
+fn jr_run(file: &str, args: &Vec<String>, prof: bool) {
+    let src = jr_read(file);
+    if src.len() == 0 { return; }
+    let mut sa = String::from("var scriptArgs = [\"x\"");
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] != "--prof" { sa = format!("{}, \"{}\"", sa, args[i]); }
+        i += 1;
+    }
+    sa = format!("{}];\n", sa);
+    let mut vm = ferbrowser::jshost::js_new();
+    if prof { ferbrowser::jshost::js_prof_set(&mut vm, true); }
+    ferbrowser::jshost::js_set_step_limit(&mut vm, 2000000000 as i64);
+    let t0 = std::time::monotonic_nanos();
+    let r = ferbrowser::jshost::js_run(&mut vm, &format!("{}{}", sa, src));
+    let dt = std::time::monotonic_nanos() - t0;
+    let ls = ferbrowser::jshost::js_console_drain(&mut vm); jr_print(&ls);
+    if r.ok { println!("jsrun run ok ms={}", jr_ms(dt)); }
+    else { println!("jsrun run FAIL ms={} error={}", jr_ms(dt), r.error); }
+}
+
+// A call line is `testName();` at column 0.
+fn jr_is_call(line: &str) -> bool {
+    let n = line.len();
+    if n < 9 { return false; }
+    if !ferbrowser::css::css_starts_with(line, "test") { return false; }
+    if line[n - 1] as i32 != 59 || line[n - 2] as i32 != 41 || line[n - 3] as i32 != 40 { return false; }
+    let mut i = 0;
+    while i < n - 3 {
+        let c = line[i] as i32;
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
+        if !ok { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn jr_suite(file: &str, prof: bool) {
+    let src = jr_read(file);
+    if src.len() == 0 { return; }
+    let mut body = String::from("");
+    let mut calls: Vec<String> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i <= src.len() {
+        if i == src.len() || src[i] as i32 == 10 {
+            let mut line = ferbrowser::bytes::byt_substr(&src, start, i);
+            if line.len() > 0 && line[line.len() - 1] as i32 == 13 {
+                line = ferbrowser::bytes::byt_substr(&line, 0, line.len() - 1);
+            }
+            if jr_is_call(&line) { calls.push(ferbrowser::bytes::byt_substr(&line, 0, line.len() - 1)); }
+            else { body = format!("{}{}\n", body, line); }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let mut pass = 0;
+    let mut k = 0;
+    let t_all = std::time::monotonic_nanos();
+    while k < calls.len() {
+        let mut vm = ferbrowser::jshost::js_new();
+        if prof { ferbrowser::jshost::js_prof_set(&mut vm, true); }
+        ferbrowser::jshost::js_set_step_limit(&mut vm, 400000000 as i64);
+        let t0 = std::time::monotonic_nanos();
+        let r = ferbrowser::jshost::js_run(&mut vm, &format!("{}{};\n", body, calls[k]));
+        let dt = std::time::monotonic_nanos() - t0;
+        let ls = ferbrowser::jshost::js_console_drain(&mut vm); jr_print(&ls);
+        if r.ok {
+            pass += 1;
+            println!("jsrun suite PASS {} ms={}", calls[k], jr_ms(dt));
+        } else {
+            println!("jsrun suite FAIL {} ms={} error={}", calls[k], jr_ms(dt), r.error);
+        }
+        k += 1;
+    }
+    println!("jsrun suite {} {}/{} ms={}", file, pass, calls.len(), jr_ms(std::time::monotonic_nanos() - t_all));
+}
+
+fn jr_page(file: &str, prof: bool) {
+    let html = jr_read(file);
+    if html.len() == 0 { return; }
+    let t0 = std::time::monotonic_nanos();
+    let page = ferbrowser::webhost::web_page_from_html(&html, &format!("file:///{}", file), 1280.0, 800.0, 3000);
+    let dt = std::time::monotonic_nanos() - t0;
+    println!("jsrun page ms={} scripts_run={} failed={} skipped={} error={}", jr_ms(dt), page.vm.host.scripts_run, page.vm.host.scripts_failed, page.vm.host.scripts_skipped, page.error.clone());
+    let _ = prof;
+}
+
+fn jr_load(url: &str) {
+    let t0 = std::time::monotonic_nanos();
+    let page = ferbrowser::webhost::web_page_load(url, 1280.0, 800.0, 30000);
+    let dt = std::time::monotonic_nanos() - t0;
+    println!("jsrun load ms={} scripts_run={} failed={} skipped={} error={}", jr_ms(dt), page.vm.host.scripts_run, page.vm.host.scripts_failed, page.vm.host.scripts_skipped, page.error.clone());
+}
+
+fn main() {
+    let args = std::env::args();
+    if args.len() < 3 {
+        println!("usage: jsrun run|suite|page <file> [--prof] [args...]");
+        return;
+    }
+    let mode = args[1].clone();
+    let file = args[2].clone();
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 3;
+    while i < args.len() { rest.push(args[i].clone()); i += 1; }
+    let prof = jr_has(&rest, "--prof");
+    if mode == "run" { jr_run(&file, &rest, prof); }
+    else if mode == "suite" { jr_suite(&file, prof); }
+    else if mode == "page" { jr_page(&file, prof); }
+    else if mode == "load" { jr_load(&file); }
+    else { println!("jsrun error: unknown mode {}", mode); }
+}

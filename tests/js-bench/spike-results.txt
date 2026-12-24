@@ -1,0 +1,9 @@
+spike uniform empty-loop-baseline iters=100000000 ms=327 ns_per_iter_x100=327 check=5985155374
+spike uniform match-120 iters=100000000 ms=2029 ns_per_iter_x100=2029 check=-5300241193073727261
+spike uniform if-chain-120 iters=100000000 ms=4004 ns_per_iter_x100=4004 check=-5300241193073727261
+spike uniform if-2level-16 iters=100000000 ms=931 ns_per_iter_x100=931 check=-5300241193073727261
+spike skewed  empty-loop-baseline iters=100000000 ms=349 ns_per_iter_x100=349 check=1648046806
+spike skewed  match-120 iters=100000000 ms=718 ns_per_iter_x100=718 check=-7354211877763520449
+spike skewed  if-chain-120 iters=100000000 ms=1248 ns_per_iter_x100=1248 check=-7354211877763520449
+spike skewed  if-2level-16 iters=100000000 ms=679 ns_per_iter_x100=679 check=-7354211877763520449
+spike mini-vm empty_loop iters=10000000 instrs=60000007 ms=586 ns_per_iter_x100=5862 ns_per_instr_x100=977
