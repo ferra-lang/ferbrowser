@@ -1,0 +1,2 @@
+jsbc stats: functions=535 fields=0 roots=1 byname=0 (eval=0 with=0 mapped-arguments=0 ancestor-of-eval/with=0) failed=0 slots=1058 cells=336 captures=761 refs: slot=5012 cell=447 cap=952 dyn=0 global=362 tdz-check=0
+jsrun scopes ms=115 file=tests/fixtures/js/yt-webcomponents-sd.js

@@ -1,0 +1,100 @@
+fn#0 (anon) node=-1 parent=-1 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=1 global=14) root BYNAME(ancestor-of-eval/with,)
+  dyn e catch scope=catch#2
+fn#1 assert node=71 parent=0 params=3 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=17 global=1) args BYNAME(mapped-arguments,)
+  dyn actual param scope=fn#1
+  dyn expected param scope=fn#1
+  dyn message param scope=fn#1
+  dyn arguments arguments scope=fn#1
+fn#2 log node=94 parent=0 params=1 slots=1 cells=0 caps=0 refs(slot=2 cell=0 cap=0 dyn=0 global=1)
+  slot0 str param scope=fn#3
+fn#3 f node=154 parent=0 params=3 slots=2 cells=3 caps=0 refs(slot=4 cell=3 cap=0 dyn=0 global=1)
+  slot0 a param scope=fn#4
+  cell0 b param scope=fn#4
+  cell1 c param scope=fn#4
+  cell2 x var scope=fn#4
+  slot1 g function scope=fn#4
+fn#4 g node=145 parent=3 params=1 slots=1 cells=1 caps=3 refs(slot=1 cell=1 cap=2 dyn=0 global=2)
+  cell0 d param scope=fn#5
+  slot0 h function scope=fn#5
+  cap0 x <- parent cell2 (fn#3)
+  cap1 b <- parent cell0 (fn#3)
+  cap2 c <- parent cell1 (fn#3)
+fn#5 h node=127 parent=4 params=0 slots=0 cells=0 caps=2 refs(slot=0 cell=0 cap=2 dyn=0 global=2)
+  cap0 d <- parent cell0 (fn#4)
+  cap1 x <- parent cap0 (fn#3)
+fn#6 test_closure1 node=229 parent=0 params=0 slots=3 cells=0 caps=0 refs(slot=7 cell=0 cap=0 dyn=0 global=1)
+  slot0 obj var scope=fn#7
+  slot1 r var scope=fn#7
+  slot2 f2 function scope=fn#7
+fn#7 f2 node=201 parent=6 params=0 slots=2 cells=1 caps=0 refs(slot=2 cell=1 cap=0 dyn=0 global=0)
+  cell0 val var scope=fn#8
+  slot0 set function scope=fn#8
+  slot1 get function scope=fn#8
+fn#8 set node=185 parent=7 params=1 slots=1 cells=0 caps=1 refs(slot=2 cell=0 cap=1 dyn=0 global=0)
+  slot0 a param scope=fn#9
+  cap0 val <- parent cell0 (fn#7)
+fn#9 get node=192 parent=7 params=1 slots=1 cells=0 caps=1 refs(slot=1 cell=0 cap=1 dyn=0 global=0)
+  slot0 a param scope=fn#10
+  cap0 val <- parent cell0 (fn#7)
+fn#10 test_closure2 node=275 parent=0 params=0 slots=2 cells=0 caps=0 refs(slot=5 cell=0 cap=0 dyn=0 global=1)
+  slot0 expr_func var scope=fn#11
+  slot1 r var scope=fn#11
+fn#11 myfunc1 node=256 parent=10 params=1 slots=2 cells=1 caps=0 refs(slot=4 cell=0 cap=0 dyn=0 global=0)
+  cell0 myfunc1 own-name scope=fn#12 const
+  slot0 n param scope=fn#12
+  slot1 myfunc2 function scope=fn#12
+fn#12 myfunc2 node=243 parent=11 params=1 slots=1 cells=0 caps=1 refs(slot=2 cell=0 cap=1 dyn=0 global=0)
+  slot0 n param scope=fn#13
+  cap0 myfunc1 <- parent cell0 (fn#11)
+fn#13 test_closure3 node=354 parent=0 params=0 slots=1 cells=1 caps=0 refs(slot=2 cell=1 cap=0 dyn=0 global=2)
+  slot0 fib_func var scope=fn#14
+  cell0 fib function scope=fn#14
+fn#14 fib node=304 parent=13 params=1 slots=1 cells=0 caps=1 refs(slot=5 cell=0 cap=2 dyn=0 global=0)
+  slot0 n param scope=fn#15
+  cap0 fib <- parent cell0 (fn#13)
+fn#15 fib1 node=334 parent=13 params=1 slots=2 cells=0 caps=0 refs(slot=7 cell=0 cap=0 dyn=0 global=0)
+  slot0 fib1 own-name scope=fn#16 const
+  slot1 n param scope=fn#16
+fn#16 test_arrow_function node=491 parent=0 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=16 global=6) strict BYNAME(ancestor-of-eval/with,)
+  dyn a var scope=fn#17
+  dyn o1 var scope=fn#17
+  dyn o2 var scope=fn#17
+  dyn f1 function scope=fn#17
+  dyn f2 function scope=fn#17
+  dyn f3 function scope=fn#17
+  dyn f4 function scope=fn#17
+fn#17 f1 node=365 parent=16 params=0 slots=0 cells=1 caps=0 refs(slot=0 cell=0 cap=0 dyn=0 global=0) strict args
+  cell0 arguments arguments scope=fn#18
+fn#18 (anon) node=361 parent=17 params=0 slots=0 cells=0 caps=1 refs(slot=0 cell=0 cap=1 dyn=0 global=0) arrow strict
+  cap0 arguments <- parent cell0 (fn#17)
+fn#19 f2 node=374 parent=16 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=0 global=0) strict this this-by-arrow
+fn#20 (anon) node=370 parent=19 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=0 global=0) arrow strict
+fn#21 f3 node=385 parent=16 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=0 global=0) strict BYNAME(ancestor-of-eval/with,)
+fn#22 (anon) node=381 parent=21 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=0 global=1) arrow strict BYNAME(eval,)
+fn#23 f4 node=396 parent=16 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=0 global=0) strict BYNAME(ancestor-of-eval/with,)
+fn#24 (anon) node=392 parent=23 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=0 global=1) arrow strict BYNAME(eval,)
+fn#25 f node=457 parent=16 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=0 global=0) strict this
+fn#26 f node=472 parent=16 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=0 global=0) strict BYNAME(ancestor-of-eval/with,)
+fn#27 (anon) node=468 parent=26 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=0 global=1) arrow strict BYNAME(eval,)
+fn#28 test_with node=600 parent=0 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=6 global=6) BYNAME(eval,with,ancestor-of-eval/with,)
+  dyn o1 var scope=fn#29
+  dyn x var scope=fn#29
+  dyn f var scope=fn#29
+fn#29 (anon) node=591 parent=28 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=1 global=15) BYNAME(eval,with,)
+fn#30 test_eval_closure node=692 parent=0 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=23 global=3) BYNAME(eval,ancestor-of-eval/with,)
+  dyn tab var scope=fn#31
+  dyn i let scope=for#32 tdz
+  dyn i let scope=for#33 tdz
+  dyn i let scope=for#34 tdz
+  dyn f let scope=block#35 tdz
+  dyn i let scope=for#37 tdz
+fn#31 f node=663 parent=30 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=0 global=1) BYNAME(eval,)
+  dyn f own-name scope=fn#36 const
+fn#32 test_eval_const node=729 parent=0 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=8 global=2) BYNAME(ancestor-of-eval/with,)
+  dyn success var scope=fn#38
+  dyn f var scope=fn#38
+  dyn a const scope=fn#38 tdz const
+  dyn e catch scope=catch#40
+fn#33 (anon) node=708 parent=32 params=0 slots=0 cells=0 caps=0 refs(slot=0 cell=0 cap=0 dyn=0 global=1) BYNAME(eval,)
+jsbc stats: functions=33 fields=0 roots=1 byname=15 (eval=8 with=2 mapped-arguments=1 ancestor-of-eval/with=8) failed=0 slots=20 cells=8 captures=10 refs: slot=44 cell=6 cap=10 dyn=72 global=62 tdz-check=0
+jsrun scopes ms=4 file=C:/Users/Nitro V 15/Desktop/Source/browser-refs/quickjs/tests/test_closure.js

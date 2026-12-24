@@ -394,6 +394,7 @@ pub struct JsVm {
     modsrc_url: Vec<String>,
     modsrc_text: Vec<String>,
     lazy_src: Vec<String>,   // source texts of lazily parsed function bodies (jsparse)
+    jbc: JbcTab,             // J3: compile-time variable resolution tables (jsbc)
     imap_key: Vec<String>,
     imap_val: Vec<String>,
     dyn_spec: Vec<String>,
@@ -690,7 +691,7 @@ pub fn js_vm_new() -> JsVm {
         exp_mod: exp_mod, exp_name: exp_name, exp_kind: exp_kind,
         exp_src_mod: exp_src_mod, exp_src_name: exp_src_name,
         impbind_mod: impbind_mod, impbind_name: impbind_name,
-        modsrc_url: modsrc_url, modsrc_text: modsrc_text, lazy_src: lazy_src,
+        modsrc_url: modsrc_url, modsrc_text: modsrc_text, lazy_src: lazy_src, jbc: jbc_tab_new(),
         imap_key: imap_key, imap_val: imap_val,
         dyn_spec: dyn_spec, dyn_ref: dyn_ref,
         dyn_realm: dyn_realm, dyn_json: dyn_json,
