@@ -138,7 +138,14 @@ fn jvm_fs_row(vm: &mut JsVm, fs: i32) -> i32 {
     return fb;
 }
 // bytecode row of a function object made by the tree-walker or the VM; -1 = run it in the tree-walker
+// first classification of a function object counts it as a VM function or a tree-walker (fallback) one (js_bc_counts)
 pub fn jvm_row(vm: &mut JsVm, fobj: i32) -> i32 {
+    let first = vm.o_bc[fobj] == -1;
+    let r = jvm_row0(&mut *vm, fobj);
+    if first { if r >= 0 { vm.vm_fn_bc += 1; } else { vm.vm_fn_tw += 1; } }
+    return r;
+}
+fn jvm_row0(vm: &mut JsVm, fobj: i32) -> i32 {
     let c = vm.o_bc[fobj];
     if c >= 0 { return c; }
     if c == -2 { return -1; }
@@ -150,6 +157,8 @@ pub fn jvm_row(vm: &mut JsVm, fobj: i32) -> i32 {
     if (vm.o_flags[fobj] & (16 + 64 + 128)) != 0 { return -1; }
     let mut p = vm.jbc.fs_parent[fs];
     while p >= 0 {
+        // a script root is DYN/ANC as soon as any function below it uses eval/with, but its names are global (by name) in the VM anyway
+        if (vm.jbc.fs_flags[p] & (JBC_FS_ROOT + JBC_FS_MODULE + JBC_FS_EVAL + JBC_FS_WITH)) == JBC_FS_ROOT { break; }
         if (vm.jbc.fs_flags[p] & (JBC_FS_DYN + JBC_FS_EVAL + JBC_FS_WITH + JBC_FS_ANC)) != 0 { return -1; }
         p = vm.jbc.fs_parent[p];
     }
@@ -253,7 +262,7 @@ fn jvm_closure(vm: &mut JsVm, st: &mut JvmSt, cfs: i32) {
     let _ = ncap;
     if cfb >= 0 {
         let f = js_make_function(&mut *vm, node, genv, -1, -1);
-        vm.o_bc[f] = cfb;
+        vm.o_bc[f] = cfb; vm.vm_fn_bc += 1;
         if cells.len() > 0 {
             let arr = js_array_new(&mut *vm, 0);
             let mut i = 0;
@@ -309,7 +318,7 @@ fn jvm_closure(vm: &mut JsVm, st: &mut JvmSt, cfs: i32) {
     }
     vm.root_envs.truncate(vm.root_envs.len() - 1);
     let f = js_make_function(&mut *vm, node, env, -1, -1);
-    vm.o_bc[f] = -2;
+    vm.o_bc[f] = -2; vm.vm_fn_tw += 1;
     let sp0 = st.sp; jv_setk(&mut *vm, sp0, 5, 0.0, f); st.sp = sp0 + 1;
 }
 

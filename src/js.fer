@@ -227,7 +227,7 @@ pub struct JsVm {
     // J2: o_np = rows in the list, o_last_prop = list tail (O(1) append), o_ph = 1 once the object's rows live in the
     // jph_* table (more than JPH_MIN props; a separate column, not an o_flags bit, because dense arrays test o_flags == 1).
     o_np: Vec<i32>, o_last_prop: Vec<i32>, o_ph: Vec<i32>,
-    o_bc: Vec<i32>, use_bc: bool, o_cap: Vec<i32>, vx: JvmTab, vs_top: i32, vm_calls_bc: i32, vm_calls_tw: i32,   // J4a: bytecode function-arena row of a function object (-1 = none); use_bc stays false until J6
+    o_bc: Vec<i32>, use_bc: bool, o_cap: Vec<i32>, vx: JvmTab, vs_top: i32, vm_calls_bc: i32, vm_calls_tw: i32, vm_fn_bc: i32, vm_fn_tw: i32,   // J4a: bytecode function-arena row of a function object (-1 = none); use_bc stays false until J6
     p_prev: Vec<i32>,
     // J2: ONE open-addressing table shared by every big object. Size is a power of two, linear probing,
     // ph_obj: -1 empty / -2 tombstone. ph_live = live entries, ph_used = live + tombstones.
@@ -539,7 +539,7 @@ pub fn js_vm_new() -> JsVm {
         ab_base: Vec::new(),
         ab_cap: Vec::new(),
         ab_free: Vec::new(),
-        o_np: Vec::new(), o_last_prop: Vec::new(), o_ph: Vec::new(), p_prev: Vec::new(), o_bc: Vec::new(), use_bc: false, o_cap: Vec::new(), vx: jvm_tab_new(), vs_top: 0, vm_calls_bc: 0, vm_calls_tw: 0,
+        o_np: Vec::new(), o_last_prop: Vec::new(), o_ph: Vec::new(), p_prev: Vec::new(), o_bc: Vec::new(), use_bc: false, o_cap: Vec::new(), vx: jvm_tab_new(), vs_top: 0, vm_calls_bc: 0, vm_calls_tw: 0, vm_fn_bc: 0, vm_fn_tw: 0,
         ph_obj: Vec::new(), ph_name: Vec::new(), ph_prop: Vec::new(), ph_live: 0, ph_used: 0,
         o_el_base: Vec::new(), o_el_cap: Vec::new(),
         el_k: Vec::new(), el_n: Vec::new(), el_o: Vec::new(),

@@ -95,6 +95,7 @@ fn jr_suite(file: &str, prof: bool, bc: bool) {
         i += 1;
     }
     let mut pass = 0;
+    let mut tot0 = 0; let mut tot1 = 0; let mut tot2 = 0; let mut tot3 = 0;
     let mut k = 0;
     let t_all = std::time::monotonic_nanos();
     while k < calls.len() {
@@ -106,6 +107,7 @@ fn jr_suite(file: &str, prof: bool, bc: bool) {
         let r = ferbrowser::jshost::js_run(&mut vm, &format!("{}{};\n", body, calls[k]));
         let dt = std::time::monotonic_nanos() - t0;
         let ls = ferbrowser::jshost::js_console_drain(&mut vm); jr_print(&ls);
+        tot0 += ferbrowser::jshost::js_bc_n(&vm, 0); tot1 += ferbrowser::jshost::js_bc_n(&vm, 1); tot2 += ferbrowser::jshost::js_bc_n(&vm, 2); tot3 += ferbrowser::jshost::js_bc_n(&vm, 3);
         if r.ok {
             pass += 1;
             println!("jsrun suite PASS {} ms={}", calls[k], jr_ms(dt));
@@ -115,6 +117,7 @@ fn jr_suite(file: &str, prof: bool, bc: bool) {
         k += 1;
     }
     println!("jsrun suite {} {}/{} ms={}", file, pass, calls.len(), jr_ms(std::time::monotonic_nanos() - t_all));
+    if bc { println!("jsrun suite bc (sum over tests; each test = fresh VM) vm_entries={} calls_to_tree={} fn_objs_vm={} fn_objs_fallback={}", tot0, tot1, tot2, tot3); }
 }
 
 fn jr_page(file: &str, prof: bool) {

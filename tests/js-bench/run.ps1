@@ -1,8 +1,8 @@
-# J0 bench runner. Usage: run.ps1 [-Exe <jsrun.exe>] [-Only name,name] [-Prof] [-TimeoutSec 180] [-Out results.txt]
+# J0 bench runner. Usage: run.ps1 [-Exe <jsrun.exe>] [-Only name,name] [-Prof] [-Bc] [-TimeoutSec 180] [-Out results.txt]
 # Runs every microbench.js test in its own jsrun process (isolated, killable), hidden window,
 # no focus. Collects the `name N ns` rows into -Out (default tests/js-bench/results.txt).
 # Run under the shared build lock (ferra-lang/.ferra-build.lock): one heavy process at a time.
-param([string]$Exe = "$PSScriptRoot\runner\target\jsrun.exe", [string[]]$Only = @(), [switch]$Prof,
+param([string]$Exe = "$PSScriptRoot\runner\target\jsrun.exe", [string[]]$Only = @(), [switch]$Prof, [switch]$Bc,
       [int]$TimeoutSec = 180, [string]$Out = "$PSScriptRoot\results.txt")
 $mb = Join-Path $PSScriptRoot "microbench.js"
 $src = Get-Content $mb -Raw
@@ -14,7 +14,7 @@ $rows = @()
 foreach ($n in $names) {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $Exe
-  $psi.Arguments = "run `"$mb`" $n" + $(if ($Prof) { " --prof" } else { "" })
+  $psi.Arguments = "run `"$mb`" $n" + $(if ($Prof) { " --prof" } else { "" }) + $(if ($Bc) { " --bc" } else { "" })
   $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
   $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
   $p = [System.Diagnostics.Process]::Start($psi)
