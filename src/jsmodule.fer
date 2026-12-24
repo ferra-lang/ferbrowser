@@ -370,6 +370,18 @@ pub fn js_module_data_url_source(vm: &mut JsVm, url: &str,
 // failure; the message names the URL.
 pub fn js_module_fetch_source(vm: &mut JsVm, url: &str,
                               json: bool) -> String {
+    if vm.prof_on && vm.prof_depth > 0 {
+        let saved = js_prof_nest_begin(&mut *vm);
+        let t0 = std::time::monotonic_nanos();
+        let r = js_module_fetch_source_run(&mut *vm, url, json);
+        let dt = js_prof_nest_end(&mut *vm, saved, t0);
+        vm.prof_fetch_ns += dt;
+        return r;
+    }
+    return js_module_fetch_source_run(&mut *vm, url, json);
+}
+pub fn js_module_fetch_source_run(vm: &mut JsVm, url: &str,
+                              json: bool) -> String {
     let mut i = 0;
     while i < vm.modsrc_url.len() {
         if vm.modsrc_url[i].clone() == url {
@@ -509,7 +521,9 @@ pub fn js_module_load_graph(vm: &mut JsVm, realm: i32, url: &str,
     p.strict = 1;
     p.in_async = 1; // top-level await (settled promises only)
     p.allow_module_decl = 1;
+    let pt0 = if vm.prof_on { std::time::monotonic_nanos() } else { 0 as i64 };
     let first = jsp_parse_script(&mut *vm, &mut p);
+    if vm.prof_on { js_prof_parse_add(&mut *vm, std::time::monotonic_nanos() - pt0); }
     if p.error.len() > 0 {
         let mut buf: Vec<u8> = Vec::new();
         byt_push_str(&mut buf, &p.error.clone());
@@ -1229,6 +1243,23 @@ pub fn js_module_evaluate_json(vm: &mut JsVm, mod_idx: i32) -> bool {
 // value, or undefined with vm.flow == throw.
 pub fn js_import_module(vm: &mut JsVm, spec: &str, referrer: &str,
                         realm: i32, json: bool) -> JsVal {
+    if vm.prof_on {
+        if vm.prof_depth == 0 {
+            js_prof_begin(&mut *vm);
+            let r = js_import_module_run(&mut *vm, spec, referrer, realm, json);
+            js_prof_end(&mut *vm, "module", spec.len());
+            return r;
+        }
+        let saved = js_prof_nest_begin(&mut *vm);
+        let t0 = std::time::monotonic_nanos();
+        let r = js_import_module_run(&mut *vm, spec, referrer, realm, json);
+        js_prof_nest_end(&mut *vm, saved, t0);
+        return r;
+    }
+    return js_import_module_run(&mut *vm, spec, referrer, realm, json);
+}
+pub fn js_import_module_run(vm: &mut JsVm, spec: &str, referrer: &str,
+                            realm: i32, json: bool) -> JsVal {
     let url = js_module_resolve_specifier(&mut *vm, spec, referrer);
     if vm.flow == JS_F_THROW { return js_undef(); }
     let mod_idx = js_module_load_graph(&mut *vm, realm, &url, json);

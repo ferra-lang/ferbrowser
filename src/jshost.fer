@@ -189,6 +189,99 @@ pub fn js_prof_set(vm: &mut JsVm, on: bool) {
 pub fn js_prof_env(vm: &mut JsVm) {
     if net_env("FERB_JSPROF") == "1" { js_prof_set(&mut *vm, true); }
 }
+// J0b: add dt to the "excluded" slot of the innermost call frame
+// (time its callees/lookups/parse/gc took), so a native's self time
+// = call time - excluded. Only used while prof_on.
+pub fn js_prof_excl(vm: &mut JsVm, dt: i64) {
+    let n = vm.prof_stk.len();
+    if n > 0 { vm.prof_stk[n - 1] = vm.prof_stk[n - 1] + dt; }
+    if vm.prof_cur_nat { vm.prof_nat_sub_ns += dt; }
+}
+// J0b: a nested region (script, module, fetch) that is not a js_call frame: its time is the callee's, not the calling native's.
+pub fn js_prof_nest_begin(vm: &mut JsVm) -> bool {
+    let s = vm.prof_cur_nat;
+    vm.prof_cur_nat = false;
+    vm.prof_stk.push(0 as i64);
+    return s;
+}
+pub fn js_prof_nest_end(vm: &mut JsVm, saved: bool, t0: i64) -> i64 {
+    let dt = std::time::monotonic_nanos() - t0;
+    let sl = vm.prof_stk.len();
+    vm.prof_stk.truncate(sl - 1);
+    vm.prof_cur_nat = saved;
+    if sl > 1 { vm.prof_stk[sl - 2] = vm.prof_stk[sl - 2] + dt; }
+    return dt;
+}
+pub fn js_prof_excl_frame(vm: &mut JsVm, dt: i64) {
+    let n = vm.prof_stk.len();
+    if n > 0 { vm.prof_stk[n - 1] = vm.prof_stk[n - 1] + dt; }
+}
+pub fn js_prof_fetch_add(vm: &mut JsVm, dt: i64) {
+    if vm.prof_depth == 0 { return; }
+    vm.prof_fetch_ns += dt;
+    js_prof_excl(&mut *vm, dt);
+}
+pub fn js_prof_parse_add(vm: &mut JsVm, dt: i64) {
+    if vm.prof_depth == 0 { return; }
+    vm.prof_parse_ns += dt;
+    js_prof_excl(&mut *vm, dt);
+}
+pub fn js_prof_gc_add(vm: &mut JsVm, dt: i64) {
+    if vm.prof_depth == 0 { return; }
+    vm.prof_gc_ns += dt;
+    js_prof_excl(&mut *vm, dt);
+}
+pub fn js_prof_nat_record(vm: &mut JsVm, key: i32, name: i32, self_ns: i64) {
+    while vm.prof_nat_n.len() <= key {
+        vm.prof_nat_n.push(0 as i64); vm.prof_nat_ns.push(0 as i64); vm.prof_nat_name.push(-1);
+    }
+    if vm.prof_nat_name[key] < 0 {
+        vm.prof_nat_name[key] = if name < 0 { 0 } else { name };
+        vm.prof_nat_touch.push(key);
+    }
+    vm.prof_nat_n[key] = vm.prof_nat_n[key] + 1;
+    vm.prof_nat_ns[key] = vm.prof_nat_ns[key] + (if self_ns > 0 { self_ns } else { 0 as i64 });
+}
+// "b<id>(name)" builtin native id; "h<1|2|3>(name)" host native (web_dispatch 1 getter, 2 setter, 3 method/ctor).
+pub fn js_prof_nat_label(vm: &JsVm, key: i32) -> String {
+    let nm = js_str_of(vm, vm.prof_nat_name[key]);
+    if key >= 4096 { return format!("h{}({})", (key - 4096) % 4, nm); }
+    return format!("b{}({})", key, nm);
+}
+// One cumulative line: totals by class and the 10 natives with the most self time.
+pub fn js_prof_natives_line(vm: &JsVm) {
+    let mut b_ns: i64 = 0; let mut h_ns: i64 = 0; let mut tn: i64 = 0;
+    let mut i = 0;
+    while i < vm.prof_nat_touch.len() {
+        let k = vm.prof_nat_touch[i];
+        tn += vm.prof_nat_n[k];
+        if k >= 4096 { h_ns += vm.prof_nat_ns[k]; } else { b_ns += vm.prof_nat_ns[k]; }
+        i += 1;
+    }
+    let mut used: Vec<bool> = Vec::new();
+    i = 0;
+    while i < vm.prof_nat_touch.len() { used.push(false); i += 1; }
+    let mut top = String::from("");
+    let mut r = 0;
+    while r < 10 {
+        let mut best = -1;
+        let mut bn: i64 = -1;
+        i = 0;
+        while i < vm.prof_nat_touch.len() {
+            let k = vm.prof_nat_touch[i];
+            if !used[i] && vm.prof_nat_ns[k] > bn { bn = vm.prof_nat_ns[k]; best = i; }
+            i += 1;
+        }
+        if best < 0 { r = 10; } else {
+            used[best] = true;
+            let k = vm.prof_nat_touch[best];
+            if top.len() > 0 { top = format!("{};", top); }
+            top = format!("{}{}={}/{}", top, js_prof_nat_label(vm, k), vm.prof_nat_n[k], js_prof_ms(vm.prof_nat_ns[k]));
+            r += 1;
+        }
+    }
+    println!("ferbrowser: jsprof natives all_ms={} nat_n={} nat_b_ms={} nat_h_ms={} find_ms={} idx_ms={} parse_ms={} gc_ms={} fetch_ms={} nat_sub_ms={} top={}", js_prof_ms(vm.prof_all_ns), tn, js_prof_ms(b_ns), js_prof_ms(h_ns), js_prof_ms(vm.prof_r_find_ns), js_prof_ms(vm.prof_r_idx_ns), js_prof_ms(vm.prof_parse_ns), js_prof_ms(vm.prof_gc_ns), js_prof_ms(vm.prof_fetch_ns), js_prof_ms(vm.prof_nat_sub_ns), top);
+}
 pub fn js_prof_find(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
     let t0 = std::time::monotonic_nanos();
     let mut p = vm.o_first_prop[obj];
@@ -200,7 +293,10 @@ pub fn js_prof_find(vm: &mut JsVm, obj: i32, name: i32) -> i32 {
     }
     vm.prof_find_n += 1;
     vm.prof_find_walk += walk;
-    vm.prof_find_ns += std::time::monotonic_nanos() - t0;
+    let fdt = std::time::monotonic_nanos() - t0;
+    vm.prof_find_ns += fdt;
+    if vm.prof_depth > 0 { vm.prof_r_find_ns += fdt - vm.prof_ovh_ns; }
+    js_prof_excl(&mut *vm, fdt);
     return hit;
 }
 pub fn js_prof_index(vm: &mut JsVm, idx: i32) -> i32 {
@@ -208,7 +304,10 @@ pub fn js_prof_index(vm: &mut JsVm, idx: i32) -> i32 {
     let s = format!("{}", idx);
     let id = js_intern(&mut *vm, &s);
     vm.prof_idx_n += 1;
-    vm.prof_idx_ns += std::time::monotonic_nanos() - t0;
+    let idt = std::time::monotonic_nanos() - t0;
+    vm.prof_idx_ns += idt;
+    if vm.prof_depth > 0 { vm.prof_r_idx_ns += idt - vm.prof_ovh_ns; }
+    js_prof_excl(&mut *vm, idt);
     return id;
 }
 pub fn js_prof_begin(vm: &mut JsVm) {
@@ -253,6 +352,7 @@ pub fn js_prof_end(vm: &mut JsVm, label: &str, len: i32) {
     if vm.prof_depth != 0 { return; }
     let dt = std::time::monotonic_nanos() - vm.prof_t0;
     let steps = vm.steps - vm.prof_snap[2];
+    vm.prof_all_ns += dt;
     if label == "call" && dt < 1000000 { return; }
     vm.prof_snap[0] += dt;
     vm.prof_snap[1] += 1;
@@ -283,6 +383,7 @@ pub fn js_prof_end(vm: &mut JsVm, label: &str, len: i32) {
         }
     }
     println!("ferbrowser: jsprof {} len={} ms={} steps={} find={} walk={} find_ms={} idx={} idx_ms={} cum_ms={} cum_n={} top={}", label, len, js_prof_ms(dt), steps, fn_, fw, js_prof_ms(fns), inn, js_prof_ms(ins), js_prof_ms(vm.prof_snap[0]), vm.prof_snap[1], top);
+    js_prof_natives_line(&*vm);
 }
 pub fn js_prof_script(vm: &mut JsVm, src: &str, env: i32, direct: bool) -> JsVal {
     js_prof_begin(&mut *vm);
@@ -291,8 +392,30 @@ pub fn js_prof_script(vm: &mut JsVm, src: &str, env: i32, direct: bool) -> JsVal
     return r;
 }
 pub fn js_prof_call(vm: &mut JsVm, f: &JsVal, this_v: &JsVal, base: i32, argc: i32, new_target: i32) -> JsVal {
+    // J0b: every call is timed while prof_on; natives are recorded by id with self time.
+    let mut nkey: i32 = -1;
+    let mut nname: i32 = -1;
+    if f.k == 5 && vm.o_kind[f.o] == JS_O_NATIVE {
+        let id = vm.o_native[f.o];
+        nname = vm.o_name[f.o];
+        if id >= 100000 { nkey = 4096 + (if nname < 0 { 0 } else { nname }) * 4 + (id - 100000) % 4; }
+        else { nkey = id; }
+    }
     js_prof_begin(&mut *vm);
+    let saved_nat = vm.prof_cur_nat;
+    vm.prof_cur_nat = nkey >= 0;
+    vm.prof_stk.push(0 as i64);
+    vm.prof_skip = true;
+    let t0 = std::time::monotonic_nanos();
     let r = js_call(&mut *vm, f, this_v, base, argc, new_target);
+    let dt = std::time::monotonic_nanos() - t0;
+    vm.prof_skip = false;
+    let sl = vm.prof_stk.len();
+    let excl = vm.prof_stk[sl - 1];
+    vm.prof_stk.truncate(sl - 1);
+    vm.prof_cur_nat = saved_nat;
+    if sl > 1 { vm.prof_stk[sl - 2] = vm.prof_stk[sl - 2] + dt; }
+    if nkey >= 0 { js_prof_nat_record(&mut *vm, nkey, nname, dt - excl - vm.prof_ovh_ns); }
     js_prof_end(&mut *vm, "call", 0);
     return r;
 }

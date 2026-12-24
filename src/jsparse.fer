@@ -940,6 +940,15 @@ pub fn jsp_func_block(vm: &mut JsVm, p: &mut JsParser) -> i32 {
 // Parse a lazily skipped body (no-op for ordinary blocks). On a
 // syntax error the SyntaxError is thrown into the VM (vm.flow).
 pub fn jsp_lazy_force(vm: &mut JsVm, block: i32) {
+    if vm.prof_on && block >= 0 && (vm.a_flags[block] & 128) != 0 {
+        let t0 = std::time::monotonic_nanos();
+        jsp_lazy_force_run(&mut *vm, block);
+        js_prof_parse_add(&mut *vm, std::time::monotonic_nanos() - t0);
+        return;
+    }
+    jsp_lazy_force_run(&mut *vm, block);
+}
+pub fn jsp_lazy_force_run(vm: &mut JsVm, block: i32) {
     if block < 0 || (vm.a_flags[block] & 128) == 0 { return; }
     vm.a_flags[block] = vm.a_flags[block] - 128;
     let start = vm.a_b[block];
