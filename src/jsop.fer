@@ -13,7 +13,9 @@
 //   finished code, joins at labels must agree, and gives fb_stack_size.
 //   Values: locals live in frame slots (undefined at entry, `set_uninit_loc` writes the TDZ marker k = -3 where a check is needed);
 //   `_chk` forms throw ReferenceError on the marker. Own cells (captured bindings) and captures are J4b territory: the ops exist and are
-//   printed, the J4a compiler never emits `new_cell*` because a function with a cell has an inner function and so falls back.
+//   printed (J4b+ emit them).
+//   J5 adds: initial_yield (141), import_meta (183), decl_const_dvar (192), dvar_scope_to (193, U16 depth), dvar_scope_copy (194):
+//   by-name scopes for eval/with functions (see BASELINE J5).
 //
 // ponytail: no line table, no peephole (goto chains, push+drop), no short forms (get_loc0..3, push_0..7): J6 measures first.
 
@@ -549,9 +551,10 @@ pub fn jbc_dis_fb(vm: &JsVm, fb: i32) -> Vec<String> {
         } else if kind == JOK_FN {
             // operand = fs row of the inner function; list where each capture is read from in this frame
             let f = jbc_rd32(&vm.jbc.code, pc + 1);
-            let nm = vm.jbc.fs_name[f];
-            let mut s = format!("  {}: {} fn#{} {} ncap={}", jop_pad4(at), name, f, if nm < 0 { String::from("(anon)") } else { vm.strings[nm].clone() }, vm.jbc.fs_ncap[f]);
-            let mut c = vm.jbc.fs_cp_head[f];
+            let nm = if f >= 0 { vm.jbc.fs_name[f] } else { -1 };
+            let ncap = if f >= 0 { vm.jbc.fs_ncap[f] } else { 0 };
+            let mut s = format!("  {}: {} fn#{} {} ncap={}", jop_pad4(at), name, f, if nm < 0 { String::from("(anon)") } else { vm.strings[nm].clone() }, ncap);
+            let mut c = if f >= 0 { vm.jbc.fs_cp_head[f] } else { -1 };
             while c >= 0 {
                 if vm.jbc.cp_src_kind[c] == 0 { s = format!("{} cell{}", s, vm.jbc.vr_idx[vm.jbc.cp_src[c]]); }
                 else { s = format!("{} cap{}", s, vm.jbc.cp_idx[vm.jbc.cp_src[c]]); }

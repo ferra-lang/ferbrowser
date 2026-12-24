@@ -1326,15 +1326,13 @@ fn jst_bc_fallback_records_first_unsupported_kind() {
     assert_eq!(jbc_ops_of(&vm, "f2", 0), "goto put_loc ret_undef");
     assert_eq!(jbc_ops_of(&vm, "f3", 0), "rest put_loc ret_undef");
     assert_eq!(jbc_ops_of(&vm, "f4", 0), "new_array push_i32 array_push ret ret_undef");
-    assert_eq!(jbc_ops_of(&vm, "f5", 0), "fallback:BYNAME");
+    assert_eq!(jbc_ops_of(&vm, "f5", 0), "dvar_scope_enter get_dvar push_const call_eval drop ret_undef");   // J5: direct eval compiles (dynamic scope)
     assert_eq!(jbc_ops_of(&vm, "f6", 0), "get_gvar dup is_nullish if_false drop push_undef goto get_field ret ret_undef");   // J5: optional chains compile
     assert_eq!(jbc_ops_of(&vm, "f7", 0), "push_i32 ret ret_undef");
     assert!(!jbc_ops_of(&vm, "f8", 0).starts_with("fallback"));   // J5: templates compile
     assert!(!jbc_ops_of(&vm, "f9", 0).starts_with("fallback"));   // J5: spread compiles
-    assert_eq!(jbc_ops_of(&vm, "", 0), "fallback:BYNAME");
-    assert_eq!(vm.jbc.fb_hist[JS_A_FUNC], 0);
-    assert_eq!(vm.jbc.fb_hist[JS_A_TRY], 0);
-    assert_eq!(vm.jbc.fb_hist[JG_BYNAME], 2);   // f5 and the script root that contains it
+    assert!(!jbc_ops_of(&vm, "", 0).starts_with("fallback"));
+    assert!(vm.jbc.fb_hist.len() <= JG_BYNAME || vm.jbc.fb_hist[JG_BYNAME] == 0);
 }
 fn jst_bc_count(ops: &String, op: &str) -> i32 {
     let mut n = 0;
@@ -1521,6 +1519,7 @@ fn jst_vm_both_modes() {
     js_set_use_bc(&mut vm, true);
     assert_eq!(js_eval_describe(&mut vm, "function d(n) { return n === 0 ? 0 : 1 + d(n - 1); } d(10000)"), "10000");
 
+}
 // J5: the two patterns that gave STACK_MISMATCH in J4b. (1) a catch body under finally inside a for-in: its row starts with the
 // caught value on top of the iterator slots. (2) return/break out of a for-of: the frame restarts after the terminator.
 #[test]

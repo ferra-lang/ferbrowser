@@ -6,10 +6,9 @@
 // the first offending AST kind is recorded (fs_fbkind, fb_hist) and the tree-walker stays the only way to run it.
 // Pseudo kinds >= 100 name the other reasons (jbc_kind_name_all). Nothing here is called by js_call (use_bc stays false).
 //
-// ponytail: no peephole, no line table, no short forms; the script completion value is dropped (eval/Function need it: J5).
-// Not compiled yet (fall back, listed by kind in BASELINE §11): function/class/object/array/template/regex/spread/await/yield/
-// destructuring/try/switch/for-in-of/labels/optional chains/super/private names, by-name (eval/with/mapped arguments) functions,
-// async and generator functions, functions that own cells (they have inner functions) and `this` inside arrows.
+// J5: everything in the language compiles (templates, spread, chains, destructuring, for-in/of, try, switch, labels, classes, super, async/
+// generators, await/yield, import/export, eval/with by-name scopes). Left as a counted fallback: for-await (J7).
+// ponytail: no peephole, no line table, no short forms; the script completion value is dropped (eval/Function need it: J7).
 
 pub const JG_BYNAME: i32 = 100;
 pub const JG_ASYNC_GEN: i32 = 101;
