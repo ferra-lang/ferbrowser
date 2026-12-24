@@ -256,7 +256,6 @@ Chưa đổi đường chạy: tree-walker vẫn chạy, `use_bc` vẫn false. J
 - Biến cấp cao nhất của script/module = toàn cục theo tên (chưa có khe module); khối `{}`/`for(let)` ở cấp cao nhất vẫn có khe/ô thật.
 - Params và thân dùng chung một phạm vi (như tree-walker); chưa mô hình hoá: TDZ của giá trị mặc định tham số, annex-B hoist hàm trong khối, phạm vi var riêng khi params có biểu thức. Hàm trong khối là khối-scope như tree-walker.
 - Ô (`cv_*`) lúc chạy chưa có: J3 chỉ cấp chỉ số ô/khe và bảng capture (`cp_src_kind` 0 = lấy từ ô của hàm cha, 1 = lấy từ capture của hàm cha); mảng ô runtime làm ở J4. `bs_flags & 1` = phạm vi tạo **ô mới mỗi vòng lặp** (`for(let…)`, `for…of/in` với let/const). Giá trị TDZ lúc chạy dùng `k = -3` (J4).
-- `k` của `arguments`: tạo ngầm trong hàm không-arrow gần nhất khi có tham chiếu (khe hoặc ô như biến thường).
 - `src/lib.fer` thêm `mod jsbc;` (ngoài danh sách tệp cho phép `src/js*.fer`, vì phải khai báo module); `src/js.fer` thêm trường `jbc: JbcTab`.
 
 ### 10.4 Kiểm thử
