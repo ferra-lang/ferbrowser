@@ -3,6 +3,7 @@
 //   jsrun suite <file.js> [--prof]          QuickJS test file: each top-level `testX();` call runs in a fresh VM
 //   jsrun load <url>                        web_page_load over the network (use FERB_JSPROF=1 on Linux)
 //   jsrun page <file.html> [--prof]         load a local page through the browser host, time the scripts
+//   jsrun scopes <file.js> [--module] [--lazy] [--summary]   J3: slot/cell table per function (jsbc); --summary = totals only
 // --prof turns the J0 profiler on (the env var FERB_JSPROF=1 does the same on Linux builds).
 // Output lines: `jsrun ...` (results) and `ferbrowser: jsprof ...` (profiler).
 
@@ -130,6 +131,19 @@ fn jr_load(url: &str) {
     println!("jsrun load ms={} scripts_run={} failed={} skipped={} error={}", jr_ms(dt), page.vm.host.scripts_run, page.vm.host.scripts_failed, page.vm.host.scripts_skipped, page.error.clone());
 }
 
+fn jr_scopes(file: &str, args: &Vec<String>) {
+    let src = jr_read(file);
+    if src.len() == 0 { return; }
+    let mut vm = ferbrowser::jshost::js_new();
+    let t0 = std::time::monotonic_nanos();
+    let err = ferbrowser::jsbc::jbc_analyze_source(&mut vm, &src, jr_has(args, "--module"), jr_has(args, "--lazy"));
+    let dt = std::time::monotonic_nanos() - t0;
+    if err.len() > 0 { println!("jsrun scopes error: {}", err); return; }
+    let lines = ferbrowser::jsbc::jbc_dump(&vm, !jr_has(args, "--summary"));
+    jr_print(&lines);
+    println!("jsrun scopes ms={} file={}", jr_ms(dt), file);
+}
+
 fn main() {
     let args = std::env::args();
     if args.len() < 3 {
@@ -146,5 +160,6 @@ fn main() {
     else if mode == "suite" { jr_suite(&file, prof); }
     else if mode == "page" { jr_page(&file, prof); }
     else if mode == "load" { jr_load(&file); }
+    else if mode == "scopes" { jr_scopes(&file, &rest); }
     else { println!("jsrun error: unknown mode {}", mode); }
 }

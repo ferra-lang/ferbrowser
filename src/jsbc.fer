@@ -1,0 +1,1036 @@
+// jsbc — Dot J / J3: compile-time variable resolution (jbc_*).
+//
+// One pass over the AST per outermost function (after a cheap pre-pass that fixes each function's
+// "by-name" status). Result is stored as Vec columns in `JsVm.jbc` (JR2/R1: a nested struct that holds
+// only Vec columns). The tree-walker does not read any of it yet: J4/J5 compile from these tables.
+//
+// Model (port of the design of QuickJS resolve_variables/js_closure2, not of its code):
+//   function scope fs_*  one row per FUNC node, per class field initialiser (pseudo function) and per script root
+//   block scope    bs_*  function top, block, for-head, for-in/of iteration, catch, switch, class
+//   binding        vr_*  var/let/const/param/function/class/catch/own-name/arguments, linked per scope
+//   capture        cp_*  one row per (function, outer binding it closes over); src = parent's cell or parent's capture
+//   reference      rf_*  one row per identifier use (IDENT) and per declaration identifier (PAT_IDENT)
+// A binding of a function that is not by-name gets either a local slot (not captured) or a cell index
+// (captured by an inner function). A cell is created on every entry of the scope that declares it
+// (so `for (let i ...) closures` get a fresh cell per iteration; bs_flags&1 = for-head copy semantics).
+// By-name ("dyn") functions keep every binding in the env object, exactly as the tree-walker does:
+//   - own direct `eval(...)` or `with`: the function and ALL its ancestors (eval/with can name any variable),
+//   - sloppy non-arrow function with simple parameters (>= 1) that uses `arguments` (mapped arguments).
+// Names that resolve to no binding are globals (also script/module top-level names): looked up by name.
+// TDZ: let/const/class bindings; a reference needs a check (rf_flags&1) unless it is in the declaring
+// function and textually after the declarator (AST node id order). Runtime value k = -3 marks TDZ (J4).
+//
+// ponytail: no slot reuse between sibling scopes; parameter-default TDZ and annex-B block-function
+// hoisting are not modelled (same as the tree-walker); one environment for params and body.
+// Upgrade: reuse slots by scope depth (J4 stack-size), model parameter scope when J5 needs it.
+
+pub const JBC_FS_ARROW: i32 = 1;
+pub const JBC_FS_STRICT: i32 = 2;
+pub const JBC_FS_DYN: i32 = 4;       // by-name: every binding lives in the env object
+pub const JBC_FS_ARGS: i32 = 8;      // uses `arguments` (own, or from nested arrows)
+pub const JBC_FS_EVAL: i32 = 16;     // contains a direct eval call itself
+pub const JBC_FS_WITH: i32 = 32;     // contains a `with` statement itself
+pub const JBC_FS_MAPARGS: i32 = 64;  // sloppy + simple params + uses arguments -> mapped arguments
+pub const JBC_FS_ANC: i32 = 128;     // ancestor of a function with eval/with
+pub const JBC_FS_ROOT: i32 = 256;    // script/module top level
+pub const JBC_FS_FIELD: i32 = 512;   // class field initialiser (pseudo function)
+pub const JBC_FS_THIS: i32 = 1024;   // uses `this` (own, or from nested arrows)
+pub const JBC_FS_THIS_ARROW: i32 = 2048; // an arrow inside uses this/super of this function
+pub const JBC_FS_FAILED: i32 = 4096; // lazy body failed to parse
+pub const JBC_FS_ASYNC: i32 = 8192;
+pub const JBC_FS_GEN: i32 = 16384;
+pub const JBC_FS_MODULE: i32 = 32768;
+
+pub const JBC_K_VAR: i32 = 0;
+pub const JBC_K_LET: i32 = 1;
+pub const JBC_K_CONST: i32 = 2;
+pub const JBC_K_PARAM: i32 = 3;
+pub const JBC_K_FUNC: i32 = 4;
+pub const JBC_K_CLASS: i32 = 5;
+pub const JBC_K_CATCH: i32 = 6;
+pub const JBC_K_FNAME: i32 = 7;
+pub const JBC_K_ARGS: i32 = 8;
+
+pub const JBC_V_CAPTURED: i32 = 1;
+pub const JBC_V_TDZ: i32 = 2;
+pub const JBC_V_DYN: i32 = 4;
+pub const JBC_V_CONST: i32 = 8;
+
+pub const JBC_B_FN: i32 = 0;
+pub const JBC_B_BLOCK: i32 = 1;
+pub const JBC_B_FOR: i32 = 2;
+pub const JBC_B_ITER: i32 = 3;
+pub const JBC_B_CATCH: i32 = 4;
+pub const JBC_B_SWITCH: i32 = 5;
+pub const JBC_B_CLASS: i32 = 6;
+
+pub const JBC_R_TDZ: i32 = 1;   // needs a TDZ check
+pub const JBC_R_DYN: i32 = 2;   // look up by name in the env chain
+pub const JBC_R_INIT: i32 = 4;  // declaration identifier (initialising write)
+
+pub struct JbcTab {
+    fs_node: Vec<i32>, fs_parent: Vec<i32>, fs_flags: Vec<i32>, fs_name: Vec<i32>,
+    fs_nparam: Vec<i32>, fs_nloc: Vec<i32>, fs_ncell: Vec<i32>, fs_ncap: Vec<i32>,
+    fs_bs_head: Vec<i32>, fs_bs_tail: Vec<i32>, fs_cp_head: Vec<i32>, fs_cp_tail: Vec<i32>,
+    bs_fs: Vec<i32>, bs_parent: Vec<i32>, bs_kind: Vec<i32>, bs_node: Vec<i32>, bs_flags: Vec<i32>,
+    bs_vr_head: Vec<i32>, bs_vr_tail: Vec<i32>, bs_next: Vec<i32>,
+    vr_name: Vec<i32>, vr_fs: Vec<i32>, vr_bs: Vec<i32>, vr_kind: Vec<i32>, vr_flags: Vec<i32>,
+    vr_idx: Vec<i32>, vr_decl: Vec<i32>, vr_next: Vec<i32>, vr_shadow: Vec<i32>,
+    cp_fs: Vec<i32>, cp_vr: Vec<i32>, cp_src_kind: Vec<i32>, cp_src: Vec<i32>, cp_idx: Vec<i32>, cp_next: Vec<i32>,
+    rf_node: Vec<i32>, rf_fs: Vec<i32>, rf_vr: Vec<i32>, rf_cp: Vec<i32>, rf_flags: Vec<i32>,
+    fs_of: Vec<i32>,   // AST node (FUNC, or CMEMBER for a field initialiser) -> fs row, -1 none
+    rf_of: Vec<i32>,   // AST node (IDENT/PAT_IDENT) -> rf row, -1 none
+    nm_top: Vec<i32>,  // transient: string id -> innermost visible binding (all -1 between runs)
+}
+pub fn jbc_tab_new() -> JbcTab {
+    return JbcTab {
+        fs_node: Vec::new(), fs_parent: Vec::new(), fs_flags: Vec::new(), fs_name: Vec::new(),
+        fs_nparam: Vec::new(), fs_nloc: Vec::new(), fs_ncell: Vec::new(), fs_ncap: Vec::new(),
+        fs_bs_head: Vec::new(), fs_bs_tail: Vec::new(), fs_cp_head: Vec::new(), fs_cp_tail: Vec::new(),
+        bs_fs: Vec::new(), bs_parent: Vec::new(), bs_kind: Vec::new(), bs_node: Vec::new(), bs_flags: Vec::new(),
+        bs_vr_head: Vec::new(), bs_vr_tail: Vec::new(), bs_next: Vec::new(),
+        vr_name: Vec::new(), vr_fs: Vec::new(), vr_bs: Vec::new(), vr_kind: Vec::new(), vr_flags: Vec::new(),
+        vr_idx: Vec::new(), vr_decl: Vec::new(), vr_next: Vec::new(), vr_shadow: Vec::new(),
+        cp_fs: Vec::new(), cp_vr: Vec::new(), cp_src_kind: Vec::new(), cp_src: Vec::new(), cp_idx: Vec::new(), cp_next: Vec::new(),
+        rf_node: Vec::new(), rf_fs: Vec::new(), rf_vr: Vec::new(), rf_cp: Vec::new(), rf_flags: Vec::new(),
+        fs_of: Vec::new(), rf_of: Vec::new(), nm_top: Vec::new(),
+    };
+}
+
+// Walk state (scalars live here, not inside JsVm: R1).
+pub struct JbcSt {
+    fs: i32,
+    bs: i32,
+    nm_args: i32,
+    nm_eval: i32,
+}
+
+// ---- tables -------------------------------------------------------
+fn jbc_fit_node(v: &mut Vec<i32>, node: i32) {
+    while v.len() <= node { v.push(-1); }
+}
+fn jbc_fs_new(vm: &mut JsVm, node: i32, parent: i32, flags: i32, name: i32) -> i32 {
+    vm.jbc.fs_node.push(node); vm.jbc.fs_parent.push(parent); vm.jbc.fs_flags.push(flags); vm.jbc.fs_name.push(name);
+    vm.jbc.fs_nparam.push(0); vm.jbc.fs_nloc.push(0); vm.jbc.fs_ncell.push(0); vm.jbc.fs_ncap.push(0);
+    vm.jbc.fs_bs_head.push(-1); vm.jbc.fs_bs_tail.push(-1); vm.jbc.fs_cp_head.push(-1); vm.jbc.fs_cp_tail.push(-1);
+    let id = vm.jbc.fs_node.len() - 1;
+    if node >= 0 {
+        jbc_fit_node(&mut vm.jbc.fs_of, node);
+        vm.jbc.fs_of[node] = id;
+    }
+    return id;
+}
+fn jbc_scope_push(vm: &mut JsVm, st: &mut JbcSt, kind: i32, node: i32, flags: i32) -> i32 {
+    vm.jbc.bs_fs.push(st.fs); vm.jbc.bs_parent.push(st.bs); vm.jbc.bs_kind.push(kind);
+    vm.jbc.bs_node.push(node); vm.jbc.bs_flags.push(flags);
+    vm.jbc.bs_vr_head.push(-1); vm.jbc.bs_vr_tail.push(-1); vm.jbc.bs_next.push(-1);
+    let id = vm.jbc.bs_fs.len() - 1;
+    let tail = vm.jbc.fs_bs_tail[st.fs];
+    if tail < 0 { vm.jbc.fs_bs_head[st.fs] = id; } else { vm.jbc.bs_next[tail] = id; }
+    vm.jbc.fs_bs_tail[st.fs] = id;
+    jbc_set_bs(&mut *st, id);
+    return id;
+}
+// Restore the name stack for every binding of the current scope, then leave it.
+fn jbc_scope_pop(vm: &mut JsVm, st: &mut JbcSt) {
+    let bs = st.bs;
+    let mut b = vm.jbc.bs_vr_head[bs];
+    while b >= 0 {
+        vm.jbc.nm_top[vm.jbc.vr_name[b]] = vm.jbc.vr_shadow[b];
+        b = vm.jbc.vr_next[b];
+    }
+    st.bs = vm.jbc.bs_parent[bs];
+}
+fn jbc_top(vm: &mut JsVm, name: i32) -> i32 {
+    while vm.jbc.nm_top.len() <= name { vm.jbc.nm_top.push(-1); }
+    return vm.jbc.nm_top[name];
+}
+fn jbc_vr_add(vm: &mut JsVm, fs: i32, bs: i32, name: i32, kind: i32, flags: i32, decl: i32) -> i32 {
+    let shadow = jbc_top(&mut *vm, name);
+    vm.jbc.vr_name.push(name); vm.jbc.vr_fs.push(fs); vm.jbc.vr_bs.push(bs); vm.jbc.vr_kind.push(kind);
+    vm.jbc.vr_flags.push(flags); vm.jbc.vr_idx.push(-1); vm.jbc.vr_decl.push(decl);
+    vm.jbc.vr_next.push(-1); vm.jbc.vr_shadow.push(shadow);
+    let id = vm.jbc.vr_name.len() - 1;
+    let tail = vm.jbc.bs_vr_tail[bs];
+    if tail < 0 { vm.jbc.bs_vr_head[bs] = id; } else { vm.jbc.vr_next[tail] = id; }
+    vm.jbc.bs_vr_tail[bs] = id;
+    vm.jbc.nm_top[name] = id;
+    return id;
+}
+// Declare `name` in the current scope. A repeated declaration reuses the binding
+// (var x; var x; param + var; function + var); an own-name binding is shadowed by any declaration.
+fn jbc_declare(vm: &mut JsVm, st: &mut JbcSt, name: i32, kind: i32, flags: i32, decl: i32) -> i32 {
+    if name < 0 { return -1; }
+    let top = jbc_top(&mut *vm, name);
+    if top >= 0 && vm.jbc.vr_bs[top] == st.bs {
+        let ek = vm.jbc.vr_kind[top];
+        if ek == JBC_K_FNAME {
+            vm.jbc.vr_kind[top] = kind; vm.jbc.vr_flags[top] = flags; vm.jbc.vr_decl[top] = decl;
+        } else if kind == JBC_K_FUNC && (ek == JBC_K_VAR || ek == JBC_K_PARAM) {
+            vm.jbc.vr_kind[top] = JBC_K_FUNC;
+        }
+        return top;
+    }
+    return jbc_vr_add(&mut *vm, st.fs, st.bs, name, kind, flags, decl);
+}
+
+// ---- AST children --------------------------------------------------
+fn jbc_push_chain(vm: &JsVm, out: &mut Vec<i32>, first: i32) {
+    let mut s = first;
+    while s >= 0 {
+        out.push(s);
+        s = vm.a_next[s];
+    }
+}
+fn jbc_push1(out: &mut Vec<i32>, n: i32) {
+    if n >= 0 { out.push(n); }
+}
+// Children in source order, for every kind that has no scope of its own. FUNC/CLASS/CMEMBER are
+// handled by the callers (they open function scopes).
+fn jbc_kids(vm: &JsVm, n: i32, out: &mut Vec<i32>) {
+    let kind = vm.a_kind[n];
+    let a = vm.a_a[n];
+    let b = vm.a_b[n];
+    let c = vm.a_c[n];
+    let d = vm.a_d[n];
+    let fl = vm.a_flags[n];
+    if kind == JS_A_ARRAY || kind == JS_A_OBJECT || kind == JS_A_TEMPLATE || kind == JS_A_BLOCK
+       || kind == JS_A_VARDECL || kind == JS_A_SUPER_CALL {
+        if a >= 0 { jbc_push_chain(vm, &mut *out, a); }
+    } else if kind == JS_A_PROP || kind == JS_A_PAT_PROP {
+        if (fl & 1) != 0 { jbc_push1(&mut *out, a); }
+        jbc_push1(&mut *out, b);
+    } else if kind == JS_A_CALL || kind == JS_A_NEW {
+        jbc_push1(&mut *out, a);
+        if b >= 0 { jbc_push_chain(vm, &mut *out, b); }
+    } else if kind == JS_A_MEMBER || kind == JS_A_BINARY || kind == JS_A_ASSIGN || kind == JS_A_SEQ
+        || kind == JS_A_TAGGED || kind == JS_A_PARAM || kind == JS_A_DECLARATOR || kind == JS_A_WHILE
+        || kind == JS_A_DOWHILE || kind == JS_A_PAT_DEFAULT || kind == JS_A_IMPORT_CALL || kind == JS_A_WITH {
+        jbc_push1(&mut *out, a);
+        jbc_push1(&mut *out, b);
+    } else if kind == JS_A_UNARY || kind == JS_A_SPREAD || kind == JS_A_AWAIT || kind == JS_A_YIELD
+        || kind == JS_A_EXPRSTMT || kind == JS_A_RETURN || kind == JS_A_THROW || kind == JS_A_LABEL
+        || kind == JS_A_FUNCDECL || kind == JS_A_CLASSDECL || kind == JS_A_TPART {
+        jbc_push1(&mut *out, a);
+    } else if kind == JS_A_COND || kind == JS_A_IF || kind == JS_A_FORIN {
+        jbc_push1(&mut *out, a); jbc_push1(&mut *out, b); jbc_push1(&mut *out, c);
+    } else if kind == JS_A_FOR {
+        jbc_push1(&mut *out, a); jbc_push1(&mut *out, b); jbc_push1(&mut *out, c); jbc_push1(&mut *out, d);
+    } else if kind == JS_A_TRY {
+        jbc_push1(&mut *out, a); jbc_push1(&mut *out, d); jbc_push1(&mut *out, b); jbc_push1(&mut *out, c);
+    } else if kind == JS_A_SWITCH || kind == JS_A_CASE {
+        jbc_push1(&mut *out, a);
+        if b >= 0 { jbc_push_chain(vm, &mut *out, b); }
+    } else if kind == JS_A_PAT_ARRAY || kind == JS_A_PAT_OBJECT {
+        if a >= 0 { jbc_push_chain(vm, &mut *out, a); }
+        jbc_push1(&mut *out, b);
+    } else if kind == JS_A_CHAIN {
+        jbc_push1(&mut *out, a);
+        if b >= 0 { jbc_push_chain(vm, &mut *out, b); }
+    } else if kind == JS_A_EXPORT {
+        if (fl & (1 | 2 | 32)) != 0 { jbc_push1(&mut *out, a); }
+    }
+}
+
+// Force a lazily skipped function body; false on a syntax error (the throw is cleared).
+fn jbc_force(vm: &mut JsVm, body: i32) -> bool {
+    if body < 0 { return true; }
+    if vm.a_kind[body] == JS_A_BLOCK && (vm.a_flags[body] & 128) != 0 {
+        jsp_lazy_force(&mut *vm, body);
+        if vm.flow == JS_F_THROW {
+            vm.flow = JS_F_NORMAL;
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---- pre-pass: function table + by-name status -------------------------
+fn jbc_mark_dyn(vm: &mut JsVm, cur: i32, bit: i32) {
+    vm.jbc.fs_flags[cur] = vm.jbc.fs_flags[cur] | bit | JBC_FS_DYN;
+    let mut p = vm.jbc.fs_parent[cur];
+    while p >= 0 {
+        if (vm.jbc.fs_flags[p] & (JBC_FS_ANC | JBC_FS_EVAL | JBC_FS_WITH)) != 0 {
+            vm.jbc.fs_flags[p] = vm.jbc.fs_flags[p] | JBC_FS_DYN | JBC_FS_ANC;
+            break;
+        }
+        vm.jbc.fs_flags[p] = vm.jbc.fs_flags[p] | JBC_FS_DYN | JBC_FS_ANC;
+        p = vm.jbc.fs_parent[p];
+    }
+}
+fn jbc_nonarrow(vm: &JsVm, cur: i32) -> i32 {
+    let mut f = cur;
+    while f >= 0 && (vm.jbc.fs_flags[f] & JBC_FS_ARROW) != 0 { f = vm.jbc.fs_parent[f]; }
+    return f;
+}
+fn jbc_mark_args(vm: &mut JsVm, cur: i32) {
+    let f = jbc_nonarrow(&*vm, cur);
+    if f >= 0 && (vm.jbc.fs_flags[f] & JBC_FS_ROOT) == 0 { vm.jbc.fs_flags[f] = vm.jbc.fs_flags[f] | JBC_FS_ARGS; }
+}
+fn jbc_mark_this(vm: &mut JsVm, cur: i32) {
+    let f = jbc_nonarrow(&*vm, cur);
+    if f >= 0 {
+        vm.jbc.fs_flags[f] = vm.jbc.fs_flags[f] | JBC_FS_THIS;
+        if f != cur { vm.jbc.fs_flags[f] = vm.jbc.fs_flags[f] | JBC_FS_THIS_ARROW; }
+    }
+}
+fn jbc_pre(vm: &mut JsVm, n: i32, cur: i32, nm_eval: i32, nm_args: i32) {
+    if n < 0 { return; }
+    let kind = vm.a_kind[n];
+    if kind == JS_A_FUNC { jbc_pre_func(&mut *vm, n, cur, nm_eval, nm_args); return; }
+    if kind == JS_A_CLASS { jbc_pre_class(&mut *vm, n, cur, nm_eval, nm_args); return; }
+    if kind == JS_A_IDENT {
+        if vm.a_str[n] == nm_args { jbc_mark_args(&mut *vm, cur); }
+        return;
+    }
+    if kind == JS_A_THIS { jbc_mark_this(&mut *vm, cur); return; }
+    if kind == JS_A_CALL {
+        let c = vm.a_a[n];
+        if c >= 0 && vm.a_kind[c] == JS_A_IDENT && vm.a_str[c] == nm_eval { jbc_mark_dyn(&mut *vm, cur, JBC_FS_EVAL); }
+    } else if kind == JS_A_WITH {
+        jbc_mark_dyn(&mut *vm, cur, JBC_FS_WITH);
+    }
+    let mut ks: Vec<i32> = Vec::new();
+    jbc_kids(&*vm, n, &mut ks);
+    let mut i = 0;
+    while i < ks.len() {
+        jbc_pre(&mut *vm, ks[i], cur, nm_eval, nm_args);
+        i += 1;
+    }
+}
+fn jbc_pre_class(vm: &mut JsVm, n: i32, cur: i32, nm_eval: i32, nm_args: i32) {
+    let _t1 = vm.a_a[n]; jbc_pre(&mut *vm, _t1, cur, nm_eval, nm_args);
+    let mut m = vm.a_b[n];
+    while m >= 0 {
+        let fl = vm.a_flags[m];
+        if (fl & 8) != 0 { let _t2 = vm.a_b[m]; jbc_pre(&mut *vm, _t2, cur, nm_eval, nm_args); }
+        if (fl & 16) != 0 {
+            let _t3 = vm.a_str[m];
+            let fs = jbc_fs_new(&mut *vm, m, cur, JBC_FS_FIELD | JBC_FS_STRICT, _t3);
+            let _t4 = vm.a_a[m]; jbc_pre(&mut *vm, _t4, fs, nm_eval, nm_args);
+        } else {
+            let _t5 = vm.a_a[m]; jbc_pre(&mut *vm, _t5, cur, nm_eval, nm_args);
+        }
+        m = vm.a_next[m];
+    }
+}
+fn jbc_simple_params(vm: &JsVm, params: i32) -> i32 {
+    let mut n = 0;
+    let mut p = params;
+    while p >= 0 {
+        if (vm.a_flags[p] & 1) != 0 || vm.a_b[p] >= 0 { return -1; }
+        let pat = vm.a_a[p];
+        if pat < 0 || vm.a_kind[pat] != JS_A_PAT_IDENT { return -1; }
+        n += 1;
+        p = vm.a_next[p];
+    }
+    return n;
+}
+fn jbc_pre_func(vm: &mut JsVm, n: i32, cur: i32, nm_eval: i32, nm_args: i32) {
+    let body = vm.a_b[n];
+    let ok = jbc_force(&mut *vm, body);
+    let fl = vm.a_flags[n];
+    let mut f = 0;
+    if (fl & 1) != 0 { f += JBC_FS_ARROW; }
+    if (fl & 2) != 0 { f += JBC_FS_ASYNC; }
+    if (fl & 4) != 0 { f += JBC_FS_GEN; }
+    if (fl & 64) != 0 || (cur >= 0 && (vm.jbc.fs_flags[cur] & JBC_FS_STRICT) != 0) { f += JBC_FS_STRICT; }
+    let _t6 = vm.a_str[n];
+    let fs = jbc_fs_new(&mut *vm, n, cur, f, _t6);
+    if !ok {
+        vm.jbc.fs_flags[fs] = vm.jbc.fs_flags[fs] | JBC_FS_FAILED;
+        return;
+    }
+    let mut np = 0;
+    let mut p = vm.a_a[n];
+    while p >= 0 {
+        jbc_pre(&mut *vm, p, fs, nm_eval, nm_args);
+        np += 1;
+        p = vm.a_next[p];
+    }
+    vm.jbc.fs_nparam[fs] = np;
+    if body >= 0 {
+        let mut s = vm.a_a[body];
+        while s >= 0 {
+            jbc_pre(&mut *vm, s, fs, nm_eval, nm_args);
+            s = vm.a_next[s];
+        }
+    }
+    let ff = vm.jbc.fs_flags[fs];
+    if (ff & JBC_FS_ARROW) == 0 && (ff & JBC_FS_STRICT) == 0 && (ff & JBC_FS_ARGS) != 0 && jbc_simple_params(&*vm, vm.a_a[n]) >= 1 {
+        vm.jbc.fs_flags[fs] = ff | JBC_FS_MAPARGS | JBC_FS_DYN;
+    }
+}
+
+// ---- declarations -----------------------------------------------------
+fn jbc_has_lexical(vm: &JsVm, first: i32) -> bool {
+    let mut s = first;
+    while s >= 0 {
+        let k = vm.a_kind[s];
+        if (k == JS_A_VARDECL && vm.a_c[s] != 0) || k == JS_A_CLASSDECL || k == JS_A_FUNCDECL { return true; }
+        s = vm.a_next[s];
+    }
+    return false;
+}
+// let/const of one VARDECL into the current scope. tdz=false: initialised on scope entry (for-in/of).
+fn jbc_decl_vardecl(vm: &mut JsVm, st: &mut JbcSt, vd: i32, tdz: bool) {
+    let is_const = vm.a_c[vd] == 2;
+    let mut d = vm.a_a[vd];
+    while d >= 0 {
+        let mut names: Vec<i32> = Vec::new();
+        let _t7 = vm.a_a[d]; js_pattern_names(&mut *vm, _t7, &mut names);
+        let mut i = 0;
+        while i < names.len() {
+            let mut fl = 0;
+            if tdz { fl += JBC_V_TDZ; }
+            if is_const { fl += JBC_V_CONST; }
+            let kind = if is_const { JBC_K_CONST } else { JBC_K_LET };
+            let _d = jbc_declare(&mut *vm, &mut *st, names[i], kind, fl, if tdz { d } else { -1 });
+            i += 1;
+        }
+        d = vm.a_next[d];
+    }
+}
+// let/const/class/function declarations of a statement list into the current scope.
+fn jbc_predeclare(vm: &mut JsVm, st: &mut JbcSt, first: i32) {
+    let mut s = first;
+    while s >= 0 {
+        let k = vm.a_kind[s];
+        if k == JS_A_VARDECL && vm.a_c[s] != 0 {
+            jbc_decl_vardecl(&mut *vm, &mut *st, s, true);
+        } else if k == JS_A_CLASSDECL {
+            let _t8 = vm.a_str[s]; let _d = jbc_declare(&mut *vm, &mut *st, _t8, JBC_K_CLASS, JBC_V_TDZ, s);
+        } else if k == JS_A_FUNCDECL {
+            let _t9 = vm.a_str[s]; let _d = jbc_declare(&mut *vm, &mut *st, _t9, JBC_K_FUNC, 0, -1);
+        }
+        s = vm.a_next[s];
+    }
+}
+// `var` names of a statement list into the current (function top) scope; not crossing functions.
+fn jbc_hoist(vm: &mut JsVm, st: &mut JbcSt, first: i32) {
+    let mut s = first;
+    while s >= 0 {
+        jbc_hoist_stmt(&mut *vm, &mut *st, s);
+        s = vm.a_next[s];
+    }
+}
+fn jbc_hoist_stmt(vm: &mut JsVm, st: &mut JbcSt, s: i32) {
+    if s < 0 { return; }
+    let kind = vm.a_kind[s];
+    if kind == JS_A_VARDECL && vm.a_c[s] == 0 {
+        let mut d = vm.a_a[s];
+        while d >= 0 {
+            let mut names: Vec<i32> = Vec::new();
+            let _t10 = vm.a_a[d]; js_pattern_names(&mut *vm, _t10, &mut names);
+            let mut i = 0;
+            while i < names.len() {
+                let _d = jbc_declare(&mut *vm, &mut *st, names[i], JBC_K_VAR, 0, -1);
+                i += 1;
+            }
+            d = vm.a_next[d];
+        }
+    } else if kind == JS_A_BLOCK {
+        let _t11 = vm.a_a[s]; jbc_hoist(&mut *vm, &mut *st, _t11);
+    } else if kind == JS_A_IF {
+        let _t12 = vm.a_b[s]; jbc_hoist_stmt(&mut *vm, &mut *st, _t12);
+        let _t13 = vm.a_c[s]; jbc_hoist_stmt(&mut *vm, &mut *st, _t13);
+    } else if kind == JS_A_WHILE || kind == JS_A_DOWHILE || kind == JS_A_WITH {
+        let _t14 = vm.a_b[s]; jbc_hoist_stmt(&mut *vm, &mut *st, _t14);
+    } else if kind == JS_A_LABEL {
+        let _t15 = vm.a_a[s]; jbc_hoist_stmt(&mut *vm, &mut *st, _t15);
+    } else if kind == JS_A_FOR {
+        if vm.a_a[s] >= 0 && vm.a_kind[vm.a_a[s]] == JS_A_VARDECL { let _t16 = vm.a_a[s]; jbc_hoist_stmt(&mut *vm, &mut *st, _t16); }
+        let _t17 = vm.a_d[s]; jbc_hoist_stmt(&mut *vm, &mut *st, _t17);
+    } else if kind == JS_A_FORIN {
+        if vm.a_a[s] >= 0 && vm.a_kind[vm.a_a[s]] == JS_A_VARDECL { let _t18 = vm.a_a[s]; jbc_hoist_stmt(&mut *vm, &mut *st, _t18); }
+        let _t19 = vm.a_c[s]; jbc_hoist_stmt(&mut *vm, &mut *st, _t19);
+    } else if kind == JS_A_TRY {
+        let _t20 = vm.a_a[s]; jbc_hoist_stmt(&mut *vm, &mut *st, _t20);
+        let _t21 = vm.a_b[s]; jbc_hoist_stmt(&mut *vm, &mut *st, _t21);
+        let _t22 = vm.a_c[s]; jbc_hoist_stmt(&mut *vm, &mut *st, _t22);
+    } else if kind == JS_A_SWITCH {
+        let mut c = vm.a_b[s];
+        while c >= 0 {
+            let _t23 = vm.a_b[c]; jbc_hoist(&mut *vm, &mut *st, _t23);
+            c = vm.a_next[c];
+        }
+    }
+}
+
+// ---- references and captures ---------------------------------------------
+// The capture row of function `f` for outer binding `b` (created with its chain of parents).
+fn jbc_cap_get(vm: &mut JsVm, f: i32, b: i32) -> i32 {
+    let mut c = vm.jbc.fs_cp_head[f];
+    while c >= 0 {
+        if vm.jbc.cp_vr[c] == b { return c; }
+        c = vm.jbc.cp_next[c];
+    }
+    let parent = vm.jbc.fs_parent[f];
+    let mut sk = 0;
+    let mut src = b;
+    if vm.jbc.vr_fs[b] == parent {
+        vm.jbc.vr_flags[b] = vm.jbc.vr_flags[b] | JBC_V_CAPTURED;
+    } else {
+        sk = 1;
+        src = jbc_cap_get(&mut *vm, parent, b);
+    }
+    let idx = vm.jbc.fs_ncap[f];
+    vm.jbc.fs_ncap[f] = idx + 1;
+    vm.jbc.cp_fs.push(f); vm.jbc.cp_vr.push(b); vm.jbc.cp_src_kind.push(sk); vm.jbc.cp_src.push(src);
+    vm.jbc.cp_idx.push(idx); vm.jbc.cp_next.push(-1);
+    let id = vm.jbc.cp_fs.len() - 1;
+    let tail = vm.jbc.fs_cp_tail[f];
+    if tail < 0 { vm.jbc.fs_cp_head[f] = id; } else { vm.jbc.cp_next[tail] = id; }
+    vm.jbc.fs_cp_tail[f] = id;
+    return id;
+}
+// `arguments` belongs to the nearest non-arrow function: create its implicit binding on first use.
+fn jbc_args_bind(vm: &mut JsVm, st: &mut JbcSt, b: i32) -> i32 {
+    let f = jbc_nonarrow(&*vm, st.fs);
+    if f < 0 || (vm.jbc.fs_flags[f] & JBC_FS_ROOT) != 0 { return b; }
+    if b >= 0 {
+        let bf = vm.jbc.vr_fs[b];
+        let mut g = st.fs;
+        while g >= 0 {
+            if g == bf { return b; }
+            if g == f { break; }
+            g = vm.jbc.fs_parent[g];
+        }
+    }
+    let _t24 = vm.jbc.fs_bs_head[f];
+    return jbc_vr_add(&mut *vm, f, _t24, st.nm_args, JBC_K_ARGS, 0, -1);
+}
+fn jbc_ref(vm: &mut JsVm, st: &mut JbcSt, node: i32, name: i32, rf: i32) {
+    if name < 0 { return; }
+    let mut b = jbc_top(&mut *vm, name);
+    if name == st.nm_args { b = jbc_args_bind(&mut *vm, &mut *st, b); }
+    let mut flags = rf;
+    let mut cp = -1;
+    if b >= 0 {
+        let bfs = vm.jbc.vr_fs[b];
+        if (vm.jbc.fs_flags[bfs] & JBC_FS_DYN) != 0 {
+            flags = flags | JBC_R_DYN;
+        } else if bfs != st.fs {
+            cp = jbc_cap_get(&mut *vm, st.fs, b);
+        }
+        if (vm.jbc.vr_flags[b] & JBC_V_TDZ) != 0 && (rf & JBC_R_INIT) == 0 {
+            let d = vm.jbc.vr_decl[b];
+            let in_switch = vm.jbc.bs_kind[vm.jbc.vr_bs[b]] == JBC_B_SWITCH;
+            if in_switch || !(bfs == st.fs && d >= 0 && node > d) { flags = flags | JBC_R_TDZ; }
+        }
+    }
+    vm.jbc.rf_node.push(node); vm.jbc.rf_fs.push(st.fs); vm.jbc.rf_vr.push(b);
+    vm.jbc.rf_cp.push(cp); vm.jbc.rf_flags.push(flags);
+    jbc_fit_node(&mut vm.jbc.rf_of, node);
+    vm.jbc.rf_of[node] = vm.jbc.rf_node.len() - 1;
+}
+
+// ---- main pass -------------------------------------------------------------
+fn jbc_walk_list(vm: &mut JsVm, st: &mut JbcSt, first: i32) {
+    let mut s = first;
+    while s >= 0 {
+        jbc_walk(&mut *vm, &mut *st, s);
+        s = vm.a_next[s];
+    }
+}
+fn jbc_walk(vm: &mut JsVm, st: &mut JbcSt, n: i32) {
+    if n < 0 { return; }
+    let kind = vm.a_kind[n];
+    if kind == JS_A_IDENT { let _t25 = vm.a_str[n]; jbc_ref(&mut *vm, &mut *st, n, _t25, 0); return; }
+    if kind == JS_A_PAT_IDENT { let _t26 = vm.a_str[n]; jbc_ref(&mut *vm, &mut *st, n, _t26, JBC_R_INIT); return; }
+    if kind == JS_A_FUNC { jbc_func(&mut *vm, &mut *st, n); return; }
+    if kind == JS_A_CLASS { jbc_class(&mut *vm, &mut *st, n); return; }
+    if kind == JS_A_BLOCK { jbc_block(&mut *vm, &mut *st, n); return; }
+    if kind == JS_A_FOR { jbc_for(&mut *vm, &mut *st, n); return; }
+    if kind == JS_A_FORIN { jbc_forin(&mut *vm, &mut *st, n); return; }
+    if kind == JS_A_TRY { jbc_try(&mut *vm, &mut *st, n); return; }
+    if kind == JS_A_SWITCH { jbc_switch(&mut *vm, &mut *st, n); return; }
+    let mut ks: Vec<i32> = Vec::new();
+    jbc_kids(&*vm, n, &mut ks);
+    let mut i = 0;
+    while i < ks.len() {
+        jbc_walk(&mut *vm, &mut *st, ks[i]);
+        i += 1;
+    }
+}
+fn jbc_block(vm: &mut JsVm, st: &mut JbcSt, n: i32) {
+    let first = vm.a_a[n];
+    if jbc_has_lexical(&*vm, first) {
+        let _bs = jbc_scope_push(&mut *vm, &mut *st, JBC_B_BLOCK, n, 0);
+        jbc_predeclare(&mut *vm, &mut *st, first);
+        jbc_walk_list(&mut *vm, &mut *st, first);
+        jbc_scope_pop(&mut *vm, &mut *st);
+    } else {
+        jbc_walk_list(&mut *vm, &mut *st, first);
+    }
+}
+fn jbc_for(vm: &mut JsVm, st: &mut JbcSt, n: i32) {
+    let init = vm.a_a[n];
+    if init >= 0 && vm.a_kind[init] == JS_A_VARDECL && vm.a_c[init] != 0 {
+        let _bs = jbc_scope_push(&mut *vm, &mut *st, JBC_B_FOR, n, 1);
+        jbc_decl_vardecl(&mut *vm, &mut *st, init, true);
+        jbc_walk(&mut *vm, &mut *st, init);
+        let _t27 = vm.a_b[n]; jbc_walk(&mut *vm, &mut *st, _t27);
+        let _t28 = vm.a_c[n]; jbc_walk(&mut *vm, &mut *st, _t28);
+        let _t29 = vm.a_d[n]; jbc_walk(&mut *vm, &mut *st, _t29);
+        jbc_scope_pop(&mut *vm, &mut *st);
+    } else {
+        jbc_walk(&mut *vm, &mut *st, init);
+        let _t30 = vm.a_b[n]; jbc_walk(&mut *vm, &mut *st, _t30);
+        let _t31 = vm.a_c[n]; jbc_walk(&mut *vm, &mut *st, _t31);
+        let _t32 = vm.a_d[n]; jbc_walk(&mut *vm, &mut *st, _t32);
+    }
+}
+fn jbc_forin(vm: &mut JsVm, st: &mut JbcSt, n: i32) {
+    let target = vm.a_a[n];
+    if target >= 0 && vm.a_kind[target] == JS_A_VARDECL && vm.a_c[target] != 0 {
+        let _t33 = vm.a_b[n]; jbc_walk(&mut *vm, &mut *st, _t33);   // the iterated object is evaluated outside the iteration scope
+        let _bs = jbc_scope_push(&mut *vm, &mut *st, JBC_B_ITER, n, 1);
+        jbc_decl_vardecl(&mut *vm, &mut *st, target, false);
+        jbc_walk(&mut *vm, &mut *st, target);
+        let _t34 = vm.a_c[n]; jbc_walk(&mut *vm, &mut *st, _t34);
+        jbc_scope_pop(&mut *vm, &mut *st);
+    } else {
+        jbc_walk(&mut *vm, &mut *st, target);
+        let _t35 = vm.a_b[n]; jbc_walk(&mut *vm, &mut *st, _t35);
+        let _t36 = vm.a_c[n]; jbc_walk(&mut *vm, &mut *st, _t36);
+    }
+}
+fn jbc_try(vm: &mut JsVm, st: &mut JbcSt, n: i32) {
+    let _t37 = vm.a_a[n]; jbc_walk(&mut *vm, &mut *st, _t37);
+    let cb = vm.a_b[n];
+    if cb >= 0 {
+        let pat = vm.a_d[n];
+        if pat >= 0 {
+            let _bs = jbc_scope_push(&mut *vm, &mut *st, JBC_B_CATCH, n, 0);
+            let mut names: Vec<i32> = Vec::new();
+            js_pattern_names(&mut *vm, pat, &mut names);
+            let mut i = 0;
+            while i < names.len() {
+                let _d = jbc_declare(&mut *vm, &mut *st, names[i], JBC_K_CATCH, 0, -1);
+                i += 1;
+            }
+            jbc_walk(&mut *vm, &mut *st, pat);
+            jbc_walk(&mut *vm, &mut *st, cb);
+            jbc_scope_pop(&mut *vm, &mut *st);
+        } else {
+            jbc_walk(&mut *vm, &mut *st, cb);
+        }
+    }
+    let _t38 = vm.a_c[n]; jbc_walk(&mut *vm, &mut *st, _t38);
+}
+fn jbc_switch(vm: &mut JsVm, st: &mut JbcSt, n: i32) {
+    let _t39 = vm.a_a[n]; jbc_walk(&mut *vm, &mut *st, _t39);
+    let mut any = false;
+    let mut c = vm.a_b[n];
+    while c >= 0 {
+        if jbc_has_lexical(&*vm, vm.a_b[c]) { any = true; }
+        c = vm.a_next[c];
+    }
+    if any { jbc_scope_push(&mut *vm, &mut *st, JBC_B_SWITCH, n, 0); }
+    if any {
+        c = vm.a_b[n];
+        while c >= 0 {
+            let mut s = vm.a_b[c];
+            while s >= 0 {
+                let k = vm.a_kind[s];
+                if k == JS_A_VARDECL && vm.a_c[s] != 0 {
+                    jbc_decl_vardecl(&mut *vm, &mut *st, s, true);
+                } else if k == JS_A_CLASSDECL {
+                    let _t40 = vm.a_str[s]; let _d = jbc_declare(&mut *vm, &mut *st, _t40, JBC_K_CLASS, JBC_V_TDZ, -1);
+                } else if k == JS_A_FUNCDECL {
+                    let _t41 = vm.a_str[s]; let _d = jbc_declare(&mut *vm, &mut *st, _t41, JBC_K_FUNC, 0, -1);
+                }
+                s = vm.a_next[s];
+            }
+            c = vm.a_next[c];
+        }
+    }
+    c = vm.a_b[n];
+    while c >= 0 {
+        let _t42 = vm.a_a[c]; jbc_walk(&mut *vm, &mut *st, _t42);
+        let _t43 = vm.a_b[c]; jbc_walk_list(&mut *vm, &mut *st, _t43);
+        c = vm.a_next[c];
+    }
+    if any { jbc_scope_pop(&mut *vm, &mut *st); }
+}
+fn jbc_class(vm: &mut JsVm, st: &mut JbcSt, n: i32) {
+    let _t44 = vm.a_a[n]; jbc_walk(&mut *vm, &mut *st, _t44);   // `extends` expression: outside the class scope
+    let named = vm.a_str[n] >= 0;
+    if named {
+        let _bs = jbc_scope_push(&mut *vm, &mut *st, JBC_B_CLASS, n, 0);
+        let _t45 = vm.a_str[n]; let _d = jbc_declare(&mut *vm, &mut *st, _t45, JBC_K_CONST, JBC_V_CONST, -1);
+    }
+    let mut m = vm.a_b[n];
+    while m >= 0 {
+        let fl = vm.a_flags[m];
+        if (fl & 8) != 0 { let _t46 = vm.a_b[m]; jbc_walk(&mut *vm, &mut *st, _t46); }
+        if (fl & 16) != 0 {
+            if vm.a_a[m] >= 0 { jbc_field(&mut *vm, &mut *st, m); }
+        } else {
+            let _t47 = vm.a_a[m]; jbc_walk(&mut *vm, &mut *st, _t47);
+        }
+        m = vm.a_next[m];
+    }
+    if named { jbc_scope_pop(&mut *vm, &mut *st); }
+}
+// Class field initialiser: a pseudo function with its own `this`.
+fn jbc_field(vm: &mut JsVm, st: &mut JbcSt, m: i32) {
+    if m >= vm.jbc.fs_of.len() { return; }
+    let fs = vm.jbc.fs_of[m];
+    if fs < 0 { return; }
+    let sfs = st.fs;
+    let sbs = st.bs;
+    jbc_set_fs(&mut *st, fs);
+    jbc_set_bs(&mut *st, -1);
+    let _bs = jbc_scope_push(&mut *vm, &mut *st, JBC_B_FN, m, 0);
+    let fi = vm.a_a[m];
+    jbc_walk(&mut *vm, &mut *st, fi);
+    jbc_scope_pop(&mut *vm, &mut *st);
+    jbc_finish(&mut *vm, fs);
+    jbc_set_fs(&mut *st, sfs);
+    jbc_set_bs(&mut *st, sbs);
+}
+fn jbc_func(vm: &mut JsVm, st: &mut JbcSt, n: i32) {
+    if n >= vm.jbc.fs_of.len() { return; }
+    let fs = vm.jbc.fs_of[n];
+    if fs < 0 || (vm.jbc.fs_flags[fs] & JBC_FS_FAILED) != 0 { return; }
+    let sfs = st.fs;
+    let sbs = st.bs;
+    jbc_set_fs(&mut *st, fs);
+    jbc_set_bs(&mut *st, -1);
+    let _bs = jbc_scope_push(&mut *vm, &mut *st, JBC_B_FN, n, 0);
+    let fl = vm.a_flags[n];
+    if vm.a_str[n] >= 0 && (fl & (8 + 128)) == 0 {
+        let _t48 = vm.a_str[n]; let _d = jbc_declare(&mut *vm, &mut *st, _t48, JBC_K_FNAME, JBC_V_CONST, -1);
+    }
+    let mut p = vm.a_a[n];
+    while p >= 0 {
+        let mut names: Vec<i32> = Vec::new();
+        let _t49 = vm.a_a[p]; js_pattern_names(&mut *vm, _t49, &mut names);
+        let mut i = 0;
+        while i < names.len() {
+            let _d = jbc_declare(&mut *vm, &mut *st, names[i], JBC_K_PARAM, 0, -1);
+            i += 1;
+        }
+        p = vm.a_next[p];
+    }
+    let _t50 = vm.a_a[n]; jbc_walk_list(&mut *vm, &mut *st, _t50);   // PARAM: patterns, defaults, computed keys
+    let body = vm.a_b[n];
+    if body >= 0 {
+        let first = vm.a_a[body];
+        jbc_hoist(&mut *vm, &mut *st, first);
+        jbc_predeclare(&mut *vm, &mut *st, first);
+        jbc_walk_list(&mut *vm, &mut *st, first);
+    }
+    jbc_scope_pop(&mut *vm, &mut *st);
+    jbc_finish(&mut *vm, fs);
+    jbc_set_fs(&mut *st, sfs);
+    jbc_set_bs(&mut *st, sbs);
+}
+// All captures of this function are known now: number slots and cells.
+fn jbc_finish(vm: &mut JsVm, fs: i32) {
+    let dynf = (vm.jbc.fs_flags[fs] & JBC_FS_DYN) != 0;
+    let mut nloc = 0;
+    let mut ncell = 0;
+    let mut bs = vm.jbc.fs_bs_head[fs];
+    while bs >= 0 {
+        let mut b = vm.jbc.bs_vr_head[bs];
+        while b >= 0 {
+            if dynf {
+                vm.jbc.vr_flags[b] = vm.jbc.vr_flags[b] | JBC_V_DYN;
+            } else if (vm.jbc.vr_flags[b] & JBC_V_CAPTURED) != 0 {
+                vm.jbc.vr_idx[b] = ncell;
+                ncell += 1;
+            } else {
+                vm.jbc.vr_idx[b] = nloc;
+                nloc += 1;
+            }
+            b = vm.jbc.vr_next[b];
+        }
+        bs = vm.jbc.bs_next[bs];
+    }
+    vm.jbc.fs_nloc[fs] = nloc;
+    vm.jbc.fs_ncell[fs] = ncell;
+}
+
+// ---- entry points ------------------------------------------------------------
+// Resolve a parsed script/module (statement list `first`). Top-level names stay global (by name);
+// every function below, and block scopes at top level, are resolved. Returns the root fs row.
+pub fn jbc_analyze_script(vm: &mut JsVm, first: i32, strict: bool, module: bool) -> i32 {
+    let nm_args = js_intern(&mut *vm, "arguments");
+    let nm_eval = js_intern(&mut *vm, "eval");
+    let mut rf = JBC_FS_ROOT;
+    if strict { rf += JBC_FS_STRICT; }
+    if module { rf += JBC_FS_MODULE; }
+    let nk = vm.a_kind.len();
+    jbc_fit_node(&mut vm.jbc.fs_of, nk);
+    let root = jbc_fs_new(&mut *vm, -1, -1, rf, -1);
+    let mut s = first;
+    while s >= 0 {
+        jbc_pre(&mut *vm, s, root, nm_eval, nm_args);
+        s = vm.a_next[s];
+    }
+    let mut st = JbcSt { fs: root, bs: -1, nm_args: nm_args, nm_eval: nm_eval };
+    let _bs = jbc_scope_push(&mut *vm, &mut st, JBC_B_FN, -1, 0);
+    jbc_walk_list(&mut *vm, &mut st, first);
+    jbc_scope_pop(&mut *vm, &mut st);
+    jbc_finish(&mut *vm, root);
+    return root;
+}
+// Parse (eagerly unless `lazy`) and resolve. Returns "" or the parse error.
+pub fn jbc_analyze_source(vm: &mut JsVm, src: &str, module: bool, lazy: bool) -> String {
+    let mut p = js_parser_new(String::from(src));
+    if lazy { p.lazy = 1; }
+    if module {
+        p.module = 1;
+        p.strict = 1;
+        p.in_async = 1;
+        p.allow_module_decl = 1;
+    }
+    let first = jsp_parse_script(&mut *vm, &mut p);
+    if p.error.len() > 0 { return p.error.clone(); }
+    let strict = js_script_is_strict(&mut *vm, first);
+    jbc_analyze_script(&mut *vm, first, strict || module, module);
+    return String::from("");
+}
+
+// ---- inspection (scopes table, tests) ----------------------------------------------
+fn jbc_nm(vm: &JsVm, id: i32) -> String {
+    if id < 0 { return String::from("(anon)"); }
+    return vm.strings[id].clone();
+}
+fn jbc_kind_name(k: i32) -> String {
+    if k == JBC_K_VAR { return String::from("var"); }
+    if k == JBC_K_LET { return String::from("let"); }
+    if k == JBC_K_CONST { return String::from("const"); }
+    if k == JBC_K_PARAM { return String::from("param"); }
+    if k == JBC_K_FUNC { return String::from("function"); }
+    if k == JBC_K_CLASS { return String::from("class"); }
+    if k == JBC_K_CATCH { return String::from("catch"); }
+    if k == JBC_K_FNAME { return String::from("own-name"); }
+    return String::from("arguments");
+}
+fn jbc_bs_name(k: i32) -> String {
+    if k == JBC_B_FN { return String::from("fn"); }
+    if k == JBC_B_BLOCK { return String::from("block"); }
+    if k == JBC_B_FOR { return String::from("for"); }
+    if k == JBC_B_ITER { return String::from("iter"); }
+    if k == JBC_B_CATCH { return String::from("catch"); }
+    if k == JBC_B_SWITCH { return String::from("switch"); }
+    return String::from("class");
+}
+fn jbc_fs_flag_text(f: i32) -> String {
+    let mut s = String::from("");
+    if (f & JBC_FS_ROOT) != 0 { s = format!("{} root", s); }
+    if (f & JBC_FS_FIELD) != 0 { s = format!("{} field", s); }
+    if (f & JBC_FS_ARROW) != 0 { s = format!("{} arrow", s); }
+    if (f & JBC_FS_ASYNC) != 0 { s = format!("{} async", s); }
+    if (f & JBC_FS_GEN) != 0 { s = format!("{} gen", s); }
+    if (f & JBC_FS_STRICT) != 0 { s = format!("{} strict", s); }
+    if (f & JBC_FS_ARGS) != 0 { s = format!("{} args", s); }
+    if (f & JBC_FS_THIS) != 0 { s = format!("{} this", s); }
+    if (f & JBC_FS_THIS_ARROW) != 0 { s = format!("{} this-by-arrow", s); }
+    if (f & JBC_FS_DYN) != 0 {
+        s = format!("{} BYNAME(", s);
+        if (f & JBC_FS_EVAL) != 0 { s = format!("{}eval,", s); }
+        if (f & JBC_FS_WITH) != 0 { s = format!("{}with,", s); }
+        if (f & JBC_FS_MAPARGS) != 0 { s = format!("{}mapped-arguments,", s); }
+        if (f & JBC_FS_ANC) != 0 { s = format!("{}ancestor-of-eval/with,", s); }
+        s = format!("{})", s);
+    }
+    if (f & JBC_FS_FAILED) != 0 { s = format!("{} FAILED", s); }
+    return s;
+}
+// "slotN" / "cellN" / "capN" / "dyn" / "global", "!" suffix = TDZ check.
+pub fn jbc_ref_desc(vm: &JsVm, r: i32) -> String {
+    let b = vm.jbc.rf_vr[r];
+    let fl = vm.jbc.rf_flags[r];
+    let mut s = String::from("global");
+    if b >= 0 {
+        if (fl & JBC_R_DYN) != 0 { s = String::from("dyn"); }
+        else if vm.jbc.rf_cp[r] >= 0 { s = format!("cap{}", vm.jbc.cp_idx[vm.jbc.rf_cp[r]]); }
+        else if (vm.jbc.vr_flags[b] & JBC_V_CAPTURED) != 0 { s = format!("cell{}", vm.jbc.vr_idx[b]); }
+        else { s = format!("slot{}", vm.jbc.vr_idx[b]); }
+    }
+    if (fl & JBC_R_TDZ) != 0 { s = format!("{}!", s); }
+    return s;
+}
+pub fn jbc_binding_desc_row(vm: &JsVm, b: i32) -> String {
+    let f = vm.jbc.vr_flags[b];
+    if (f & JBC_V_DYN) != 0 { return String::from("dyn"); }
+    if (f & JBC_V_CAPTURED) != 0 { return format!("cell{}", vm.jbc.vr_idx[b]); }
+    return format!("slot{}", vm.jbc.vr_idx[b]);
+}
+// First function named `name` (k-th match), or -1.
+pub fn jbc_find_fs(vm: &JsVm, name: &str, k: i32) -> i32 {
+    let mut seen = 0;
+    let mut i = 0;
+    while i < vm.jbc.fs_node.len() {
+        if vm.jbc.fs_name[i] >= 0 && vm.jbc.fs_node[i] >= 0 && vm.strings[vm.jbc.fs_name[i]] == name {
+            if seen == k { return i; }
+            seen += 1;
+        }
+        i += 1;
+    }
+    return -1;
+}
+// k-th binding named `name` declared in function `fs` ("none" if absent).
+pub fn jbc_binding_desc(vm: &JsVm, fs: i32, name: &str, k: i32) -> String {
+    let mut seen = 0;
+    let mut bs = vm.jbc.fs_bs_head[fs];
+    while bs >= 0 {
+        let mut b = vm.jbc.bs_vr_head[bs];
+        while b >= 0 {
+            if vm.strings[vm.jbc.vr_name[b]] == name {
+                if seen == k { return jbc_binding_desc_row(vm, b); }
+                seen += 1;
+            }
+            b = vm.jbc.vr_next[b];
+        }
+        bs = vm.jbc.bs_next[bs];
+    }
+    return String::from("none");
+}
+// k-th reference to `name` written inside function `fs` itself.
+pub fn jbc_ref_desc_of(vm: &JsVm, fs: i32, name: &str, k: i32) -> String {
+    let mut seen = 0;
+    let mut r = 0;
+    while r < vm.jbc.rf_node.len() {
+        if vm.jbc.rf_fs[r] == fs && vm.strings[vm.a_str[vm.jbc.rf_node[r]]] == name {
+            if seen == k { return jbc_ref_desc(vm, r); }
+            seen += 1;
+        }
+        r += 1;
+    }
+    return String::from("none");
+}
+pub fn jbc_fs_flags(vm: &JsVm, fs: i32) -> i32 { return vm.jbc.fs_flags[fs]; }
+pub fn jbc_fs_count(vm: &JsVm) -> i32 { return vm.jbc.fs_node.len(); }
+
+pub struct JbcStats {
+    funcs: i32, fields: i32, roots: i32, byname: i32,
+    n_eval: i32, n_with: i32, n_margs: i32, n_anc: i32, failed: i32,
+    slots: i32, cells: i32, caps: i32,
+    r_slot: i32, r_cell: i32, r_cap: i32, r_dyn: i32, r_glob: i32, r_tdz: i32,
+}
+pub fn jbc_stats(vm: &JsVm) -> JbcStats {
+    let mut s = JbcStats { funcs: 0, fields: 0, roots: 0, byname: 0, n_eval: 0, n_with: 0, n_margs: 0, n_anc: 0, failed: 0,
+        slots: 0, cells: 0, caps: 0, r_slot: 0, r_cell: 0, r_cap: 0, r_dyn: 0, r_glob: 0, r_tdz: 0 };
+    let mut i = 0;
+    while i < vm.jbc.fs_node.len() {
+        let f = vm.jbc.fs_flags[i];
+        if (f & JBC_FS_ROOT) != 0 { s.roots += 1; }
+        else if (f & JBC_FS_FIELD) != 0 { s.fields += 1; }
+        else { s.funcs += 1; }
+        if (f & JBC_FS_DYN) != 0 { s.byname += 1; }
+        if (f & JBC_FS_EVAL) != 0 { s.n_eval += 1; }
+        if (f & JBC_FS_WITH) != 0 { s.n_with += 1; }
+        if (f & JBC_FS_MAPARGS) != 0 { s.n_margs += 1; }
+        if (f & JBC_FS_ANC) != 0 { s.n_anc += 1; }
+        if (f & JBC_FS_FAILED) != 0 { s.failed += 1; }
+        s.slots += vm.jbc.fs_nloc[i];
+        s.cells += vm.jbc.fs_ncell[i];
+        s.caps += vm.jbc.fs_ncap[i];
+        i += 1;
+    }
+    let mut r = 0;
+    while r < vm.jbc.rf_node.len() {
+        let d = jbc_ref_desc(vm, r);
+        let fl = vm.jbc.rf_flags[r];
+        if (fl & JBC_R_TDZ) != 0 { s.r_tdz += 1; }
+        if vm.jbc.rf_vr[r] < 0 { s.r_glob += 1; }
+        else if (fl & JBC_R_DYN) != 0 { s.r_dyn += 1; }
+        else if vm.jbc.rf_cp[r] >= 0 { s.r_cap += 1; }
+        else if (vm.jbc.vr_flags[vm.jbc.rf_vr[r]] & JBC_V_CAPTURED) != 0 { s.r_cell += 1; }
+        else { s.r_slot += 1; }
+        let _ = d;
+        r += 1;
+    }
+    return s;
+}
+pub fn jbc_stats_line(vm: &JsVm) -> String {
+    let s = jbc_stats(vm);
+    return format!("jsbc stats: functions={} fields={} roots={} byname={} (eval={} with={} mapped-arguments={} ancestor-of-eval/with={}) failed={} slots={} cells={} captures={} refs: slot={} cell={} cap={} dyn={} global={} tdz-check={}",
+        s.funcs, s.fields, s.roots, s.byname, s.n_eval, s.n_with, s.n_margs, s.n_anc, s.failed,
+        s.slots, s.cells, s.caps, s.r_slot, s.r_cell, s.r_cap, s.r_dyn, s.r_glob, s.r_tdz);
+}
+// The slot/cell table, one block per function. detail=false prints the function header lines only.
+pub fn jbc_dump(vm: &JsVm, detail: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let nfs = vm.jbc.fs_node.len();
+    let mut rl: Vec<i32> = Vec::new(); let mut rc: Vec<i32> = Vec::new(); let mut rp: Vec<i32> = Vec::new();
+    let mut rd: Vec<i32> = Vec::new(); let mut rg: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < nfs { rl.push(0); rc.push(0); rp.push(0); rd.push(0); rg.push(0); i += 1; }
+    let mut r = 0;
+    while r < vm.jbc.rf_node.len() {
+        let f = vm.jbc.rf_fs[r];
+        let b = vm.jbc.rf_vr[r];
+        if b < 0 { rg[f] = rg[f] + 1; }
+        else if (vm.jbc.rf_flags[r] & JBC_R_DYN) != 0 { rd[f] = rd[f] + 1; }
+        else if vm.jbc.rf_cp[r] >= 0 { rp[f] = rp[f] + 1; }
+        else if (vm.jbc.vr_flags[b] & JBC_V_CAPTURED) != 0 { rc[f] = rc[f] + 1; }
+        else { rl[f] = rl[f] + 1; }
+        r += 1;
+    }
+    i = 0;
+    while i < nfs {
+        let f = vm.jbc.fs_flags[i];
+        let par = vm.jbc.fs_parent[i];
+        let node = vm.jbc.fs_node[i];
+        out.push(format!("fn#{} {} node={} parent={} params={} slots={} cells={} caps={} refs(slot={} cell={} cap={} dyn={} global={}){}",
+            i, jbc_nm(vm, vm.jbc.fs_name[i]), node, par, vm.jbc.fs_nparam[i], vm.jbc.fs_nloc[i], vm.jbc.fs_ncell[i], vm.jbc.fs_ncap[i],
+            rl[i], rc[i], rp[i], rd[i], rg[i], jbc_fs_flag_text(f)));
+        if detail {
+            let mut bs = vm.jbc.fs_bs_head[i];
+            while bs >= 0 {
+                let mut b = vm.jbc.bs_vr_head[bs];
+                while b >= 0 {
+                    let mut fl = String::from("");
+                    if (vm.jbc.vr_flags[b] & JBC_V_TDZ) != 0 { fl = format!("{} tdz", fl); }
+                    if (vm.jbc.vr_flags[b] & JBC_V_CONST) != 0 { fl = format!("{} const", fl); }
+                    out.push(format!("  {} {} {} scope={}#{}{}", jbc_binding_desc_row(vm, b), jbc_nm(vm, vm.jbc.vr_name[b]),
+                        jbc_kind_name(vm.jbc.vr_kind[b]), jbc_bs_name(vm.jbc.bs_kind[bs]), bs, fl));
+                    b = vm.jbc.vr_next[b];
+                }
+                bs = vm.jbc.bs_next[bs];
+            }
+            let mut c = vm.jbc.fs_cp_head[i];
+            while c >= 0 {
+                let mut from = String::from("");
+                if vm.jbc.cp_src_kind[c] == 0 {
+                    from = format!("parent cell{}", vm.jbc.vr_idx[vm.jbc.cp_src[c]]);
+                } else {
+                    from = format!("parent cap{}", vm.jbc.cp_idx[vm.jbc.cp_src[c]]);
+                }
+                out.push(format!("  cap{} {} <- {} (fn#{})", vm.jbc.cp_idx[c], jbc_nm(vm, vm.jbc.vr_name[vm.jbc.cp_vr[c]]), from, vm.jbc.vr_fs[vm.jbc.cp_vr[c]]));
+                c = vm.jbc.cp_next[c];
+            }
+        }
+        i += 1;
+    }
+    out.push(jbc_stats_line(vm));
+    return out;
+}
+fn jbc_set_fs(st: &mut JbcSt, v: i32) { st.fs = v; }
+fn jbc_set_bs(st: &mut JbcSt, v: i32) { st.bs = v; }
+// Number of per-iteration scopes (for-let head, for-in/of let/const) of `fs` that hold a captured binding:
+// each of them gets a fresh cell set on every iteration.
+pub fn jbc_fresh_cells(vm: &JsVm, fs: i32) -> i32 {
+    let mut n = 0;
+    let mut bs = vm.jbc.fs_bs_head[fs];
+    while bs >= 0 {
+        if (vm.jbc.bs_flags[bs] & 1) != 0 {
+            let mut hit = false;
+            let mut b = vm.jbc.bs_vr_head[bs];
+            while b >= 0 {
+                if (vm.jbc.vr_flags[b] & JBC_V_CAPTURED) != 0 { hit = true; }
+                b = vm.jbc.vr_next[b];
+            }
+            if hit { n += 1; }
+        }
+        bs = vm.jbc.bs_next[bs];
+    }
+    return n;
+}

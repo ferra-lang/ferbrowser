@@ -222,3 +222,42 @@ Hai lần cho mỗi build, xen kẽ (J2, abf1d72, J2, abf1d72). `all_ms` bị ch
 | walker + còn lại (phần dư) | 3 944 / 4 134 | 3 715 / 3 341 | 40.3 % → 35.3 % |
 - Số lần `js_prop_find` 2.4–2.9 M (cả hai); độ dài chuỗi duyệt TB (thô, `agg.js`): abf1d72 **51.5 / 56.7** → J2 **1.9 / 1.9**.
 - `js_prop_find`: **−86 %** (trung bình ≈ 411 ms → ≈ 56 ms); phần dư (walker) giảm ~0.5 s nhưng lẫn dao động host/mạng.
+
+## 10 J3 — phân giải biến lúc biên dịch (`src/jsbc.fer`, tiền tố `jbc_*`)
+Chưa đổi đường chạy: tree-walker vẫn chạy, `use_bc` vẫn false. J3 chỉ **tính bảng** khe/ô cho mỗi hàm và lưu thành cột `Vec` trong `vm.jbc` (`JbcTab`: `fs_*` hàm, `bs_*` phạm vi khối, `vr_*` biến, `cp_*` capture, `rf_*` tham chiếu). Lệnh: `jsrun scopes <file.js> [--module] [--lazy] [--summary]` (in một khối cho mỗi hàm: khe `slotN`, ô `cellN`, capture `capN <- parent cellM|capM`; dòng cuối `jsbc stats`). Thời gian phân giải gồm cả parse, một lần, máy dev, nhánh `dotJ/j3`.
+
+### 10.1 Hai fixture (`tests/fixtures/js/`, parse eager; số liệu `tests/js-suite/data/j3-scopes-{main,yt}.txt`)
+| | main-6KP9QECX.js (module, 526 KB) | yt-webcomponents-sd.js (script) |
+|---|---|---|
+| hàm (FUNC) | **2 705** | **535** |
+| bộ khởi tạo field của class (hàm giả) | 308 | 0 |
+| **fallback tra theo tên (BYNAME)** | **0** | **0** |
+| khe cục bộ / ô (cell) / capture | 5 429 / 1 087 / 2 007 | 1 058 / 336 / 761 |
+| tham chiếu: khe / ô / cap / theo tên / toàn cục | 18 641 / 2 974 / 3 697 / 0 / 7 332 | 5 012 / 447 / 952 / 0 / 362 |
+| tham chiếu cần kiểm TDZ | 2 900 | 0 |
+| thời gian parse + phân giải | 338 ms | 168 ms |
+- Không có `eval` trực tiếp, `with` hay `arguments` ánh xạ trong cả hai file. Hàm dùng `arguments`: main 19 (tất cả strict vì là module), yt 15 (tất cả không có tham số), nên không hàm nào cần ánh xạ; kiểm bằng lọc cờ `args` trong bảng.
+- Chạy `--lazy` trên main cho đúng cùng số (2 705/308/0; thân hàm bị bỏ qua được ép parse trước khi phân giải, xem 10.3).
+- Tên chưa khai báo (kể cả biến cấp cao nhất của script/module) coi là toàn cục, tra theo tên trên đối tượng global như cũ.
+
+### 10.2 Lý do fallback tra theo tên (bitmask `fs_flags`, đếm riêng từng lý do trong `jsbc stats`)
+| lý do | hàm bị đánh dấu BYNAME |
+|---|---|
+| có `eval(...)` trực tiếp trong thân (`JBC_FS_EVAL`) | chính hàm đó **và mọi hàm cha** (eval gọi được tên bất kỳ) |
+| có `with` (`JBC_FS_WITH`) | chính hàm đó **và mọi hàm cha** (đối tượng `with` che được tên của hàm ngoài) |
+| `arguments` ánh xạ (`JBC_FS_MAPARGS`): hàm sloppy, không phải arrow, tham số đơn giản ≥ 1 và dùng `arguments` (kể cả từ arrow bên trong) | chỉ chính hàm đó |
+- Hàm con **của** hàm BYNAME vẫn phân giải bình thường; tham chiếu tới biến của hàm cha BYNAME mang cờ `dyn` (tra theo tên trong env), không tạo capture.
+- Mẫu QuickJS `test_closure.js` (33 hàm, 15 BYNAME: eval=8, with=2, mapped-arguments=1, ancestor=8; `tests/js-suite/data/j3-scopes-test_closure.txt`): `assert` (dùng `arguments` + tham số), `test_arrow_function` (eval trong arrow), `test_with`, `test_eval_closure`, `test_eval_const`. Các hàm closure1–3 (`f`/`g`/`h`, `f2`, `myfunc1/2`, `fib`/`fib1`) đều **phân giải đầy đủ**.
+- Không phân tích được: `test_language.js` (parser hiện tại báo SyntaxError dòng 374: template lồng trong mặc định destructuring) và `test_loop.js` (dòng 144 `for (var k = 2 in …)`). Đã có từ trước J3 (cũng lỗi khi chạy), không thuộc phạm vi.
+
+### 10.3 Khác với PLAN / ghi chú cho J4+
+- **Thân hàm lazy**: cha không thấy biến mà hàm con (chưa parse) bắt. J3 ép parse toàn bộ cây con của hàm ngoài cùng trước khi phân giải (`jbc_pre` → `jsp_lazy_force`). J4/J9 phải làm tương tự hoặc biên dịch từng đơn vị (hàm ngoài cùng + cây con); cú pháp lỗi trong thân lazy đánh dấu hàm `FAILED` và bỏ qua.
+- **`with` bảo thủ hơn PLAN**: đánh dấu cả hàm cha BYNAME (PLAN chỉ nói hàm chứa `with`), vì đối tượng `with` che được tên của hàm ngoài mà hàm con (đã phân giải theo ô) sẽ đọc nhầm. Tham chiếu từ hàm con tới biến của hàm cha BYNAME chuyển `dyn`.
+- Biến cấp cao nhất của script/module = toàn cục theo tên (chưa có khe module); khối `{}`/`for(let)` ở cấp cao nhất vẫn có khe/ô thật.
+- Params và thân dùng chung một phạm vi (như tree-walker); chưa mô hình hoá: TDZ của giá trị mặc định tham số, annex-B hoist hàm trong khối, phạm vi var riêng khi params có biểu thức. Hàm trong khối là khối-scope như tree-walker.
+- Ô (`cv_*`) lúc chạy chưa có: J3 chỉ cấp chỉ số ô/khe và bảng capture (`cp_src_kind` 0 = lấy từ ô của hàm cha, 1 = lấy từ capture của hàm cha); mảng ô runtime làm ở J4. `bs_flags & 1` = phạm vi tạo **ô mới mỗi vòng lặp** (`for(let…)`, `for…of/in` với let/const). Giá trị TDZ lúc chạy dùng `k = -3` (J4).
+- `src/lib.fer` thêm `mod jsbc;` (ngoài danh sách tệp cho phép `src/js*.fer`, vì phải khai báo module); `src/js.fer` thêm trường `jbc: JbcTab`.
+
+### 10.4 Kiểm thử
+- 10 test mới `jst_scopes_*` trong `src/jstest.fer`: closure1–3 của `test_closure.js`, `for (let …)` / `for…of const` ô mới mỗi vòng, `eval("x")` thấy biến cục bộ (hàm + hàm cha BYNAME, hàm anh em không), `with`, `arguments` ánh xạ (sloppy / strict / không tham số / arrow), TDZ (trước khai báo, closure, switch, for-of, catch), 3 tầng bắt biến ông, class field + method, thân lazy so với eager (cùng `jsbc stats`), module + destructuring.
+- `ferra test` gốc: 238 pass, 0 fail (228 cũ + 10). `shell-windows`: 43/43.

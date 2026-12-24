@@ -1036,3 +1036,200 @@ fn jst_prophash_gc_reclaims_rows() {
     assert!(vm.ph_live <= live);
     assert!(vm.ph_obj.len() <= 16384);
 }
+
+// ---- J3: compile-time variable resolution (jsbc, jbc_*) ----------
+fn jst_sc(src: &str) -> JsVm {
+    let mut vm = js_new();
+    let err = jbc_analyze_source(&mut vm, src, false, false);
+    assert_eq!(err, "");
+    return vm;
+}
+fn jst_sc_fs(vm: &JsVm, name: &str) -> i32 {
+    let f = jbc_find_fs(vm, name, 0);
+    assert!(f >= 0);
+    return f;
+}
+// closure1..3 of QuickJS tests/test_closure.js
+#[test]
+fn jst_scopes_test_closure_cases() {
+    let mut src = String::new();
+    src.push_str("var log_str = ''; function log(s) { log_str += s + ','; }\n");
+    src.push_str("function f(a, b, c) { var x = 10; log('a=' + a); function g(d) { function h() { log('d=' + d); log('x=' + x); } log('b=' + b); log('c=' + c); h(); } g(4); return g; }\n");
+    src.push_str("function test_closure1() { function f2() { var val = 1; function set(a) { val = a; } function get(a) { return val; } return { set: set, get: get }; } var obj = f2(); obj.set(10); var r; r = obj.get(); }\n");
+    src.push_str("function test_closure2() { var expr_func = function myfunc1(n) { function myfunc2(n) { return myfunc1(n - 1); } if (n == 0) return 0; else return myfunc2(n); }; var r; r = expr_func(1); }\n");
+    src.push_str("function test_closure3() { function fib(n) { if (n <= 0) return 0; else if (n == 1) return 1; else return fib(n - 1) + fib(n - 2); }\n");
+    src.push_str("  var fib_func = function fib1(n) { if (n <= 0) return 0; else if (n == 1) return 1; else return fib1(n - 1) + fib1(n - 2); }; }\n");
+    let vm = jst_sc(&src);
+    // f: a,b,c,x are read by g/h -> cells; g is only called from f -> slot
+    let f = jst_sc_fs(&vm, "f");
+    assert_eq!(jbc_binding_desc(&vm, f, "a", 0), "slot0");
+    assert_eq!(jbc_binding_desc(&vm, f, "b", 0), "cell0");
+    assert_eq!(jbc_binding_desc(&vm, f, "c", 0), "cell1");
+    assert_eq!(jbc_binding_desc(&vm, f, "x", 0), "cell2");
+    let g = jst_sc_fs(&vm, "g");
+    assert_eq!(jbc_binding_desc(&vm, g, "d", 0), "cell0");
+    assert_eq!(vm.jbc.fs_ncap[g], 3);   // b, c, x (x only passes through g)
+    let h = jst_sc_fs(&vm, "h");
+    assert_eq!(vm.jbc.fs_ncap[h], 2);   // d, x
+    assert_eq!(jbc_ref_desc_of(&vm, h, "d", 0), "cap0");
+    assert_eq!(jbc_ref_desc_of(&vm, h, "x", 0), "cap1");
+    // closure1: `val` is shared by set/get through one cell
+    let f2 = jst_sc_fs(&vm, "f2");
+    assert_eq!(jbc_binding_desc(&vm, f2, "val", 0), "cell0");
+    let set = jst_sc_fs(&vm, "set");
+    let get = jst_sc_fs(&vm, "get");
+    assert_eq!(jbc_ref_desc_of(&vm, set, "val", 0), "cap0");
+    assert_eq!(jbc_ref_desc_of(&vm, get, "val", 0), "cap0");
+    assert_eq!(jbc_binding_desc(&vm, set, "a", 0), "slot0");
+    let t1 = jst_sc_fs(&vm, "test_closure1");
+    assert_eq!(jbc_binding_desc(&vm, t1, "obj", 0), "slot0");
+    assert_eq!(jbc_binding_desc(&vm, t1, "r", 0), "slot1");
+    // closure2: the own-name binding of a named function expression is captured by the inner function
+    let m1 = jst_sc_fs(&vm, "myfunc1");
+    let m2 = jst_sc_fs(&vm, "myfunc2");
+    assert_eq!(jbc_binding_desc(&vm, m1, "myfunc1", 0), "cell0");
+    assert_eq!(jbc_ref_desc_of(&vm, m2, "myfunc1", 0), "cap0");
+    assert_eq!(jbc_binding_desc(&vm, m1, "n", 0), "slot0");
+    // closure3: fib calls itself through the enclosing function (cell), fib1 through its own name (slot)
+    let t3 = jst_sc_fs(&vm, "test_closure3");
+    assert_eq!(jbc_binding_desc(&vm, t3, "fib", 0), "cell0");
+    let fib = jst_sc_fs(&vm, "fib");
+    assert_eq!(jbc_ref_desc_of(&vm, fib, "fib", 0), "cap0");
+    let fib1 = jst_sc_fs(&vm, "fib1");
+    assert_eq!(jbc_binding_desc(&vm, fib1, "fib1", 0), "slot0");
+    assert_eq!(jbc_ref_desc_of(&vm, fib1, "fib1", 0), "slot0");
+    // top-level names are globals
+    assert_eq!(jbc_ref_desc_of(&vm, h, "log", 0), "global");
+    assert_eq!(vm.jbc.fs_flags[f] & JBC_FS_DYN, 0);
+}
+#[test]
+fn jst_scopes_for_let_fresh_cell_per_iteration() {
+    let vm = jst_sc("function mk() { var fs = []; for (let i = 0; i < 3; i++) { fs.push(() => i); } for (const k of fs) { fs.push(function () { return k; }); } for (var v = 0; v < 2; v++) { fs.push(() => v); } return fs; }");
+    let mk = jst_sc_fs(&vm, "mk");
+    assert_eq!(jbc_binding_desc(&vm, mk, "i", 0), "cell1");
+    assert_eq!(jbc_binding_desc(&vm, mk, "k", 0), "cell2");
+    assert_eq!(jbc_binding_desc(&vm, mk, "v", 0), "cell0");   // a var is one cell for the whole function (function scope comes first)
+    assert_eq!(jbc_binding_desc(&vm, mk, "fs", 0), "slot0");
+    assert_eq!(jbc_fresh_cells(&vm, mk), 2);                  // let-head and const-of: new cells every iteration
+    assert_eq!(vm.jbc.fs_ncell[mk], 3);
+    assert_eq!(vm.jbc.fs_flags[mk] & JBC_FS_DYN, 0);
+}
+#[test]
+fn jst_scopes_eval_falls_back_to_by_name() {
+    let vm = jst_sc("function f(a) { var x = 1; return eval('x') + a; }\nfunction g() { var y = 2; function h() { return eval('y'); } return h; }\nfunction k() { var z = 3; return z; }");
+    let f = jst_sc_fs(&vm, "f");
+    assert!((vm.jbc.fs_flags[f] & JBC_FS_EVAL) != 0 && (vm.jbc.fs_flags[f] & JBC_FS_DYN) != 0);
+    assert_eq!(jbc_binding_desc(&vm, f, "x", 0), "dyn");
+    assert_eq!(jbc_binding_desc(&vm, f, "a", 0), "dyn");
+    assert_eq!(jbc_ref_desc_of(&vm, f, "x", 0), "dyn");
+    assert_eq!(jbc_ref_desc_of(&vm, f, "eval", 0), "global");
+    // eval inside h can name y: both h and its parent g keep by-name lookup
+    let g = jst_sc_fs(&vm, "g");
+    let h = jst_sc_fs(&vm, "h");
+    assert!((vm.jbc.fs_flags[h] & JBC_FS_EVAL) != 0 && (vm.jbc.fs_flags[h] & JBC_FS_DYN) != 0);
+    assert!((vm.jbc.fs_flags[g] & JBC_FS_ANC) != 0 && (vm.jbc.fs_flags[g] & JBC_FS_DYN) != 0);
+    assert_eq!(jbc_binding_desc(&vm, g, "y", 0), "dyn");
+    // an unrelated sibling stays resolved
+    let k = jst_sc_fs(&vm, "k");
+    assert_eq!(vm.jbc.fs_flags[k] & JBC_FS_DYN, 0);
+    assert_eq!(jbc_binding_desc(&vm, k, "z", 0), "slot0");
+}
+#[test]
+fn jst_scopes_with_falls_back_to_by_name() {
+    let vm = jst_sc("function w(o) { var t = 1; with (o) { t = 2; } return t; }\nfunction w2(o) { var t = 1; with (o) { return function inner() { return t; }; } }");
+    let w = jst_sc_fs(&vm, "w");
+    assert!((vm.jbc.fs_flags[w] & JBC_FS_WITH) != 0 && (vm.jbc.fs_flags[w] & JBC_FS_DYN) != 0);
+    assert_eq!(jbc_binding_desc(&vm, w, "t", 0), "dyn");
+    assert_eq!(jbc_ref_desc_of(&vm, w, "t", 0), "dyn");
+    // a closure created under `with` reads the variable of its by-name parent by name
+    let inner = jst_sc_fs(&vm, "inner");
+    assert_eq!(vm.jbc.fs_flags[inner] & JBC_FS_DYN, 0);
+    assert_eq!(jbc_ref_desc_of(&vm, inner, "t", 0), "dyn");
+}
+#[test]
+fn jst_scopes_mapped_arguments_sloppy_only() {
+    let vm = jst_sc("function m(a) { arguments[0] = 2; return a; }\nfunction s(a) { 'use strict'; return arguments.length + a; }\nfunction n() { return arguments.length; }\nfunction ar(a) { return () => arguments[0]; }");
+    let m = jst_sc_fs(&vm, "m");
+    assert!((vm.jbc.fs_flags[m] & JBC_FS_MAPARGS) != 0 && (vm.jbc.fs_flags[m] & JBC_FS_DYN) != 0);
+    assert_eq!(jbc_binding_desc(&vm, m, "a", 0), "dyn");
+    let s = jst_sc_fs(&vm, "s");
+    assert_eq!(vm.jbc.fs_flags[s] & JBC_FS_DYN, 0);
+    assert_eq!(jbc_binding_desc(&vm, s, "a", 0), "slot0");
+    assert_eq!(jbc_binding_desc(&vm, s, "arguments", 0), "slot1");
+    let n = jst_sc_fs(&vm, "n");
+    assert_eq!(vm.jbc.fs_flags[n] & JBC_FS_DYN, 0);   // no parameters: nothing to alias
+    assert_eq!(jbc_binding_desc(&vm, n, "arguments", 0), "slot0");
+    let ar = jst_sc_fs(&vm, "ar");
+    assert!((vm.jbc.fs_flags[ar] & JBC_FS_MAPARGS) != 0);   // an arrow reads the outer arguments object
+}
+#[test]
+fn jst_scopes_tdz_checks() {
+    let vm = jst_sc("function t() { var r = typeof q; let q = 1; function early() { return q; } let z = 5; return q + z; }\nfunction u() { { let a = 1; a; } switch (1) { case 0: let s = 1; break; case 1: s; } for (const e of [1]) e; try { } catch (c) { c; } }");
+    let t = jst_sc_fs(&vm, "t");
+    assert_eq!(jbc_binding_desc(&vm, t, "r", 0), "slot0");
+    assert_eq!(jbc_binding_desc(&vm, t, "q", 0), "cell0");
+    assert_eq!(jbc_ref_desc_of(&vm, t, "q", 0), "cell0!");   // before the declaration: checked
+    assert_eq!(jbc_ref_desc_of(&vm, t, "q", 1), "cell0");    // the declaration itself initialises
+    assert_eq!(jbc_ref_desc_of(&vm, t, "q", 2), "cell0");    // after it, same function: no check
+    let early = jst_sc_fs(&vm, "early");
+    assert_eq!(jbc_ref_desc_of(&vm, early, "q", 0), "cap0!"); // other function: checked
+    assert_eq!(jbc_ref_desc_of(&vm, t, "z", 1), "slot2");
+    let u = jst_sc_fs(&vm, "u");
+    assert_eq!(jbc_ref_desc_of(&vm, u, "a", 1), "slot0");
+    assert_eq!(jbc_ref_desc_of(&vm, u, "s", 1), "slot1!");    // switch cases can run out of order: always checked
+    assert_eq!(jbc_ref_desc_of(&vm, u, "e", 1), "slot2");     // for-of binding is initialised on entry
+    assert_eq!(jbc_ref_desc_of(&vm, u, "c", 1), "slot3");
+}
+#[test]
+fn jst_scopes_three_level_grandparent_capture() {
+    let vm = jst_sc("function a() { var g = 1; function b() { function c() { return g; } return c; } return b; }");
+    let a = jst_sc_fs(&vm, "a");
+    let b = jst_sc_fs(&vm, "b");
+    let c = jst_sc_fs(&vm, "c");
+    assert_eq!(jbc_binding_desc(&vm, a, "g", 0), "cell0");
+    assert_eq!(vm.jbc.fs_ncap[b], 1);   // b only forwards it
+    assert_eq!(vm.jbc.fs_ncap[c], 1);
+    assert_eq!(vm.jbc.cp_src_kind[vm.jbc.fs_cp_head[b]], 0);   // from a's cell
+    assert_eq!(vm.jbc.cp_src_kind[vm.jbc.fs_cp_head[c]], 1);   // from b's capture
+    assert_eq!(jbc_ref_desc_of(&vm, c, "g", 0), "cap0");
+    assert_eq!(vm.jbc.fs_nloc[b], 1);   // only the function declaration c
+}
+#[test]
+fn jst_scopes_class_fields_and_methods() {
+    let vm = jst_sc("function mk() { var y = 1; class C { f = y; m() { return y; } static s = () => y; } return C; }");
+    let mk = jst_sc_fs(&vm, "mk");
+    assert_eq!(jbc_binding_desc(&vm, mk, "y", 0), "cell0");
+    let f = jst_sc_fs(&vm, "f");
+    assert!((vm.jbc.fs_flags[f] & JBC_FS_FIELD) != 0);
+    assert_eq!(jbc_ref_desc_of(&vm, f, "y", 0), "cap0");
+    let m = jst_sc_fs(&vm, "m");
+    assert_eq!(jbc_ref_desc_of(&vm, m, "y", 0), "cap0");
+    assert_eq!(jbc_binding_desc(&vm, mk, "C", 0), "slot0");
+}
+#[test]
+fn jst_scopes_lazy_bodies_are_forced_and_agree() {
+    let mut pad = String::new();
+    pad.push_str("function outer() { var v = 1; function mid() { return function deep() { return v; }; } return mid; }\n");
+    let mut i = 0;
+    while i < 400 { pad.push_str("// padding padding padding padding padding padding\n"); i += 1; }
+    let mut a = js_new();
+    assert_eq!(jbc_analyze_source(&mut a, &pad, false, false), "");
+    let mut b = js_new();
+    assert_eq!(jbc_analyze_source(&mut b, &pad, false, true), "");
+    assert_eq!(jbc_stats_line(&a), jbc_stats_line(&b));
+    let outer = jst_sc_fs(&b, "outer");
+    assert_eq!(jbc_binding_desc(&b, outer, "v", 0), "cell0");
+    let deep = jst_sc_fs(&b, "deep");
+    assert_eq!(jbc_ref_desc_of(&b, deep, "v", 0), "cap0");
+}
+#[test]
+fn jst_scopes_module_and_destructuring() {
+    let mut vm = js_new();
+    let src = "export function f({a, b: [c, d = a]}, ...rest) { let [x, y] = rest; return () => a + c + d + x + y; }";
+    assert_eq!(jbc_analyze_source(&mut vm, src, true, false), "");
+    let f = jst_sc_fs(&vm, "f");
+    assert_eq!(jbc_binding_desc(&vm, f, "a", 0), "cell0");
+    assert_eq!(jbc_binding_desc(&vm, f, "rest", 0), "slot0");
+    assert_eq!(jbc_binding_desc(&vm, f, "y", 0), "cell4");
+    assert_eq!(vm.jbc.fs_ncell[f], 5);
+}

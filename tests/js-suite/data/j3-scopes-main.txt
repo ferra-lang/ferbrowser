@@ -1,0 +1,2 @@
+jsbc stats: functions=2705 fields=308 roots=1 byname=0 (eval=0 with=0 mapped-arguments=0 ancestor-of-eval/with=0) failed=0 slots=5429 cells=1087 captures=2007 refs: slot=18641 cell=2974 cap=3697 dyn=0 global=7332 tdz-check=2900
+jsrun scopes ms=352 file=tests/fixtures/js/main-6KP9QECX.js

@@ -110,6 +110,7 @@ mod loader;
 mod js;
 mod jsparse;
 mod jsinterp;
+mod jsbc;
 mod jsbuiltins;
 mod jsbuiltin2;
 mod jsbuiltin3;
