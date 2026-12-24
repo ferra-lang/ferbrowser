@@ -11,7 +11,8 @@ Viết 22–23/12/2026 theo `docs/REWRITE.md` ở commit `aade22d`, đối chi�
 | 4 | Network service, cookie chung, cache, download, localStorage, quyền | 127 | 52 |
 | 5 | bfcache, cô lập theo site, devtools | 149 (119 lõi + 30 tùy chọn) | 52 |
 | F | Sửa ngôn ngữ Ferra cần cho các đợt trên | 104 (79 lõi + 25 tùy chọn) | — |
-| **Tổng** | | **971** (lõi ≈ 916) | |
+| J | Engine JS: mảng đặc, bảng băm thuộc tính, bytecode VM, async thật (chạy song song đợt 2–5) | 308 | 216 |
+| **Tổng** | | **1279** (lõi ≈ 1224) | |
 
 Mỗi đợt theo cùng khung: mục tiêu, hiện trạng code, task (phụ thuộc, giờ, file, thiết kế, bước, tham chiếu, test, xong khi, rủi ro), đường găng, cổng, rủi ro, sửa REWRITE.md. Các mục "Sửa REWRITE.md" ở cuối mỗi đợt chưa áp vào file.
 
@@ -8420,3 +8421,150 @@ Dùng chung cho Đợt 5 và Đợt F. Số dòng theo `docs/REWRITE.md` ở aad
 | :368 | Danh sách resolve thiếu `DuplicateHandle`. Cần khi trao cho renderer một handle tạo sau lúc spawn, ví dụ shm và event của route iframe (5.12b) | Thêm `DuplicateHandle` (chưa có trong `shell-windows/src/win32.fer`), dùng tới khi có F.2. Ghi thêm: `WriteFile` (:1146), `ReadFile` (:1583), `WaitForSingleObject` (:1177) đã resolve sẵn |
 | :419 | "Đợt 1 dùng `Vec<Box<Tab>>` nếu trình biên dịch nhận": không nhận. `Box` chỉ nhận i32, bool, fn (`FE:src/ir.rs:1784-1804`); `Vec` không nhận `Box` hay struct (:1810-1851) | Bỏ nhánh `Vec<Box<Tab>>`, dùng thẳng mảng song song theo `MAX_TABS = 8`. `Vec<Tab>` thật là F.5b (tùy chọn) |
 | :524 | Nhắc `LB:Services/RendererSandboxWindows.cpp` như mẫu sandbox. File chỉ 25 dòng, gọi `Sandbox::enter` (:22) của LibSandbox; bản clone không có `Libraries/LibSandbox` | Trích thêm `LB:Documentation/ProcessArchitecture.md:128-134`, :136 (token, job, mức integrity). Ghi bản clone không có LibSandbox. Thiết kế ở 5.17a/b |
+
+---
+
+# Kế hoạch thi công Đợt J (engine JS: mảng đặc, bảng băm thuộc tính, bytecode VM, async thật)
+
+Viết 24/12/2026 trên main `c5a833c`. Tham chiếu QuickJS `6daaa0f` (16/12/2026, MIT) clone ở `browser-refs/quickjs`, ký hiệu `QJ:quickjs.c:<dòng>`. Chạy song song với Đợt 2–5: chỉ đụng `src/js*.fer` và hai file mới `src/jsbc.fer`, `src/jsvm.fer`. Giữ nguyên chữ ký `js_run`, `js_call`, `js_run_microtasks`, `js_collect` mà `webhost.fer` và Đợt 2 gọi.
+
+## Vì sao có đợt này
+
+Đo 24/12 (mỗi trang chạy một lần, cửa sổ ẩn, bản build từ `c5a833c`): HTML của youtube.com về trong 0.44 s nhưng `load` tới 7.7 s. ivivu.com 0.39 s nhưng `load` tới 22.2 s. Trên ivivu, `main-6KP9QECX.js` (Angular), `beacon.min.js` và các listener `DOMContentLoaded`/`readystatechange` đều dừng vì "Script step limit exceeded" (`jsinterp.fer:13-27`, giới hạn 200M bước ở `js.fer:560` cộng deadline thời gian). Đợt 2 cho vẽ sớm hơn nhưng không làm script chạy nhanh hơn. Không đợt nào trong kế hoạch xử lý tốc độ JS.
+
+## Không port nguyên engine khác
+
+- **Boa (Rust):** dựng trên `Gc<T>`, `Rc<RefCell>`, `Box<dyn Trait>`. Ferra 4.11 không có GC, `Box<dyn Trait>` hay `Vec<Box<T>>`, và có lỗi gán qua field lồng (R1), nên gần như phải viết lại từng file. Phần lớn số dòng của Boa là thư viện chuẩn, mà FerBrowser đã có (18 983 dòng `src/js*.fer`).
+- **Nhúng QuickJS (C):** không được. Ferra tự xuất PE/ELF, không có linker ngoài và không có C FFI.
+- **Chọn:** giữ parser `jsparse.fer`, `JsVal`, arena đối tượng và toàn bộ builtins. Thay phần thực thi theo **thiết kế** của QuickJS: mảng đặc, tra thuộc tính bằng băm, phân giải biến lúc biên dịch, bytecode và VM dạng stack, frame lưu lại được để làm generator/async. QuickJS viết kiểu mảng struct và chỉ số, gần với kiểu SoA của Ferra.
+
+## Hiện trạng code (đã mở xem)
+
+| Chỗ | File:dòng | Đang làm | Vấn đề |
+|---|---|---|---|
+| Giá trị | `js.fer:33-37` `JsVal {k, n, o}` | k: 0 undef, 1 null, 2 bool, 3 num, 4 str, 5 obj, 6 sym | Giữ nguyên |
+| Arena đối tượng | `js.fer:188-281` `JsVm` (`o_*`, `p_*`, `en_*`, `a_*`, `arg_*`) | SoA | Giữ; thêm cột |
+| Tra thuộc tính | `js.fer:738-745` `js_prop_find` | Duyệt danh sách liên kết `o_first_prop`/`p_next` | O(số thuộc tính) mỗi lần đọc/ghi |
+| Phần tử mảng | `js.fer:1386-1389` `js_index_name` | `arr[i]` = `format!("{}", i)` + intern HashMap + duyệt danh sách | Mảng n phần tử: mỗi truy cập O(n) và cấp phát chuỗi; vòng lặp trên mảng thành O(n²) |
+| Biến | `jsinterp.fer:28-99` `js_env_lookup`, `js_get_var`, `js_set_var` | Env là đối tượng (`en_obj`), tra theo tên qua chuỗi env | Mỗi lần đọc biến đi qua nhiều danh sách liên kết |
+| Thực thi | `jsinterp.fer:1465` `js_exec_stmt`, `:1951` `js_eval` | Duyệt cây đệ quy, cờ `vm.flow` cho return/throw/break | Đệ quy Ferra, không dừng giữa chừng được |
+| Bước/deadline | `jsinterp.fer:13-27` `js_step` | Mỗi node +1 bước; xem đồng hồ mỗi 4096 bước | Giữ ý nghĩa trong VM |
+| Async | `jsinterp.fer:2178`, `:2192` | `await` promise đang chờ thì ném TypeError | Cần frame lưu được |
+| Generator | `jsinterp.fer:2196`, `jsbuiltin3.fer:1965` | `next()` ném TypeError | Như trên |
+| Microtask | `jsinterp.fer:1311` `js_run_microtasks`; gọi từ `webhost.fer:3914` | Hàng `vm.mq` | Giữ chữ ký |
+| GC | `js.fer:2026` `js_collect`; gốc `:2179-2187` | Mark-sweep trên arena | Thêm gốc: stack VM, frame, frame đã lưu, ô closure |
+| Phạm vi thay đổi | `o_first_prop` 19 chỗ, `p_next` 18, `js_prop_find` 23, `en_obj` 18, `js_index_name` 42 | Lưu trữ thuộc tính gói gọn trong vài hàm | J1 và J2 đổi được mà không đụng builtins |
+
+## Thứ tự
+
+Hai nửa, nửa đầu giao được riêng:
+- **J-a (J0–J2, ≈ 56 h):** đo, mảng đặc, bảng băm thuộc tính. Không đụng interpreter. Kỳ vọng thắng lớn nhất trên code thật (Angular, bundle webpack), vì mảng và đối tượng nhiều thuộc tính đang tốn O(n) mỗi truy cập.
+- **J-b (J3–J9, ≈ 252 h):** phân giải biến, bytecode, VM, generator/async thật, chuyển mặc định.
+
+| Task | Nội dung | Giờ | Phụ thuộc |
+|---|---|---|---|
+| J0 | Đo: profiler, bộ bench, bộ test hồi quy, spike `match` | 16 | — |
+| J1 | Mảng đặc | 24 | J0 |
+| J2 | Bảng băm thuộc tính | 16 | J0 |
+| J3 | Phân giải biến lúc biên dịch | 24 | J0 |
+| J4 | Định dạng bytecode, compiler lõi | 60 | J3 |
+| J5 | Compiler phần còn lại: class, destructuring, spread, template, optional chain, super, with/eval | 40 | J4 |
+| J6 | VM: vòng chạy, frame, gọi hàm, ngoại lệ | 60 | J4 |
+| J7 | Generator, async, async generator, for-await | 32 | J6 |
+| J8 | GC cho VM | 12 | J6 |
+| J9 | Chạy song song hai engine, chuyển mặc định, gỡ tree-walker | 16 | J5, J7, J8 |
+| J10 | Cổng đo | 8 | J9 |
+| **Tổng** | | **308** | |
+
+Đường găng: J0 → J3 → J4 → J6 → J7 → J9 → J10 = 16+24+60+60+32+16+8 = **216 h**. J1, J2 chạy song song với J3. J5 (compiler) chạy song song với J6 (VM), hai người khác nhau.
+
+## Quy tắc riêng của đợt
+
+- **JR1.** Áp R1, R2 (tiền tố mới: `jbc_*` compiler, `jvm_*` VM, `jel_*` mảng đặc, `jph_*` bảng băm), R8.
+- **JR2.** Trạng thái VM nằm thẳng trên `JsVm` dưới dạng cột `Vec` (frame, stack giá trị, ô closure). Không struct lồng có scalar (R1).
+- **JR3.** Không đệ quy Ferra cho lời gọi JS→JS trong VM. Native gọi ngược JS (callback của `Array.prototype.map`, getter, `then`) thì vào lại `jvm_run` với một mốc biên (`fr_boundary`). Đó là đệ quy duy nhất, giống `JS_CallInternal` của QuickJS.
+- **JR4.** Cờ `vm.use_bc` (mặc định `false` tới J9). Khi tắt, mọi thứ chạy như cũ. Mọi test hiện có phải pass ở cả hai chế độ từ J6 trở đi.
+- **JR5.** `js_step` giữ nguyên ý nghĩa: VM cộng bước ở lệnh nhảy lùi, lời gọi hàm, và mỗi 64 lệnh, để deadline và giới hạn bước vẫn chặn được vòng lặp vô hạn.
+
+## Task
+
+### J0. Đo (16 h)
+- **File:** `src/js.fer` (bộ đếm), `tests/js-bench/` (mới), `src/jstest.fer` hoặc `tests/js-suite/` (mới), script `tests/js-bench/run.ps1`.
+- **Thiết kế:**
+  1. Profiler bật bằng biến môi trường `FERB_JSPROF=1`: đếm số lần chạy theo `a_kind`, số lần gọi `js_prop_find` cùng tổng độ dài chuỗi đã duyệt, số lần gọi `js_index_name`, thời gian mỗi script. In một dòng `ferbrowser: jsprof …` (R3) khi script xong.
+  2. Bộ bench: chép `QJ:tests/microbench.js` (MIT, giữ header bản quyền), bỏ phần cần `std`/`os`, đổi bộ đếm giờ sang `Date.now()`. Thêm fixture `main-6KP9QECX.js` của ivivu và một bundle của youtube (lưu trong `tests/fixtures/js/`, ghi nguồn và ngày tải) chạy với DOM giả tối thiểu, hoặc đo qua tải trang thật bằng mốc `mark`.
+  3. Bộ hồi quy: chạy `QJ:tests/test_language.js`, `test_closure.js`, `test_loop.js`, `test_builtin.js` qua `assert.js`. Ghi số test pass của tree-walker vào `tests/js-suite/BASELINE.md`. test262 đầy đủ để tùy chọn (repo rất lớn).
+  4. Spike 2 h: vòng 10⁸ lần `match op { 0 => …, … 119 => … }` so với chuỗi `if`. Ghi kết quả. Nếu `match` chậm hơn `if` lồng hai cấp thì J6 chia opcode theo nhóm 16.
+- **Xong khi:** có `BASELINE.md` gồm thời gian từng bench, số test pass, top 10 `a_kind`, và tỉ lệ thời gian nằm trong tra thuộc tính và mảng trên fixture ivivu.
+
+### J1. Mảng đặc (24 h)
+- **File:** `src/js.fer`, `src/jsbuiltins.fer` (đường nhanh `push`, `pop`, `slice`, `splice`, `indexOf`, `forEach`, `map`, `filter`, `join`, `sort`), `src/jsinterp.fer` (truy cập `a[i]`), `src/jsclone.fer`.
+- **Thiết kế:** arena phần tử `el_k: Vec<i32>`, `el_n: Vec<f64>`, `el_o: Vec<i32>` cấp theo khe (base, cap) giống `ab_base`/`ab_cap`. Cột mới trên đối tượng: `o_el_base`, `o_el_cap` (-1 = không đặc). Mảng tạo ra ở dạng đặc. Đọc/ghi chỉ số nguyên `0 <= i < len` đi thẳng vào arena. Ghi `i == len` thì push, đầy thì cấp khe gấp đôi rồi chép. Chuyển về dạng thuộc tính (một lần, không quay lại) khi: ghi `i > len + 1024`, `defineProperty` với cờ khác mặc định hoặc accessor trên chỉ số, `delete` không ở cuối, `Object.freeze`/`seal`/`preventExtensions`. Lỗ (hole) giữ bằng `el_k = -2`. Thứ tự liệt kê: chỉ số trước rồi thuộc tính khác (đúng spec).
+- **Tham chiếu:** `QJ:quickjs.c:1020` (`fast_array`), `:9546` `convert_fast_array_to_array`, `:9871` `expand_fast_array`, `:9888` `add_fast_array_element`, `:10563` nhánh `generic_array`.
+- **Test:** bench mảng trong microbench; test mảng thưa, `length = 0`, `delete a[0]`, `Object.defineProperty(a, 1, {get})`, `for…in` và `Object.keys` giữ thứ tự, GC dọn khe (cấp/giải phóng 10⁵ mảng không tăng `el_k.len()` mãi).
+- **Xong khi:** mọi test cũ pass; bench `array_read`, `array_write`, `array_push` nhanh hơn J0 ít nhất 10 lần (mục tiêu, sửa theo số J0).
+- **Rủi ro:** code builtins đọc phần tử qua `js_get(obj, js_index_name(i))` vẫn đúng nhưng chậm. Chỉ sửa 10 hàm nóng nhất theo profiler, phần còn lại đi đường chung.
+
+### J2. Bảng băm thuộc tính (16 h)
+- **File:** `src/js.fer` (`js_prop_find`, `js_prop_define`, xóa thuộc tính, `js_collect`).
+- **Thiết kế:** một bảng băm địa chỉ mở dùng chung cho cả VM: `ph_obj`, `ph_name`, `ph_prop: Vec<i32>`, kích thước lũy thừa 2, dò tuyến tính, xóa bằng tombstone, nhân đôi khi đầy 50%. Chỉ đối tượng có hơn 8 thuộc tính mới vào bảng (cờ `o_flags` bit 256). Danh sách liên kết giữ nguyên để liệt kê đúng thứ tự chèn. Không dùng `HashMap<i64,i32>` của std (chưa kiểm hiệu năng và kiểu khóa); tự viết khoảng 80 dòng trên `Vec<i32>`. ponytail: chưa có shape và inline cache; thêm sau J10 nếu profiler còn thấy tra thuộc tính nằm top 3.
+- **Tham chiếu:** `QJ:quickjs.c:991` `struct JSShape` (bảng băm trong shape), `:6339-6380` `find_own_property`, `:5553` `resize_properties`.
+- **Test:** đối tượng 10⁴ thuộc tính đọc/ghi/xóa, liệt kê đúng thứ tự, GC dọn dòng của đối tượng chết.
+- **Xong khi:** bench `prop_read`/`global_read` nhanh hơn J0 ít nhất 3 lần; chạy lại fixture ivivu và ghi thời gian vào `BASELINE.md`.
+
+### J3. Phân giải biến lúc biên dịch (24 h)
+- **File:** `src/jsbc.fer` (mới).
+- **Thiết kế:** một lượt duyệt AST cho từng hàm. Khai báo `var`/`let`/`const`/`function`/`class`/tham số, đánh dấu biến bị closure bắt. Biến không bị bắt → khe local trong frame (`OP_get_loc n`). Biến bị bắt → ô trong arena `cv_k/cv_n/cv_o` (`OP_get_var_ref n`); closure giữ danh sách id ô. Có `with`, `eval` trực tiếp, hoặc `arguments` ở chế độ sloppy có mapped arguments → hàm đó (và các hàm cha của eval) giữ tra theo tên qua env cũ (`OP_get_var name`). Biến toàn cục vẫn là thuộc tính của global object (tra theo tên, nhanh nhờ J2). TDZ của `let`/`const`: giá trị đặc biệt `k = -3`, đọc thì ném ReferenceError.
+- **Tham chiếu:** `QJ:quickjs.c:35627` `resolve_variables`, `:17973` `js_closure2`, `:456` `JSVarRef`.
+- **Test:** `QJ:tests/test_closure.js`; closure trong vòng `for (let …)` (mỗi vòng một ô mới); `eval("x")` thấy biến local; `with`.
+- **Xong khi:** in được bảng khe/ô cho mọi hàm trong fixture ivivu mà không lỗi.
+
+### J4. Bytecode và compiler lõi (60 h)
+- **File:** `src/jsbc.fer`.
+- **Thiết kế:** bytecode là `Vec<u8>` phẳng trong arena hàm (`fb_code_base`, `fb_code_len`, `fb_consts_*`, `fb_nlocals`, `fb_stack_size`, `fb_ex_*` bảng ngoại lệ). Biên dịch lười: hàm chỉ biên dịch lần đầu được gọi (`o_fn` vẫn trỏ AST; thêm `o_bc` = -1 tới khi biên dịch). Tập lệnh lấy từ `QJ:quickjs-opcode.h`, bỏ phần không cần, còn khoảng 120 lệnh: hằng, local, var ref, global, get/put field và element, toán tử, so sánh, nhảy, call/new/return, throw, try (bảng `fb_ex_start/end/handler/depth`), typeof, delete, in, instanceof, object/array literal. Nhảy ghi nhãn rồi vá sau. Tính độ sâu stack tối đa cho mỗi hàm.
+- **Phạm vi J4:** biểu thức, câu lệnh điều khiển (if, for, while, do, switch, break/continue có nhãn, return, throw, try/catch/finally), hàm, arrow, đối tượng, mảng. Phần còn lại là J5.
+- **Tham chiếu:** `QJ:quickjs.c:24720` `emit_op`, `:36242` `resolve_labels`, `:36107` `find_jump_target`, `:37160` `ss_check`, `:37505` `js_create_function`, `:695` `JSFunctionBytecode`.
+- **Test:** trình in bytecode (`FERB_JSDIS=1`) cho từng loại câu lệnh; so tên lệnh với một file golden nhỏ.
+- **Xong khi:** biên dịch được mọi hàm trong `test_language.js`, `test_loop.js` và fixture ivivu (gặp node chưa hỗ trợ thì cả hàm rơi về tree-walker, ghi log `jsbc-fallback kind=`).
+
+### J5. Compiler phần còn lại (40 h)
+- **Phạm vi:** class (field, private `#x`, static, getter/setter, `super`, derived constructor, TDZ của `this`), destructuring (đối tượng, mảng, mặc định, rest), spread trong lời gọi, mảng và đối tượng, template và tagged template, optional chaining `?.`, `??`, `??=`, `||=`, `&&=`, `for…in`, `for…of`, label, `with` và `eval` theo J3, module (`import`/`export` đi qua `jsmodule.fer`).
+- **Tham chiếu:** phần `js_parse_*` tương ứng trong `QJ:quickjs.c` (khoảng dòng 24700–38600).
+- **Xong khi:** đếm `jsbc-fallback` = 0 trên mọi file trong bộ hồi quy và hai fixture.
+
+### J6. VM (60 h)
+- **File:** `src/jsvm.fer`.
+- **Thiết kế:** stack giá trị dùng chung ba cột `vs_k`, `vs_n`, `vs_o` (là gốc GC). Frame là các cột `fr_fn`, `fr_pc`, `fr_sp`, `fr_base`, `fr_this_*`, `fr_newtarget`, `fr_boundary`. Lời gọi JS→JS đẩy frame mới, không đệ quy Ferra (JR3). Native vẫn qua dispatch id hiện có (`jsbuiltins`, `jshost` ≥ 100000), đọc tham số qua `arg_k/arg_n/arg_o` như cũ. Ngoại lệ: tìm handler trong bảng `fb_ex_*` của frame hiện tại, không có thì bỏ frame và tìm tiếp, tới `fr_boundary` thì trả về native gọi mình với `vm.flow = JS_F_THROW` để code builtins cũ vẫn chạy đúng. `js_call` khi `use_bc` bật và hàm đã có bytecode thì vào `jvm_run`.
+- **Tham chiếu:** `QJ:quickjs.c:18460` `JS_CallInternal`, `:19249` `OP_get_loc`, `:19345` `OP_get_var_ref`, `:19999` `OP_get_field`, `:413` `JSStackFrame`.
+- **Test:** toàn bộ test cũ và bộ hồi quy với `use_bc = true`; gọi đệ quy sâu 10⁴ cấp không tràn stack Ferra; callback từ `Array.prototype.sort` ném lỗi thì ra đúng `catch`.
+- **Xong khi:** số test pass của bộ hồi quy ở chế độ VM không thấp hơn `BASELINE.md`.
+- **Rủi ro:** codegen Ferra cho hàm rất lớn (một `match` 120 nhánh). Cách lùi theo spike J0: chia nhóm lệnh thành hàm con.
+
+### J7. Generator và async thật (32 h)
+- **Thiết kế:** đối tượng generator giữ trạng thái (0 chưa chạy, 1 treo ở yield, 2 đang chạy, 3 xong) và một khe trong arena frame đã lưu: chép đoạn `vs_*` từ `fr_base` tới `fr_sp`, cùng `pc` và local. `next(v)`/`throw(e)`/`return(v)` chép ngược vào stack và chạy tiếp. Async function = generator nội bộ cộng promise: `await p` treo frame, gắn reaction lên `p` qua `js_promise_then` (`jsinterp.fer:1293`); microtask gọi resume. Async generator có hàng request theo spec. Gỡ các lỗi "not supported" ở `jsinterp.fer:2178`, `:2192`, `:2196` và `jsbuiltin3.fer:1965` (khi `use_bc` tắt thì giữ nguyên).
+- **Tham chiếu:** `QJ:quickjs.c:796` `JSAsyncFunctionState`, `:21731` `async_func_init`, `:21789` `async_func_resume`, `:21430` `OP_await`, `:21433` `OP_yield`, `:21443` `OP_initial_yield`, `:21915` `js_generator_next`, `:22157` `js_async_function_call`, `:22406` `js_async_generator_resume_next`, `:22544` `js_async_generator_next`.
+- **Test:** `await` một `setTimeout` bọc trong promise (trang mới `tests/pages/await.html`); `for await`; generator vô hạn lấy 5 phần tử; `try/finally` quanh `yield` khi gọi `return()`; thứ tự microtask so với Chrome trên 10 đoạn mẫu.
+- **Xong khi:** các test trên pass và trang `await.html` ghi đúng chuỗi log như Chrome.
+
+### J8. GC cho VM (12 h)
+- **File:** `src/js.fer` (`js_collect` dòng 2026).
+- **Thiết kế:** thêm gốc: `vs_*` tới `sp` hiện tại, `fr_this_*`, frame đã lưu của generator còn sống, ô closure được closure sống trỏ tới, hằng của bytecode. Dọn khe frame đã lưu và ô closure không còn ai trỏ. GC chỉ chạy ở điểm an toàn (lời gọi, lệnh nhảy lùi), không giữa một lệnh.
+- **Test:** tạo 10⁶ closure và generator trong vòng lặp, bộ nhớ ổn định; chạy GC ép buộc mỗi 1000 lệnh trên cả bộ hồi quy (`FERB_JSGC_STRESS=1`) mà không sai.
+
+### J9. Chuyển mặc định (16 h)
+- **Thiết kế:** chế độ so sánh `FERB_JSDUAL=1` chạy mỗi script test trên cả hai engine và so kết quả cùng log console. Sau khi cổng J10 đạt: `use_bc = true` mặc định. Tree-walker giữ một bản phát hành làm cách lùi (`FERB_JSTREE=1`), bản sau gỡ `js_exec_*`/`js_eval*` (khoảng 2 500 dòng `jsinterp.fer`). Phần env, promise và microtask ở đầu `jsinterp.fer` giữ lại.
+- **Xong khi:** `ferra test` 221/221 (gốc) và 43/43 (shell-windows) với `use_bc` mặc định; FerOS vẫn build.
+
+### J10. Cổng đo (8 h)
+Ghi kết quả vào `tests/js-bench/RESULTS.md`, so với `BASELINE.md`:
+1. **Hồi quy:** `ferra test` pass hết; bộ hồi quy QuickJS không ít test pass hơn baseline.
+2. **Tốc độ (mục tiêu, sửa theo số J0):** microbench trung bình nhanh hơn J0 ít nhất 10 lần; không bench nào chậm hơn.
+3. **Trang thật:** ivivu.com và youtube.com không còn dòng "Script step limit exceeded" hay "script time limit exceeded" ở script của trang; `load` của ivivu dưới 8 s (24/12 là 22.2 s), đo 3 lần lấy trung vị như Đợt 1.
+4. **Async:** `tests/pages/await.html` đạt; không còn lỗi "not supported" về await/generator trong log của 5 trang ở `tests/pages/`.
+5. **Bộ nhớ:** tải ivivu 5 lần liên tiếp, bộ nhớ renderer lần 5 không quá 1.2 lần lần 1.
+
+## Rủi ro chung
+- **Tốc độ codegen Ferra chưa đo cho vòng VM.** Ferra không có JIT; nếu spike J0 cho thấy `match` và truy cập `Vec` có kiểm biên quá chậm thì mục tiêu 10 lần có thể không đạt. Khi đó vẫn giữ J1 và J2 (lợi chắc chắn) và báo lại trước khi làm J4.
+- **Lỗi gán lồng (R1).** Mọi cột mới nằm thẳng trên `JsVm`; hàm VM nhận `vm: &mut JsVm` và chỉ ghi `vm.x[i]` một cấp.
+- **Hai engine lệch nhau trong lúc chuyển.** JR4 cùng chế độ `FERB_JSDUAL` giữ hai bên cùng kết quả cho tới J9.
+- **Xung đột với Đợt 2.** Đợt 2 sửa `webhost.fer` (event loop, chạy script). Đợt J không sửa `webhost.fer`, chỉ giữ chữ ký các hàm Đợt 2 gọi. Nếu Đợt 2 cần hàm JS mới thì thêm vào `jshost.fer`.
