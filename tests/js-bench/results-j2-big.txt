@@ -1,0 +1,9 @@
+j0(abf1d72) prop_read_big 2500 2500 2500
+j0 global_read_big 10000 5000 5000
+j0 prop_read 500 500 500
+j0 global_read 1000 1250 1000
+j2 prop_read_big 500 500 500
+j2 global_read_big 500 500 500
+j2 prop_read 500 500 500
+j2 global_read 500 500 500
+(ns/op, 3 runs alternating j0/j2, clock 1 ms; objects built once outside the timed loop)

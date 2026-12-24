@@ -159,3 +159,66 @@ Mạng hôm nay chậm/nhiễu hơn lúc đo J0b (ivivu 21.97 s, youtube 7.06 s)
 | youtube | J1 | 11.92, 12.72, 11.43 s | **11.92 s** | 11.43–12.72 | 0 / 0 / 0 | 0 / 0 / 0 |
 | youtube | abf1d72 | 16.01 s, NA, 13.18 s | **14.60 s** (n=2) | 13.18–16.01 | 0 / 0 / 0 | 0 / 0 / 0 |
 Kết luận: J1 không chậm hơn `abf1d72` trong cùng điều kiện; step limit ivivu giữ mức 19–24 (J0b: 19–22), youtube 0. Chênh lệch tuyệt đối với J0b là do mạng, không so được. Mỗi bên mất 1 lần `mark load` (NA) nên n=2 ở ba hàng.
+
+## 9. Sau J-a (J2) — bảng băm thuộc tính (nhánh `dotJ/j2`, nền `e528893` = J1 đã merge, đo 2026-12-24)
+Thô: `tests/js-bench/results-j2.txt` (75 dòng), `results-j2-big.txt`, `tests/js-suite/data/j2-suite-*.txt`, `prof-ivivu-load-{j2,j2-b,abf1d72,abf1d72-b}.txt`.
+
+**Thiết kế (PLAN J2, khác 3 điểm):** một bảng băm địa chỉ mở dùng chung `ph_obj/ph_name/ph_prop: Vec<i32>`, kích thước lũy thừa 2, dò tuyến tính, tombstone (`-2`), rebuild khi (live+tombstone) ≥ 50 %; khi rebuild kích thước = lũy thừa 2 nhỏ nhất ≥ 4·(live+thêm) (min 64) nên bảng co lại sau GC. Đối tượng vào bảng khi có > 8 thuộc tính (`JPH_MIN`), danh sách `p_next` giữ nguyên thứ tự liệt kê. Khác PLAN: (1) cờ vào bảng là **cột riêng `o_ph`**, không phải bit 256 của `o_flags`: bit 256 đã là "revoked" của `JS_O_PROXY`, và `o_flags == 1` được kiểm ở đường mảng đặc (thêm bit sẽ làm mảng có > 8 thuộc tính tên mất đường nhanh); (2) thêm cột `o_np` (đếm), `o_last_prop` (nối đuôi O(1)) và `p_prev` (danh sách đôi) để `delete` trên đối tượng lớn là O(1) thay vì duyệt tìm phần tử trước; (3) sau `js_collect` bảng được rebuild nhỏ lại nếu live·8 < kích thước. `jel_sparsify`, `js_prop_define`, `js_prop_delete`, GC sweep và `js_prof_find` đều cập nhật bảng. ponytail: chưa có shape/inline cache; đối tượng đã vào bảng không ra khỏi bảng khi số thuộc tính giảm ≤ 8.
+Test mới (`jstest.fer`, kèm hàm kiểm bất biến `jst_ph_check`: bảng chứa đúng các dòng của mọi đối tượng sống có `o_ph`, `p_prev/o_last_prop/o_np` khớp danh sách): `jst_prophash_big_object` (10⁴ thuộc tính đọc/ghi/xóa, liệt kê đúng thứ tự chèn sau khi xóa rồi thêm lại, for-in), `jst_prophash_threshold_flags_accessors` (qua ngưỡng 8, non-configurable, accessor, freeze), `jst_prophash_global_and_proto_and_arrays` (global 3000 thuộc tính, prototype lớp, mảng 2·10⁴ phần tử chuyển dạng thưa), `jst_prophash_gc_reclaims_rows` (cấp/bỏ 10⁴ đối tượng 20–30 thuộc tính, `ph_obj.len()` và `ph_live` không tăng).
+`ferra test`: gốc **228/228** (224 cũ + 4 mới), `shell-windows` **43/43**.
+
+### 9.1 Microbench (Windows, ns/op, đồng hồ 1 ms)
+J0 = `results.txt`; J2 = `results-j2.txt`. 69 bench có số ở cả hai bên: **trung bình nhân J0/J2 = 4.16×**, 20 bench nhanh ≥ 3×, 0 bench chậm hơn. Lỗi/timeout giống J0 (`date_parse`, `bigint32/64/256_arith`, `string_build_large1/2` > 120 s).
+| bench | J0 | J1 | J2 | J0/J2 |
+|---|---|---|---|---|
+| prop_read (4 thuộc tính) | 500 | — | 500 | 1.0 |
+| global_read | 1 250 | — | 750 | 1.7 |
+| prop_create | 20 000 | — | 10 000 | 2.0 |
+| array_read | 40 000 | 500 | 500 | 80 |
+| sort_bench | 91 456 | 598 | 479 | 191 |
+| weak_map_set | 82 000 | — | 12 000 | 6.8 |
+| string_concat | 200 000 | — | 440 | 455 |
+
+**Mục tiêu "prop_read/global_read ≥ 3×" không đạt trên bench gốc, và lý do không phải do bảng băm:** `prop_read` dùng đối tượng 4 thuộc tính (dưới ngưỡng, không vào bảng, J0 cũng chỉ duyệt 4 dòng), `global_read` đọc `global_var0`, và đồng hồ 1 ms (sàn 500 ns/op); phần còn lại là chi phí walker, không phải tra thuộc tính. Để đo đúng cái J2 sửa, thêm 3 bench đối tượng lớn (`microbench.js`, đối tượng dựng một lần ngoài vòng đo), 3 lần xen kẽ build `abf1d72` (J0b) và J2:
+| bench | abf1d72 (3 lần) | J2 (3 lần) | × |
+|---|---|---|---|
+| prop_read_big (đọc 4 khoá cuối của đối tượng 1000 thuộc tính) | 2 500 / 2 500 / 2 500 | 500 / 500 / 500 | **5** |
+| global_read_big (đọc `gbig999`, global +1000 thuộc tính) | 10 000 / 5 000 / 5 000 | 500 / 500 / 500 | **10–20** |
+| prop_create_big (tạo đối tượng 1000 thuộc tính, ns/thuộc tính) | 29 000 / 30 000 / 29 000 | 27 000 / 26 000 / 26 000 | 1.1 (chi phí tạo bị chặn bởi nối chuỗi + intern tên; nối đuôi giờ O(1)) |
+Kết luận: ≥ 3× đạt trên đối tượng/global lớn (mục tiêu thực của J2); không đạt trên bench nhỏ vì bảng không áp dụng. Đề xuất đổi tiêu chí J2 thành `prop_read_big`/`global_read_big`.
+
+### 9.2 QuickJS (`jsrun suite`, Windows)
+| file | J0 | J1 | J2 |
+|---|---|---|---|
+| test_language.js | 19/29 | 19/29 | **19/29** |
+| test_closure.js | 6/7 | 6/7 | **6/7** |
+| test_loop.js (gốc) | 0/18 | 0/18 | **0/18** |
+| test_loop.patched.js | 16/18 | 16/18 | **16/18** |
+| test_builtin.js | 2/20 | 2/20 | **2/20** (465 s; J1 1 040 s, J0 696 s: máy ít nhiễu hơn) |
+Không thấp hơn BASELINE.
+
+### 9.3 Load trên shell Windows — A/B liền kề (J2 so với `abf1d72`)
+Build `ferra build --target windows-x86_64` từng nhánh, `fb-measure.ps1 -Runs 5 -Seconds 60 --bg` + `fb-load.ps1`, J2 rồi `abf1d72` cho từng trang (19:36–19:44, cùng mạng). Mọi ô 5/5 lần hợp lệ (fb-measure vẫn in `load=NA`; `load` đọc bằng `fb-load.ps1` từ `mark load` của renderer). Mạng nhiễu: có lần ngoại lai (ivivu J2 26.99 s, abf1d72 29.99 s).
+| trang | build | load từng lần (ms) | **median** | min–max | step limit (dòng/lần) | time limit |
+|---|---|---|---|---|---|---|
+| ivivu | J2 | 20 616, 20 620, 21 985, 26 996, 22 374 | **21 985** | 20 616–26 996 | 30 / 20 / 30 / 22 / 19 (med 22) | 1/1/1/1/1 |
+| ivivu | abf1d72 | 21 692, 29 989, 21 998, 22 100, 21 048 | **21 998** | 21 048–29 989 | 19 / 17 / 19 / 19 / 27 (med 19) | 1/1/1/1/1 |
+| youtube | J2 | 6 030, 6 116, 6 404, 6 096, 7 891 | **6 116** | 6 030–7 891 | 0 / 0 / 0 / 0 / 0 | 0 |
+| youtube | abf1d72 | 7 137, 7 780, 7 719, 7 242, 7 761 | **7 719** | 7 137–7 780 | 0 / 0 / 0 / 0 / 0 | 0 |
+- youtube: J2 −21 % median (6.12 s so với 7.72 s), mọi lần J2 nhanh hơn mọi lần abf1d72 trừ 1 ngoại lai: đúng như dự báo §4 (global rất lớn, walk TB 881).
+- ivivu: ngang nhau (21.99 s so với 22.00 s); tra thuộc tính chỉ ~5 % thời gian JS (§7.3), phần lớn nằm ở host call đồng bộ. Số dòng step limit 17–30 ở cả hai build (J0b: 19–22), không có dấu hiệu thêm giới hạn bị chạm: J2 có 30/20/30/22/19, abf1d72 19/17/19/19/27; chênh lệch nằm trong dao động giữa các lần cùng build.
+
+### 9.4 Profiler ivivu (Linux/WSL, `FERB_JSPROF=1 jsrun load https://www.ivivu.com/`), cùng cách chia §7.3
+Hai lần cho mỗi build, xen kẽ (J2, abf1d72, J2, abf1d72). `all_ms` bị chặn ≈ 10 s ở cả hai bên (giới hạn thời gian script), nên so tỉ lệ và `find_ms`, không so tổng. Host (`insertBefore` 5 lần, 3.7–5.1 s) phụ thuộc mạng và dao động mạnh.
+| phần | abf1d72 lần 1 / 2 (ms) | J2 lần 1 / 2 (ms) | % của T (abf1d72 → J2) |
+|---|---|---|---|
+| `js_prop_find` (đã trừ overhead đồng hồ) | 372.8 / 450.1 | **48.3 / 62.9** | 3.7–4.5 % → 0.5–0.6 % |
+| `js_index_name` | 90.1 / 113.5 | 0.5 / 0.5 | 1.0 % → 0.005 % (J1) |
+| **tra thuộc tính/mảng cộng** | 462.8 / 563.6 | **48.7 / 63.4** | **5.1 % → 0.6 %** |
+| native (builtin + host) | 4 708 / 4 495 | 5 424 / 5 792 | 46 % → 56 % (host phụ thuộc mạng) |
+| parse | 575 / 581 | 561 / 556 | 5.8 % → 5.6 % |
+| fetch module | 296 / 243 | 231 / 232 | 2.7 % → 2.3 % |
+| gc | 9.1 / 8.7 | 15.6 / 12.3 | 0.1 % → 0.14 % |
+| walker + còn lại (phần dư) | 3 944 / 4 134 | 3 715 / 3 341 | 40.3 % → 35.3 % |
+- Số lần `js_prop_find` 2.4–2.9 M (cả hai); độ dài chuỗi duyệt TB (thô, `agg.js`): abf1d72 **51.5 / 56.7** → J2 **1.9 / 1.9**.
+- `js_prop_find`: **−86 %** (trung bình ≈ 411 ms → ≈ 56 ms); phần dư (walker) giảm ~0.5 s nhưng lẫn dao động host/mạng.

@@ -229,6 +229,54 @@ function prop_read(n)
     return n * 4;
 }
 
+/* J2 additions (not in QuickJS): objects/global with many properties, where the hash table matters. */
+var big_obj = null;
+function prop_read_big(n)
+{
+    var obj, sum, j, i;
+    if (big_obj === null) {
+        big_obj = {};
+        for(i = 0; i < 1000; i++) big_obj['k' + i] = i;
+    }
+    obj = big_obj;
+    sum = 0;
+    for(j = 0; j < n; j++) {
+        sum += obj.k900;
+        sum += obj.k950;
+        sum += obj.k990;
+        sum += obj.k999;
+    }
+    global_res = sum;
+    return n * 4;
+}
+
+function global_read_big(n)
+{
+    var sum, j, i;
+    if (typeof gbig999 === 'undefined') {
+        for(i = 0; i < 1000; i++) globalThis['gbig' + i] = i;
+    }
+    sum = 0;
+    for(j = 0; j < n; j++) {
+        sum += gbig999;
+        sum += gbig999;
+        sum += gbig999;
+        sum += gbig999;
+    }
+    global_res = sum;
+    return n * 4;
+}
+
+function prop_create_big(n)
+{
+    var obj, j, i;
+    for(j = 0; j < n; j++) {
+        obj = {};
+        for(i = 0; i < 1000; i++) obj['k' + i] = i;
+    }
+    global_res = obj;
+    return n * 1000;
+}
 function prop_write(n)
 {
     var obj, j;
@@ -1421,6 +1469,9 @@ function main(argc, argv, g)
         arguments_read,
         arguments_strict_read,
         global_read,
+        prop_read_big,
+        global_read_big,
+        prop_create_big,
         global_write,
         global_write_strict,
         local_destruct,
