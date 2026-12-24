@@ -1252,14 +1252,14 @@ fn jst_bc_opcode_table_is_consistent() {
     assert_eq!(JOP_CALL, 112);
     let mut named = 0;
     let mut op = 0;
-    while op < 128 {
+    while op < 160 {
         if vm.jbc.op_kind.len() > op && vm.jbc.op_kind[op] >= 0 {
             assert!(vm.jbc.op_name[op].len() > 0);
             named += 1;
         }
         op += 1;
     }
-    assert_eq!(named, 98);   // ponytail: count of defined ops, bump when J4b adds more
+    assert_eq!(named, 112);   // ponytail: count of defined ops, bump when more are added
 }
 #[test]
 fn jst_bc_stack_check_rejects_bad_code() {
@@ -1347,4 +1347,19 @@ fn jst_bc_stack_size_and_dump() {
     let d = jbc_dis_fb(&vm, fb);
     assert_eq!(d[0], "  0000: get_arg 0");
     assert_eq!(d[1], "  0003: put_loc 0");
+}
+
+#[test]
+fn jst_parser_j4b_fixes() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    // shorthand default in a binding pattern: `var {b=1} = {}`
+    jst_add(&mut s, &mut e, "var {b=1} = {}; b", "1");
+    jst_add(&mut s, &mut e, "var {a, b=5} = {a: 2}; a + b", "7");
+    // Annex B: `for (var k = init in obj)` runs the initializer first
+    jst_add(&mut s, &mut e, "var r = ''; for (var k = 2 in {x: 1}) r += k; r", "x");
+    jst_add(&mut s, &mut e, "for (var q = 7 in {}) {} q", "7");
+    // legacy octal-looking decimal followed by a member access
+    jst_add(&mut s, &mut e, "01.toString === Number.prototype.toString", "true");
+    assert_eq!(jst_run(&s, &e), s.len() as i32);
 }

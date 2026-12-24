@@ -122,6 +122,21 @@ pub const JOP_NEW: i32 = 114;          // ctor a1..an -> object
 pub const JOP_RET: i32 = 115;
 pub const JOP_RET_UNDEF: i32 = 116;
 pub const JOP_THROW: i32 = 117;
+pub const JOP_REST: i32 = 118;         // rest parameter: array of the arguments from index N on
+
+pub const JOP_CLOSURE: i32 = 144;      // new function object for fs row N (captures: its cp_* rows, read from this frame)
+pub const JOP_NEW_OBJECT: i32 = 145;
+pub const JOP_DEFINE_FIELD: i32 = 146; // obj val -> obj   (CreateDataProperty, name = operand)
+pub const JOP_DEFINE_ELEM: i32 = 147;  // obj key val -> obj
+pub const JOP_SET_PROTO: i32 = 148;    // obj val -> obj   (`__proto__: v`)
+pub const JOP_DEFINE_GETTER: i32 = 149; // obj fn -> obj
+pub const JOP_DEFINE_SETTER: i32 = 150;
+pub const JOP_DEFINE_GETTER_ELEM: i32 = 151; // obj key fn -> obj
+pub const JOP_DEFINE_SETTER_ELEM: i32 = 152;
+pub const JOP_NEW_ARRAY: i32 = 153;
+pub const JOP_ARRAY_PUSH: i32 = 154;   // arr val -> arr
+pub const JOP_ARRAY_HOLE: i32 = 155;   // arr -> arr   (length + 1, no element)
+pub const JOP_REGEXP: i32 = 156;       // pattern flags -> RegExp object
 
 // operand kinds
 pub const JOK_NONE: i32 = 0;
@@ -129,6 +144,7 @@ pub const JOK_U16: i32 = 1;
 pub const JOK_CONST: i32 = 2;
 pub const JOK_I32: i32 = 3;
 pub const JOK_LABEL: i32 = 4;
+pub const JOK_FN: i32 = 5;      // 4 bytes: function scope row (vm.jbc.fs_*)
 // flow classes
 pub const JOF_NORMAL: i32 = 0;
 pub const JOF_GOTO: i32 = 1;    // unconditional jump: no fall-through
@@ -251,6 +267,21 @@ pub fn jop_init(vm: &mut JsVm) {
     jop_def(&mut *t, JOP_RET, "ret", JOK_NONE, 1, 0, JOF_END);
     jop_def(&mut *t, JOP_RET_UNDEF, "ret_undef", JOK_NONE, 0, 0, JOF_END);
     jop_def(&mut *t, JOP_THROW, "throw", JOK_NONE, 1, 0, JOF_END);
+    jop_def(&mut *t, JOP_REST, "rest", JOK_U16, 0, 1, JOF_NORMAL);
+
+    jop_def(&mut *t, JOP_CLOSURE, "closure", JOK_FN, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_NEW_OBJECT, "new_object", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_FIELD, "define_field", JOK_CONST, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_ELEM, "define_elem", JOK_NONE, 3, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_SET_PROTO, "set_proto", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_GETTER, "define_getter", JOK_CONST, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_SETTER, "define_setter", JOK_CONST, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_GETTER_ELEM, "define_getter_elem", JOK_NONE, 3, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_SETTER_ELEM, "define_setter_elem", JOK_NONE, 3, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_NEW_ARRAY, "new_array", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ARRAY_PUSH, "array_push", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ARRAY_HOLE, "array_hole", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_REGEXP, "regexp", JOK_NONE, 2, 1, JOF_NORMAL);
 }
 
 pub fn jop_name(vm: &JsVm, op: i32) -> String {
@@ -261,7 +292,7 @@ pub fn jop_name(vm: &JsVm, op: i32) -> String {
 pub fn jop_operand_len(vm: &JsVm, op: i32) -> i32 {
     let k = vm.jbc.op_kind[op];
     if k == JOK_U16 { return 2; }
-    if k == JOK_CONST || k == JOK_I32 || k == JOK_LABEL { return 4; }
+    if k == JOK_CONST || k == JOK_I32 || k == JOK_LABEL || k == JOK_FN { return 4; }
     return 0;
 }
 fn jop_is_call(op: i32) -> bool { return op == JOP_CALL || op == JOP_CALL_METHOD || op == JOP_NEW; }
