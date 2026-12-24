@@ -122,3 +122,26 @@ Kết luận: ~41 % tổng thời gian JS ivivu nằm trong 2 host call (`insert
 - Chỉ phủ các cửa sổ ngoài cùng (script / call / module); call <1 ms không in nhưng vẫn cộng vào `all_ms`.
 - Overhead cặp đồng hồ đã hiệu chỉnh và trừ cho find/idx và mỗi native; walker/rest là PHẦN DƯ nên chứa sai số.
 - Hai lần chạy cho `insertBefore` 3.66 s và 3.93 s; `all_ms` 7.3 s và 10.1 s (mạng thay đổi) — dùng tỉ lệ, không dùng số tuyệt đối, khi so J10.
+
+## J1 — mảng đặc (nhánh `dotJ/j1`, đo 2026-12-24, đồng hồ 1 ms nên số nhỏ chỉ là cận trên)
+Số liệu thô: `tests/js-bench/results-j1.txt`, `tests/js-suite/data/j1-suite-*.txt`.
+
+| bench | J0 ns/op | J1 ns/op | × |
+|---|---|---|---|
+| array_read | 40 000 | 1 000 | 40 |
+| array_write | 40 000 | 400 | 100 |
+| array_update | 40 000 | 500 | 80 |
+| array_prop_create | 45 000 | 1 000 | 45 |
+| array_slice | 67 000 | 120 | 560 |
+| array_length_decr | 304 000 | 1 600 | 190 |
+| array_hole_length_decr | 26 000 | 2 400 | 11 |
+| array_pop | 56 000 | 2 000 | 28 |
+| array_for | 70 000 | 2 000 | 35 |
+| string_array_join | 200 000 | 400 | 500 |
+| sort_bench | 91 456 | 733 | 125 |
+| array_push | 4 000 | 1 000 | 4 (chặn bởi chi phí gọi hàm native, không phải mảng) |
+| array_for_in | 6 000 | 3 500 | 1,7 (tạo tên khoá + vòng for-in) |
+| array_for_of | 20 000 | 5 000 | 4 (iterator protocol, J-sau) |
+| array_length_read | 1 125 | 1 250 | 1 (không đổi) |
+
+QuickJS suite: test_language 19/29, test_closure 6/7, test_loop 0/18, test_builtin 2/20 = 27/74 — giống hệt J0, trùng từng test. `ferra test`: 223/223 (221 cũ + 2 mới `jst_dense_arrays`, `jst_dense_arrays_gc_reuse`), shell-windows 43/43.

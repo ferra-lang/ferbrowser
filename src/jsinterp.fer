@@ -399,8 +399,7 @@ pub fn js_iterate_to_array(vm: &mut JsVm, v: &JsVal) -> i32 {
         if js_to_bool(&*vm, &done) { break; }
         let vn = vm.nm_value;
         let val = js_get(&mut *vm, r.o, vn);
-        let name = js_index_name(&mut *vm, idx);
-        js_prop_define(&mut *vm, arr, name, &val, JS_P_DEF);
+        js_arr_def(&mut *vm, arr, idx, &val);
         idx += 1;
         vm.o_len[arr] = idx;
     }
@@ -459,10 +458,8 @@ pub fn js_bind_pattern(vm: &mut JsVm, pat: i32, value: &JsVal, env: i32, decl_ki
             let mut i = idx;
             let mut j = 0;
             while i < len {
-                let name = js_index_name(&mut *vm, i);
-                let v = js_get(&mut *vm, arr, name);
-                let rn = js_index_name(&mut *vm, j);
-                js_prop_define(&mut *vm, rest, rn, &v, JS_P_DEF);
+                let v = js_get_idx(&mut *vm, arr, i);
+                js_arr_def(&mut *vm, rest, j, &v);
                 i += 1; j += 1;
             }
             vm.o_len[rest] = j;
@@ -548,8 +545,9 @@ pub fn js_assign_target(vm: &mut JsVm, target: i32, value: &JsVal, env: i32) {
     if kind == JS_A_MEMBER {
         let base = js_eval(&mut *vm, vm.a_a[target], env);
         if vm.flow == JS_F_THROW { return; }
-        let name = js_member_name(&mut *vm, target, env, &base);
+        let name = js_member_key(&mut *vm, target, env, &base);
         if vm.flow == JS_F_THROW { return; }
+        if name <= -2 { js_set_idx(&mut *vm, base.o, -2 - name, value, strict); return; }
         js_set_value(&mut *vm, &base, name, value, strict);
         return;
     }
@@ -571,10 +569,8 @@ pub fn js_assign_target(vm: &mut JsVm, target: i32, value: &JsVal, env: i32) {
                 let mut i = idx;
                 let mut j = 0;
                 while i < len {
-                    let name = js_index_name(&mut *vm, i);
-                    let v = js_get(&mut *vm, arr, name);
-                    let rn = js_index_name(&mut *vm, j);
-                    js_prop_define(&mut *vm, rest, rn, &v, JS_P_DEF);
+                    let v = js_get_idx(&mut *vm, arr, i);
+                    js_arr_def(&mut *vm, rest, j, &v);
                     i += 1; j += 1;
                 }
                 vm.o_len[rest] = j;
@@ -679,6 +675,21 @@ pub fn js_member_name(vm: &mut JsVm, node: i32, env: i32, base: &JsVal) -> i32 {
         return vm.a_str[node];
     }
     return vm.a_str[node];
+}
+
+// Like js_member_name, but a computed integer key on a dense array comes back as -2 - index
+// (no string is built); every other key is a name id >= 0.
+pub fn js_member_key(vm: &mut JsVm, node: i32, env: i32, base: &JsVal) -> i32 {
+    if (vm.a_flags[node] & 1) != 0 && base.k == 5 && vm.o_el_cap[base.o] >= 0 {
+        let kv = js_eval(&mut *vm, vm.a_b[node], env);
+        if vm.flow == JS_F_THROW { return vm.nm_undefined; }
+        if kv.k == 3 && kv.n >= 0.0 && kv.n < 2147483647.0 {
+            let i = kv.n as i32;
+            if (i as f64) == kv.n { return -2 - i; }
+        }
+        return js_to_prop_key(&mut *vm, &kv);
+    }
+    return js_member_name(&mut *vm, node, env, base);
 }
 
 // ---- function / class creation -----------------------------------
@@ -910,8 +921,7 @@ pub fn js_call(vm: &mut JsVm, f: &JsVal, this_v: &JsVal, base: i32, argc: i32, n
             let blen = vm.o_len[bound_args];
             let mut i = 0;
             while i < blen {
-                let name = js_index_name(&mut *vm, i);
-                let v = js_get(&mut *vm, bound_args, name);
+                let v = js_get_idx(&mut *vm, bound_args, i);
                 js_arg_push(&mut *vm, &v);
                 i += 1;
             }
@@ -1097,8 +1107,7 @@ pub fn js_bind_params(vm: &mut JsVm, params: i32, env: i32, base: i32, argc: i32
             let mut i = idx;
             while i < argc {
                 let v = js_arg_at(&mut *vm, base, i, argc);
-                let name = js_index_name(&mut *vm, j);
-                js_prop_define(&mut *vm, rest, name, &v, JS_P_DEF);
+                js_arr_def(&mut *vm, rest, j, &v);
                 i += 1; j += 1;
             }
             vm.o_len[rest] = j;
@@ -1122,8 +1131,7 @@ pub fn js_bind_params(vm: &mut JsVm, params: i32, env: i32, base: i32, argc: i32
         let mut i = 0;
         while i < argc {
             let v = js_arg_at(&mut *vm, base, i, argc);
-            let name = js_index_name(&mut *vm, i);
-            js_prop_define(&mut *vm, args_obj, name, &v, JS_P_DEF);
+            js_arr_def(&mut *vm, args_obj, i, &v);
             i += 1;
         }
         let av = js_objv(args_obj);
@@ -1858,10 +1866,8 @@ pub fn js_exec_forin(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
         count = vm.o_len[arr];
         let mut i = 0;
         while i < count {
-            let name = js_index_name(&mut *vm, i);
-            let v = js_get(&mut *vm, arr, name);
-            let hn = js_index_name(&mut *vm, i);
-            js_prop_define(&mut *vm, holder, hn, &v, JS_P_DEF);
+            let v = js_get_idx(&mut *vm, arr, i);
+            js_arr_def(&mut *vm, holder, i, &v);
             i += 1;
         }
     } else {
@@ -1887,8 +1893,7 @@ pub fn js_exec_forin(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
                 if !dup {
                     seen.push(keys[i]);
                     let kv = js_strv(keys[i]);
-                    let hn = js_index_name(&mut *vm, count);
-                    js_prop_define(&mut *vm, holder, hn, &kv, JS_P_DEF);
+                    js_arr_def(&mut *vm, holder, count, &kv);
                     count += 1;
                 }
                 i += 1;
@@ -1905,8 +1910,7 @@ pub fn js_exec_forin(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
     let mut idx = 0;
     while idx < count && vm.flow == JS_F_NORMAL {
         js_step(&mut *vm);
-        let hn = js_index_name(&mut *vm, idx);
-        let v = js_get(&mut *vm, holder, hn);
+        let v = js_get_idx(&mut *vm, holder, idx);
         let mut iter_env = env;
         if is_decl && decl_kind != 0 {
             let obj = js_plain(&mut *vm);
@@ -1994,10 +1998,8 @@ pub fn js_eval(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
                 if vm.flow == JS_F_THROW { return js_undef(); }
                 let mut i = 0;
                 while i < vm.o_len[items] {
-                    let name = js_index_name(&mut *vm, i);
-                    let iv = js_get(&mut *vm, items, name);
-                    let tn = js_index_name(&mut *vm, idx);
-                    js_prop_define(&mut *vm, arr, tn, &iv, JS_P_DEF);
+                    let iv = js_get_idx(&mut *vm, items, i);
+                    js_arr_def(&mut *vm, arr, idx, &iv);
                     idx += 1;
                     i += 1;
                 }
@@ -2006,8 +2008,7 @@ pub fn js_eval(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
             } else {
                 let v = js_eval(&mut *vm, e, env);
                 if vm.flow == JS_F_THROW { return js_undef(); }
-                let tn = js_index_name(&mut *vm, idx);
-                js_prop_define(&mut *vm, arr, tn, &v, JS_P_DEF);
+                js_arr_def(&mut *vm, arr, idx, &v);
                 idx += 1;
             }
             vm.o_len[arr] = idx;
@@ -2097,8 +2098,9 @@ pub fn js_eval(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
     if kind == JS_A_MEMBER {
         let base = js_eval(&mut *vm, vm.a_a[node], env);
         if vm.flow == JS_F_THROW { return js_undef(); }
-        let name = js_member_name(&mut *vm, node, env, &base);
+        let name = js_member_key(&mut *vm, node, env, &base);
         if vm.flow == JS_F_THROW { return js_undef(); }
+        if name <= -2 { return js_get_idx(&mut *vm, base.o, -2 - name); }
         return js_get_value(&mut *vm, &base, name);
     }
     if kind == JS_A_CHAIN {
@@ -2282,8 +2284,7 @@ pub fn js_eval_args(vm: &mut JsVm, args: i32, env: i32) -> i32 {
             if vm.flow == JS_F_THROW { return 0; }
             let mut i = 0;
             while i < vm.o_len[items] {
-                let name = js_index_name(&mut *vm, i);
-                let iv = js_get(&mut *vm, items, name);
+                let iv = js_get_idx(&mut *vm, items, i);
                 js_arg_push(&mut *vm, &iv);
                 i += 1;
             }
@@ -2472,9 +2473,8 @@ pub fn js_eval_tagged(vm: &mut JsVm, node: i32, env: i32, tag: &JsVal, this_val:
             js_arg_push(&mut *vm, &v);
         } else {
             let s = js_strv(vm.a_str[part]);
-            let name = js_index_name(&mut *vm, idx);
-            js_prop_define(&mut *vm, strings, name, &s, JS_P_DEF);
-            js_prop_define(&mut *vm, raw, name, &s, JS_P_DEF);
+            js_arr_def(&mut *vm, strings, idx, &s);
+            js_arr_def(&mut *vm, raw, idx, &s);
             idx += 1;
         }
         part = vm.a_next[part];
@@ -2743,22 +2743,24 @@ pub fn js_eval_assign(vm: &mut JsVm, node: i32, env: i32) -> JsVal {
     if vm.a_kind[target] == JS_A_MEMBER && op != JS_OP_AND && op != JS_OP_OR && op != JS_OP_NULLISH {
         let base = js_eval(&mut *vm, vm.a_a[target], env);
         if vm.flow == JS_F_THROW { return js_undef(); }
-        let name = js_member_name(&mut *vm, target, env, &base);
+        let name = js_member_key(&mut *vm, target, env, &base);
         if vm.flow == JS_F_THROW { return js_undef(); }
         let strict = js_env_strict(&mut *vm, env);
         if op == 0 {
             let v = js_eval(&mut *vm, vm.a_b[node], env);
             if vm.flow == JS_F_THROW { return js_undef(); }
-            js_set_value(&mut *vm, &base, name, &v, strict);
+            if name <= -2 { js_set_idx(&mut *vm, base.o, -2 - name, &v, strict); }
+            else { js_set_value(&mut *vm, &base, name, &v, strict); }
             return v;
         }
-        let old = js_get_value(&mut *vm, &base, name);
+        let old = if name <= -2 { js_get_idx(&mut *vm, base.o, -2 - name) } else { js_get_value(&mut *vm, &base, name) };
         if vm.flow == JS_F_THROW { return js_undef(); }
         let rhs = js_eval(&mut *vm, vm.a_b[node], env);
         if vm.flow == JS_F_THROW { return js_undef(); }
         let v = js_apply_binary_values(&mut *vm, op, &old, &rhs);
         if vm.flow == JS_F_THROW { return js_undef(); }
-        js_set_value(&mut *vm, &base, name, &v, strict);
+        if name <= -2 { js_set_idx(&mut *vm, base.o, -2 - name, &v, strict); }
+        else { js_set_value(&mut *vm, &base, name, &v, strict); }
         return v;
     }
     if op == 0 {

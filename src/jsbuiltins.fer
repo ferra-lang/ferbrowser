@@ -67,20 +67,16 @@ pub fn js_array_length(vm: &mut JsVm, obj: i32) -> i32 {
     return js_to_length(&mut *vm, &v);
 }
 pub fn js_get_index(vm: &mut JsVm, obj: i32, idx: i32) -> JsVal {
-    let name = js_index_name(&mut *vm, idx);
-    return js_get(&mut *vm, obj, name);
+    return js_get_idx(&mut *vm, obj, idx);
 }
 pub fn js_set_index(vm: &mut JsVm, obj: i32, idx: i32, v: &JsVal) {
-    let name = js_index_name(&mut *vm, idx);
-    js_set(&mut *vm, obj, name, v, false);
+    js_set_idx(&mut *vm, obj, idx, v, false);
 }
 pub fn js_has_index(vm: &mut JsVm, obj: i32, idx: i32) -> bool {
-    let name = js_index_name(&mut *vm, idx);
-    return js_has(&mut *vm, obj, name);
+    return js_has_idx(&mut *vm, obj, idx);
 }
 pub fn js_delete_index(vm: &mut JsVm, obj: i32, idx: i32) {
-    let name = js_index_name(&mut *vm, idx);
-    js_delete(&mut *vm, obj, name, false);
+    js_delete_idx(&mut *vm, obj, idx);
 }
 pub fn js_this_string(vm: &mut JsVm, this_v: &JsVal) -> String {
     if this_v.k == 4 { return vm.strings[this_v.o].clone(); }
@@ -1100,7 +1096,9 @@ pub fn js_define_property_impl(vm: &mut JsVm, obj: i32, name: i32, desc: &JsVal)
                 }
             } else {
                 let num = js_to_number(&mut *vm, &value);
-                vm.o_len[obj] = js_to_uint32(num) as i32;
+                let nl = js_to_uint32(num) as i32;
+                if nl < vm.o_len[obj] && vm.o_el_cap[obj] >= 0 { jel_truncate(&mut *vm, obj, nl); }
+                vm.o_len[obj] = nl;
             }
         }
         if has_writable {
