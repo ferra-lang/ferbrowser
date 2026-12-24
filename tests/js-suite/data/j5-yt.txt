@@ -1,0 +1,2 @@
+jsbc-compile: functions=536 compiled=536 fallback=0
+jsrun dis ms=113 file=C:/Users/Nitro V 15/Desktop/Source/ferra-lang/fb-work/j5/tests/fixtures/js/yt-webcomponents-sd.js

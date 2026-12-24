@@ -1,0 +1,2 @@
+jsbc-compile: functions=3014 compiled=3014 fallback=0
+jsrun dis ms=391 file=C:/Users/Nitro V 15/Desktop/Source/ferra-lang/fb-work/j5/tests/fixtures/js/main-6KP9QECX.js
