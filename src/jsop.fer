@@ -196,6 +196,7 @@ pub const JOP_EXPORT_NAME: i32 = 191;    // CONST name: v ->   (module: publish 
 pub const JOP_DECL_CONST_DVAR: i32 = 192; // CONST name: ->   (const/class-const in the TDZ state in the current dynamic scope; a later put_dvar throws TypeError)
 pub const JOP_DVAR_SCOPE_TO: i32 = 193;   // U16 depth: ->  cut this frame's dynamic scope chain back to `depth` scopes (break/continue/handlers; 0 = frame base)
 pub const JOP_DVAR_SCOPE_COPY: i32 = 194; // ->  replace the innermost dynamic scope by a copy of itself (per-iteration copy of for(let ...))
+pub const JOP_TEMPLATE_CAT: i32 = 195;  // U16 n: s1..sn -> string   (template literal: concatenate n strings in one go; each is already ToString'd, n >= 2)
 
 // operand kinds
 pub const JOK_NONE: i32 = 0;
@@ -395,6 +396,7 @@ pub fn jop_init(vm: &mut JsVm) {
     jop_def(&mut *t, JOP_DECL_CONST_DVAR, "decl_const_dvar", JOK_CONST, 0, 0, JOF_NORMAL);
     jop_def(&mut *t, JOP_DVAR_SCOPE_TO, "dvar_scope_to", JOK_U16, 0, 0, JOF_NORMAL);
     jop_def(&mut *t, JOP_DVAR_SCOPE_COPY, "dvar_scope_copy", JOK_NONE, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_TEMPLATE_CAT, "template_cat", JOK_U16, 0, 1, JOF_NORMAL);   // + n (pops n)
 }
 
 pub fn jop_name(vm: &JsVm, op: i32) -> String {
@@ -409,7 +411,7 @@ pub fn jop_operand_len(vm: &JsVm, op: i32) -> i32 {
     return 0;
 }
 // ops whose U16 operand is an argument count that adds to the pop
-fn jop_is_call(op: i32) -> bool { return op == JOP_CALL || op == JOP_CALL_METHOD || op == JOP_NEW || op == JOP_SUPER_CALL || op == JOP_CALL_EVAL; }
+fn jop_is_call(op: i32) -> bool { return op == JOP_TEMPLATE_CAT || op == JOP_CALL || op == JOP_CALL_METHOD || op == JOP_NEW || op == JOP_SUPER_CALL || op == JOP_CALL_EVAL; }
 
 pub fn jbc_rd16(code: &Vec<u8>, at: i32) -> i32 {
     return (code[at] as i32) + (code[at + 1] as i32) * 256;

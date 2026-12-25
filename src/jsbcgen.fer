@@ -1615,19 +1615,20 @@ pub fn jbc_ops_of(vm: &JsVm, name: &str, k: i32) -> String {
 }
 
 // ---- J5: template, spread, optional chain, destructuring, for-in/of -------------------------------
-// `${a}b` : to_string/add chain. ponytail: the empty template `` falls back (no interned "" id here); add when the VM exposes one.
+// `${a}b` : to_string per substitution, then one template_cat n (J6d; was a to_string/add chain). ponytail: the empty template `` falls back (no interned "" id here); add when the VM exposes one.
 fn jg_template(g: &mut JbcGen, vm: &JsVm, n: i32) {
     let mut part = vm.a_a[n];
     if part < 0 { jg_fail(&mut *g, JS_A_TEMPLATE, n); return; }
-    let mut first = true;
+    let mut cnt = 0;
     while part >= 0 {
         if g.fail != 0 { return; }
         if (vm.a_flags[part] & 1) != 0 { jg_expr(&mut *g, vm, vm.a_a[part]); jg_op(&mut *g, JOP_TO_STRING); }
         else { let k = jg_const_str(&mut *g, vm.a_str[part]); jg_op32(&mut *g, JOP_PUSH_CONST, k); }
-        if !first { jg_op(&mut *g, JOP_ADD); }
-        first = false;
+        cnt += 1;
         part = vm.a_next[part];
     }
+    if cnt > 65535 { jg_fail(&mut *g, JS_A_TEMPLATE, n); return; }
+    if cnt > 1 { jg_op16(&mut *g, JOP_TEMPLATE_CAT, cnt); }
 }
 // tag on the stack (`fn`, or `this fn` when pair): template object, then the substitutions.
 fn jg_tagged_call(g: &mut JbcGen, vm: &JsVm, tpl: i32, pair: bool) {

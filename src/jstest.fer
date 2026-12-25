@@ -1526,6 +1526,13 @@ fn jst_vm_both_modes() {
     jst_add(&mut s, &mut e, "function t() { try { var {a} = null; } catch (e) { return e.name; } } t()", "TypeError");
     jst_add(&mut s, &mut e, "function t() { try { return [...5].length; } catch (e) { return e.name; } } t()", "TypeError");
     jst_add(&mut s, &mut e, "function t() { try { return `${Symbol()}`; } catch (e) { return e.name; } } t()", "TypeError");
+    // J6d template_cat: one concatenation for the whole literal; order of evaluation, ToString per part, throw mid-literal
+    jst_add(&mut s, &mut e, "function t() { var a = 'q', n = 5; return `x${a}y${n}z${a + a}` + `${a}` + `${a}${a}` + `p` + `${n}p${''}${n}`; } t()", "xqy5zqqqqqp5p5");
+    jst_add(&mut s, &mut e, "function t() { var l = ''; function f(c, v) { l += c; return v; } var r = `a${f('1', 'x')}b${f('2', 'y')}c${f('3', 'z')}`; return r + l; } t()", "axbycz123");
+    jst_add(&mut s, &mut e, "function t() { var l = ''; var o = { toString() { l += 'o'; return 'O'; } }, p = { toString() { throw 'bad'; } }; try { return `a${o}b${p}c${o}`; } catch (e) { return e + l; } } t()", "bado");
+    jst_add(&mut s, &mut e, "function t() { var s = Symbol('q'); try { return `a${1}b${s}c`; } catch (e) { return e.name; } } t()", "TypeError");
+    jst_add(&mut s, &mut e, "function t() { var o = { toString() { return {}; }, valueOf() { return {}; } }; try { return `a${o}b`; } catch (e) { return e.name; } } t()", "TypeError");
+    jst_add(&mut s, &mut e, "function t() { var r = ''; for (var i = 0; i < 4; i++) { r += `<${i}:${i * 2}>`; } return r; } t()", "<0:0><1:2><2:4><3:6>");
     jst_add(&mut s, &mut e, "function t() { var it = { [Symbol.iterator]() { return { next() { throw 'boom'; }, return() { t.r = 'ret'; return {}; } }; } }; try { for (var v of it) {} } catch (e) { return e + t.r; } } t()", "boomundefined");
     jst_add(&mut s, &mut e, "function t() { var it = { [Symbol.iterator]() { return { next() { return { done: this.i++ > 2, value: 1 }; }, i: 0 }; } }; try { for (var v of it) { throw 'x'; } } catch (e) { return e; } } t()", "x");
     jst_add(&mut s, &mut e, "function t() { var f = 3; try { f(...[1]); } catch (e) { return e.name; } } t()", "TypeError");

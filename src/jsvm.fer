@@ -218,6 +218,7 @@ fn jvm_op_ok(op: i32) -> bool {
     if op >= JOP_ARRAY_SPREAD && op <= JOP_NEW_SPREAD { return true; }
     if op >= JOP_ITER_STEP && op <= JOP_ITER_REST { return true; }
     if op >= JOP_TO_STRING && op <= JOP_OBJ_REST { return true; }
+    if op == JOP_TEMPLATE_CAT { return true; }      // J6d
     return false;
 }
 pub fn jvm_scan(vm: &JsVm, fb: i32) -> bool {
@@ -1425,6 +1426,25 @@ fn jvm_gj5(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
             let r = js_str_val(&mut *vm, s);
             jv_set(&mut *vm, sp - 1, &r);
         }
+    }
+    else if op == JOP_TEMPLATE_CAT {
+        // a = n strings (already ToString'd by to_string / string constants): one buffer, one new string
+        let base = sp - a;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < a {
+            let v = jv_get(&*vm, base + i);
+            if v.k == 4 { byt_push_str(&mut buf, &vm.strings[v.o]); }
+            else {
+                let s = js_to_string(&mut *vm, &v);
+                if vm.flow == JS_F_THROW { return; }
+                byt_push_str(&mut buf, &s);
+            }
+            i += 1;
+        }
+        let r = js_str_val(&mut *vm, byt_to_string(&buf));
+        jv_set(&mut *vm, base, &r);
+        st.sp = base + 1;
     }
     else if op == JOP_TEMPLATE_OBJ {
         // a fresh strings array (raw = cooked, like the tree-walker's js_eval_tagged) per evaluation
