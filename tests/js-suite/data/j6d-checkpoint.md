@@ -44,3 +44,22 @@ ferra test gốc 261, shell-windows 43, suite 5 file, cmp 72 bench.
 
 ### Ghi chú vận hành
 start_thread bị từ chối (chỉ yêu cầu của người dùng mới mở thread riêng) → cần Tech Lead giao lại qua coordinate_bots thread "new", tiếp từ HEAD dotJ/j6d.
+
+## Checkpoint 3 (việc 3 class/super XONG; việc 5/4/6 chưa làm)
+
+### Đã làm (jsvm.fer, jsbcgen.fer, jsinterp.fer, jstest.fer)
+- Opcode VM: push_this_chk, define_class/_base, define_method, define_field_decl, call_static_block, super_call(_spread), get/put_super_field/elem. Đã bỏ khỏi `j5ops`.
+- Ctor class = closure ctor (o_bc = fb row); ctor mặc định = FUNC o_fn=-1, o_bc=-3 chạy bởi `jvm_dctor` (gọi từ js_call). Field instance lưu trong o_box_o của ctor (flag 256, GC root). Derived ctor: this TDZ = `st.tk == -1`.
+- Hàm chứa class mà closure ctor/field không compile được → cả hàm cha về tree-walker (`jvm_cls_ok`).
+- Codegen từ chối (về tree-walker): super() trong arrow; truy cập private `#x` (VM chưa có tra cứu hậu tố "#Class.x"); thêm SET_FN_NAME cho class ẩn danh gắn tên biến.
+- Test: ~25 ca tree=bc mới trong `jst_vm_both_modes` (kể cả lỗi: this trước super, super 2 lần, extends null/5/{}, gọi không new, return 1 từ derived...). `ferra test` gốc: 261 passed / 0 failed.
+- Lỗi có sẵn của tree-walker (không sửa): `() => super.m()` trong method ném "Super has no prototype".
+- Giới hạn (ponytail trong jsvm.fer): toString class VM trả text ctor; arrow tạo trước super() rồi đọc this sau đó thấy TDZ; args super() tính trước khi kiểm "gọi một lần".
+
+### Chưa làm
+- Việc 5 fast path put_field/put_elem/call_method/get_cap + corebench (array_push ≤1625, prop_write ≤979 ms).
+- Việc 4 module/dvar/with/eval/delete_var (còn trong j5ops).
+- Việc 6: cmp.ps1 → results-j6d.txt, BASELINE §17, shell-windows 43/0, suite 5 file tree=--bc.
+
+### Vận hành
+Khóa build đã rmdir. Nhánh dotJ/j6d, worktree fb-work/j6d (giữ lại cho hội thoại sau).

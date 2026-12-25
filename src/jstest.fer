@@ -1548,6 +1548,32 @@ fn jst_vm_both_modes() {
     jst_add(&mut s, &mut e, "const k1 = 2; function t() { var s = 0; for (var i = 0; i < 3; i++) { s += k1; } try { k1 = 3; } catch (e) { return s + e.name; } } t()", "6TypeError");
     jst_add(&mut s, &mut e, "w1 = 1; function t() { for (var i = 0; i < 3; i++) { w1 = i; } Object.freeze(globalThis); w1 = 9; return w1; } t()", "2");
     jst_add(&mut s, &mut e, "s1 = 0; Object.defineProperty(globalThis, 's2', { set(v) { s1 += v; }, get() { return s1; }, configurable: true }); function t() { for (var i = 0; i < 3; i++) { s2 = i + 1; } return s2; } t()", "6");
+    // J6d classes and super in the VM: members, fields, static, accessors, derived ctor, default ctors, super calls/members
+    jst_add(&mut s, &mut e, "function t() { class A { constructor(x) { this.x = x; } get d() { return this.x * 2; } set d(v) { this.x = v; } m() { return 'A' + this.x; } static s() { return 'S'; } } var a = new A(3); a.d = 5; return a.x + ',' + a.d + ',' + a.m() + ',' + A.s() + ',' + (a instanceof A) + ',' + A.name + ',' + A.length; } t()", "5,10,A5,S,true,A,1");
+    jst_add(&mut s, &mut e, "function t() { class A { f = 1; g = this.f + 1; static k = 7; static j = A.k + 1; #p = 4; h() { return this.f + this.g; } } var a = new A(); return a.f + ',' + a.g + ',' + A.k + ',' + A.j + ',' + a.h(); } t()", "1,2,7,8,3");
+    jst_add(&mut s, &mut e, "function t() { var log = []; class A { constructor() { log.push('A'); } } class B extends A { f = log.push('f'); constructor() { log.push('b0'); super(); log.push('b1'); } } new B(); return log.join(); } t()", "b0,A,f,b1");
+    jst_add(&mut s, &mut e, "function t() { class A { constructor(a, b) { this.s = a + b; } m() { return 'Am'; } static sm() { return 'Asm'; } } class B extends A { m() { return super.m() + 'Bm'; } static sm() { return super.sm() + 'Bsm'; } } class C extends B {} var c = new C(1, 2); return c.s + c.m() + C.sm() + (c instanceof A); } t()", "3AmBmAsmBsmtrue");
+    jst_add(&mut s, &mut e, "function t() { class A { constructor(...a) { this.n = a.length; } } class B extends A { constructor(...a) { super(...a, 9); } } return new B(1, 2).n; } t()", "3");
+    jst_add(&mut s, &mut e, "function t() { class A { x = 1; } class B extends A { y = this.x + 1; } var b = new B(); return b.x + ',' + b.y + ',' + Object.keys(b).join(''); } t()", "1,2,xy");
+    jst_add(&mut s, &mut e, "function t() { var o = { m() { return 'o'; } }; var p = { __proto__: o, m() { return super.m() + 'p'; } }; return p.m(); } t()", "op");
+    jst_add(&mut s, &mut e, "function t() { class A { static #c = 0; static inc() { return ++A.#c; } static { A.z = 5; } } A.inc(); return A.inc() + ',' + A.z; } t()", "2,5");
+    jst_add(&mut s, &mut e, "function t() { class A { get [Symbol.toStringTag]() { return 'Q'; } ['x' + 1]() { return 1; } static ['y' + 2] = 2; } return Object.prototype.toString.call(new A()) + new A().x1() + A.y2; } t()", "[object Q]12");
+    jst_add(&mut s, &mut e, "function t() { class A { constructor() { return { z: 1 }; } } class B extends A { constructor() { super(); this.w = 2; } } var b = new B(); return b.z + ',' + b.w + ',' + (b instanceof B); } t()", "1,2,false");
+    jst_add(&mut s, &mut e, "function t() { var C = class {}; var D = class N {}; return C.name + '|' + D.name + '|' + typeof C; } t()", "C|N|function");
+    // errors, tree = bc: this before super, super twice, no super, extends null / non-constructor, call without new, bad derived return
+    jst_add(&mut s, &mut e, "function t() { class A {} class B extends A { constructor() { this.x = 1; super(); } } try { new B(); } catch (e) { return e.name + ':' + e.message; } } t()", "ReferenceError:Must call super constructor before accessing 'this'");
+    jst_add(&mut s, &mut e, "function t() { class A {} class B extends A { constructor() { super(); super(); } } try { new B(); } catch (e) { return e.name + ':' + e.message; } } t()", "ReferenceError:Super constructor may only be called once");
+    jst_add(&mut s, &mut e, "function t() { class A {} class B extends A { constructor() { } } try { new B(); } catch (e) { return e.name + ':' + e.message; } } t()", "ReferenceError:Must call super constructor in derived class before accessing 'this'");
+    jst_add(&mut s, &mut e, "function t() { class A {} class B extends A { constructor() { super(); return 1; } } try { new B(); } catch (e) { return e.name + ':' + e.message; } } t()", "TypeError:Derived constructors may only return object or undefined");
+    jst_add(&mut s, &mut e, "function t() { try { class B extends 5 {} } catch (e) { return e.name + ':' + e.message; } } t()", "TypeError:Class extends value is not a constructor or null");
+    jst_add(&mut s, &mut e, "function t() { var x = {}; try { class B extends x {} } catch (e) { return e.name + ':' + e.message; } } t()", "TypeError:Class extends value is not a constructor or null");
+    jst_add(&mut s, &mut e, "function t() { class B extends null { } try { new B(); } catch (e) { return e.name + ':' + e.message; } } t()", "TypeError:Super constructor is not callable");
+    jst_add(&mut s, &mut e, "function t() { class B extends null { constructor() { return Object.create(B.prototype); } } return Object.getPrototypeOf(B.prototype) === null && (new B() instanceof B); } t()", "true");
+    jst_add(&mut s, &mut e, "function t() { class A {} try { A(); } catch (e) { return e.name + ':' + e.message; } } t()", "TypeError:Class constructor A cannot be invoked without 'new'");
+    jst_add(&mut s, &mut e, "function t() { class A { constructor() { throw new Error('boom'); } } class B extends A { x = 1; } try { new B(); } catch (e) { return e.message; } } t()", "boom");
+    jst_add(&mut s, &mut e, "function t() { class A { x = (() => { throw new Error('f'); })(); } try { new A(); } catch (e) { return e.message; } } t()", "f");
+    jst_add(&mut s, &mut e, "function t() { class A { constructor() { try { this.k = 1; } finally { this.f = 2; } } } var a = new A(); return a.k + a.f; } t()", "3");
+    jst_add(&mut s, &mut e, "function t() { class A { m() { return super.nope; } } return String(new A().m()); } t()", "undefined");
     // jvm_scan is a whitelist: any opcode the VM lacks (by-name 40, an undefined number, a future J5 opcode) sends the function to the tree-walker
     let mut sv = js_new();
     js_set_use_bc(&mut sv, true);
@@ -1560,7 +1586,7 @@ fn jst_vm_both_modes() {
     sv.jbc.code[pc0] = 200 as u8; assert!(!jvm_scan(&sv, last));
     sv.jbc.code[pc0] = 166 as u8; assert!(!jvm_scan(&sv, last));
     // J5/J6c: every opcode the VM does not implement yet (async/generator = J7, class/dvar/module = see BASELINE 16) must send the function to the tree-walker
-    let j5ops: Vec<i32> = vec![JOP_DELETE_VAR, JOP_GET_ITER_ASYNC, JOP_ITER_CALL_NEXT, JOP_ITER_RESULT, JOP_INITIAL_YIELD, JOP_AWAIT, JOP_YIELD, JOP_YIELD_STAR, JOP_PUSH_THIS_CHK, JOP_DEFINE_CLASS, JOP_DEFINE_CLASS_BASE, JOP_DEFINE_METHOD, JOP_DEFINE_FIELD_DECL, JOP_CALL_STATIC_BLOCK, JOP_SUPER_CALL, JOP_SUPER_CALL_SPREAD, JOP_GET_SUPER_FIELD, JOP_GET_SUPER_ELEM, JOP_PUT_SUPER_FIELD, JOP_PUT_SUPER_ELEM, JOP_DYN_IMPORT, JOP_IMPORT_MODULE, JOP_IMPORT_META, JOP_DECL_VAR_DVAR, JOP_DECL_LEX_DVAR, JOP_DVAR_SCOPE_ENTER, JOP_DVAR_SCOPE_EXIT, JOP_WITH_ENTER, JOP_WITH_EXIT, JOP_CALL_EVAL, JOP_EXPORT_NAME, JOP_DECL_CONST_DVAR, JOP_DVAR_SCOPE_TO, JOP_DVAR_SCOPE_COPY, JOP_GET_DVAR, JOP_PUT_DVAR, JOP_GET_DVAR_UNDEF, JOP_INIT_DVAR];
+    let j5ops: Vec<i32> = vec![JOP_DELETE_VAR, JOP_GET_ITER_ASYNC, JOP_ITER_CALL_NEXT, JOP_ITER_RESULT, JOP_INITIAL_YIELD, JOP_AWAIT, JOP_YIELD, JOP_YIELD_STAR, JOP_DYN_IMPORT, JOP_IMPORT_MODULE, JOP_IMPORT_META, JOP_DECL_VAR_DVAR, JOP_DECL_LEX_DVAR, JOP_DVAR_SCOPE_ENTER, JOP_DVAR_SCOPE_EXIT, JOP_WITH_ENTER, JOP_WITH_EXIT, JOP_CALL_EVAL, JOP_EXPORT_NAME, JOP_DECL_CONST_DVAR, JOP_DVAR_SCOPE_TO, JOP_DVAR_SCOPE_COPY, JOP_GET_DVAR, JOP_PUT_DVAR, JOP_GET_DVAR_UNDEF, JOP_INIT_DVAR];
     let mut ji = 0;
     while ji < j5ops.len() { sv.jbc.code[pc0] = j5ops[ji] as u8; assert!(!jvm_scan(&sv, last), "VM whitelist lets J5 opcode {} through", j5ops[ji]); ji += 1; }
     sv.jbc.code[pc0] = keep; assert!(jvm_scan(&sv, last));
