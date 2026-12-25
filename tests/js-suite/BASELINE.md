@@ -541,3 +541,41 @@ test_closure 6/7, test_language.patched 21/28, test_loop.patched 16/18, test_loo
 - **Lời gọi 700 ns** là chi phí lớn nhất còn lại (func_call, closure_call): đo từng đoạn `jvm_prep`/`jvm_setfb`/`jvm_ret`/`jvm_restore` (spike), có thể inline prep cho hàm không arrow/strict. Cần thêm: cache hàng thuộc tính global (get_gvar ≈ 150 ns), đường nhanh `put_field`/`put_elem`/`call_method`/`get_cap`.
 - Cần đổi codegen (đề xuất, không làm ở J6b vì J5 sửa `jsop/jsbcgen`): hằng callee-text mỗi site gọi (thông báo "x is not a function"); lệnh gộp ngay ở codegen thay vì bảng VM (bỏ pha dựng bảng); inline cache theo shape cho `get_field` (cần id shape ở object).
 - **Chưa kiểm**: `FERB_JSDUAL`, trang thật ở `--bc`, GC ép buộc trong VM.
+
+## 16. J6c — thêm opcode J5 vào VM, lời gọi VM→VM, cache global (nhánh `dotJ/j6c`, base `42470c2`; §14/§15 giữ nguyên)
+
+### 16.1 Làm gì
+- **Nhóm A (xong, trong `jsvm.fer`, `jvm_gj5` + `jvm_op_ok`)**: `get_iter`, `iter_next`, `iter_close`, `iter_close_throw`, `forin_start`, `iter_step`, `iter_rest`, `array_spread`, `obj_spread`, `call_spread`, `call_method_spread`, `new_spread`, `to_string`, `template_obj`, `to_propkey`, `rot3`, `require_obj`, `obj_rest`. Bỏ khỏi danh sách "phải rơi về tree" `j5ops` của `jst_vm_both_modes`; thêm ~22 ca tree = bc (for-of mảng/chuỗi, for-in own/kế thừa/chuỗi/null, destructuring mảng+object rest/default/computed, spread mảng/object/call/method/new, template + tagged, và các ca lỗi: không lặp được, destructuring null/undefined, `${Symbol()}`, `next()` ném, ném trong for-of, call_spread vào non-function, label/continue/break qua for-of/for-in, getter ném khi object rest).
+- Giao thức slot iterator trong VM: `get_iter` đẩy iterator + `next` (undefined nếu không gọi được); `forin_start` thay object bằng mảng khoá và đẩy `next` = slot số k=3 (chỉ số ở `n`); xong = đặt k của slot `next` thành 1; `iter_close` chỉ gọi `return()` khi k là 5 hoặc 0; bước ném lỗi đánh dấu xong trước nên `iter_close_throw` không gọi `return()`.
+- **Khác biệt có chủ đích tree ↔ bc**: for-of ở bc **lười** đúng spec (gọi `return()` khi break/throw; iterator vô hạn chạy được); tree-walker xả iterator ngay (`js_iterate_to_array`) nên không bao giờ gọi `return()` và treo với iterator vô hạn. Ca kiểm tránh hai trường hợp này để tree = bc. `import(x)` ở bc ném đồng bộ, ở tree trả promise bị từ chối (không đổi so với J5).
+- **KHÔNG làm ở J6c (vẫn rơi về tree-walker, vẫn nằm trong `j5ops`, vẫn có ca kiểm tree = bc qua fallback)**: class/super (`define_class*`, `push_this_chk`, `super_*`, `get_super_*`, 170–180), module (`dyn_import`, `import_module`, `import_meta`, `export_name`, 181–183, 191), dvar/with/eval (40–44, 184–190, 192–194), `delete_var`. Lý do: cần mô hình mới trong VM (ctor có cờ 16/128 + `this` TDZ cho derived + `new.target` + home object + khởi tạo field, và chuỗi scope động cho dvar/with/eval); `jvm_row0` hiện từ chối hàm có cờ 16/64/128 hoặc cha DYN/EVAL/WITH/ANC. Không thể làm hết trong một lượt mà vẫn giữ tree = bc; đề xuất tách J6d (class/super trước, rồi module, dvar/with/eval sau).
+- **Vẫn là J7 (giữ nguyên, rơi về tree)**: `await`, `yield`, `yield_star`, `initial_yield`, async-iter (133–135, `for await`).
+
+### 16.2 Lời gọi VM→VM
+Đo từng đoạn (timer quanh từng pha, 6,08M lời gọi, đã bỏ code đo): lưu khung ~50 ns, `jvm_setfb` ~45 ns, khôi phục ~25 ns; phần còn lại là **số lệnh phát đi** (~50 ns/lệnh chung của vòng `jvm_run` trong Ferra) chứ không phải một phép tính đắt. Việc đã làm:
+1. Cột khung **phẳng** `fr_i` (stride 11) + `fr_tn` + `fr_n` thay 12 cột `push/truncate` mỗi lời gọi — một mình nó không đổi số đo (J6b 775 → 824, nhiễu).
+2. **Đường nhanh `JOP_CALL`/`JOP_RET` ngay trong `jvm_run`** (đã giải mã sẵn `dx`): hàm thường (không class/arrow/box), đã biên dịch cho VM; bỏ `js_step`, `jvm_row`, `js_clone`, nhánh `this`, dọn local chỉ khi cần. Hàm không đủ điều kiện (class, arrow, hàm native, chưa xếp VM, `new`, `call_method`) vẫn đi `jvm_call_op` cũ.
+3. Số đo cùng máy (`fb-work/callb.js`, `callc.js`, `jsrun --bc`, tốt nhất 5 vòng, ns/lời gọi **gồm vòng lặp**, vòng chỉ-cộng ≈ 68):
+
+| | J6b (`42470c2`) | J6c |
+|---|---|---|
+| callee là global (`f(j)`, get_gvar + call) | 833 | **594** |
+| callee là local (`g(j)`) | 760 | **577** |
+| đọc biến global (`s+=G`) | 229 | **158** |
+
+   Vi bench: `func_call` bc 500 → **250**, `global_func_call` 500 → 500 (độ phân giải 1 ms/lượng tử), `global_read` bc 200 → 125. **Chưa đạt "nhanh hơn rõ rệt" như kỳ vọng (≈700 ns → còn ≈ 480 ns trên mỗi lời gọi, tức −25…−30%)**: nút cổ chai còn lại là chi phí mỗi lệnh chung của vòng dispatch, không phải save/restore.
+
+### 16.3 Cache hàng thuộc tính global (`get_gvar`, `put_gvar`)
+`jvm_gcached`: bảng ánh xạ trực tiếp 256 mục theo id tên, giá trị = hàng `p_*`. Hợp lệ khi `g_gen` không đổi và env bắt đầu (decl_env, hoặc global_env) không đổi; chỉ cache khi cả chuỗi env chỉ có 2 env theo dõi (`g_o0`, `g_o1`). `g_gen` tăng khi: `js_prop_delete` (bất kỳ object), quét GC (hàng được tái dùng), thêm thuộc tính vào hai object env theo dõi (kể cả khai báo `let`/`var` mới che tên cũ), đổi env bắt đầu (realm). Cờ TDZ/getter được đọc lại **mỗi lần trúng**; `put_gvar` chỉ ghi thẳng khi hàng chỉ có cờ W (không const/FNAME/setter/getter/TDZ), nếu không đi `js_set_var` như cũ. `jst_vm_both_modes` thêm 9 ca (tree = bc): xoá global giữa vòng, đổi thành getter giữa vòng, xoá rồi gán lại, defineProperty writable:false, `let` toàn cục, TDZ, `const` gán lại → TypeError, `Object.freeze(globalThis)`, setter accessor.
+
+### 16.4 Microbench một lượt (`results-j6c.txt`: j0 = `50285c3`, j2 = `8bb03c4`, tree, bc; `cmp.ps1`, 3 vòng xen kẽ, trung vị; binary J0/J2 build từ worktree tạm, tree/bc cùng binary j6c)
+- 72 bench có số ở cả 4 chế độ (date_parse, string_build_large1/2, bigint* hỏng ở mọi chế độ như trước). Trung bình nhân: **bc nhanh hơn J0 5,01×, hơn J2 2,30×, hơn tree 2,30×** (J6b: 5,80× / 2,70× / 2,16×). **Thấp hơn J6b không phải do VM chậm đi** mà do tập bench/độ phân giải 1 ms (nhiều bench ở bậc 500/1000 ns) và máy khác tải; số lõi: empty_loop 800/500/1000/100, global_read 1250/1000/1000/**125**, func_call 5000/5000/5000/**250**, global_func_call 5000/5000/5000/**500**, array_for_of 11000/5000/4400/**2800**, array_for_in 5500/4000/2000/**1000** (j0/j2/tree/bc, ns). **Vẫn chưa đạt cổng J10 (≥10× vs J0).**
+- **Hồi quy có thật: `string_template`** bc 1000 vs tree 150 (J6b: bc 200 vì hàm chứa template rơi về tree-walker). Nay hàm chạy trong VM nhưng codegen sinh chuỗi `to_string, add` và mỗi `add` cấp một chuỗi mới (~130 ns, giống `a+"x"+a…` trần: tree 2756 ≈ bc 2671 với 20 phép nối), trong khi tree-walker nối một lần (482). Đề xuất J6d: opcode `template_cat n` (nối n chuỗi một lượt) hoặc rope cho `add` chuỗi. Các bench khác bc ≤ 1,05× j2 trừ `int_toString` (16667 vs 33333 = 1 bước lượng tử).
+
+### 16.5 Suite và test (`data/j6c-suite-*-{tree,bc}.txt`, `data/j6c-ferra-test-*.txt`)
+- Cùng tập PASS/FAIL tree = `--bc` (diff rỗng ở cả 5), bằng BASELINE: test_closure 6/7, test_language.patched 21/28, test_loop.patched 16/18, test_loop 16/18, test_builtin 2/20 (tree 446 s, bc 544 s: cùng binary, nhiễu của `test_rope`, như §15.4).
+- `ferra test` gốc **261 passed; 0 failed**; shell-windows **43 passed; 0 failed**. `jst_vm_both_modes` 68 ca ở cả `bc=false` và `bc=true`.
+
+### 16.6 Chưa kiểm / còn lại
+- Chưa kiểm: `FERB_JSDUAL`, trang thật ở `--bc`, GC ép buộc giữa vòng lặp global (cache dựa vào `g_gen` ở quét GC; có ca kiểm đơn vị chỉ gián tiếp), với realm/worker khác (đổi env bắt đầu làm mất cache, chưa có ca riêng).
+- Kế tiếp: J6d = class/super → module → dvar/with/eval; `template_cat`; đường nhanh `put_field`/`put_elem`/`call_method`/`get_cap` (§15.6); giảm chi phí mỗi lệnh của vòng `jvm_run` (nguồn của phần còn lại của 480 ns/lời gọi).

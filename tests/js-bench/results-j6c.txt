@@ -1,0 +1,81 @@
+# J6c microbench, one interleaved run (cmp.ps1, 3 rounds, median ns/op). j0=50285c3 jsrun, j2=8bb03c4 jsrun; tree and bc = same j6c jsrun binary (branch dotJ/j6c), bc=--bc
+# columns: name j0 j2 tree bc   (empty = failed in all modes: date_parse, string_build_large1/2, bigint*). Raw numbers are ns/op as printed by microbench.js (low values are timer-granularity limited)
+﻿name j0 j2 tree bc
+empty_loop 800 500 1000 100
+empty_down_loop 500 800 500 50
+empty_down_loop2 500 500 500 200
+empty_do_loop 500 500 500 200
+date_now 1000 1000 1000 500
+date_parse    
+prop_read 1000 1000 1000 125
+prop_write 500 500 500 200
+prop_update 750 1000 1000 250
+prop_create 20000 15000 20000 15000
+prop_clone 500 750 900 500
+prop_delete 20000 20000 20000 20000
+array_read 30000 1000 1000 100
+array_write 30000 500 400 100
+array_update 40000 600 500 200
+array_prop_create 45000 1000 1500 200
+array_slice 54000 120 130 100
+array_length_read 1000 1000 1000 125
+array_length_decr 290000 1100 1700 500
+array_hole_length_decr 25000 1800 1700 700
+array_push 6000 1000 1600 800
+array_pop 52000 2400 2400 800
+typed_array_read 40000 40000 40000 30000
+typed_array_write 25000 40000 40000 40000
+arguments_read 100000 5000 5000 2125
+arguments_strict_read 75000 5000 5000 1250
+global_read 1250 1000 1000 125
+prop_read_big 2500 1000 1000 125
+global_read_big 5000 1000 1000 100
+prop_create_big 46000 45000 44000 42000
+global_write 1000 500 500 125
+global_write_strict 1000 500 500 125
+local_destruct 2500 2500 2500 1666.67
+global_destruct 4375 3750 3750 3125
+global_destruct_strict 3750 3500 3750 3125
+global_func_call 5000 5000 5000 500
+func_call 5000 5000 5000 250
+func_closure_call 4000 5000 5000 500
+int_arith 1500 2000 2000 200
+float_arith 2500 3000 3000 250
+map_set_string 135000 125000 129000 129000
+map_set_int 30000 31000 31000 28000
+map_set_bigint 119000 118000 121000 114000
+map_delete 114000 111000 113000 107000
+weak_map_set 68000 21000 20000 16000
+weak_map_delete 119000 23000 22000 18000
+array_for 65000 2000 2000 200
+array_for_in 5500 4000 2000 1000
+array_for_of 11000 5000 4400 2800
+math_min 2000 1000 2000 500
+regexp_ascii 38000 36000 36000 35000
+regexp_utf16 38000 37000 28000 28000
+regexp_replace 70000 59000 66000 57000
+string_length 500 750 875 125
+string_build1 28000 28000 29000 26000
+string_build1x 27000 28000 27000 26000
+string_build2c 53000 55000 55000 52000
+string_build2 29000 29000 27000 26000
+string_build3 28000 28000 27000 26000
+string_build4 28000 28000 29000 27000
+string_build_large1    
+string_build_large2    
+string_concat 1000 360 280 260
+string_array_join 680 240 240 240
+string_template 150 150 150 1000
+int_to_string 16666.67 16666.67 16666.67 16666.67
+int_toString 16666.67 16666.67 16666.67 33333.33
+float_to_string 16666.67 16666.67 16666.67 16666.67
+float_toString 16666.67 16666.67 16666.67 16666.67
+float_toFixed 2666.67 3333.33 2666.67 2000
+float_toPrecision 2666.67 3333.33 3333.33 1666.67
+float_toExponential 3333.33 4000 3333.33 1666.67
+string_to_int 1000 2000 1500 350
+string_to_float 1000 2000 1000 350
+bigint32_arith    
+bigint64_arith    
+bigint256_arith    
+sort_bench 54146.5 487 478 461
