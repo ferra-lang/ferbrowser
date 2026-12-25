@@ -455,3 +455,51 @@ By-name `get_dvar/put_dvar/get_dvar_undef/init_dvar/delete_var` (40–44; dùng 
 - Gốc: **255 passed; 0 failed** (lượt 2 sau sửa số đếm opcode; lượt 1 là 254/1 fail `jst_bc_opcode_table_is_consistent`). Thô: `data/j6-ferra-test-run1.txt`, `data/j6-ferra-test-root.txt`.
 - `shell-windows`: **43 passed; 0 failed** (6 phút 56 s). Thô: `data/j6-ferra-test-shell-windows.txt`.
 - **Chưa kiểm chứng**: GC ép buộc trong VM (J8); `FERB_JSDUAL`; trang thật (ivivu/youtube) ở `--bc`; opcode J5 (nhánh `dotJ/j5` chưa vào main lúc đo, `origin/main` = `2588096`).
+
+## 14. J5 — bộ phát bytecode đủ ngôn ngữ (nhánh `dotJ/j5`, rebase trên main `4d0e418` = đã có J6; đo 2026-12-25; `use_bc` mặc định **false**)
+
+### 14.1 Fallback J4b → J5 (hàm `jsrun dis --summary`; thô: `data/j5-*.txt`, đo bằng `sh tests/js-suite/j5-measure.sh <thư mục>`)
+| File | hàm | J4b: fallback | J5: fallback |
+|---|---|---|---|
+| main-6KP9QECX.js (module) | 3014 | (§12, không đo lại) | **0** |
+| yt-webcomponents-sd.js | 536 | (§12, không đo lại) | **0** |
+| test_closure | 34 | 15 (BYNAME) | **0** |
+| test_loop.patched | 24 | 1 (BYNAME) | **0** |
+| test_language.patched | 113 | 22 (BYNAME) | **0** |
+| test_builtin | 74 | 7 (BYNAME) | **0** |
+
+Chỉ `for await` (và `for await` trong hàm khác) còn là fallback có đếm (`JS_A_FORIN`, J7). 6 file trên không chứa `for await` nên bằng 0. `STACK_MISMATCH` = 0 ở cả 6 file.
+
+### 14.2 Đã phát (J5)
+template/tagged, spread (gọi, mảng, đối tượng), optional chain, destructuring (mảng/đối tượng/mặc định/rest), for-in/of, try/catch/finally nội tuyến, switch, nhãn, class (field, static block, accessor), `super`, `await`/`yield`/`yield*`, hàm async/generator/async generator, `import()`, `import.meta`, `import`/`export` (module), `with`, `eval` trực tiếp, hàm có tên động (BYNAME: eval/with/arguments có ánh xạ).
+
+### 14.3 Opcode mới (số, toán hạng, pop/push)
+| op | số | toán hạng | pop→push | dùng |
+|---|---|---|---|---|
+| `initial_yield` | 141 | — | 0→0 | đầu thân generator, sau khi gắn tham số: VM tạm dừng ở đây khi `gen()` được gọi |
+| `import_meta` | 183 | — | 0→1 | `import.meta` |
+| `decl_const_dvar` | 192 | CONST tên | 0→0 | khai báo `const` trong scope động (TDZ, gán lần 2 ném) |
+| `dvar_scope_to` | 193 | U16 độ sâu | 0→0 | cắt chuỗi scope động về độ sâu d: handler catch/finally (luôn phát), break/continue/return qua scope (chỉ khi độ sâu khác) |
+| `dvar_scope_copy` | 194 | — | 0→0 | `for (let …)` trong hàm động: sao scope mỗi vòng |
+
+Dùng thêm (đã có từ J4a/J4b): `get_dvar/get_dvar_undef/put_dvar/init_dvar`, `decl_var_dvar/decl_lex_dvar`, `dvar_scope_enter/exit`, `with_enter/exit`, `call_eval argc`, `dyn_import`, `import_module`, `export_name`, `await`, `yield`, `yield_star`. Bảng opcode: 128 (127 + `initial_yield`) + `set_fn_name` của J6 = **129** (< 160), test `jst_bc_opcode_table_is_consistent`. Số 141, 183, 192–194 không đụng `set_fn_name` = 157.
+
+### 14.4 Hợp đồng cho J6b/J7 (VM chưa cài; hàm chứa chúng đã fallback nhờ whitelist `jvm_op_ok`)
+- **Scope động**: `dvar_scope_enter` đẩy một scope tên→ô; `decl_*_dvar` khai báo trong scope trên cùng; `get/put/init_dvar` tra theo tên từ trong ra ngoài, rồi tới biến toàn cục (`with` đẩy scope đối tượng; `with_exit`/`dvar_scope_exit` bỏ). `dvar_scope_to d`: cắt về d scope tính từ đầu hàm. `dvar_scope_copy`: nhân bản scope trên cùng (mỗi vòng `for(let)`).
+- Tham số/`arguments`/tên hàm trong hàm động được gắn bằng `init_dvar`; `push_arguments` của hàm có `arguments` ánh xạ (MAPARGS) phải do VM dựng trên scope động.
+- `call_eval argc` = gọi `eval` trực tiếp (nếu callee không phải `eval` thật thì gọi thường).
+- **Danh sách opcode VM chưa cài** (J6 whitelist: 0–39, 45–46, 48–59, 64–93, 96–98, 112–118, 144–157): 40–44 (`get_dvar`…`delete_var`), 128–143 (`get_iter`…`iter_rest`, `array_spread`, `obj_spread`, `*_spread`, `initial_yield`), 160–194 (`to_string`, `template_obj`, `to_propkey`, `rot3`, `require_obj`, `obj_rest`, `await`, `yield*`, `push_this_chk`, class/super, import/export, dvar/with/eval). Hàm chứa bất kỳ cái nào đều chạy tree-walker, kết quả giống tree (đã kiểm: `jst_vm_both_modes`, `suite --bc`).
+
+### 14.5 Lệch so với PLAN / lưu ý
+1. `import(x)`: nếu biểu thức `x` ném, bytecode ném **đồng bộ**; tree-walker trả promise bị reject. Chưa đồng nhất (J7).
+2. Tên hàm (`FNAME`) trong hàm động không giữ cờ const (ghi được); ponytail.
+3. `for await` vẫn fallback (J7). `[a] = it`: iterator không được đóng khi `next()` ném.
+4. Chưa kiểm `this` của lời gọi hàm trong `with` (`with(o){ f() }`: `this` = `o` nếu `f` là thuộc tính của `o`; bytecode phát `call` thường nên `this` có thể khác tree-walker).
+5. Không sửa `src/lib.fer`, `webhost.fer`.
+
+### 14.6 Kiểm thử
+- Golden mới: `jst_bc_stack_mismatch_try_catch_finally_in_forin_and_return_in_forof`, `jst_bc_class_members_static_and_accessors`, `jst_bc_class_derived_this_and_super`, `jst_bc_async_generator_ops`, `jst_bc_module_import_export_meta`, `jst_bc_byname_scopes_eval_with`; `jst_bc_fallback_records_first_unsupported_kind` cập nhật (eval trực tiếp giờ biên dịch).
+- `jsrun suite` (tree / `--bc`; thô `data/j5-suite-*.txt`): test_language.patched **21/28** / 21/28; test_closure **6/7** / 6/7; test_loop.patched **16/18** / 16/18; test_builtin **2/20** / **2/20** (704 s / 794 s); test_loop gốc **16/18** / 16/18 (parser nay nhận `for(var k=2 in…)`, mốc cũ 0/18). Tập PASS/FAIL từng test của tree và `--bc` **giống nhau** ở cả 5 file (so từng tên test; thô `data/j5-suite-*.txt`, `*-bc.txt`). Không thấp hơn mốc.
+- `ferra test` gốc: **261 passed; 0 failed** (`data/j5-ferra-test-root.txt`). `shell-windows`: **43 passed; 0 failed**.
+- `jst_vm_both_modes` nay lặp qua 56 opcode J5 (đủ 40–44, 128–143, 160–194 = 5+16+35) và kiểm `jvm_scan` = false cho từng cái.
+- **Chưa kiểm chứng**: trang thật (ivivu/youtube) ở `--bc`, VM chạy opcode J5 (J6b).

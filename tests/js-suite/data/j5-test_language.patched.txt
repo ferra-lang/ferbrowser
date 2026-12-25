@@ -1,0 +1,2 @@
+jsbc-compile: functions=113 compiled=113 fallback=0
+jsrun dis ms=20 file=C:/Users/Nitro V 15/Desktop/Source/ferra-lang/fb-work/j5/tests/js-suite/test_language.patched.js

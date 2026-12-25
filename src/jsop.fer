@@ -13,7 +13,9 @@
 //   finished code, joins at labels must agree, and gives fb_stack_size.
 //   Values: locals live in frame slots (undefined at entry, `set_uninit_loc` writes the TDZ marker k = -3 where a check is needed);
 //   `_chk` forms throw ReferenceError on the marker. Own cells (captured bindings) and captures are J4b territory: the ops exist and are
-//   printed, the J4a compiler never emits `new_cell*` because a function with a cell has an inner function and so falls back.
+//   printed (J4b+ emit them).
+//   J5 adds: initial_yield (141), import_meta (183), decl_const_dvar (192), dvar_scope_to (193, U16 depth), dvar_scope_copy (194):
+//   by-name scopes for eval/with functions (see BASELINE J5).
 //
 // ponytail: no line table, no peephole (goto chains, push+drop), no short forms (get_loc0..3, push_0..7): J6 measures first.
 
@@ -138,6 +140,62 @@ pub const JOP_ARRAY_PUSH: i32 = 154;   // arr val -> arr
 pub const JOP_ARRAY_HOLE: i32 = 155;   // arr -> arr   (length + 1, no element)
 pub const JOP_REGEXP: i32 = 156;       // pattern flags -> RegExp object
 pub const JOP_SET_FN_NAME: i32 = 157;  // fn -> fn   (name inference for `var f = function(){}` / `f = () => {}`; no-op when the function has a name)
+
+// ---- J5 (stack effects "in -> out"; the VM is J6/J6b/J7) ---------------------------------------
+// Iteration protocol: an iterator takes two stack slots `iter next` (for-in: the key enumerator and a dummy `next`).
+// Group 128: iteration, spread, destructuring support.
+pub const JOP_GET_ITER: i32 = 128;       // obj -> iter next       (GetIterator sync; TypeError when not iterable)
+pub const JOP_ITER_NEXT: i32 = 129;      // L: iter next -> iter next value   (done: jump to L with value = undefined; for-in/for-of; also marks "done" for a later ITER_CLOSE)
+pub const JOP_ITER_CLOSE: i32 = 130;     // iter next ->           (IteratorClose: calls return() unless the iterator is done; for-in: nothing)
+pub const JOP_ITER_CLOSE_THROW: i32 = 131; // iter next exc -> exc  (close, swallow errors from return(), keep exc; handler of a for-of exception row)
+pub const JOP_FORIN_START: i32 = 132;    // obj -> iter next       (enumerable string keys incl. prototype chain; null/undefined: empty)
+pub const JOP_GET_ITER_ASYNC: i32 = 133; // obj -> iter next       (for await: Symbol.asyncIterator, else async-from-sync)
+pub const JOP_ITER_CALL_NEXT: i32 = 134; // iter next -> iter next result   (call next(); the compiler emits AWAIT after it in for await)
+pub const JOP_ITER_RESULT: i32 = 135;    // L: iter next result -> iter next value  (result must be an object; done: jump to L)
+pub const JOP_ARRAY_SPREAD: i32 = 136;   // arr iterable -> arr    (append every value)
+pub const JOP_OBJ_SPREAD: i32 = 137;     // obj src -> obj         (CopyDataProperties; null/undefined ignored)
+pub const JOP_CALL_SPREAD: i32 = 138;    // fn argsarray -> result            (this = undefined)
+pub const JOP_CALL_METHOD_SPREAD: i32 = 139; // this fn argsarray -> result
+pub const JOP_NEW_SPREAD: i32 = 140;     // ctor argsarray -> object
+pub const JOP_ITER_STEP: i32 = 142;      // iter next -> iter next value    (array pattern element: value or undefined once exhausted; sets done)
+pub const JOP_ITER_REST: i32 = 143;      // iter next -> iter next array    (array pattern rest: drains the iterator)
+// Group 160: strings, patterns, await/yield, class, super, by-name, modules.
+pub const JOP_TO_STRING: i32 = 160;      // v -> string            (template literal ToString; TypeError for Symbol)
+pub const JOP_TEMPLATE_OBJ: i32 = 161;   // I32 = AST node of the TEMPLATE: -> frozen strings array with .raw (one per site, cached by the VM on that node)
+pub const JOP_TO_PROPKEY: i32 = 162;     // v -> key               (ToPropertyKey)
+pub const JOP_ROT3: i32 = 163;           // a b c -> b c a
+pub const JOP_REQUIRE_OBJ: i32 = 164;    // v -> v                 (TypeError "Cannot destructure ..." when null/undefined)
+pub const JOP_OBJ_REST: i32 = 165;       // obj excluded-keys-array -> restobject
+pub const JOP_AWAIT: i32 = 166;          // v -> result            (async functions; J7)
+pub const JOP_YIELD: i32 = 167;          // v -> received value    (generators; J7)
+pub const JOP_YIELD_STAR: i32 = 168;     // iterable -> result of the delegate
+pub const JOP_PUSH_THIS_CHK: i32 = 169;  // -> this                (derived constructor and its arrows: ReferenceError until super() has run)
+pub const JOP_DEFINE_CLASS: i32 = 170;   // CONST name: heritage ctor -> ctor proto   (ctor = closure of the explicit constructor or undefined = default one; heritage null = proto without parent; non-constructor: TypeError)
+pub const JOP_DEFINE_CLASS_BASE: i32 = 171; // CONST name: ctor -> ctor proto   (class without extends)
+pub const JOP_DEFINE_METHOD: i32 = 172;  // U16 flags (1 static 2 getter 4 setter): ctor proto key fn -> ctor proto   (sets the home object, function name from key)
+pub const JOP_DEFINE_FIELD_DECL: i32 = 173; // U16 flags (1 static): ctor proto key initfn -> ctor proto  (initfn = closure of the field's pseudo function or undefined; static: run now with this = ctor and define; instance: remembered, run at construction with this = instance)
+pub const JOP_CALL_STATIC_BLOCK: i32 = 174; // ctor proto fn -> ctor proto   (fn called with this = ctor)
+pub const JOP_SUPER_CALL: i32 = 175;     // U16 argc: a1..an -> this   (constructs the parent with new.target, binds this once, then runs instance field initializers)
+pub const JOP_SUPER_CALL_SPREAD: i32 = 176; // argsarray -> this
+pub const JOP_GET_SUPER_FIELD: i32 = 177;   // CONST name: -> val      (home.[[Prototype]] lookup, receiver = this)
+pub const JOP_GET_SUPER_ELEM: i32 = 178;    // key -> val
+pub const JOP_PUT_SUPER_FIELD: i32 = 179;   // CONST name: val ->
+pub const JOP_PUT_SUPER_ELEM: i32 = 180;    // key val ->
+pub const JOP_DYN_IMPORT: i32 = 181;     // specifier options -> promise   (import())
+pub const JOP_IMPORT_MODULE: i32 = 182;  // CONST specifier: ->    (module root: link/evaluate the dependency before the body; bindings read through get_dvar-free module cells, J6)
+pub const JOP_IMPORT_META: i32 = 183;    // -> import.meta object (module code only)
+pub const JOP_INITIAL_YIELD: i32 = 141;  // ->  generator/async-generator only: end of the prologue (params bound); the generator object is returned to the caller here, the body runs on the first next()
+pub const JOP_DECL_VAR_DVAR: i32 = 184;  // CONST name: ->   (by-name function: create `var`/param/function binding in the current dynamic scope unless present)
+pub const JOP_DECL_LEX_DVAR: i32 = 185;  // CONST name: ->   (let/const/class: create in the TDZ state in the current dynamic scope)
+pub const JOP_DVAR_SCOPE_ENTER: i32 = 186; // ->  push a fresh dynamic scope (block/function of a by-name function)
+pub const JOP_DVAR_SCOPE_EXIT: i32 = 187;  // ->  pop it (the VM also restores the depth when it enters an exception handler)
+pub const JOP_WITH_ENTER: i32 = 188;     // obj ->    push an object scope (ToObject; TypeError for null/undefined)
+pub const JOP_WITH_EXIT: i32 = 189;
+pub const JOP_CALL_EVAL: i32 = 190;      // U16 argc: fn a1..an -> result   (direct eval: when fn is the real eval, runs the code in the current dynamic scope; else a plain call)
+pub const JOP_EXPORT_NAME: i32 = 191;    // CONST name: v ->   (module: publish the value as export `name`, live binding is the module cell; see BASELINE J5)
+pub const JOP_DECL_CONST_DVAR: i32 = 192; // CONST name: ->   (const/class-const in the TDZ state in the current dynamic scope; a later put_dvar throws TypeError)
+pub const JOP_DVAR_SCOPE_TO: i32 = 193;   // U16 depth: ->  cut this frame's dynamic scope chain back to `depth` scopes (break/continue/handlers; 0 = frame base)
+pub const JOP_DVAR_SCOPE_COPY: i32 = 194; // ->  replace the innermost dynamic scope by a copy of itself (per-iteration copy of for(let ...))
 
 // operand kinds
 pub const JOK_NONE: i32 = 0;
@@ -284,6 +342,59 @@ pub fn jop_init(vm: &mut JsVm) {
     jop_def(&mut *t, JOP_ARRAY_PUSH, "array_push", JOK_NONE, 2, 1, JOF_NORMAL);
     jop_def(&mut *t, JOP_ARRAY_HOLE, "array_hole", JOK_NONE, 1, 1, JOF_NORMAL);
     jop_def(&mut *t, JOP_REGEXP, "regexp", JOK_NONE, 2, 1, JOF_NORMAL);
+
+    // ---- J5 ----
+    jop_def(&mut *t, JOP_GET_ITER, "get_iter", JOK_NONE, 1, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ITER_NEXT, "iter_next", JOK_LABEL, 2, 3, JOF_COND);
+    jop_def(&mut *t, JOP_ITER_CLOSE, "iter_close", JOK_NONE, 2, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ITER_CLOSE_THROW, "iter_close_throw", JOK_NONE, 3, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_FORIN_START, "forin_start", JOK_NONE, 1, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_ITER_ASYNC, "get_iter_async", JOK_NONE, 1, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ITER_CALL_NEXT, "iter_call_next", JOK_NONE, 2, 3, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ITER_RESULT, "iter_result", JOK_LABEL, 3, 3, JOF_COND);
+    jop_def(&mut *t, JOP_ARRAY_SPREAD, "array_spread", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_OBJ_SPREAD, "obj_spread", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_CALL_SPREAD, "call_spread", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_CALL_METHOD_SPREAD, "call_method_spread", JOK_NONE, 3, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_NEW_SPREAD, "new_spread", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ITER_STEP, "iter_step", JOK_NONE, 2, 3, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ITER_REST, "iter_rest", JOK_NONE, 2, 3, JOF_NORMAL);
+    jop_def(&mut *t, JOP_TO_STRING, "to_string", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_TEMPLATE_OBJ, "template_obj", JOK_I32, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_TO_PROPKEY, "to_propkey", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ROT3, "rot3", JOK_NONE, 3, 3, JOF_NORMAL);
+    jop_def(&mut *t, JOP_REQUIRE_OBJ, "require_obj", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_OBJ_REST, "obj_rest", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_AWAIT, "await", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_YIELD, "yield", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_YIELD_STAR, "yield_star", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUSH_THIS_CHK, "push_this_chk", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_CLASS, "define_class", JOK_CONST, 2, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_CLASS_BASE, "define_class_base", JOK_CONST, 1, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_METHOD, "define_method", JOK_U16, 4, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DEFINE_FIELD_DECL, "define_field_decl", JOK_U16, 4, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_CALL_STATIC_BLOCK, "call_static_block", JOK_NONE, 3, 2, JOF_NORMAL);
+    jop_def(&mut *t, JOP_SUPER_CALL, "super_call", JOK_U16, 0, 1, JOF_NORMAL);   // + argc
+    jop_def(&mut *t, JOP_SUPER_CALL_SPREAD, "super_call_spread", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_SUPER_FIELD, "get_super_field", JOK_CONST, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_GET_SUPER_ELEM, "get_super_elem", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUT_SUPER_FIELD, "put_super_field", JOK_CONST, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_PUT_SUPER_ELEM, "put_super_elem", JOK_NONE, 2, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DYN_IMPORT, "dyn_import", JOK_NONE, 2, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_IMPORT_MODULE, "import_module", JOK_CONST, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DECL_VAR_DVAR, "decl_var_dvar", JOK_CONST, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DECL_LEX_DVAR, "decl_lex_dvar", JOK_CONST, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DVAR_SCOPE_ENTER, "dvar_scope_enter", JOK_NONE, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DVAR_SCOPE_EXIT, "dvar_scope_exit", JOK_NONE, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_WITH_ENTER, "with_enter", JOK_NONE, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_WITH_EXIT, "with_exit", JOK_NONE, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_CALL_EVAL, "call_eval", JOK_U16, 1, 1, JOF_NORMAL);     // + argc
+    jop_def(&mut *t, JOP_EXPORT_NAME, "export_name", JOK_CONST, 1, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_IMPORT_META, "import_meta", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_INITIAL_YIELD, "initial_yield", JOK_NONE, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DECL_CONST_DVAR, "decl_const_dvar", JOK_CONST, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DVAR_SCOPE_TO, "dvar_scope_to", JOK_U16, 0, 0, JOF_NORMAL);
+    jop_def(&mut *t, JOP_DVAR_SCOPE_COPY, "dvar_scope_copy", JOK_NONE, 0, 0, JOF_NORMAL);
 }
 
 pub fn jop_name(vm: &JsVm, op: i32) -> String {
@@ -297,7 +408,8 @@ pub fn jop_operand_len(vm: &JsVm, op: i32) -> i32 {
     if k == JOK_CONST || k == JOK_I32 || k == JOK_LABEL || k == JOK_FN { return 4; }
     return 0;
 }
-fn jop_is_call(op: i32) -> bool { return op == JOP_CALL || op == JOP_CALL_METHOD || op == JOP_NEW; }
+// ops whose U16 operand is an argument count that adds to the pop
+fn jop_is_call(op: i32) -> bool { return op == JOP_CALL || op == JOP_CALL_METHOD || op == JOP_NEW || op == JOP_SUPER_CALL || op == JOP_CALL_EVAL; }
 
 pub fn jbc_rd16(code: &Vec<u8>, at: i32) -> i32 {
     return (code[at] as i32) + (code[at + 1] as i32) * 256;
@@ -320,6 +432,14 @@ pub fn jbc_stack_check(vm: &JsVm, code: &Vec<u8>) -> i32 {
 // Exception rows: a throw inside [start, end) cuts the stack to `depth` and continues at `handler` with the exception pushed, so each
 // handler is a root at depth+1; a row whose start is reached at another depth, or with a bad range/target, fails the check.
 pub fn jbc_stack_check_ex(vm: &JsVm, code: &Vec<u8>, ex_start: &Vec<i32>, ex_end: &Vec<i32>, ex_handler: &Vec<i32>, ex_depth: &Vec<i32>) -> i32 {
+    let mut d: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < ex_depth.len() { if ex_depth[i] < 0 { return -1; } d.push(ex_depth[i]); i += 1; }
+    return jbc_stack_check_rows(vm, code, ex_start, ex_end, ex_handler, &mut d);
+}
+// Same, but a row with depth < 0 gets its depth from the stack depth where its range is first reached (written back into ex_depth):
+// the emitter does not track the stack depth, a for-of row sits above the iterator slots.
+pub fn jbc_stack_check_rows(vm: &JsVm, code: &Vec<u8>, ex_start: &Vec<i32>, ex_end: &Vec<i32>, ex_handler: &Vec<i32>, ex_depth: &mut Vec<i32>) -> i32 {
     let n = code.len();
     let mut seen: Vec<i32> = Vec::new();
     let mut i = 0;
@@ -330,9 +450,11 @@ pub fn jbc_stack_check_ex(vm: &JsVm, code: &Vec<u8>, ex_start: &Vec<i32>, ex_end
     let mut maxd = 0;
     let mut r = 0;
     while r < ex_start.len() {
-        if ex_start[r] < 0 || ex_end[r] <= ex_start[r] || ex_end[r] > n || ex_handler[r] < 0 || ex_handler[r] >= n || ex_depth[r] < 0 { return -1; }
-        wl_pc.push(ex_handler[r]); wl_sp.push(ex_depth[r] + 1);
-        if ex_depth[r] + 1 > maxd { maxd = ex_depth[r] + 1; }
+        if ex_start[r] < 0 || ex_end[r] <= ex_start[r] || ex_end[r] > n || ex_handler[r] < 0 || ex_handler[r] >= n { return -1; }
+        if ex_depth[r] >= 0 {
+            wl_pc.push(ex_handler[r]); wl_sp.push(ex_depth[r] + 1);
+            if ex_depth[r] + 1 > maxd { maxd = ex_depth[r] + 1; }
+        }
         r += 1;
     }
     while wl_pc.len() > 0 {
@@ -347,6 +469,17 @@ pub fn jbc_stack_check_ex(vm: &JsVm, code: &Vec<u8>, ex_start: &Vec<i32>, ex_end
                 live = false;
             } else {
                 seen[pc] = sp;
+                let mut rr = 0;
+                while rr < ex_start.len() {
+                    if ex_start[rr] == pc && ex_depth[rr] < 0 {
+                        // -2: the segment starts inside a handler with the caught value on top (a catch body under finally)
+                        let dd = if ex_depth[rr] == -2 { sp - 1 } else { sp };
+                        ex_depth[rr] = dd;
+                        wl_pc.push(ex_handler[rr]); wl_sp.push(dd + 1);
+                        if dd + 1 > maxd { maxd = dd + 1; }
+                    }
+                    rr += 1;
+                }
                 let op = code[pc] as i32;
                 if op >= vm.jbc.op_kind.len() || vm.jbc.op_kind[op] < 0 { return -1; }
                 let mut pop = vm.jbc.op_pop[op];
@@ -368,6 +501,8 @@ pub fn jbc_stack_check_ex(vm: &JsVm, code: &Vec<u8>, ex_start: &Vec<i32>, ex_end
             }
         }
     }
+    r = 0;
+    while r < ex_start.len() { if ex_depth[r] < 0 { ex_depth[r] = 0; } r += 1; }
     // every reachable instruction inside a row must hold at least the row's depth, or the cut would grow the stack
     r = 0;
     while r < ex_start.len() {
@@ -416,9 +551,10 @@ pub fn jbc_dis_fb(vm: &JsVm, fb: i32) -> Vec<String> {
         } else if kind == JOK_FN {
             // operand = fs row of the inner function; list where each capture is read from in this frame
             let f = jbc_rd32(&vm.jbc.code, pc + 1);
-            let nm = vm.jbc.fs_name[f];
-            let mut s = format!("  {}: {} fn#{} {} ncap={}", jop_pad4(at), name, f, if nm < 0 { String::from("(anon)") } else { vm.strings[nm].clone() }, vm.jbc.fs_ncap[f]);
-            let mut c = vm.jbc.fs_cp_head[f];
+            let nm = if f >= 0 { vm.jbc.fs_name[f] } else { -1 };
+            let ncap = if f >= 0 { vm.jbc.fs_ncap[f] } else { 0 };
+            let mut s = format!("  {}: {} fn#{} {} ncap={}", jop_pad4(at), name, f, if nm < 0 { String::from("(anon)") } else { vm.strings[nm].clone() }, ncap);
+            let mut c = if f >= 0 { vm.jbc.fs_cp_head[f] } else { -1 };
             while c >= 0 {
                 if vm.jbc.cp_src_kind[c] == 0 { s = format!("{} cell{}", s, vm.jbc.vr_idx[vm.jbc.cp_src[c]]); }
                 else { s = format!("{} cap{}", s, vm.jbc.cp_idx[vm.jbc.cp_src[c]]); }

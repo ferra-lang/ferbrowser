@@ -1,0 +1,2 @@
+jsbc-compile: functions=74 compiled=74 fallback=0
+jsrun dis ms=50 file=C:/Users/Nitro V 15/Desktop/Source/browser-refs/quickjs/tests/test_builtin.js

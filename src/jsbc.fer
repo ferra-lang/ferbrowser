@@ -40,6 +40,7 @@ pub const JBC_FS_FAILED: i32 = 4096; // lazy body failed to parse
 pub const JBC_FS_ASYNC: i32 = 8192;
 pub const JBC_FS_GEN: i32 = 16384;
 pub const JBC_FS_MODULE: i32 = 32768;
+pub const JBC_FS_DERIVED: i32 = 65536; // constructor of a class with `extends`: `this` is in TDZ until super() returns (J5)
 
 pub const JBC_K_VAR: i32 = 0;
 pub const JBC_K_LET: i32 = 1;
@@ -316,6 +317,7 @@ fn jbc_pre(vm: &mut JsVm, n: i32, cur: i32, nm_eval: i32, nm_args: i32) {
         return;
     }
     if kind == JS_A_THIS { jbc_mark_this(&mut *vm, cur); return; }
+    if kind == JS_A_SUPER_CALL { jbc_mark_this(&mut *vm, cur); }
     if kind == JS_A_CALL {
         let c = vm.a_a[n];
         if c >= 0 && vm.a_kind[c] == JS_A_IDENT && vm.a_str[c] == nm_eval { jbc_mark_dyn(&mut *vm, cur, JBC_FS_EVAL); }
@@ -342,6 +344,10 @@ fn jbc_pre_class(vm: &mut JsVm, n: i32, cur: i32, nm_eval: i32, nm_args: i32) {
             let _t4 = vm.a_a[m]; jbc_pre(&mut *vm, _t4, fs, nm_eval, nm_args);
         } else {
             let _t5 = vm.a_a[m]; jbc_pre(&mut *vm, _t5, cur, nm_eval, nm_args);
+            if (fl & 32) != 0 && vm.a_a[n] >= 0 && _t5 >= 0 && _t5 < vm.jbc.fs_of.len() && vm.jbc.fs_of[_t5] >= 0 {
+                let cf = vm.jbc.fs_of[_t5];
+                vm.jbc.fs_flags[cf] = vm.jbc.fs_flags[cf] | JBC_FS_DERIVED;
+            }
         }
         m = vm.a_next[m];
     }
@@ -673,7 +679,7 @@ fn jbc_switch(vm: &mut JsVm, st: &mut JbcSt, n: i32) {
                 if k == JS_A_VARDECL && vm.a_c[s] != 0 {
                     jbc_decl_vardecl(&mut *vm, &mut *st, s, true);
                 } else if k == JS_A_CLASSDECL {
-                    let _t40 = vm.a_str[s]; let _d = jbc_declare(&mut *vm, &mut *st, _t40, JBC_K_CLASS, JBC_V_TDZ, -1);
+                    let _t40 = vm.a_str[s]; let _d = jbc_declare(&mut *vm, &mut *st, _t40, JBC_K_CLASS, JBC_V_TDZ, s);
                 } else if k == JS_A_FUNCDECL {
                     let _t41 = vm.a_str[s]; let _d = jbc_declare(&mut *vm, &mut *st, _t41, JBC_K_FUNC, 0, -1);
                 }

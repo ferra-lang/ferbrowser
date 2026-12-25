@@ -1,0 +1,2 @@
+jsbc-compile: functions=24 compiled=24 fallback=0
+jsrun dis ms=10 file=C:/Users/Nitro V 15/Desktop/Source/ferra-lang/fb-work/j5/tests/js-suite/test_loop.patched.js
