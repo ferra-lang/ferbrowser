@@ -35,3 +35,7 @@ Chưa làm:
 - 4: tests/pages/await.html + file log Chrome.
 - 5: cmp.ps1 72 bench → results-j7.txt, corebench, BASELINE §18, suite 5 file tuần tự, shell-windows.
 Giới hạn hiện biết: hàm async rơi về tree-walker (do op không whitelist) vẫn lỗi "await of pending promise not supported".
+
+### Cập nhật (task 4 xong)
+- `tests/pages/await.html` + `await.expected-chrome.txt` (đọc từ Chrome headless của agent browser, 11 dòng). `jsrun page <html> --bc` (runner mới: chạy script trang trong VM bytecode, pump timer, in console) in đúng thứ tự Chrome: `data/j7-await-bc.log` diff rỗng. Không mở cửa sổ nào.
+- Còn lại: task 2 (for-await/async gen), 3 (test for-await + 10 snippet), 5 (bench/suite/BASELINE §18). Worktree giữ nguyên.

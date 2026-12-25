@@ -1,0 +1,27 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>await</title></head>
+<body>
+<script>
+var L = [];
+function log(s) { L.push(s); console.log(s); }
+log('sync start');
+setTimeout(function () { log('timeout0'); }, 0);
+async function a() {
+  log('a start');
+  await null;
+  log('a after await');
+  await new Promise(function (r) { setTimeout(r, 10); });
+  log('a after timer');
+  return 'a';
+}
+async function b() {
+  log('b start');
+  try { await Promise.reject(new Error('x')); } catch (e) { log('b caught'); }
+  return 'b';
+}
+a().then(function (v) { log('a done ' + v); document.title = 'await:' + L.length; });
+b().then(function () { log('b done'); });
+Promise.resolve().then(function () { log('micro'); });
+log('sync end');
+</script>
+</body></html>
