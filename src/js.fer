@@ -1087,6 +1087,7 @@ pub fn js_prop_define(vm: &mut JsVm, obj: i32, name: i32, v: &JsVal, flags: i32)
     if last < 0 { vm.o_first_prop[obj] = np; } else { vm.p_next[last] = np; }
     vm.o_last_prop[obj] = np;
     vm.o_np[obj] += 1;
+    if obj == vm.vx.g_o0 || obj == vm.vx.g_o1 { vm.vx.g_gen += 1; }
     if vm.o_ph[obj] != 0 { jph_insert(&mut *vm, obj, name, np); }
     else if vm.o_np[obj] > JPH_MIN { jph_enter(&mut *vm, obj); }
 }
@@ -1101,6 +1102,7 @@ pub fn js_prop_define_accessor(vm: &mut JsVm, obj: i32, name: i32, get: i32, set
     vm.p_get[p] = get; vm.p_set[p] = set;
 }
 pub fn js_prop_delete(vm: &mut JsVm, obj: i32, name: i32) -> bool {
+    vm.vx.g_gen += 1; vm.vx.g_e0 = -1;
     if vm.o_el_cap[obj] >= 0 && jel_name_idx(&mut *vm, name) >= 0 { jel_sparsify(&mut *vm, obj); }
     let p = js_prop_lookup(&*vm, obj, name);
     if p < 0 { return true; }
@@ -2548,6 +2550,7 @@ pub fn js_collect_run(vm: &mut JsVm) {
     }
     // Sweep objects.
     vm.o_free.truncate(0);
+    vm.vx.g_gen += 1; vm.vx.g_e0 = -1;
     i = 0;
     while i < vm.o_kind.len() {
         if vm.o_mark[i] == 0 && vm.o_kind[i] >= 0 {

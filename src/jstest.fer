@@ -1507,6 +1507,40 @@ fn jst_vm_both_modes() {
     // calling a non-function: same error class; the VM message names the value ("1 is not a function"), not the callee text ("u is not a function") — ponytail in jsvm.fer
     jst_add(&mut s, &mut e, "function t() { var o = {}; try { o.zz(); } catch (e) { return e.name; } } t()", "TypeError");
     jst_add(&mut s, &mut e, "function t() { var u = 1; try { u(); } catch (e) { return e.name + (e.message.indexOf('not a function') > 0); } } t()", "TypeErrortrue");
+    // J6c group A: iterators, for-in, spread, template, destructuring run in the VM (tree = bc)
+    jst_add(&mut s, &mut e, "function t() { var r = ''; for (var x of [1, 2, 3]) r += x; for (var c of 'ab') r += c; return r; } t()", "123ab");
+    jst_add(&mut s, &mut e, "function t() { var r = ''; var o = { a: 1, b: 2 }; for (var k in o) r += k; for (var k in 'ab') r += k; for (var k in null) r += 'n'; return r; } t()", "ab01");
+    jst_add(&mut s, &mut e, "function t() { var r = ''; var p = { x: 1 }; var o = Object.create(p); o.y = 2; for (var k in o) r += k; return r; } t()", "yx");
+    jst_add(&mut s, &mut e, "function t() { var [a, b, ...c] = [1, 2, 3, 4]; var [d, e2] = [9]; return a + ':' + b + ':' + c.join(',') + ':' + d + e2; } t()", "1:2:3,4:9undefined");
+    jst_add(&mut s, &mut e, "function t() { var {a, ...rest} = {a: 1, b: 2, c: 3}; var {x = 5, [`k`]: y} = {k: 7}; return a + JSON.stringify(rest) + x + y; } t()", "1{\"b\":2,\"c\":3}57");
+    jst_add(&mut s, &mut e, "function t() { var [a = 5, [b] = [7]] = []; return a + b; } t()", "12");
+    jst_add(&mut s, &mut e, "function t() { return [...[1, 2], 3, ...'ab'].join(''); } t()", "123ab");
+    jst_add(&mut s, &mut e, "function t() { return JSON.stringify({ x: 1, ...{ y: 2, z: 3 }, ...null, ...undefined, ...'q' }); } t()", "{\"0\":\"q\",\"x\":1,\"y\":2,\"z\":3}");
+    jst_add(&mut s, &mut e, "function t() { var m = { f(a, b, c) { return this.v + a + b + c; }, v: 10 }; var f = function(a, b, c) { return a + b + c; }; var n = new (function(a, b) { this.s = a + b; })(...[1, 2]); return f(...[1, 2], 3) + m.f(...[1, 2], 3) + n.s; } t()", "25");
+    jst_add(&mut s, &mut e, "function tag(s, ...v) { return s.join('|') + v.join(',') + s.raw.length; } function t() { return `a${1}b${'c'}` + tag`x${1}y${2}z`; } t()", "a1bcx|y|z1,23");
+    jst_add(&mut s, &mut e, "function t() { var o = { toString() { return 'S'; } }; return `${o}${null}${undefined}${1.5}${true}`; } t()", "Snullundefined1.5true");
+    // guards and exceptions: not iterable, null spread, destructuring null, Symbol in template, throwing next(), close on break/throw
+    jst_add(&mut s, &mut e, "function t() { try { for (var x of null) {} } catch (e) { return e.name; } } t()", "TypeError");
+    jst_add(&mut s, &mut e, "function t() { try { for (var x of 5) {} } catch (e) { return e.name; } } t()", "TypeError");
+    jst_add(&mut s, &mut e, "function t() { try { var [a] = undefined; } catch (e) { return e.name; } } t()", "TypeError");
+    jst_add(&mut s, &mut e, "function t() { try { var {a} = null; } catch (e) { return e.name; } } t()", "TypeError");
+    jst_add(&mut s, &mut e, "function t() { try { return [...5].length; } catch (e) { return e.name; } } t()", "TypeError");
+    jst_add(&mut s, &mut e, "function t() { try { return `${Symbol()}`; } catch (e) { return e.name; } } t()", "TypeError");
+    jst_add(&mut s, &mut e, "function t() { var it = { [Symbol.iterator]() { return { next() { throw 'boom'; }, return() { t.r = 'ret'; return {}; } }; } }; try { for (var v of it) {} } catch (e) { return e + t.r; } } t()", "boomundefined");
+    jst_add(&mut s, &mut e, "function t() { var it = { [Symbol.iterator]() { return { next() { return { done: this.i++ > 2, value: 1 }; }, i: 0 }; } }; try { for (var v of it) { throw 'x'; } } catch (e) { return e; } } t()", "x");
+    jst_add(&mut s, &mut e, "function t() { var f = 3; try { f(...[1]); } catch (e) { return e.name; } } t()", "TypeError");
+    jst_add(&mut s, &mut e, "function t() { var r = 0; for (var x of [1, 2, 3, 4]) { if (x == 2) continue; if (x == 4) break; r += x; } label: for (var y of [1, 2]) { for (var z in { a: 1, b: 2 }) { if (z == 'b') continue label; r += 10; } } return r; } t()", "24");
+    jst_add(&mut s, &mut e, "function t() { var o = { get a() { throw 'g'; } }; try { var { ...r } = o; } catch (e) { return e; } } t()", "g");
+    // J6c global-binding cache: delete, redefine as getter, const/TDZ/readonly writes, freeze must all be seen by the next access
+    jst_add(&mut s, &mut e, "x1 = 5; function t() { var s = 0; for (var i = 0; i < 3; i++) { s += x1; } delete globalThis.x1; try { return s + x1; } catch (e) { return s + e.name; } } t()", "15ReferenceError");
+    jst_add(&mut s, &mut e, "y1 = 1; function t() { var s = 0; for (var i = 0; i < 4; i++) { s += y1; if (i == 1) Object.defineProperty(globalThis, 'y1', { get() { return 100; }, configurable: true }); } return s; } t()", "202");
+    jst_add(&mut s, &mut e, "y2 = 1; function t() { var s = 0; for (var i = 0; i < 4; i++) { s += y2; if (i == 1) { delete globalThis.y2; globalThis.y2 = 10; } } return s; } t()", "22");
+    jst_add(&mut s, &mut e, "var c1 = 1; function t() { var r = ''; for (var i = 0; i < 3; i++) { c1 = i; r += c1; } Object.defineProperty(globalThis, 'c1', { writable: false }); c1 = 7; return r + c1; } t()", "0122");
+    jst_add(&mut s, &mut e, "let l1 = 1; function t() { var r = 0; for (var i = 0; i < 3; i++) { l1 += i; r += l1; } return r + ':' + l1; } t()", "7:4");
+    jst_add(&mut s, &mut e, "function t() { try { return tdz1 + 1; } catch (e) { return e.name; } } t()", "ReferenceError");
+    jst_add(&mut s, &mut e, "const k1 = 2; function t() { var s = 0; for (var i = 0; i < 3; i++) { s += k1; } try { k1 = 3; } catch (e) { return s + e.name; } } t()", "6TypeError");
+    jst_add(&mut s, &mut e, "w1 = 1; function t() { for (var i = 0; i < 3; i++) { w1 = i; } Object.freeze(globalThis); w1 = 9; return w1; } t()", "2");
+    jst_add(&mut s, &mut e, "s1 = 0; Object.defineProperty(globalThis, 's2', { set(v) { s1 += v; }, get() { return s1; }, configurable: true }); function t() { for (var i = 0; i < 3; i++) { s2 = i + 1; } return s2; } t()", "6");
     // jvm_scan is a whitelist: any opcode the VM lacks (by-name 40, an undefined number, a future J5 opcode) sends the function to the tree-walker
     let mut sv = js_new();
     js_set_use_bc(&mut sv, true);
@@ -1517,9 +1551,9 @@ fn jst_vm_both_modes() {
     let keep = sv.jbc.code[pc0];
     sv.jbc.code[pc0] = JOP_GET_DVAR as u8; assert!(!jvm_scan(&sv, last));
     sv.jbc.code[pc0] = 200 as u8; assert!(!jvm_scan(&sv, last));
-    sv.jbc.code[pc0] = 160 as u8; assert!(!jvm_scan(&sv, last));
-    // J5: every opcode the VM does not implement yet (J6b) must send the function to the tree-walker
-    let j5ops: Vec<i32> = vec![JOP_DELETE_VAR, JOP_GET_ITER, JOP_ITER_NEXT, JOP_ITER_CLOSE, JOP_ITER_CLOSE_THROW, JOP_FORIN_START, JOP_GET_ITER_ASYNC, JOP_ITER_CALL_NEXT, JOP_ITER_RESULT, JOP_ARRAY_SPREAD, JOP_OBJ_SPREAD, JOP_CALL_SPREAD, JOP_CALL_METHOD_SPREAD, JOP_NEW_SPREAD, JOP_INITIAL_YIELD, JOP_ITER_STEP, JOP_ITER_REST, JOP_TO_STRING, JOP_TEMPLATE_OBJ, JOP_TO_PROPKEY, JOP_ROT3, JOP_REQUIRE_OBJ, JOP_OBJ_REST, JOP_AWAIT, JOP_YIELD, JOP_YIELD_STAR, JOP_PUSH_THIS_CHK, JOP_DEFINE_CLASS, JOP_DEFINE_CLASS_BASE, JOP_DEFINE_METHOD, JOP_DEFINE_FIELD_DECL, JOP_CALL_STATIC_BLOCK, JOP_SUPER_CALL, JOP_SUPER_CALL_SPREAD, JOP_GET_SUPER_FIELD, JOP_GET_SUPER_ELEM, JOP_PUT_SUPER_FIELD, JOP_PUT_SUPER_ELEM, JOP_DYN_IMPORT, JOP_IMPORT_MODULE, JOP_IMPORT_META, JOP_DECL_VAR_DVAR, JOP_DECL_LEX_DVAR, JOP_DVAR_SCOPE_ENTER, JOP_DVAR_SCOPE_EXIT, JOP_WITH_ENTER, JOP_WITH_EXIT, JOP_CALL_EVAL, JOP_EXPORT_NAME, JOP_DECL_CONST_DVAR, JOP_DVAR_SCOPE_TO, JOP_DVAR_SCOPE_COPY, JOP_GET_DVAR, JOP_PUT_DVAR, JOP_GET_DVAR_UNDEF, JOP_INIT_DVAR];
+    sv.jbc.code[pc0] = 166 as u8; assert!(!jvm_scan(&sv, last));
+    // J5/J6c: every opcode the VM does not implement yet (async/generator = J7, class/dvar/module = see BASELINE 16) must send the function to the tree-walker
+    let j5ops: Vec<i32> = vec![JOP_DELETE_VAR, JOP_GET_ITER_ASYNC, JOP_ITER_CALL_NEXT, JOP_ITER_RESULT, JOP_INITIAL_YIELD, JOP_AWAIT, JOP_YIELD, JOP_YIELD_STAR, JOP_PUSH_THIS_CHK, JOP_DEFINE_CLASS, JOP_DEFINE_CLASS_BASE, JOP_DEFINE_METHOD, JOP_DEFINE_FIELD_DECL, JOP_CALL_STATIC_BLOCK, JOP_SUPER_CALL, JOP_SUPER_CALL_SPREAD, JOP_GET_SUPER_FIELD, JOP_GET_SUPER_ELEM, JOP_PUT_SUPER_FIELD, JOP_PUT_SUPER_ELEM, JOP_DYN_IMPORT, JOP_IMPORT_MODULE, JOP_IMPORT_META, JOP_DECL_VAR_DVAR, JOP_DECL_LEX_DVAR, JOP_DVAR_SCOPE_ENTER, JOP_DVAR_SCOPE_EXIT, JOP_WITH_ENTER, JOP_WITH_EXIT, JOP_CALL_EVAL, JOP_EXPORT_NAME, JOP_DECL_CONST_DVAR, JOP_DVAR_SCOPE_TO, JOP_DVAR_SCOPE_COPY, JOP_GET_DVAR, JOP_PUT_DVAR, JOP_GET_DVAR_UNDEF, JOP_INIT_DVAR];
     let mut ji = 0;
     while ji < j5ops.len() { sv.jbc.code[pc0] = j5ops[ji] as u8; assert!(!jvm_scan(&sv, last), "VM whitelist lets J5 opcode {} through", j5ops[ji]); ji += 1; }
     sv.jbc.code[pc0] = keep; assert!(jvm_scan(&sv, last));
