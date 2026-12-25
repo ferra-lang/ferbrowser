@@ -63,3 +63,6 @@ start_thread bị từ chối (chỉ yêu cầu của người dùng mới mở 
 
 ### Vận hành
 Khóa build đã rmdir. Nhánh dotJ/j6d, worktree fb-work/j6d (giữ lại cho hội thoại sau).
+
+## Kết thúc J6d (25/12, hội thoại 5)
+Việc 1 (net_h2_headers_shape: chạy riêng ok, ferra test gốc 261/0), việc 2 (array_pop 1303 vs j6b 1429, nhiễu), việc 5, việc 6 xong: results-j6d.txt, BASELINE §17, log thô data/j6d-*. Việc 4 (module, dvar/with/eval, delete_var) bỏ qua theo Tech Lead, ghi §17.6 là J7+.

@@ -1,0 +1,9 @@
+ferra.lock updated
+running 1 test in target `ferbrowser`
+test ferbrowser::net::net_h2_headers_shape ... ok
+
+test result: ok. 1 passed; 0 failed; 260 filtered out
+
+real	0m13.704s
+user	0m0.047s
+sys	0m0.030s

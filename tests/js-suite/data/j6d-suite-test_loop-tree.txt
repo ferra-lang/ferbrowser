@@ -1,0 +1,23 @@
+jsrun suite PASS test_while() ms=3
+jsrun suite PASS test_while_break() ms=3
+jsrun suite PASS test_do_while() ms=3
+jsrun suite PASS test_for() ms=3
+jsrun suite PASS test_for_break() ms=4
+jsrun suite PASS test_switch1() ms=5
+jsrun suite PASS test_switch2() ms=5
+jsrun suite FAIL test_for_in() ms=3 error=Error: assertion failed: got |1,y,x|, expected |1,y| (for_in)
+jsrun suite PASS test_for_in2() ms=0
+jsrun suite FAIL test_for_in_proxy() ms=1 error=Error: assertion failed: got |false|, expected |true|
+jsrun suite PASS test_try_catch1() ms=0
+jsrun suite PASS test_try_catch2() ms=1
+jsrun suite PASS test_try_catch3() ms=0
+jsrun suite PASS test_try_catch4() ms=0
+jsrun suite PASS test_try_catch5() ms=1
+jsrun suite PASS test_try_catch6() ms=1
+jsrun suite PASS test_try_catch7() ms=1
+jsrun suite PASS test_try_catch8() ms=0
+jsrun suite C:/Users/Nitro V 15/Desktop/Source/browser-refs/quickjs/tests/test_loop.js 16/18 ms=210
+
+real	0m0.367s
+user	0m0.000s
+sys	0m0.030s
