@@ -26,3 +26,21 @@ Việc 1–6 của brief Tech Lead (template_cat → đo lại push/pop/prop_wri
 - Binary tham chiếu (ngoài git): `fb-work/jsrun-j0wt.exe` (J0), `jsrun-j2wt.exe` (J2), `jsrun-j6b.exe`, `jsrun-j6c.exe` (bc J6c, cột so sánh).
 - cmp.ps1: `-Modes "j0=<exe>,j2=<exe>,tree=<jsrun.exe>,bc=<jsrun.exe>|--bc,j6c=<exe>|--bc"`.
 - Luật: khóa `ferra-lang/.ferra-build.lock` (mkdir/rmdir), không commit `ferra.lock`, không sửa webhost.fer.
+
+## Checkpoint 2 (chưa sửa code class/super; chỉ đọc + ghi thiết kế)
+
+Thứ tự mới (Tech Lead): việc 3 class/super → việc 5 (put_field/put_elem/call_method/get_cap, kéo array_push/prop_write về ≤ J6b, đo corebench.ps1) → việc 4 (module, dvar/with/eval, delete_var; không kịp thì để j5ops + ghi rõ) → việc 6 (cmp, results-j6d.txt, BASELINE §17, test cuối, dọn worktree).
+
+### Thiết kế class/super trong VM (đã đọc, chưa code)
+- Tree: ctor object có o_fn = NODE class (không phải node hàm), o_env = class_env, o_super = ctor cha, o_home = proto, flags 1+8+16 (+128 nếu derived), o_proto = ctor cha hoặc Function.prototype. `extends null` → proto_parent = -1; extends không callable → TypeError "Class extends value is not a constructor or null".
+- Field instance do tree chạy từ AST (js_init_instance_fields → js_eval_class_field); ctor tìm bằng js_construct_class (derived mặc định chuyển tiếp args cho super rồi init field).
+- Bytecode: define_class(_base) nhận ctor closure + heritage; define_field_decl nhận init closure từng field; phải ghi nhớ danh sách field trên ctor object để js_construct_class (tree) và jvm (bc) cùng chạy được → cần chỗ lưu (ví dụ bảng field-init theo ctor id) khi o_fn không phải AST.
+- Lỗi phải khớp tree: "Super constructor may only be called once" (ReferenceError), "Super constructor is not callable" (TypeError), "Must call super constructor in derived class before accessing 'this'" (ReferenceError), "Derived constructors may only return object or undefined" (TypeError), "Class constructor X cannot be invoked without 'new'".
+- jvm_row0 hiện từ chối flags 16/64/128 và cha DYN/EVAL/WITH/ANC; cần nới 16/128 khi làm xong, và thêm opcode vào jvm_op_ok.
+- Mỗi opcode mới cần ca tree=bc trong jst_vm_both_modes (kể cả ca lỗi); bỏ opcode đã làm khỏi j5ops (~dòng 1556 jstest.fer).
+
+### Chưa chạy
+ferra test gốc 261, shell-windows 43, suite 5 file, cmp 72 bench.
+
+### Ghi chú vận hành
+start_thread bị từ chối (chỉ yêu cầu của người dùng mới mở thread riêng) → cần Tech Lead giao lại qua coordinate_bots thread "new", tiếp từ HEAD dotJ/j6d.
