@@ -499,6 +499,7 @@ Dùng thêm (đã có từ J4a/J4b): `get_dvar/get_dvar_undef/put_dvar/init_dvar
 
 ### 14.6 Kiểm thử
 - Golden mới: `jst_bc_stack_mismatch_try_catch_finally_in_forin_and_return_in_forof`, `jst_bc_class_members_static_and_accessors`, `jst_bc_class_derived_this_and_super`, `jst_bc_async_generator_ops`, `jst_bc_module_import_export_meta`, `jst_bc_byname_scopes_eval_with`; `jst_bc_fallback_records_first_unsupported_kind` cập nhật (eval trực tiếp giờ biên dịch).
-- `jsrun suite` (tree / `--bc`; thô `data/j5-suite-*.txt`): test_language.patched **21/28** / 21/28; test_closure **6/7** / 6/7; test_loop.patched **16/18** / 16/18; test_builtin (tree) **2/20** (704 s). Không thấp hơn mốc.
+- `jsrun suite` (tree / `--bc`; thô `data/j5-suite-*.txt`): test_language.patched **21/28** / 21/28; test_closure **6/7** / 6/7; test_loop.patched **16/18** / 16/18; test_builtin **2/20** / **2/20** (704 s / 794 s); test_loop gốc **16/18** / 16/18 (parser nay nhận `for(var k=2 in…)`, mốc cũ 0/18). Tập PASS/FAIL từng test của tree và `--bc` **giống nhau** ở cả 5 file (so từng tên test; thô `data/j5-suite-*.txt`, `*-bc.txt`). Không thấp hơn mốc.
 - `ferra test` gốc: **261 passed; 0 failed** (`data/j5-ferra-test-root.txt`). `shell-windows`: **43 passed; 0 failed**.
-- **Chưa kiểm chứng**: `test_builtin --bc` (mất ~12 phút, J6 đã đo VM với phần không đổi), trang thật (ivivu/youtube) ở `--bc`, VM chạy opcode J5 (J6b).
+- `jst_vm_both_modes` nay lặp qua 56 opcode J5 (40–44, 128–143 trừ những cái VM có, 160–194 mà VM chưa cài) và kiểm `jvm_scan` = false cho từng cái.
+- **Chưa kiểm chứng**: trang thật (ivivu/youtube) ở `--bc`, VM chạy opcode J5 (J6b).

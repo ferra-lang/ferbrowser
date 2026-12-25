@@ -1510,6 +1510,10 @@ fn jst_vm_both_modes() {
     sv.jbc.code[pc0] = JOP_GET_DVAR as u8; assert!(!jvm_scan(&sv, last));
     sv.jbc.code[pc0] = 200 as u8; assert!(!jvm_scan(&sv, last));
     sv.jbc.code[pc0] = 160 as u8; assert!(!jvm_scan(&sv, last));
+    // J5: every opcode the VM does not implement yet (J6b) must send the function to the tree-walker
+    let j5ops: Vec<i32> = vec![JOP_DELETE_VAR, JOP_GET_ITER, JOP_ITER_NEXT, JOP_ITER_CLOSE, JOP_ITER_CLOSE_THROW, JOP_FORIN_START, JOP_GET_ITER_ASYNC, JOP_ITER_CALL_NEXT, JOP_ITER_RESULT, JOP_ARRAY_SPREAD, JOP_OBJ_SPREAD, JOP_CALL_SPREAD, JOP_CALL_METHOD_SPREAD, JOP_NEW_SPREAD, JOP_INITIAL_YIELD, JOP_ITER_STEP, JOP_ITER_REST, JOP_TO_STRING, JOP_TEMPLATE_OBJ, JOP_TO_PROPKEY, JOP_ROT3, JOP_REQUIRE_OBJ, JOP_OBJ_REST, JOP_AWAIT, JOP_YIELD, JOP_YIELD_STAR, JOP_PUSH_THIS_CHK, JOP_DEFINE_CLASS, JOP_DEFINE_CLASS_BASE, JOP_DEFINE_METHOD, JOP_DEFINE_FIELD_DECL, JOP_CALL_STATIC_BLOCK, JOP_SUPER_CALL, JOP_SUPER_CALL_SPREAD, JOP_GET_SUPER_FIELD, JOP_GET_SUPER_ELEM, JOP_PUT_SUPER_FIELD, JOP_PUT_SUPER_ELEM, JOP_DYN_IMPORT, JOP_IMPORT_MODULE, JOP_IMPORT_META, JOP_DECL_VAR_DVAR, JOP_DECL_LEX_DVAR, JOP_DVAR_SCOPE_ENTER, JOP_DVAR_SCOPE_EXIT, JOP_WITH_ENTER, JOP_WITH_EXIT, JOP_CALL_EVAL, JOP_EXPORT_NAME, JOP_DECL_CONST_DVAR, JOP_DVAR_SCOPE_TO, JOP_DVAR_SCOPE_COPY, JOP_GET_DVAR, JOP_PUT_DVAR, JOP_GET_DVAR_UNDEF, JOP_INIT_DVAR];
+    let mut ji = 0;
+    while ji < j5ops.len() { sv.jbc.code[pc0] = j5ops[ji] as u8; assert!(!jvm_scan(&sv, last), "VM whitelist lets J5 opcode {} through", j5ops[ji]); ji += 1; }
     sv.jbc.code[pc0] = keep; assert!(jvm_scan(&sv, last));
     assert_eq!(jst_run_bc(&s, &e, false), s.len() as i32);
     assert_eq!(jst_run_bc(&s, &e, true), s.len() as i32);
