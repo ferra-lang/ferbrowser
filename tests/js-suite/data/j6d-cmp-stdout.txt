@@ -1,0 +1,1249 @@
+r1 empty_loop j0 800
+r1 empty_loop j2 1000
+r1 empty_loop tree 500
+r1 empty_loop bc 90
+r1 empty_loop j6c 50
+r1 empty_down_loop j0 800
+r1 empty_down_loop j2 1000
+r1 empty_down_loop tree 800
+r1 empty_down_loop bc 85
+r1 empty_down_loop j6c 50
+r1 empty_down_loop2 j0 700
+r1 empty_down_loop2 j2 500
+r1 empty_down_loop2 tree 500
+r1 empty_down_loop2 bc 200
+r1 empty_down_loop2 j6c 200
+r1 empty_do_loop j0 500
+r1 empty_do_loop j2 500
+r1 empty_do_loop tree 500
+r1 empty_do_loop bc 200
+r1 empty_do_loop j6c 200
+r1 date_now j0 2000
+r1 date_now j2 1000
+r1 date_now tree 1000
+r1 date_now bc 500
+r1 date_now j6c 500
+r1 date_parse j0 
+r1 date_parse j2 
+r1 date_parse tree 
+r1 date_parse bc 
+r1 date_parse j6c 
+r1 prop_read j0 1000
+r1 prop_read j2 1000
+r1 prop_read tree 1250
+r1 prop_read bc 125
+r1 prop_read j6c 125
+r1 prop_write j0 500
+r1 prop_write j2 500
+r1 prop_write tree 500
+r1 prop_write bc 125
+r1 prop_write j6c 200
+r1 prop_update j0 850
+r1 prop_update j2 1000
+r1 prop_update tree 1000
+r1 prop_update bc 250
+r1 prop_update j6c 250
+r1 prop_create j0 10000
+r1 prop_create j2 20000
+r1 prop_create tree 20000
+r1 prop_create bc 20000
+r1 prop_create j6c 20000
+r1 prop_clone j0 500
+r1 prop_clone j2 1000
+r1 prop_clone tree 900
+r1 prop_clone bc 750
+r1 prop_clone j6c 750
+r1 prop_delete j0 20000
+r1 prop_delete j2 20000
+r1 prop_delete tree 20000
+r1 prop_delete bc 20000
+r1 prop_delete j6c 20000
+r1 array_read j0 40000
+r1 array_read j2 1000
+r1 array_read tree 1000
+r1 array_read bc 100
+r1 array_read j6c 100
+r1 array_write j0 40000
+r1 array_write j2 500
+r1 array_write tree 500
+r1 array_write bc 100
+r1 array_write j6c 150
+r1 array_update j0 40000
+r1 array_update j2 500
+r1 array_update tree 900
+r1 array_update bc 200
+r1 array_update j6c 200
+r1 array_prop_create j0 46000
+r1 array_prop_create j2 1500
+r1 array_prop_create tree 1000
+r1 array_prop_create bc 400
+r1 array_prop_create j6c 200
+r1 array_slice j0 61000
+r1 array_slice j2 140
+r1 array_slice tree 130
+r1 array_slice bc 100
+r1 array_slice j6c 100
+r1 array_length_read j0 1000
+r1 array_length_read j2 1250
+r1 array_length_read tree 1250
+r1 array_length_read bc 125
+r1 array_length_read j6c 125
+r1 array_length_decr j0 291000
+r1 array_length_decr j2 2000
+r1 array_length_decr tree 1700
+r1 array_length_decr bc 800
+r1 array_length_decr j6c 500
+r1 array_hole_length_decr j0 28000
+r1 array_hole_length_decr j2 1700
+r1 array_hole_length_decr tree 2000
+r1 array_hole_length_decr bc 800
+r1 array_hole_length_decr j6c 700
+r1 array_push j0 6000
+r1 array_push j2 1000
+r1 array_push tree 1000
+r1 array_push bc 400
+r1 array_push j6c 800
+r1 array_pop j0 54000
+r1 array_pop j2 2600
+r1 array_pop tree 2800
+r1 array_pop bc 700
+r1 array_pop j6c 800
+r1 typed_array_read j0 40000
+r1 typed_array_read j2 30000
+r1 typed_array_read tree 40000
+r1 typed_array_read bc 40000
+r1 typed_array_read j6c 40000
+r1 typed_array_write j0 40000
+r1 typed_array_write j2 40000
+r1 typed_array_write tree 40000
+r1 typed_array_write bc 40000
+r1 typed_array_write j6c 40000
+r1 arguments_read j0 100000
+r1 arguments_read j2 5000
+r1 arguments_read tree 5000
+r1 arguments_read bc 2500
+r1 arguments_read j6c 2500
+r1 arguments_strict_read j0 100000
+r1 arguments_strict_read j2 5000
+r1 arguments_strict_read tree 8750
+r1 arguments_strict_read bc 2500
+r1 arguments_strict_read j6c 2500
+r1 global_read j0 1250
+r1 global_read j2 1250
+r1 global_read tree 1000
+r1 global_read bc 100
+r1 global_read j6c 100
+r1 prop_read_big j0 2500
+r1 prop_read_big j2 1000
+r1 prop_read_big tree 1250
+r1 prop_read_big bc 125
+r1 prop_read_big j6c 125
+r1 global_read_big j0 5000
+r1 global_read_big j2 1250
+r1 global_read_big tree 1000
+r1 global_read_big bc 100
+r1 global_read_big j6c 150
+r1 prop_create_big j0 47000
+r1 prop_create_big j2 43000
+r1 prop_create_big tree 46000
+r1 prop_create_big bc 46000
+r1 prop_create_big j6c 48000
+r1 global_write j0 1000
+r1 global_write j2 500
+r1 global_write tree 500
+r1 global_write bc 125
+r1 global_write j6c 125
+r1 global_write_strict j0 1250
+r1 global_write_strict j2 500
+r1 global_write_strict tree 500
+r1 global_write_strict bc 125
+r1 global_write_strict j6c 125
+r1 local_destruct j0 2500
+r1 local_destruct j2 2500
+r1 local_destruct tree 2500
+r1 local_destruct bc 2083.33
+r1 local_destruct j6c 1666.67
+r1 global_destruct j0 3750
+r1 global_destruct j2 3750
+r1 global_destruct tree 3750
+r1 global_destruct bc 3125
+r1 global_destruct j6c 3000
+r1 global_destruct_strict j0 3750
+r1 global_destruct_strict j2 3500
+r1 global_destruct_strict tree 3750
+r1 global_destruct_strict bc 3000
+r1 global_destruct_strict j6c 2500
+r1 global_func_call j0 4500
+r1 global_func_call j2 5000
+r1 global_func_call tree 5000
+r1 global_func_call bc 500
+r1 global_func_call j6c 500
+r1 func_call j0 4500
+r1 func_call j2 5000
+r1 func_call tree 5000
+r1 func_call bc 500
+r1 func_call j6c 500
+r1 func_closure_call j0 4000
+r1 func_closure_call j2 5000
+r1 func_closure_call tree 5000
+r1 func_closure_call bc 750
+r1 func_closure_call j6c 500
+r1 int_arith j0 1500
+r1 int_arith j2 2200
+r1 int_arith tree 2000
+r1 int_arith bc 200
+r1 int_arith j6c 200
+r1 float_arith j0 2000
+r1 float_arith j2 3000
+r1 float_arith tree 3000
+r1 float_arith bc 200
+r1 float_arith j6c 200
+r1 map_set_string j0 137000
+r1 map_set_string j2 126000
+r1 map_set_string tree 133000
+r1 map_set_string bc 126000
+r1 map_set_string j6c 124000
+r1 map_set_int j0 31000
+r1 map_set_int j2 32000
+r1 map_set_int tree 32000
+r1 map_set_int bc 29000
+r1 map_set_int j6c 29000
+r1 map_set_bigint j0 122000
+r1 map_set_bigint j2 121000
+r1 map_set_bigint tree 124000
+r1 map_set_bigint bc 117000
+r1 map_set_bigint j6c 124000
+r1 map_delete j0 116000
+r1 map_delete j2 113000
+r1 map_delete tree 112000
+r1 map_delete bc 108000
+r1 map_delete j6c 133000
+r1 weak_map_set j0 75000
+r1 weak_map_set j2 21000
+r1 weak_map_set tree 21000
+r1 weak_map_set bc 18000
+r1 weak_map_set j6c 17000
+r1 weak_map_delete j0 119000
+r1 weak_map_delete j2 23000
+r1 weak_map_delete tree 23000
+r1 weak_map_delete bc 18000
+r1 weak_map_delete j6c 17000
+r1 array_for j0 55000
+r1 array_for j2 2000
+r1 array_for tree 2000
+r1 array_for bc 200
+r1 array_for j6c 200
+r1 array_for_in j0 5500
+r1 array_for_in j2 4000
+r1 array_for_in tree 2000
+r1 array_for_in bc 2000
+r1 array_for_in j6c 2000
+r1 array_for_of j0 12000
+r1 array_for_of j2 5000
+r1 array_for_of tree 5000
+r1 array_for_of bc 2800
+r1 array_for_of j6c 3000
+r1 math_min j0 2000
+r1 math_min j2 2000
+r1 math_min tree 2000
+r1 math_min bc 500
+r1 math_min j6c 500
+r1 regexp_ascii j0 38000
+r1 regexp_ascii j2 41000
+r1 regexp_ascii tree 44000
+r1 regexp_ascii bc 39000
+r1 regexp_ascii j6c 37000
+r1 regexp_utf16 j0 38000
+r1 regexp_utf16 j2 38000
+r1 regexp_utf16 tree 38000
+r1 regexp_utf16 bc 36000
+r1 regexp_utf16 j6c 38000
+r1 regexp_replace j0 95000
+r1 regexp_replace j2 77000
+r1 regexp_replace tree 78000
+r1 regexp_replace bc 78000
+r1 regexp_replace j6c 83000
+r1 string_length j0 1000
+r1 string_length j2 1000
+r1 string_length tree 1250
+r1 string_length bc 125
+r1 string_length j6c 125
+r1 string_build1 j0 28000
+r1 string_build1 j2 27000
+r1 string_build1 tree 30000
+r1 string_build1 bc 35000
+r1 string_build1 j6c 27000
+r1 string_build1x j0 27000
+r1 string_build1x j2 28000
+r1 string_build1x tree 28000
+r1 string_build1x bc 26000
+r1 string_build1x j6c 26000
+r1 string_build2c j0 54000
+r1 string_build2c j2 53000
+r1 string_build2c tree 55000
+r1 string_build2c bc 52000
+r1 string_build2c j6c 52000
+r1 string_build2 j0 28000
+r1 string_build2 j2 27000
+r1 string_build2 tree 28000
+r1 string_build2 bc 29000
+r1 string_build2 j6c 27000
+r1 string_build3 j0 28000
+r1 string_build3 j2 32000
+r1 string_build3 tree 28000
+r1 string_build3 bc 27000
+r1 string_build3 j6c 26000
+r1 string_build4 j0 29000
+r1 string_build4 j2 29000
+r1 string_build4 tree 28000
+r1 string_build4 bc 26000
+r1 string_build4 j6c 27000
+r1 string_build_large1 j0 
+r1 string_build_large1 j2 
+r1 string_build_large1 tree 
+r1 string_build_large1 bc 
+r1 string_build_large1 j6c 
+r1 string_build_large2 j0 
+r1 string_build_large2 j2 
+r1 string_build_large2 tree 
+r1 string_build_large2 bc 
+r1 string_build_large2 j6c 
+r1 string_concat j0 1200
+r1 string_concat j2 220000
+r1 string_concat tree 400
+r1 string_concat bc 400
+r1 string_concat j6c 440
+r1 string_array_join j0 1000
+r1 string_array_join j2 220000
+r1 string_array_join tree 200000
+r1 string_array_join bc 300
+r1 string_array_join j6c 300
+r1 string_template j0 200
+r1 string_template j2 1000
+r1 string_template tree 250
+r1 string_template bc 150
+r1 string_template j6c 1500
+r1 int_to_string j0 33333.33
+r1 int_to_string j2 33333.33
+r1 int_to_string tree 33333.33
+r1 int_to_string bc 33333.33
+r1 int_to_string j6c 33333.33
+r1 int_toString j0 33333.33
+r1 int_toString j2 33333.33
+r1 int_toString tree 33333.33
+r1 int_toString bc 33333.33
+r1 int_toString j6c 33333.33
+r1 float_to_string j0 33333.33
+r1 float_to_string j2 33333.33
+r1 float_to_string tree 33333.33
+r1 float_to_string bc 33333.33
+r1 float_to_string j6c 33333.33
+r1 float_toString j0 33333.33
+r1 float_toString j2 33333.33
+r1 float_toString tree 33333.33
+r1 float_toString bc 33333.33
+r1 float_toString j6c 33333.33
+r1 float_toFixed j0 3333.33
+r1 float_toFixed j2 6000
+r1 float_toFixed tree 5333.33
+r1 float_toFixed bc 4000
+r1 float_toFixed j6c 3333.33
+r1 float_toPrecision j0 4666.67
+r1 float_toPrecision j2 5000
+r1 float_toPrecision tree 5000
+r1 float_toPrecision bc 3333.33
+r1 float_toPrecision j6c 3333.33
+r1 float_toExponential j0 5000
+r1 float_toExponential j2 16666.67
+r1 float_toExponential tree 5000
+r1 float_toExponential bc 4666.67
+r1 float_toExponential j6c 3333.33
+r1 string_to_int j0 2000
+r1 string_to_int j2 2000
+r1 string_to_int tree 2000
+r1 string_to_int bc 1000
+r1 string_to_int j6c 1000
+r1 string_to_float j0 2000
+r1 string_to_float j2 2000
+r1 string_to_float tree 2000
+r1 string_to_float bc 1000
+r1 string_to_float j6c 600
+r1 bigint32_arith j0 
+r1 bigint32_arith j2 
+r1 bigint32_arith tree 
+r1 bigint32_arith bc 
+r1 bigint32_arith j6c 
+r1 bigint64_arith j0 
+r1 bigint64_arith j2 
+r1 bigint64_arith tree 
+r1 bigint64_arith bc 
+r1 bigint64_arith j6c 
+r1 bigint256_arith j0 
+r1 bigint256_arith j2 
+r1 bigint256_arith tree 
+r1 bigint256_arith bc 
+r1 bigint256_arith j6c 
+r1 sort_bench j0 
+r1 sort_bench j2 736
+r1 sort_bench tree 707
+r1 sort_bench bc 703
+r1 sort_bench j6c 713
+r2 empty_loop j0 800
+r2 empty_loop j2 1000
+r2 empty_loop tree 500
+r2 empty_loop bc 80
+r2 empty_loop j6c 100
+r2 empty_down_loop j0 500
+r2 empty_down_loop j2 800
+r2 empty_down_loop tree 900
+r2 empty_down_loop bc 80
+r2 empty_down_loop j6c 80
+r2 empty_down_loop2 j0 500
+r2 empty_down_loop2 j2 500
+r2 empty_down_loop2 tree 500
+r2 empty_down_loop2 bc 200
+r2 empty_down_loop2 j6c 200
+r2 empty_do_loop j0 500
+r2 empty_do_loop j2 500
+r2 empty_do_loop tree 500
+r2 empty_do_loop bc 200
+r2 empty_do_loop j6c 200
+r2 date_now j0 2000
+r2 date_now j2 1000
+r2 date_now tree 1000
+r2 date_now bc 500
+r2 date_now j6c 600
+r2 date_parse j0 
+r2 date_parse j2 
+r2 date_parse tree 
+r2 date_parse bc 
+r2 date_parse j6c 
+r2 prop_read j0 1000
+r2 prop_read j2 1250
+r2 prop_read tree 1000
+r2 prop_read bc 125
+r2 prop_read j6c 125
+r2 prop_write j0 500
+r2 prop_write j2 500
+r2 prop_write tree 500
+r2 prop_write bc 125
+r2 prop_write j6c 125
+r2 prop_update j0 750
+r2 prop_update j2 875
+r2 prop_update tree 500
+r2 prop_update bc 250
+r2 prop_update j6c 250
+r2 prop_create j0 20000
+r2 prop_create j2 100000
+r2 prop_create tree 20000
+r2 prop_create bc 20000
+r2 prop_create j6c 20000
+r2 prop_clone j0 600
+r2 prop_clone j2 750
+r2 prop_clone tree 750
+r2 prop_clone bc 750
+r2 prop_clone j6c 750
+r2 prop_delete j0 20000
+r2 prop_delete j2 20000
+r2 prop_delete tree 20000
+r2 prop_delete bc 20000
+r2 prop_delete j6c 20000
+r2 array_read j0 40000
+r2 array_read j2 1000
+r2 array_read tree 1000
+r2 array_read bc 100
+r2 array_read j6c 100
+r2 array_write j0 35000
+r2 array_write j2 500
+r2 array_write tree 500
+r2 array_write bc 100
+r2 array_write j6c 150
+r2 array_update j0 40000
+r2 array_update j2 800
+r2 array_update tree 800
+r2 array_update bc 200
+r2 array_update j6c 400
+r2 array_prop_create j0 46000
+r2 array_prop_create j2 1500
+r2 array_prop_create tree 1000
+r2 array_prop_create bc 300
+r2 array_prop_create j6c 300
+r2 array_slice j0 53000
+r2 array_slice j2 130
+r2 array_slice tree 130
+r2 array_slice bc 100
+r2 array_slice j6c 100
+r2 array_length_read j0 1000
+r2 array_length_read j2 1000
+r2 array_length_read tree 1000
+r2 array_length_read bc 125
+r2 array_length_read j6c 125
+r2 array_length_decr j0 296000
+r2 array_length_decr j2 1800
+r2 array_length_decr tree 1800
+r2 array_length_decr bc 800
+r2 array_length_decr j6c 500
+r2 array_hole_length_decr j0 26000
+r2 array_hole_length_decr j2 1800
+r2 array_hole_length_decr tree 2000
+r2 array_hole_length_decr bc 800
+r2 array_hole_length_decr j6c 750
+r2 array_push j0 6000
+r2 array_push j2 2000
+r2 array_push tree 2000
+r2 array_push bc 400
+r2 array_push j6c 800
+r2 array_pop j0 56000
+r2 array_pop j2 2600
+r2 array_pop tree 3000
+r2 array_pop bc 760
+r2 array_pop j6c 800
+r2 typed_array_read j0 40000
+r2 typed_array_read j2 40000
+r2 typed_array_read tree 40000
+r2 typed_array_read bc 40000
+r2 typed_array_read j6c 40000
+r2 typed_array_write j0 40000
+r2 typed_array_write j2 40000
+r2 typed_array_write tree 40000
+r2 typed_array_write bc 40000
+r2 typed_array_write j6c 40000
+r2 arguments_read j0 100000
+r2 arguments_read j2 5000
+r2 arguments_read tree 5000
+r2 arguments_read bc 2250
+r2 arguments_read j6c 2000
+r2 arguments_strict_read j0 100000
+r2 arguments_strict_read j2 5000
+r2 arguments_strict_read tree 5000
+r2 arguments_strict_read bc 2000
+r2 arguments_strict_read j6c 2500
+r2 global_read j0 1250
+r2 global_read j2 1000
+r2 global_read tree 1000
+r2 global_read bc 100
+r2 global_read j6c 150
+r2 prop_read_big j0 1250
+r2 prop_read_big j2 1250
+r2 prop_read_big tree 1250
+r2 prop_read_big bc 125
+r2 prop_read_big j6c 125
+r2 global_read_big j0 5000
+r2 global_read_big j2 1000
+r2 global_read_big tree 1000
+r2 global_read_big bc 100
+r2 global_read_big j6c 125
+r2 prop_create_big j0 45000
+r2 prop_create_big j2 45000
+r2 prop_create_big tree 44000
+r2 prop_create_big bc 49000
+r2 prop_create_big j6c 51000
+r2 global_write j0 1250
+r2 global_write j2 500
+r2 global_write tree 500
+r2 global_write bc 125
+r2 global_write j6c 125
+r2 global_write_strict j0 1000
+r2 global_write_strict j2 500
+r2 global_write_strict tree 500
+r2 global_write_strict bc 125
+r2 global_write_strict j6c 125
+r2 local_destruct j0 2500
+r2 local_destruct j2 2333.33
+r2 local_destruct tree 2500
+r2 local_destruct bc 2000
+r2 local_destruct j6c 2083.33
+r2 global_destruct j0 4375
+r2 global_destruct j2 3750
+r2 global_destruct tree 3750
+r2 global_destruct bc 3000
+r2 global_destruct j6c 3125
+r2 global_destruct_strict j0 3750
+r2 global_destruct_strict j2 3500
+r2 global_destruct_strict tree 3750
+r2 global_destruct_strict bc 3125
+r2 global_destruct_strict j6c 3125
+r2 global_func_call j0 5000
+r2 global_func_call j2 5000
+r2 global_func_call tree 5000
+r2 global_func_call bc 500
+r2 global_func_call j6c 500
+r2 func_call j0 5000
+r2 func_call j2 5000
+r2 func_call tree 5000
+r2 func_call bc 500
+r2 func_call j6c 500
+r2 func_closure_call j0 4000
+r2 func_closure_call j2 5000
+r2 func_closure_call tree 5000
+r2 func_closure_call bc 500
+r2 func_closure_call j6c 500
+r2 int_arith j0 2000
+r2 int_arith j2 2000
+r2 int_arith tree 2000
+r2 int_arith bc 200
+r2 int_arith j6c 200
+r2 float_arith j0 3000
+r2 float_arith j2 3000
+r2 float_arith tree 3000
+r2 float_arith bc 200
+r2 float_arith j6c 200
+r2 map_set_string j0 134000
+r2 map_set_string j2 127000
+r2 map_set_string tree 129000
+r2 map_set_string bc 127000
+r2 map_set_string j6c 124000
+r2 map_set_int j0 30000
+r2 map_set_int j2 32000
+r2 map_set_int tree 32000
+r2 map_set_int bc 28000
+r2 map_set_int j6c 28000
+r2 map_set_bigint j0 121000
+r2 map_set_bigint j2 122000
+r2 map_set_bigint tree 123000
+r2 map_set_bigint bc 117000
+r2 map_set_bigint j6c 122000
+r2 map_delete j0 113000
+r2 map_delete j2 113000
+r2 map_delete tree 111000
+r2 map_delete bc 109000
+r2 map_delete j6c 120000
+r2 weak_map_set j0 70000
+r2 weak_map_set j2 20000
+r2 weak_map_set tree 21000
+r2 weak_map_set bc 17000
+r2 weak_map_set j6c 17000
+r2 weak_map_delete j0 120000
+r2 weak_map_delete j2 22000
+r2 weak_map_delete tree 23000
+r2 weak_map_delete bc 17000
+r2 weak_map_delete j6c 17000
+r2 array_for j0 65000
+r2 array_for j2 2000
+r2 array_for tree 2000
+r2 array_for bc 200
+r2 array_for j6c 200
+r2 array_for_in j0 6000
+r2 array_for_in j2 4000
+r2 array_for_in tree 3500
+r2 array_for_in bc 2000
+r2 array_for_in j6c 1000
+r2 array_for_of j0 12000
+r2 array_for_of j2 10000
+r2 array_for_of tree 5000
+r2 array_for_of bc 2800
+r2 array_for_of j6c 3000
+r2 math_min j0 2000
+r2 math_min j2 2000
+r2 math_min tree 2000
+r2 math_min bc 500
+r2 math_min j6c 500
+r2 regexp_ascii j0 38000
+r2 regexp_ascii j2 40000
+r2 regexp_ascii tree 41000
+r2 regexp_ascii bc 37000
+r2 regexp_ascii j6c 34000
+r2 regexp_utf16 j0 38000
+r2 regexp_utf16 j2 38000
+r2 regexp_utf16 tree 38000
+r2 regexp_utf16 bc 37000
+r2 regexp_utf16 j6c 37000
+r2 regexp_replace j0 86000
+r2 regexp_replace j2 75000
+r2 regexp_replace tree 80000
+r2 regexp_replace bc 78000
+r2 regexp_replace j6c 85000
+r2 string_length j0 1000
+r2 string_length j2 1000
+r2 string_length tree 1000
+r2 string_length bc 125
+r2 string_length j6c 125
+r2 string_build1 j0 28000
+r2 string_build1 j2 31000
+r2 string_build1 tree 30000
+r2 string_build1 bc 29000
+r2 string_build1 j6c 29000
+r2 string_build1x j0 29000
+r2 string_build1x j2 28000
+r2 string_build1x tree 27000
+r2 string_build1x bc 26000
+r2 string_build1x j6c 26000
+r2 string_build2c j0 54000
+r2 string_build2c j2 54000
+r2 string_build2c tree 54000
+r2 string_build2c bc 51000
+r2 string_build2c j6c 54000
+r2 string_build2 j0 28000
+r2 string_build2 j2 28000
+r2 string_build2 tree 29000
+r2 string_build2 bc 26000
+r2 string_build2 j6c 26000
+r2 string_build3 j0 28000
+r2 string_build3 j2 28000
+r2 string_build3 tree 28000
+r2 string_build3 bc 26000
+r2 string_build3 j6c 26000
+r2 string_build4 j0 28000
+r2 string_build4 j2 29000
+r2 string_build4 tree 29000
+r2 string_build4 bc 26000
+r2 string_build4 j6c 27000
+r2 string_build_large1 j0 
+r2 string_build_large1 j2 
+r2 string_build_large1 tree 
+r2 string_build_large1 bc 
+r2 string_build_large1 j6c 
+r2 string_build_large2 j0 
+r2 string_build_large2 j2 
+r2 string_build_large2 tree 
+r2 string_build_large2 bc 
+r2 string_build_large2 j6c 
+r2 string_concat j0 200000
+r2 string_concat j2 220000
+r2 string_concat tree 440
+r2 string_concat bc 400
+r2 string_concat j6c 400
+r2 string_array_join j0 1000
+r2 string_array_join j2 220000
+r2 string_array_join tree 400
+r2 string_array_join bc 340
+r2 string_array_join j6c 320
+r2 string_template j0 225
+r2 string_template j2 1000
+r2 string_template tree 250
+r2 string_template bc 150
+r2 string_template j6c 1500
+r2 int_to_string j0 33333.33
+r2 int_to_string j2 33333.33
+r2 int_to_string tree 33333.33
+r2 int_to_string bc 33333.33
+r2 int_to_string j6c 33333.33
+r2 int_toString j0 33333.33
+r2 int_toString j2 33333.33
+r2 int_toString tree 40000
+r2 int_toString bc 33333.33
+r2 int_toString j6c 33333.33
+r2 float_to_string j0 33333.33
+r2 float_to_string j2 33333.33
+r2 float_to_string tree 33333.33
+r2 float_to_string bc 33333.33
+r2 float_to_string j6c 33333.33
+r2 float_toString j0 33333.33
+r2 float_toString j2 33333.33
+r2 float_toString tree 33333.33
+r2 float_toString bc 33333.33
+r2 float_toString j6c 33333.33
+r2 float_toFixed j0 4666.67
+r2 float_toFixed j2 5333.33
+r2 float_toFixed tree 5333.33
+r2 float_toFixed bc 4000
+r2 float_toFixed j6c 4000
+r2 float_toPrecision j0 4666.67
+r2 float_toPrecision j2 5000
+r2 float_toPrecision tree 5000
+r2 float_toPrecision bc 4000
+r2 float_toPrecision j6c 3333.33
+r2 float_toExponential j0 5000
+r2 float_toExponential j2 33333.33
+r2 float_toExponential tree 5000
+r2 float_toExponential bc 5000
+r2 float_toExponential j6c 3333.33
+r2 string_to_int j0 2000
+r2 string_to_int j2 2000
+r2 string_to_int tree 2000
+r2 string_to_int bc 1000
+r2 string_to_int j6c 1000
+r2 string_to_float j0 2000
+r2 string_to_float j2 2000
+r2 string_to_float tree 2000
+r2 string_to_float bc 1000
+r2 string_to_float j6c 1000
+r2 bigint32_arith j0 
+r2 bigint32_arith j2 
+r2 bigint32_arith tree 
+r2 bigint32_arith bc 
+r2 bigint32_arith j6c 
+r2 bigint64_arith j0 
+r2 bigint64_arith j2 
+r2 bigint64_arith tree 
+r2 bigint64_arith bc 
+r2 bigint64_arith j6c 
+r2 bigint256_arith j0 
+r2 bigint256_arith j2 
+r2 bigint256_arith tree 
+r2 bigint256_arith bc 
+r2 bigint256_arith j6c 
+r2 sort_bench j0 
+r2 sort_bench j2 712
+r2 sort_bench tree 709
+r2 sort_bench bc 696
+r2 sort_bench j6c 705
+r3 empty_loop j0 500
+r3 empty_loop j2 1000
+r3 empty_loop tree 1000
+r3 empty_loop bc 100
+r3 empty_loop j6c 100
+r3 empty_down_loop j0 500
+r3 empty_down_loop j2 500
+r3 empty_down_loop tree 900
+r3 empty_down_loop bc 50
+r3 empty_down_loop j6c 80
+r3 empty_down_loop2 j0 500
+r3 empty_down_loop2 j2 500
+r3 empty_down_loop2 tree 500
+r3 empty_down_loop2 bc 200
+r3 empty_down_loop2 j6c 200
+r3 empty_do_loop j0 500
+r3 empty_do_loop j2 500
+r3 empty_do_loop tree 500
+r3 empty_do_loop bc 200
+r3 empty_do_loop j6c 200
+r3 date_now j0 2000
+r3 date_now j2 1000
+r3 date_now tree 1000
+r3 date_now bc 500
+r3 date_now j6c 400
+r3 date_parse j0 
+r3 date_parse j2 
+r3 date_parse tree 
+r3 date_parse bc 
+r3 date_parse j6c 
+r3 prop_read j0 1000
+r3 prop_read j2 1000
+r3 prop_read tree 1250
+r3 prop_read bc 125
+r3 prop_read j6c 125
+r3 prop_write j0 750
+r3 prop_write j2 500
+r3 prop_write tree 500
+r3 prop_write bc 100
+r3 prop_write j6c 125
+r3 prop_update j0 950
+r3 prop_update j2 1000
+r3 prop_update tree 1000
+r3 prop_update bc 250
+r3 prop_update j6c 250
+r3 prop_create j0 20000
+r3 prop_create j2 20000
+r3 prop_create tree 20000
+r3 prop_create bc 20000
+r3 prop_create j6c 20000
+r3 prop_clone j0 500
+r3 prop_clone j2 750
+r3 prop_clone tree 750
+r3 prop_clone bc 750
+r3 prop_clone j6c 750
+r3 prop_delete j0 20000
+r3 prop_delete j2 20000
+r3 prop_delete tree 20000
+r3 prop_delete bc 20000
+r3 prop_delete j6c 20000
+r3 array_read j0 40000
+r3 array_read j2 1000
+r3 array_read tree 1000
+r3 array_read bc 100
+r3 array_read j6c 100
+r3 array_write j0 40000
+r3 array_write j2 500
+r3 array_write tree 500
+r3 array_write bc 100
+r3 array_write j6c 100
+r3 array_update j0 40000
+r3 array_update j2 800
+r3 array_update tree 500
+r3 array_update bc 200
+r3 array_update j6c 400
+r3 array_prop_create j0 44000
+r3 array_prop_create j2 1000
+r3 array_prop_create tree 1000
+r3 array_prop_create bc 400
+r3 array_prop_create j6c 200
+r3 array_slice j0 54000
+r3 array_slice j2 130
+r3 array_slice tree 130
+r3 array_slice bc 100
+r3 array_slice j6c 100
+r3 array_length_read j0 1000
+r3 array_length_read j2 1000
+r3 array_length_read tree 1250
+r3 array_length_read bc 125
+r3 array_length_read j6c 125
+r3 array_length_decr j0 292000
+r3 array_length_decr j2 1700
+r3 array_length_decr tree 1700
+r3 array_length_decr bc 750
+r3 array_length_decr j6c 500
+r3 array_hole_length_decr j0 26000
+r3 array_hole_length_decr j2 2000
+r3 array_hole_length_decr tree 2000
+r3 array_hole_length_decr bc 800
+r3 array_hole_length_decr j6c 700
+r3 array_push j0 6000
+r3 array_push j2 1600
+r3 array_push tree 1800
+r3 array_push bc 400
+r3 array_push j6c 400
+r3 array_pop j0 54000
+r3 array_pop j2 3000
+r3 array_pop tree 2800
+r3 array_pop bc 700
+r3 array_pop j6c 800
+r3 typed_array_read j0 40000
+r3 typed_array_read j2 40000
+r3 typed_array_read tree 40000
+r3 typed_array_read bc 40000
+r3 typed_array_read j6c 40000
+r3 typed_array_write j0 40000
+r3 typed_array_write j2 40000
+r3 typed_array_write tree 40000
+r3 typed_array_write bc 40000
+r3 typed_array_write j6c 40000
+r3 arguments_read j0 100000
+r3 arguments_read j2 7500
+r3 arguments_read tree 5000
+r3 arguments_read bc 2500
+r3 arguments_read j6c 2250
+r3 arguments_strict_read j0 100000
+r3 arguments_strict_read j2 5000
+r3 arguments_strict_read tree 5000
+r3 arguments_strict_read bc 2500
+r3 arguments_strict_read j6c 2500
+r3 global_read j0 1250
+r3 global_read j2 1000
+r3 global_read tree 1250
+r3 global_read bc 125
+r3 global_read j6c 125
+r3 prop_read_big j0 2500
+r3 prop_read_big j2 1250
+r3 prop_read_big tree 1250
+r3 prop_read_big bc 125
+r3 prop_read_big j6c 125
+r3 global_read_big j0 5000
+r3 global_read_big j2 1000
+r3 global_read_big tree 500
+r3 global_read_big bc 100
+r3 global_read_big j6c 112.5
+r3 prop_create_big j0 36000
+r3 prop_create_big j2 28000
+r3 prop_create_big tree 30000
+r3 prop_create_big bc 29000
+r3 prop_create_big j6c 27000
+r3 global_write j0 500
+r3 global_write j2 500
+r3 global_write tree 500
+r3 global_write bc 125
+r3 global_write j6c 125
+r3 global_write_strict j0 1000
+r3 global_write_strict j2 500
+r3 global_write_strict tree 500
+r3 global_write_strict bc 125
+r3 global_write_strict j6c 125
+r3 local_destruct j0 2500
+r3 local_destruct j2 2500
+r3 local_destruct tree 2500
+r3 local_destruct bc 2083.33
+r3 local_destruct j6c 2000
+r3 global_destruct j0 4250
+r3 global_destruct j2 12500
+r3 global_destruct tree 3750
+r3 global_destruct bc 3125
+r3 global_destruct j6c 3125
+r3 global_destruct_strict j0 3750
+r3 global_destruct_strict j2 3500
+r3 global_destruct_strict tree 3750
+r3 global_destruct_strict bc 3125
+r3 global_destruct_strict j6c 3750
+r3 global_func_call j0 5000
+r3 global_func_call j2 5000
+r3 global_func_call tree 5000
+r3 global_func_call bc 500
+r3 global_func_call j6c 500
+r3 func_call j0 5000
+r3 func_call j2 5000
+r3 func_call tree 5000
+r3 func_call bc 500
+r3 func_call j6c 500
+r3 func_closure_call j0 6000
+r3 func_closure_call j2 5000
+r3 func_closure_call tree 5000
+r3 func_closure_call bc 500
+r3 func_closure_call j6c 500
+r3 int_arith j0 1000
+r3 int_arith j2 1800
+r3 int_arith tree 1400
+r3 int_arith bc 100
+r3 int_arith j6c 100
+r3 float_arith j0 1800
+r3 float_arith j2 2000
+r3 float_arith tree 2000
+r3 float_arith bc 180
+r3 float_arith j6c 200
+r3 map_set_string j0 91000
+r3 map_set_string j2 83000
+r3 map_set_string tree 96000
+r3 map_set_string bc 88000
+r3 map_set_string j6c 85000
+r3 map_set_int j0 20000
+r3 map_set_int j2 20000
+r3 map_set_int tree 19000
+r3 map_set_int bc 18000
+r3 map_set_int j6c 18000
+r3 map_set_bigint j0 86000
+r3 map_set_bigint j2 82000
+r3 map_set_bigint tree 89000
+r3 map_set_bigint bc 82000
+r3 map_set_bigint j6c 81000
+r3 map_delete j0 91000
+r3 map_delete j2 80000
+r3 map_delete tree 93000
+r3 map_delete bc 82000
+r3 map_delete j6c 78000
+r3 weak_map_set j0 50000
+r3 weak_map_set j2 13000
+r3 weak_map_set tree 13000
+r3 weak_map_set bc 10000
+r3 weak_map_set j6c 11000
+r3 weak_map_delete j0 84000
+r3 weak_map_delete j2 13000
+r3 weak_map_delete tree 14000
+r3 weak_map_delete bc 11000
+r3 weak_map_delete j6c 11000
+r3 array_for j0 50000
+r3 array_for j2 1000
+r3 array_for tree 1000
+r3 array_for bc 100
+r3 array_for j6c 100
+r3 array_for_in j0 3600
+r3 array_for_in j2 2000
+r3 array_for_in tree 2000
+r3 array_for_in bc 600
+r3 array_for_in j6c 650
+r3 array_for_of j0 8000
+r3 array_for_of j2 2800
+r3 array_for_of tree 2800
+r3 array_for_of bc 2000
+r3 array_for_of j6c 2000
+r3 math_min j0 1000
+r3 math_min j2 1000
+r3 math_min tree 1000
+r3 math_min bc 400
+r3 math_min j6c 400
+r3 regexp_ascii j0 31000
+r3 regexp_ascii j2 30000
+r3 regexp_ascii tree 29000
+r3 regexp_ascii bc 29000
+r3 regexp_ascii j6c 30000
+r3 regexp_utf16 j0 32000
+r3 regexp_utf16 j2 30000
+r3 regexp_utf16 tree 30000
+r3 regexp_utf16 bc 30000
+r3 regexp_utf16 j6c 30000
+r3 regexp_replace j0 79000
+r3 regexp_replace j2 65000
+r3 regexp_replace tree 66000
+r3 regexp_replace bc 70000
+r3 regexp_replace j6c 68000
+r3 string_length j0 500
+r3 string_length j2 500
+r3 string_length tree 750
+r3 string_length bc 100
+r3 string_length j6c 100
+r3 string_build1 j0 20000
+r3 string_build1 j2 19000
+r3 string_build1 tree 20000
+r3 string_build1 bc 19000
+r3 string_build1 j6c 19000
+r3 string_build1x j0 19000
+r3 string_build1x j2 20000
+r3 string_build1x tree 19000
+r3 string_build1x bc 19000
+r3 string_build1x j6c 19000
+r3 string_build2c j0 38000
+r3 string_build2c j2 46000
+r3 string_build2c tree 39000
+r3 string_build2c bc 37000
+r3 string_build2c j6c 37000
+r3 string_build2 j0 19000
+r3 string_build2 j2 20000
+r3 string_build2 tree 19000
+r3 string_build2 bc 18000
+r3 string_build2 j6c 19000
+r3 string_build3 j0 19000
+r3 string_build3 j2 19000
+r3 string_build3 tree 19000
+r3 string_build3 bc 18000
+r3 string_build3 j6c 18000
+r3 string_build4 j0 20000
+r3 string_build4 j2 22000
+r3 string_build4 tree 20000
+r3 string_build4 bc 18000
+r3 string_build4 j6c 18000
+r3 string_build_large1 j0 
+r3 string_build_large1 j2 
+r3 string_build_large1 tree 
+r3 string_build_large1 bc 
+r3 string_build_large1 j6c 
+r3 string_build_large2 j0 
+r3 string_build_large2 j2 
+r3 string_build_large2 tree 
+r3 string_build_large2 bc 
+r3 string_build_large2 j6c 
+r3 string_concat j0 1000
+r3 string_concat j2 320
+r3 string_concat tree 280
+r3 string_concat bc 280
+r3 string_concat j6c 300
+r3 string_array_join j0 680
+r3 string_array_join j2 240
+r3 string_array_join tree 280
+r3 string_array_join bc 240
+r3 string_array_join j6c 240
+r3 string_template j0 150
+r3 string_template j2 150
+r3 string_template tree 150
+r3 string_template bc 100
+r3 string_template j6c 1000
+r3 int_to_string j0 16666.67
+r3 int_to_string j2 16666.67
+r3 int_to_string tree 16666.67
+r3 int_to_string bc 16666.67
+r3 int_to_string j6c 16666.67
+r3 int_toString j0 16666.67
+r3 int_toString j2 16666.67
+r3 int_toString tree 16666.67
+r3 int_toString bc 16666.67
+r3 int_toString j6c 30000
+r3 float_to_string j0 16666.67
+r3 float_to_string j2 16666.67
+r3 float_to_string tree 16666.67
+r3 float_to_string bc 16666.67
+r3 float_to_string j6c 16666.67
+r3 float_toString j0 16666.67
+r3 float_toString j2 16666.67
+r3 float_toString tree 16666.67
+r3 float_toString bc 16666.67
+r3 float_toString j6c 16666.67
+r3 float_toFixed j0 4000
+r3 float_toFixed j2 3333.33
+r3 float_toFixed tree 2666.67
+r3 float_toFixed bc 2666.67
+r3 float_toFixed j6c 2666.67
+r3 float_toPrecision j0 1666.67
+r3 float_toPrecision j2 3333.33
+r3 float_toPrecision tree 2666.67
+r3 float_toPrecision bc 2666.67
+r3 float_toPrecision j6c 1666.67
+r3 float_toExponential j0 3333.33
+r3 float_toExponential j2 3333.33
+r3 float_toExponential tree 3333.33
+r3 float_toExponential bc 3333.33
+r3 float_toExponential j6c 3333.33
+r3 string_to_int j0 1000
+r3 string_to_int j2 2000
+r3 string_to_int tree 1800
+r3 string_to_int bc 350
+r3 string_to_int j6c 350
+r3 string_to_float j0 1000
+r3 string_to_float j2 1000
+r3 string_to_float tree 1000
+r3 string_to_float bc 350
+r3 string_to_float j6c 300
+r3 bigint32_arith j0 
+r3 bigint32_arith j2 
+r3 bigint32_arith tree 
+r3 bigint32_arith bc 
+r3 bigint32_arith j6c 
+r3 bigint64_arith j0 
+r3 bigint64_arith j2 
+r3 bigint64_arith tree 
+r3 bigint64_arith bc 
+r3 bigint64_arith j6c 
+r3 bigint256_arith j0 
+r3 bigint256_arith j2 
+r3 bigint256_arith tree 
+r3 bigint256_arith bc 
+r3 bigint256_arith j6c 
+r3 sort_bench j0 55547
+r3 sort_bench j2 494
+r3 sort_bench tree 518
+r3 sort_bench bc 499
+r3 sort_bench j6c 481
+name j0 j2 tree bc j6c
+empty_loop 800 1000 500 90 100
+empty_down_loop 500 800 900 80 80
+empty_down_loop2 500 500 500 200 200
+empty_do_loop 500 500 500 200 200
+date_now 2000 1000 1000 500 500
+date_parse     
+prop_read 1000 1000 1250 125 125
+prop_write 500 500 500 125 125
+prop_update 850 1000 1000 250 250
+prop_create 20000 20000 20000 20000 20000
+prop_clone 500 750 750 750 750
+prop_delete 20000 20000 20000 20000 20000
+array_read 40000 1000 1000 100 100
+array_write 40000 500 500 100 150
+array_update 40000 800 800 200 400
+array_prop_create 46000 1500 1000 400 200
+array_slice 54000 130 130 100 100
+array_length_read 1000 1000 1250 125 125
+array_length_decr 292000 1800 1700 800 500
+array_hole_length_decr 26000 1800 2000 800 700
+array_push 6000 1600 1800 400 800
+array_pop 54000 2600 2800 700 800
+typed_array_read 40000 40000 40000 40000 40000
+typed_array_write 40000 40000 40000 40000 40000
+arguments_read 100000 5000 5000 2500 2250
+arguments_strict_read 100000 5000 5000 2500 2500
+global_read 1250 1000 1000 100 125
+prop_read_big 2500 1250 1250 125 125
+global_read_big 5000 1000 1000 100 125
+prop_create_big 45000 43000 44000 46000 48000
+global_write 1000 500 500 125 125
+global_write_strict 1000 500 500 125 125
+local_destruct 2500 2500 2500 2083.33 2000
+global_destruct 4250 3750 3750 3125 3125
+global_destruct_strict 3750 3500 3750 3125 3125
+global_func_call 5000 5000 5000 500 500
+func_call 5000 5000 5000 500 500
+func_closure_call 4000 5000 5000 500 500
+int_arith 1500 2000 2000 200 200
+float_arith 2000 3000 3000 200 200
+map_set_string 134000 126000 129000 126000 124000
+map_set_int 30000 32000 32000 28000 28000
+map_set_bigint 121000 121000 123000 117000 122000
+map_delete 113000 113000 111000 108000 120000
+weak_map_set 70000 20000 21000 17000 17000
+weak_map_delete 119000 22000 23000 17000 17000
+array_for 55000 2000 2000 200 200
+array_for_in 5500 4000 2000 2000 1000
+array_for_of 12000 5000 5000 2800 3000
+math_min 2000 2000 2000 500 500
+regexp_ascii 38000 40000 41000 37000 34000
+regexp_utf16 38000 38000 38000 36000 37000
+regexp_replace 86000 75000 78000 78000 83000
+string_length 1000 1000 1000 125 125
+string_build1 28000 27000 30000 29000 27000
+string_build1x 27000 28000 27000 26000 26000
+string_build2c 54000 53000 54000 51000 52000
+string_build2 28000 27000 28000 26000 26000
+string_build3 28000 28000 28000 26000 26000
+string_build4 28000 29000 28000 26000 27000
+string_build_large1     
+string_build_large2     
+string_concat 1200 220000 400 400 400
+string_array_join 1000 220000 400 300 300
+string_template 200 1000 250 150 1500
+int_to_string 33333.33 33333.33 33333.33 33333.33 33333.33
+int_toString 33333.33 33333.33 33333.33 33333.33 33333.33
+float_to_string 33333.33 33333.33 33333.33 33333.33 33333.33
+float_toString 33333.33 33333.33 33333.33 33333.33 33333.33
+float_toFixed 4000 5333.33 5333.33 4000 3333.33
+float_toPrecision 4666.67 5000 5000 3333.33 3333.33
+float_toExponential 5000 16666.67 5000 4666.67 3333.33
+string_to_int 2000 2000 2000 1000 1000
+string_to_float 2000 2000 2000 1000 600
+bigint32_arith     
+bigint64_arith     
+bigint256_arith     
+sort_bench 55547 712 707 696 705

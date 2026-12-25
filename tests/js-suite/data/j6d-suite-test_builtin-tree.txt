@@ -1,0 +1,27 @@
+jsrun suite FAIL test_function() ms=13 error=Error: assertion failed: got string:|function () { [native code] }|, expected string:|function () {
+    [native code]
+}|
+jsrun suite PASS test_enum() ms=4
+jsrun suite FAIL test_array() ms=7 error=Error: assertion failed: got boolean:|false|, expected boolean:|true|
+jsrun suite FAIL test_string() ms=8 error=Error: assertion failed: got number:|1|, expected number:|2| (unicode)
+jsrun suite FAIL test_math() ms=6 error=Error: assertion failed: got number:|0|, expected number:|1|
+jsrun suite FAIL test_number() ms=5 error=Error: assertion failed: got string:|0.bbbbbbbbbbbbbb9876b5627276|, expected string:|0.bbbbbbbbbbbbbba|
+jsrun suite FAIL test_eval() ms=5 error=Error: assertion failed: got string:|number|, expected string:|undefined|
+jsrun suite FAIL test_typed_array() ms=2 error=ReferenceError: Float16Array is not defined
+jsrun suite FAIL test_json() ms=2 error=Error: unexpected line or column number. error=Invalid JSON escape.got |SyntaxError: Invalid JSON escape|, expected |:2:5|
+jsrun suite FAIL test_date() ms=3 error=Error: assertion failed: got boolean:|false|, expected boolean:|true|
+jsrun suite FAIL test_regexp() ms=4 error=TypeError: Cannot read properties of null (reading '0')
+jsrun suite PASS test_symbol() ms=3
+jsrun suite FAIL test_map() ms=18 error=TypeError: BigInt operator is not supported
+jsrun suite FAIL test_weak_map() ms=3 error=ReferenceError: std is not defined
+jsrun suite FAIL test_weak_map_cycles() ms=2 error=ReferenceError: std is not defined
+jsrun suite FAIL test_weak_ref() ms=3 error=ReferenceError: WeakRef is not defined
+jsrun suite FAIL test_finalization_registry() ms=2 error=ReferenceError: FinalizationRegistry is not defined
+jsrun suite FAIL test_generator() ms=3 error=TypeError: Generators are not supported in Stage 5a (no stack suspension)
+jsrun suite FAIL test_rope() ms=522632 error=Error: assertion failed: got number:|65533|, expected number:|55296|
+jsrun suite FAIL test_line_column_numbers() ms=3 error=Error: unexpected line or column number. error=Expected ';' (line 2).got |SyntaxError: Expected ';' (line 2|, expected |:2:6|
+jsrun suite C:/Users/Nitro V 15/Desktop/Source/browser-refs/quickjs/tests/test_builtin.js 2/20 ms=525170
+
+real	8m45.278s
+user	0m0.015s
+sys	0m0.016s

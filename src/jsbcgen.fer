@@ -105,7 +105,7 @@ fn jg_opname(g: &mut JbcGen, op: i32, name: i32) {
 // Name inference (tree-walker js_name_infer): an anonymous function literal bound to an identifier takes its name.
 // ponytail: only function literals; the tree-walker also names any other unnamed function value (e.g. `var f = g` with g anonymous).
 fn jg_name_infer(g: &mut JbcGen, vm: &JsVm, v: i32, name: i32) {
-    if v >= 0 && name >= 0 && vm.a_kind[v] == JS_A_FUNC { jg_opname(&mut *g, JOP_SET_FN_NAME, name); }
+    if v >= 0 && name >= 0 && (vm.a_kind[v] == JS_A_FUNC || (vm.a_kind[v] == JS_A_CLASS && vm.a_str[v] < 0)) { jg_opname(&mut *g, JOP_SET_FN_NAME, name); }
 }
 
 // ---- identifiers -----------------------------------------------------------------------
@@ -216,7 +216,8 @@ fn jg_is_update(op: i32) -> bool {
 fn jg_member_ok(g: &mut JbcGen, vm: &JsVm, n: i32) -> bool {
     let fl = vm.a_flags[n];
     if (fl & 4) != 0 { jg_fail(&mut *g, JG_SUPER_MEMBER, n); return false; }
-    // private (#x): get_field/put_field with the name "#x"; the VM resolves the own property "#Class.x" by suffix (js_member_name)
+    // private (#x): the VM has no suffix lookup of "#Class.x" (js_member_name); the function stays in the tree-walker
+    if (fl & 8) != 0 { jg_fail(&mut *g, JG_PRIVATE_MEMBER, n); return false; }
     if (fl & 2) != 0 { jg_fail(&mut *g, JG_OPTIONAL, n); return false; }
     return true;
 }
@@ -684,6 +685,7 @@ pub fn jg_expr(g: &mut JbcGen, vm: &JsVm, n: i32) {
     } else if kind == JS_A_CLASS {
         jg_class(&mut *g, vm, n);
     } else if kind == JS_A_SUPER_CALL {
+        if (vm.jbc.fs_flags[g.fs] & JBC_FS_ARROW) != 0 { jg_fail(&mut *g, JS_A_SUPER_CALL, n); return; }      // J6d: super() inside an arrow stays in the tree-walker
         if jg_has_spread(vm, vm.a_a[n]) { jg_args_array(&mut *g, vm, vm.a_a[n]); jg_op(&mut *g, JOP_SUPER_CALL_SPREAD); return; }
         let argc = jg_args(&mut *g, vm, vm.a_a[n]);
         if argc >= 0 { jg_op16(&mut *g, JOP_SUPER_CALL, argc); }
@@ -1615,19 +1617,20 @@ pub fn jbc_ops_of(vm: &JsVm, name: &str, k: i32) -> String {
 }
 
 // ---- J5: template, spread, optional chain, destructuring, for-in/of -------------------------------
-// `${a}b` : to_string/add chain. ponytail: the empty template `` falls back (no interned "" id here); add when the VM exposes one.
+// `${a}b` : to_string per substitution, then one template_cat n (J6d; was a to_string/add chain). ponytail: the empty template `` falls back (no interned "" id here); add when the VM exposes one.
 fn jg_template(g: &mut JbcGen, vm: &JsVm, n: i32) {
     let mut part = vm.a_a[n];
     if part < 0 { jg_fail(&mut *g, JS_A_TEMPLATE, n); return; }
-    let mut first = true;
+    let mut cnt = 0;
     while part >= 0 {
         if g.fail != 0 { return; }
         if (vm.a_flags[part] & 1) != 0 { jg_expr(&mut *g, vm, vm.a_a[part]); jg_op(&mut *g, JOP_TO_STRING); }
         else { let k = jg_const_str(&mut *g, vm.a_str[part]); jg_op32(&mut *g, JOP_PUSH_CONST, k); }
-        if !first { jg_op(&mut *g, JOP_ADD); }
-        first = false;
+        cnt += 1;
         part = vm.a_next[part];
     }
+    if cnt > 65535 { jg_fail(&mut *g, JS_A_TEMPLATE, n); return; }
+    if cnt > 1 { jg_op16(&mut *g, JOP_TEMPLATE_CAT, cnt); }
 }
 // tag on the stack (`fn`, or `this fn` when pair): template object, then the substitutions.
 fn jg_tagged_call(g: &mut JbcGen, vm: &JsVm, tpl: i32, pair: bool) {
@@ -1704,6 +1707,7 @@ fn jg_chain(g: &mut JbcGen, vm: &JsVm, n: i32) {
         let call_next = nxt >= 0 && (vm.a_kind[nxt] == JS_A_CALL || vm.a_kind[nxt] == JS_A_TAGGED);
         if sk == JS_A_MEMBER {
             if (fl & 4) != 0 { jg_fail(&mut *g, JG_SUPER_MEMBER, seg); return; }   // super member that is not first in the chain
+            if (fl & 8) != 0 { jg_fail(&mut *g, JG_PRIVATE_MEMBER, seg); return; }
             if (fl & 2) != 0 { jg_chain_check(&mut *g, lend, false); }
             if jg_computed(vm, seg) {
                 jg_expr(&mut *g, vm, vm.a_b[seg]);

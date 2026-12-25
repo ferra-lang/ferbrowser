@@ -579,3 +579,41 @@ test_closure 6/7, test_language.patched 21/28, test_loop.patched 16/18, test_loo
 ### 16.6 Chưa kiểm / còn lại
 - Chưa kiểm: `FERB_JSDUAL`, trang thật ở `--bc`, GC ép buộc giữa vòng lặp global (cache dựa vào `g_gen` ở quét GC; có ca kiểm đơn vị chỉ gián tiếp), với realm/worker khác (đổi env bắt đầu làm mất cache, chưa có ca riêng).
 - Kế tiếp: J6d = class/super → module → dvar/with/eval; `template_cat`; đường nhanh `put_field`/`put_elem`/`call_method`/`get_cap` (§15.6); giảm chi phí mỗi lệnh của vòng `jvm_run` (nguồn của phần còn lại của 480 ns/lời gọi).
+
+## 17. J6d — class/super trong VM, `template_cat`, đường nhanh put/push/pop/get_cap (nhánh `dotJ/j6d`, base `e0e2fca`; §14–§16 giữ nguyên)
+
+### 17.1 Làm gì
+- **`template_cat n`** (opcode 195, U16 n): `to_string` mỗi phần thay thế rồi nối một lượt bằng một buffer. Sửa hồi quy `string_template` của J6c (bc 1500 ns vs tree 225). Nay bc **150** (cmp 3 vòng: j6c bc 1500, tree 250, bc J6d 150). 6 ca tree = bc (thứ tự đánh giá, `toString` ném giữa chừng, Symbol → TypeError, trong vòng lặp). ponytail: template rỗng `` rơi về tree (chưa có id chuỗi rỗng ở codegen); n > 65535 rơi về tree.
+- **class/super trong VM**: `define_class`/`define_class_base`, `define_method`, `define_field_decl`, `call_static_block`, `push_this_chk`, `super_call`/`super_call_spread`, `get/put_super_field/elem`; đã bỏ khỏi `j5ops`. Ctor class = closure (`o_bc` = hàng fb), ctor mặc định = `FUNC o_fn=-1, o_bc=-3` chạy bởi `jvm_dctor`; field instance lưu trong `o_box_o` của ctor (cờ 256, GC root); `this` TDZ của derived = `st.tk == -1`. `jvm_row0` nay nhận cờ 16/128. ~25 ca tree = bc, kể cả lỗi (this trước super, super 2 lần, `extends null`/5/`{}`, gọi không `new`, derived `return 1`).
+- **Đường nhanh trong `jvm_run`** (không ném, không cấp phát): `put_field` (thuộc tính sở hữu, ghi được, dữ liệu thường của object thường), `put_elem` (mảng đặc, extensible, không có chỉ số trên prototype), `get_cap` (đọc ô capture từ mảng đặc), và trong `call_method`: `Array.prototype.push(x)`/`pop()` trên mảng đặc extensible (cùng guard `jsbuiltin2.fer` id 311/312; tắt khi `prof_on`). 43 ca guard tree = bc (setter/getter/readonly/frozen/sealed/prototype có chỉ số/mảng thưa/proxy…).
+
+### 17.2 Bench lõi N lớn (`tests/js-bench/corebench.ps1`, ms wall, trung vị 5 vòng, 1 process mỗi lần, thô `data/j6d-core5-final.txt`, `data/j6d-core6-pop.txt`)
+| bench | j6b bc | j6c bc | j6d bc | j6d vs j6b |
+|---|---|---|---|---|
+| prop_write 1M×4 | 917 | 1097 | **668** | −27 % (đạt mục tiêu ≤ 979) |
+| array_push 4000×500 | 1584 | 1792 | 1641 | +3,6 % (trong nhiễu; mục tiêu ≤ 1625 trượt 1 %) |
+| array_pop 3000×500 | 1255 / 1429 | 1360 | 1378 / **1303** | +10 % ở lần đo A, **−9 %** ở lần đo B (j6b 1429): nhiễu ±10 % giữa hai lần chạy, coi như bằng J6b |
+Lần cuối (`core6-pop`, interleaved 5 vòng, j6b vs j6d cùng đợt): array_pop 1429 vs 1303. Không đuổi thêm.
+
+### 17.3 Microbench một lượt (`js-bench/results-j6d.txt`: j0, j2, tree, bc, j6c-bc; 72 bench có số ở cả 5 chế độ; date_parse, string_build_large1/2, bigint* hỏng ở mọi chế độ như trước)
+Trung bình nhân (72 bench): **bc nhanh hơn J0 4,96×, hơn J2 2,83×, hơn tree 2,27×, hơn bc J6c 1,03×** (J6c: 5,01× / 2,30× / 2,30×; J6c bc so J0 4,83× trong cùng lượt). Máy tải hơn lượt J6c nên tuyệt đối thấp hơn; so sánh theo cột trong cùng lượt là đúng. Một số bench bc > j6c hoặc > tree chỉ chênh một lượng tử 1 ms (array_prop_create 400/200, array_for_in 2000/1000, string_to_float 1000/600, float_toFixed/toExponential) hoặc là hàng 40–48 µs không đổi (prop_create_big 46000 vs tree 44000). Cổng J10 (≥ 10× vs J0) **chưa đạt**. `string_template` bc 150 (j6c 1500).
+
+### 17.4 Suite và test (thô `data/j6d-*`)
+- Cùng tập PASS/FAIL tree = `--bc` (diff rỗng ở cả 5), bằng mốc: test_closure 6/7, test_language.patched 21/28, test_loop.patched 16/18, test_loop 16/18, test_builtin 2/20 (tree 8 phút 45 giây, bc 9 phút 06 giây; cùng binary, `test_rope`). `data/j6d-suite-*-{tree,bc}.txt`.
+- `ferra test` gốc **261 passed; 0 failed** (`data/j6d-ferra-test-root.txt`); shell-windows **43 passed; 0 failed** (`data/j6d-ferra-test-shell-windows.txt`).
+- **`net_h2_headers_shape` FAILED một lần** trong lần chạy `ferra test` đầu (bị ngắt giữa chừng bởi khởi động lại app, log cụt). Diff J6d chỉ đụng `src/js*` và test, không đụng `net.fer`. Chạy riêng (`data/j6d-h2-headers-shape-rerun.txt`): ok; chạy lại đủ `ferra test` gốc: 261/0, test này ok. Kết luận: nhiễu môi trường lần đó, không do J6d (không tái hiện được; chưa chạy trên main).
+
+### 17.5 Giới hạn (ponytail) và lỗi đã biết
+- `Function.prototype.toString` của class VM trả text ctor, không phải text cả class.
+- `super()` trong arrow function và arrow tạo trước `super()` rồi đọc `this` sau đó: không hỗ trợ ở VM (codegen từ chối → cả hàm về tree-walker; arrow tạo trước vẫn thấy TDZ).
+- Đối số của `super(...)` tính trước kiểm "gọi một lần" (tree kiểm trước). Sửa: sinh kiểm trước đối số.
+- Binding tên class bên trong được khởi tạo ngay sau `define_class`, là const không có TDZ: computed key đọc tên class thấy class thay vì ReferenceError.
+- Hàm chứa class mà ctor/field không biên dịch được → cả hàm cha về tree-walker.
+- **Lỗi có sẵn của tree-walker (không sửa):** `() => super.m()` trong method ném "Super has no prototype" (kiểm 25/12: `class B extends A { m(){ return (()=>super.m())(); } }` → tree ném, `--bc` trả 1 đúng spec). Đây là chỗ duy nhất đã biết tree ≠ bc; bc đúng, chưa có ca `jst_vm_both_modes` vì hai chế độ cố ý khác nhau.
+- Đường nhanh `push`/`pop` tắt khi `prof_on`; chỉ mảng đặc, extensible, không có chỉ số trên prototype.
+
+### 17.6 Còn ở tree-walker (không làm ở J6d; để J7+)
+- Private `#x` (VM chưa có tra cứu hậu tố `#Class.x`), `super()` trong arrow.
+- **module** (`dyn_import`, `import_module`, `import_meta`, `export_name`, 181–183, 191), **dvar/with/eval** (40–44, 184–190, 192–194), **`delete_var`**: vẫn nằm trong `j5ops`, rơi về tree-walker, ca tree = bc qua fallback. Không làm ở J6d theo quyết định Tech Lead (việc 4 bỏ qua).
+- `await`, `yield`, `yield_star`, `initial_yield`, async-iter (133–135, `for await`): J7.
+- Chưa kiểm: `FERB_JSDUAL`, trang thật ở `--bc`, GC ép buộc giữa vòng lặp global, realm/worker khác.

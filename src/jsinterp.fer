@@ -968,6 +968,7 @@ pub fn js_call(vm: &mut JsVm, f: &JsVal, this_v: &JsVal, base: i32, argc: i32, n
         js_throw_range(&mut *vm, "Maximum call stack size exceeded");
         return js_undef();
     }
+    if vm.o_bc[f.o] == -3 { return jvm_dctor(&mut *vm, f.o, base, argc, new_target); }     // J6d: default constructor of a class made by the VM
     vm.call_depth += 1;
     let bcrow = if vm.use_bc { jvm_row(&mut *vm, f.o) } else { -1 };
     let r = if bcrow >= 0 { jvm_call(&mut *vm, f.o, this_v, base, argc, new_target) } else { js_call_user(&mut *vm, f.o, this_v, base, argc, new_target) };

@@ -181,5 +181,47 @@ function float_toExponential(n)
     return n * 3;
 }
 
-var tests = {empty_loop:empty_loop,func_call:func_call,prop_read:prop_read,array_read:array_read,global_read:global_read,func_closure_call:func_closure_call,prop_create:prop_create,typed_array_read:typed_array_read,string_template:string_template,int_arith:int_arith,float_toExponential:float_toExponential};
+function prop_write(n)
+{
+    var obj, j;
+    obj = {a: 1, b: 2, c:3, d:4 };
+    for(j = 0; j < n; j++) {
+        obj.a = j;
+        obj.b = j;
+        obj.c = j;
+        obj.d = j;
+    }
+    return n * 4;
+}
+
+function array_push(n)
+{
+    var tab, i, j, len;
+    len = 500;
+    for(j = 0; j < n; j++) {
+        tab = [];
+        for(i = 0; i < len; i++)
+            tab.push(i);
+    }
+    return len * n;
+}
+
+function array_pop(n)
+{
+    var tab, ref, i, j, len, sum;
+    len = 500;
+    ref = [];
+    for(i = 0; i < len; i++)
+        ref[i] = i;
+    for(j = 0; j < n; j++) {
+        tab = ref.slice();
+        sum = 0;
+        for(i = 0; i < len; i++)
+            sum += tab.pop();
+        global_res = sum;
+    }
+    return len * n;
+}
+
+var tests = {empty_loop:empty_loop,func_call:func_call,prop_read:prop_read,array_read:array_read,global_read:global_read,func_closure_call:func_closure_call,prop_create:prop_create,typed_array_read:typed_array_read,string_template:string_template,int_arith:int_arith,float_toExponential:float_toExponential,prop_write:prop_write,array_push:array_push,array_pop:array_pop};
 tests[scriptArgs[1]](+scriptArgs[2]);

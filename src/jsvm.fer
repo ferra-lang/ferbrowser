@@ -103,6 +103,8 @@ fn jvm_prep(vm: &mut JsVm, st: &mut JvmSt, fobj: i32, fb: i32, this_v: &JsVal, a
     if (fl & 32) != 0 {
         if (fl & 256) != 0 { t = JsVal { k: vm.o_box_k[fobj], n: vm.o_box_n[fobj], o: vm.o_box_o[fobj] }; }
         else { let oe = vm.o_env[fobj]; t = js_this(&mut *vm, oe); }
+    } else if nt >= 0 && (fl & 128) != 0 {
+        t = JsVal { k: -1, n: 0.0, o: -1 };      // J6d: derived constructor: `this` is in TDZ (k = -1) until super() returns
     } else if nt >= 0 && t.k != 5 {
         let pr = js_get(&mut *vm, nt, vm.nm_prototype);
         let proto = if pr.k == 5 { pr.o } else { vm.proto_object };
@@ -130,6 +132,7 @@ pub const JDX_ARITH: i32 = 224;     // 224 + (add,sub,mul,div) : get_loc a; get_
 pub const JDX_GETLOC: i32 = 230; pub const JDX_PUTLOC: i32 = 231; pub const JDX_PUSHI: i32 = 232; pub const JDX_GETARG: i32 = 233;
 pub const JDX_GOTO: i32 = 234; pub const JDX_IFF: i32 = 235; pub const JDX_IFT: i32 = 236;
 pub const JDX_GETFIELD: i32 = 237; pub const JDX_GETFIELD2: i32 = 238; pub const JDX_GETELEM: i32 = 239; pub const JDX_GETGVAR: i32 = 240;
+pub const JDX_PUTFIELD: i32 = 241; pub const JDX_PUTELEM: i32 = 242; pub const JDX_GETCAP: i32 = 243;   // J6d
 fn jvm_dx_cmp(op: i32) -> i32 { return op - JOP_LT; }   // LT, LTE, GT, GTE are 84..87
 fn jvm_dx_build(vm: &mut JsVm, fb: i32) {
     let cb = vm.jbc.fb_code_base[fb];
@@ -190,6 +193,9 @@ fn jvm_dx_build(vm: &mut JsVm, fb: i32) {
         else if op == JOP_GET_FIELD { id = JDX_GETFIELD; da = args[k]; }
         else if op == JOP_GET_FIELD2 { id = JDX_GETFIELD2; da = args[k]; }
         else if op == JOP_GET_ELEM { id = JDX_GETELEM; }
+        else if op == JOP_PUT_FIELD { id = JDX_PUTFIELD; da = args[k]; }
+        else if op == JOP_PUT_ELEM { id = JDX_PUTELEM; }
+        else if op == JOP_GET_CAP { id = JDX_GETCAP; da = args[k]; }
         else if op == JOP_GET_GVAR { id = JDX_GETGVAR; da = args[k]; }
         else if op == JOP_CALL { id = JOP_CALL; da = args[k]; }
         else if op == JOP_RET { id = JOP_RET; }
@@ -218,7 +224,27 @@ fn jvm_op_ok(op: i32) -> bool {
     if op >= JOP_ARRAY_SPREAD && op <= JOP_NEW_SPREAD { return true; }
     if op >= JOP_ITER_STEP && op <= JOP_ITER_REST { return true; }
     if op >= JOP_TO_STRING && op <= JOP_OBJ_REST { return true; }
+    if op == JOP_TEMPLATE_CAT { return true; }      // J6d
+    if op >= JOP_PUSH_THIS_CHK && op <= JOP_PUT_SUPER_ELEM { return true; }   // J6d: classes and super
     return false;
+}
+// J6d: a class made by the VM turns the constructor / field initialiser closures into class parts, so they must run in the VM too:
+// a function whose `closure f` before define_class*/define_field_decl has an f that cannot compile stays in the tree-walker as a whole.
+fn jvm_cls_ok(vm: &mut JsVm, fb: i32) -> bool {
+    let mut pc = vm.jbc.fb_code_base[fb];
+    let end = pc + vm.jbc.fb_code_len[fb];
+    let mut clo = -1;
+    while pc < end {
+        let op = vm.jbc.code[pc] as i32;
+        let kind = vm.jbc.op_kind[op];
+        if op == JOP_DEFINE_CLASS || op == JOP_DEFINE_CLASS_BASE || op == JOP_DEFINE_FIELD_DECL {
+            if clo >= 0 && jvm_fs_row(&mut *vm, clo) < 0 { return false; }
+            clo = -1;
+        } else if op == JOP_CLOSURE { clo = jbc_rd32(&vm.jbc.code, pc + 1); }
+        else { clo = -1; }
+        pc += 1 + (if kind <= 0 { 0 } else if kind == JOK_U16 { 2 } else { 4 });
+    }
+    return true;
 }
 pub fn jvm_scan(vm: &JsVm, fb: i32) -> bool {
     let mut pc = vm.jbc.fb_code_base[fb];
@@ -233,7 +259,7 @@ pub fn jvm_scan(vm: &JsVm, fb: i32) -> bool {
 }
 fn jvm_ok_fb(vm: &mut JsVm, fb: i32) -> bool {
     while vm.vx.fb_ok.len() <= fb { vm.vx.fb_ok.push(0); }
-    if vm.vx.fb_ok[fb] == 0 { vm.vx.fb_ok[fb] = if jvm_scan(&*vm, fb) { 1 } else { 2 }; if vm.vx.fb_ok[fb] == 1 { jvm_dx_build(&mut *vm, fb); } }
+    if vm.vx.fb_ok[fb] == 0 { let mut okf = jvm_scan(&*vm, fb); if okf { okf = jvm_cls_ok(&mut *vm, fb); } vm.vx.fb_ok[fb] = if okf { 1 } else { 2 }; if vm.vx.fb_ok[fb] == 1 { jvm_dx_build(&mut *vm, fb); } }
     return vm.vx.fb_ok[fb] == 1;
 }
 // fb row of function scope `fs` when the VM can run it, else -1
@@ -254,7 +280,7 @@ pub fn jvm_row(vm: &mut JsVm, fobj: i32) -> i32 {
 fn jvm_row0(vm: &mut JsVm, fobj: i32) -> i32 {
     let c = vm.o_bc[fobj];
     if c >= 0 { return c; }
-    if c == -2 { return -1; }
+    if c <= -2 { return -1; }      // -2 tree-walker, -3 default class constructor (jvm_dctor)
     vm.o_bc[fobj] = -2;
     let node = vm.o_fn[fobj];
     if node < 0 || node >= vm.jbc.fs_of.len() { return -1; }
@@ -345,6 +371,8 @@ fn jvm_loc_name(vm: &JsVm, fb: i32, idx: i32) -> i32 {
     return -1;
 }
 fn jvm_cap_cell(vm: &mut JsVm, st: &mut JvmSt, idx: i32) -> i32 {
+    // J6d fast path: the capture block is a dense array of cell refs; read the cell directly (same as js_get_idx's dense hit)
+    if vm.o_el_cap[st.capb] > idx { let b = vm.o_el_base[st.capb] + idx; if vm.el_k[b] >= 0 { return vm.el_o[b]; } }
     let v = js_get_idx(&mut *vm, st.capb, idx);
     return v.o;
 }
@@ -367,7 +395,12 @@ fn jvm_closure(vm: &mut JsVm, st: &mut JvmSt, cfs: i32) {
     }
     let _ = ncap;
     if cfb >= 0 {
-        let f = js_make_function(&mut *vm, node, genv, -1, -1);
+        let mut f = -1;
+        if (vm.jbc.fs_flags[cfs] & JBC_FS_FIELD) != 0 {
+            // class field initialiser: `node` is the field member, not a function node; a strict function called with this = instance / class
+            f = js_obj_new(&mut *vm, JS_O_FUNC, vm.proto_function);
+            vm.o_fn[f] = node; vm.o_env[f] = genv; vm.o_flags[f] = 1 + 8;
+        } else { f = js_make_function(&mut *vm, node, genv, -1, -1); }
         vm.o_bc[f] = cfb; vm.vm_fn_bc += 1;
         if cells.len() > 0 {
             let arr = js_array_new(&mut *vm, 0);
@@ -384,6 +417,7 @@ fn jvm_closure(vm: &mut JsVm, st: &mut JvmSt, cfs: i32) {
         if (vm.o_flags[f] & 32) != 0 {
             vm.o_flags[f] = vm.o_flags[f] | 256;
             vm.o_box_k[f] = st.tk + 0; vm.o_box_n[f] = st.tn + 0.0; vm.o_box_o[f] = st.to + 0;
+            vm.o_home[f] = vm.o_home[st.fnobj]; vm.o_super[f] = vm.o_super[st.fnobj];     // J6d: super.x inside an arrow
         }
         let sp0 = st.sp; jv_setk(&mut *vm, sp0, 5, 0.0, f); st.sp = sp0 + 1;
         return;
@@ -392,8 +426,10 @@ fn jvm_closure(vm: &mut JsVm, st: &mut JvmSt, cfs: i32) {
     let eo = js_plain(&mut *vm);
     let mut ef = 1 + 2;
     if st.strict { ef += 4; }
+    if st.tk == -1 { ef += 16; }      // J6d: `this` still in TDZ (derived constructor before super())
     let mut env = js_env_new(&mut *vm, genv, eo, ef);
-    vm.en_this_k[env] = st.tk + 0; vm.en_this_n[env] = st.tn + 0.0; vm.en_this_o[env] = st.to + 0;
+    if st.tk == -1 { vm.en_this_k[env] = 0; vm.en_this_n[env] = 0.0; vm.en_this_o[env] = -1; }
+    else { vm.en_this_k[env] = st.tk + 0; vm.en_this_n[env] = st.tn + 0.0; vm.en_this_o[env] = st.to + 0; }
     vm.en_home[env] = vm.o_home[st.fnobj]; vm.en_super[env] = vm.o_super[st.fnobj];
     vm.root_envs.push(env);
     // Env chain order = scope order (BASELINE §12.4 #1): outermost binding scope first, so that of two same-named bindings the
@@ -461,7 +497,13 @@ fn jvm_unwind(vm: &mut JsVm, st: &mut JvmSt) -> bool {
 }
 fn jvm_ret(vm: &mut JsVm, st: &mut JvmSt, v: &JsVal) {
     let mut r = js_clone(v);
-    if st.nt >= 0 && r.k != 5 { r = JsVal { k: st.tk, n: st.tn, o: st.to }; }
+    if st.nt >= 0 && r.k != 5 {
+        if (vm.o_flags[st.fnobj] & (16 + 128)) == 16 + 128 {      // J6d: derived constructor
+            if r.k != 0 { js_throw_type(&mut *vm, "Derived constructors may only return object or undefined"); return; }
+            if st.tk == -1 { js_throw_ref(&mut *vm, "Must call super constructor in derived class before accessing 'this'"); return; }
+        }
+        r = JsVal { k: st.tk, n: st.tn, o: st.to };
+    }
     if vm.vx.fr_n <= st.entry {
         st.done = 1; st.rk = r.k; st.rn = r.n; st.ro = r.o;
         return;
@@ -481,9 +523,42 @@ fn jvm_call_op(vm: &mut JsVm, st: &mut JvmSt, argc: i32, kind: i32) {
     let ret = if kind == 1 { fi - 1 } else { fi };
     js_step(&mut *vm);
     if vm.flow == JS_F_THROW { return; }
+    // J6d fast path: Array.prototype.push(x) / pop() on a dense, extensible array with no index on the prototypes: the same cell
+    // store/removal the native does behind js_call (guards copied from jsbuiltin2.fer ids 311/312); anything else takes the general path
+    if kind == 1 && f.k == 5 && vm.o_kind[f.o] == JS_O_NATIVE && !vm.prof_on {
+        let nid = vm.o_native[f.o];
+        let tv0 = jv_get(&*vm, fi - 1);
+        if (nid == 311 || nid == 312) && tv0.k == 5 {
+            let ao = tv0.o;
+            if vm.o_kind[ao] == JS_O_ARRAY && vm.o_el_cap[ao] >= 0 && vm.o_flags[ao] == 1 && !vm.el_proto_idx {
+                if nid == 311 && argc == 1 {
+                    let av = jv_get(&*vm, ab);
+                    if jel_store(&mut *vm, ao, vm.o_len[ao], &av) {
+                        jv_setk(&mut *vm, ret, 3, vm.o_len[ao] as f64, -1);
+                        st.sp = ret + 1;
+                        return;
+                    }
+                }
+                else if nid == 312 && argc == 0 {
+                    let n = vm.o_len[ao];
+                    if n > 0 && n <= vm.o_el_cap[ao] {
+                        let b = vm.o_el_base[ao] + n - 1;
+                        if vm.el_k[b] >= 0 {
+                            let r = JsVal { k: vm.el_k[b], n: vm.el_n[b], o: vm.el_o[b] };
+                            vm.el_k[b] = -2; vm.el_o[b] = -1;
+                            vm.o_len[ao] = n - 1;
+                            jv_set(&mut *vm, ret, &r);
+                            st.sp = ret + 1;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if f.k == 5 && vm.o_kind[f.o] == JS_O_FUNC && !vm.prof_on {
         let fb = jvm_row(&mut *vm, f.o);
-        if fb >= 0 && (vm.o_flags[f.o] & 16) == 0 {
+        if fb >= 0 && ((vm.o_flags[f.o] & 16) == 0 || kind == 2) {
             if vm.vx.fr_n >= JVM_MAX_FRAMES {
                 js_throw_range(&mut *vm, "Maximum call stack size exceeded");
                 return;
@@ -492,6 +567,10 @@ fn jvm_call_op(vm: &mut JsVm, st: &mut JvmSt, argc: i32, kind: i32) {
             jvm_save(&mut *vm, &mut *st);
             jvm_prep(&mut *vm, &mut *st, f.o, fb, &tv, ab, argc, if kind == 2 { f.o } else { -1 }, ret);
             vm.vm_calls_bc += 1;
+            if kind == 2 {
+                jvm_base_init(&mut *vm, &mut *st);
+                if vm.flow == JS_F_THROW { st.opc = -1; }      // the throw belongs to the caller of the constructor: no handler of the callee may take it
+            }
             return;
         }
     }
@@ -530,6 +609,8 @@ pub fn jvm_call(vm: &mut JsVm, fobj: i32, this_v: &JsVal, base: i32, argc: i32, 
     jvm_prep(&mut *vm, &mut st, fobj, fb, this_v, top, argc, nt, top);
     let saved_flow = vm.flow;
     vm.flow = JS_F_NORMAL;
+    jvm_base_init(&mut *vm, &mut st);
+    if vm.flow == JS_F_THROW { vm.vs_top = top; return js_undef(); }
     jvm_run(&mut *vm, &mut st);
     vm.vs_top = top;
     if st.done == 2 { return js_undef(); }
@@ -674,6 +755,48 @@ fn jvm_run(vm: &mut JsVm, st: &mut JvmSt) {
                             st.sp = sp - 1; st.pc += 1; continue;
                         }
                     }
+                }
+            }
+        }
+        // J6d: put_field on an own writable data row of a plain object / function; anything else (setter, getter, frozen/readonly, array,
+        // proxy, typed, primitive, missing row, profiler) runs the general op below (jvm_g3 repeats the same guard, then js_set_value)
+        if id == JDX_PUTFIELD {
+            let sp = st.sp;
+            if vm.vx.vs_k[sp - 2] == 5 && !vm.prof_on {
+                let p = jvm_pown(&*vm, vm.vx.vs_o[sp - 2], vm.jbc.ck_o[st.kb + vm.vx.dx_a[at]]);
+                if p >= 0 && (vm.p_flags[p] & (JS_P_W + JS_P_GET + JS_P_SET + JS_P_CONST + JS_P_FNAME)) == JS_P_W {
+                    vm.p_k[p] = vm.vx.vs_k[sp - 1]; vm.p_n[p] = vm.vx.vs_n[sp - 1]; vm.p_o[p] = vm.vx.vs_o[sp - 1];
+                    st.sp = sp - 2; st.pc += vm.vx.dx_len[at]; continue;
+                }
+            }
+        }
+        // J6d: put_elem a[i] = v on a dense extensible array (index within cap, no index on the prototypes)
+        if id == JDX_PUTELEM {
+            let sp = st.sp;
+            if vm.vx.vs_k[sp - 2] == 3 && vm.vx.vs_k[sp - 3] == 5 {
+                let kn = vm.vx.vs_n[sp - 2];
+                let o = vm.vx.vs_o[sp - 3];
+                if kn >= 0.0 && kn < 2147483647.0 && vm.o_el_cap[o] >= 0 && vm.o_flags[o] == 1 && !vm.el_proto_idx {
+                    let i = kn as i32;
+                    if (i as f64) == kn && i < vm.o_el_cap[o] && i < vm.o_len[o] {
+                        let b = vm.o_el_base[o] + i;
+                        if vm.el_k[b] >= 0 {
+                            vm.el_k[b] = vm.vx.vs_k[sp - 1]; vm.el_n[b] = vm.vx.vs_n[sp - 1]; vm.el_o[b] = vm.vx.vs_o[sp - 1];
+                            st.sp = sp - 3; st.pc += 1; continue;
+                        }
+                    }
+                }
+            }
+        }
+        // J6d: get_cap, cell read straight from the capture block
+        if id == JDX_GETCAP {
+            let cb0 = st.capb; let ci = vm.vx.dx_a[at];
+            if vm.o_el_cap[cb0] > ci {
+                let b = vm.o_el_base[cb0] + ci;
+                if vm.el_k[b] >= 0 {
+                    let p = vm.o_first_prop[vm.el_o[b]]; let sp = st.sp;
+                    vm.vx.vs_k[sp] = vm.p_k[p]; vm.vx.vs_n[sp] = vm.p_n[p]; vm.vx.vs_o[sp] = vm.p_o[p];
+                    st.sp = sp + 1; st.pc += 3; continue;
                 }
             }
         }
@@ -967,7 +1090,11 @@ fn jvm_get_elem(vm: &mut JsVm, o: &JsVal, key: &JsVal) -> JsVal {
 fn jvm_put_elem(vm: &mut JsVm, o: &JsVal, key: &JsVal, v: &JsVal, strict: bool) {
     if o.k == 5 && vm.o_el_cap[o.o] >= 0 {
         let i = jvm_idx_of(key);
-        if i >= 0 { js_set_idx(&mut *vm, o.o, i, v, strict); return; }
+        if i >= 0 {
+            // J6d fast path: dense, extensible, no index on the prototypes => plain cell store (js_set_idx's own first branch)
+            if vm.o_flags[o.o] == 1 && !vm.el_proto_idx && jel_store(&mut *vm, o.o, i, v) { return; }
+            js_set_idx(&mut *vm, o.o, i, v, strict); return;
+        }
     }
     let nm = js_to_prop_key(&mut *vm, key);
     if vm.flow == JS_F_THROW { return; }
@@ -990,7 +1117,16 @@ fn jvm_g3(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
     else if op == JOP_PUT_FIELD {
         let o = jv_get(&*vm, sp - 2); let v = jv_get(&*vm, sp - 1);
         st.sp = sp - 2;
-        let fnm = jvm_name(&*vm, &*st, a); js_set_value(&mut *vm, &o, fnm, &v, st.strict);
+        let fnm = jvm_name(&*vm, &*st, a);
+        // J6d fast path: own writable data property of a plain object (no setter/getter/readonly/virtual props) => store in the row
+        if o.k == 5 && !vm.prof_on {
+            let p = jvm_pown(&*vm, o.o, fnm);
+            if p >= 0 && (vm.p_flags[p] & (JS_P_W + JS_P_GET + JS_P_SET + JS_P_CONST + JS_P_FNAME)) == JS_P_W {
+                vm.p_k[p] = v.k; vm.p_n[p] = v.n; vm.p_o[p] = v.o;
+                return;
+            }
+        }
+        js_set_value(&mut *vm, &o, fnm, &v, st.strict);
     }
     else if op == JOP_GET_ELEM {
         let o = jv_get(&*vm, sp - 2); let k = jv_get(&*vm, sp - 1);
@@ -1303,6 +1439,7 @@ fn jvm_iter_return(vm: &mut JsVm, ip: i32, strict: bool) {
     if strict && r.k != 5 { js_throw_type(&mut *vm, "Iterator result is not an object"); }
 }
 fn jvm_gj5(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
+    if op >= JOP_PUSH_THIS_CHK && op <= JOP_PUT_SUPER_ELEM { jvm_cls(&mut *vm, &mut *st, op, a); return; }
     let sp = st.sp;
     if op == JOP_GET_ITER {
         let o = jv_get(&*vm, sp - 1);
@@ -1426,6 +1563,25 @@ fn jvm_gj5(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
             jv_set(&mut *vm, sp - 1, &r);
         }
     }
+    else if op == JOP_TEMPLATE_CAT {
+        // a = n strings (already ToString'd by to_string / string constants): one buffer, one new string
+        let base = sp - a;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < a {
+            let v = jv_get(&*vm, base + i);
+            if v.k == 4 { byt_push_str(&mut buf, &vm.strings[v.o]); }
+            else {
+                let s = js_to_string(&mut *vm, &v);
+                if vm.flow == JS_F_THROW { return; }
+                byt_push_str(&mut buf, &s);
+            }
+            i += 1;
+        }
+        let r = js_str_val(&mut *vm, byt_to_string(&buf));
+        jv_set(&mut *vm, base, &r);
+        st.sp = base + 1;
+    }
     else if op == JOP_TEMPLATE_OBJ {
         // a fresh strings array (raw = cooked, like the tree-walker's js_eval_tagged) per evaluation
         let strings = js_array_new(&mut *vm, 0);
@@ -1493,4 +1649,227 @@ fn jvm_gj5(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
         st.sp = sp - 1;
     }
     else { js_throw_type(&mut *vm, "internal: bad opcode"); }
+}
+
+// ---- J6d: classes and super -------------------------------------------------------------------------------
+// A class made here is the constructor's own function object: the explicit-constructor closure (o_bc = its fb row), or a bare function object
+// with o_fn = -1, o_bc = -3 for the default constructor (run natively by jvm_dctor, reached from js_call). Flags 1+8+16 (+128 with `extends`),
+// o_super = parent constructor, o_home = prototype. Instance fields: an array [key, init, key, init ...] in the ctor's o_box_o (flag 256 = GC root).
+// `this` of a derived constructor is the value k = -1 until super() returns (st.tk).
+// ponytail: Function.prototype.toString of a VM class is the constructor's text, not the class text; super() inside an arrow function, and an
+// arrow created before super() that reads `this` after it, are not supported (the arrow keeps the TDZ marker); super(...) evaluates its
+// arguments BEFORE the "called once" check (the tree-walker checks first). Upgrade: codegen the check before the arguments.
+fn jvm_fields_add(vm: &mut JsVm, ctor: i32, key: i32, init: &JsVal) {
+    let mut arr = -1;
+    if (vm.o_flags[ctor] & 256) != 0 { arr = vm.o_box_o[ctor]; }
+    if arr < 0 {
+        arr = js_array_new(&mut *vm, 0);
+        vm.o_flags[ctor] = vm.o_flags[ctor] | 256; vm.o_box_k[ctor] = 5; vm.o_box_n[ctor] = 0.0; vm.o_box_o[ctor] = arr;
+    }
+    let kv = js_num(key as f64);
+    js_arr_push(&mut *vm, arr, &kv); js_arr_push(&mut *vm, arr, init);
+}
+fn jvm_init_fields(vm: &mut JsVm, ctor: i32, this_v: &JsVal) {
+    if (vm.o_flags[ctor] & 256) == 0 { return; }
+    let arr = vm.o_box_o[ctor];
+    let n = vm.o_len[arr];
+    let mut i = 0;
+    while i < n {
+        let kv = js_get_idx(&mut *vm, arr, i); let fv = js_get_idx(&mut *vm, arr, i + 1);
+        let mut v = js_undef();
+        if fv.k == 5 {
+            v = jvm_call0(&mut *vm, &fv, this_v);
+            if vm.flow == JS_F_THROW { return; }
+        }
+        if this_v.k == 5 { js_prop_define(&mut *vm, this_v.o, kv.n as i32, &v, JS_P_DEF); }
+        i += 2;
+    }
+}
+// a base class constructor frame has just been prepared: initialise the instance fields (the instance is rooted on the stack meanwhile)
+fn jvm_base_init(vm: &mut JsVm, st: &mut JvmSt) {
+    if st.nt < 0 || (vm.o_flags[st.fnobj] & (16 + 128)) != 16 { return; }
+    let tv = JsVal { k: st.tk, n: st.tn, o: st.to };
+    jv_set(&mut *vm, st.sp, &tv); vm.vs_top = st.sp + 1;
+    jvm_init_fields(&mut *vm, st.fnobj, &tv);
+}
+// default constructor (o_bc == -3), reached from js_call with new.target >= 0
+pub fn jvm_dctor(vm: &mut JsVm, ctor: i32, base: i32, argc: i32, nt: i32) -> JsVal {
+    let slot = vm.vs_top;
+    jv_ensure(&mut *vm, slot + 2);
+    let mut r = js_undef();
+    if (vm.o_flags[ctor] & 128) != 0 {
+        let sc = vm.o_super[ctor];
+        if sc < 0 { js_throw_type(&mut *vm, "Super constructor is not callable"); return js_undef(); }
+        let sv = js_objv(sc); let undef = js_undef();
+        r = js_call(&mut *vm, &sv, &undef, base, argc, nt);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+    } else {
+        let pn = vm.nm_prototype;
+        let pr = js_get(&mut *vm, nt, pn);
+        if vm.flow == JS_F_THROW { return js_undef(); }
+        let proto = if pr.k == 5 { pr.o } else { vm.proto_object };
+        r = js_objv(js_obj_new(&mut *vm, JS_O_PLAIN, proto));
+    }
+    jv_set(&mut *vm, slot, &r); vm.vs_top = slot + 1;
+    jvm_init_fields(&mut *vm, ctor, &r);
+    vm.vs_top = slot;
+    if vm.flow == JS_F_THROW { return js_undef(); }
+    return r;
+}
+// home object's prototype (where super.x starts); -1 + TypeError when there is none
+fn jvm_super_base(vm: &mut JsVm, st: &JvmSt) -> i32 {
+    let home = vm.o_home[st.fnobj];
+    let p = if home >= 0 { vm.o_proto[home] } else { -1 };
+    if p < 0 { js_throw_type(&mut *vm, "Super has no prototype"); }
+    return p;
+}
+fn jvm_super_call(vm: &mut JsVm, st: &mut JvmSt, spread: bool, argc: i32) {
+    let ctor = st.fnobj;
+    if (vm.o_flags[ctor] & (16 + 128)) != (16 + 128) || st.nt < 0 { js_throw_syntax(&mut *vm, "'super' keyword unexpected here"); return; }
+    let sc = vm.o_super[ctor];
+    if sc < 0 { js_throw_type(&mut *vm, "Super constructor is not callable"); return; }
+    if st.tk != -1 { js_throw_ref(&mut *vm, "Super constructor may only be called once"); return; }
+    let sp = st.sp;
+    let base = vm.arg_k.len();
+    let mut slot = sp - argc; let mut n = argc;
+    if spread {
+        let arr = (vm.vx.vs_o[sp - 1] + 0); n = vm.o_len[arr]; slot = sp - 1;
+        let mut i = 0;
+        while i < n { let v = js_get_idx(&mut *vm, arr, i); js_arg_push(&mut *vm, &v); i += 1; }
+    } else {
+        let mut i = 0;
+        while i < n { vm.arg_k.push(vm.vx.vs_k[slot + i]); vm.arg_n.push(vm.vx.vs_n[slot + i]); vm.arg_o.push(vm.vx.vs_o[slot + i]); i += 1; }
+    }
+    let sv = js_objv(sc); let undef = js_undef();
+    let r = js_call(&mut *vm, &sv, &undef, base, n, st.nt);
+    vm.arg_k.truncate(base); vm.arg_n.truncate(base); vm.arg_o.truncate(base);
+    if vm.flow == JS_F_THROW { return; }
+    st.tk = r.k; st.tn = r.n; st.to = r.o;
+    jv_set(&mut *vm, slot, &r); st.sp = slot + 1; vm.vs_top = st.sp + 0;
+    jvm_init_fields(&mut *vm, ctor, &r);
+}
+// [heritage] ctor -> ctor proto   (define_class_base has no heritage)
+fn jvm_define_class(vm: &mut JsVm, st: &mut JvmSt, ext: bool, nm: i32) {
+    let sp = st.sp;
+    let cv = jv_get(&*vm, sp - 1);
+    let mut sup = -1;
+    let mut pp = vm.proto_object;
+    if ext {
+        let h = jv_get(&*vm, sp - 2);
+        if h.k == 1 { pp = -1; }
+        else if js_is_callable(&*vm, &h) {
+            sup = h.o;
+            let pn = vm.nm_prototype;
+            let sv = js_get(&mut *vm, h.o, pn);
+            if vm.flow == JS_F_THROW { return; }
+            if sv.k == 5 { pp = sv.o; } else if sv.k == 1 { pp = -1; }
+        } else { js_throw_type(&mut *vm, "Class extends value is not a constructor or null"); return; }
+    }
+    let genv = if vm.decl_env >= 0 { vm.decl_env } else { vm.global_env };
+    let mut c = -1;
+    if cv.k == 5 { c = cv.o; }
+    else {
+        c = js_obj_new(&mut *vm, JS_O_FUNC, vm.proto_function);
+        vm.o_fn[c] = -1; vm.o_env[c] = genv; vm.o_bc[c] = -3;
+        let z = js_num(0.0); let nl = vm.nm_length; js_prop_define(&mut *vm, c, nl, &z, JS_P_C);
+    }
+    vm.o_proto[c] = if sup >= 0 { sup } else { vm.proto_function };
+    vm.o_super[c] = sup;
+    vm.o_flags[c] = (vm.o_flags[c] & 256) + 1 + 8 + 16 + (if ext { 128 } else { 0 });
+    vm.o_name[c] = nm;
+    let nv = js_strv(nm); let nn = vm.nm_name; js_prop_define(&mut *vm, c, nn, &nv, JS_P_C);
+    let proto = js_obj_new(&mut *vm, JS_O_PLAIN, pp);
+    let cvv = js_objv(c); let cn = vm.nm_constructor;
+    js_prop_define(&mut *vm, proto, cn, &cvv, JS_P_W | JS_P_C);
+    let pv = js_objv(proto); let pn2 = vm.nm_prototype;
+    js_prop_define(&mut *vm, c, pn2, &pv, JS_P_W);
+    vm.o_home[c] = proto;
+    if ext { jv_setk(&mut *vm, sp - 2, 5, 0.0, c); jv_setk(&mut *vm, sp - 1, 5, 0.0, proto); }
+    else { jv_setk(&mut *vm, sp - 1, 5, 0.0, c); jv_setk(&mut *vm, sp, 5, 0.0, proto); st.sp = sp + 1; }
+}
+fn jvm_cls(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
+    let sp = st.sp;
+    if op == JOP_PUSH_THIS_CHK {
+        if st.tk == -1 { js_throw_ref(&mut *vm, "Must call super constructor before accessing 'this'"); return; }
+        jv_pushk(&mut *vm, &mut *st, st.tk, st.tn, st.to);
+    }
+    else if op == JOP_DEFINE_CLASS || op == JOP_DEFINE_CLASS_BASE {
+        let nm = jvm_name(&*vm, &*st, a);
+        jvm_define_class(&mut *vm, &mut *st, op == JOP_DEFINE_CLASS, nm);
+    }
+    else if op == JOP_DEFINE_METHOD {
+        // [ctor proto key f] -> [ctor proto]   a: static 1, getter 2, setter 4
+        let ctor = (vm.vx.vs_o[sp - 4] + 0); let kv = jv_get(&*vm, sp - 2); let f = (vm.vx.vs_o[sp - 1] + 0);
+        let name = js_to_prop_key(&mut *vm, &kv);
+        if vm.flow == JS_F_THROW { return; }
+        let target = if (a & 1) != 0 { ctor } else { (vm.vx.vs_o[sp - 3] + 0) };
+        vm.o_home[f] = target; vm.o_super[f] = vm.o_super[ctor];
+        js_set_fn_name(&mut *vm, f + 0, name);
+        if (a & 2) != 0 {
+            let ex = js_prop_find(&mut *vm, target, name);
+            let sid = if ex >= 0 { vm.p_set[ex] } else { -1 };
+            js_prop_define_accessor(&mut *vm, target, name, f, sid, JS_P_C);
+        } else if (a & 4) != 0 {
+            let ex = js_prop_find(&mut *vm, target, name);
+            let gid = if ex >= 0 { vm.p_get[ex] } else { -1 };
+            js_prop_define_accessor(&mut *vm, target, name, gid, f, JS_P_C);
+        } else {
+            let fv = js_objv(f); js_prop_define(&mut *vm, target, name, &fv, JS_P_W | JS_P_C);
+        }
+        st.sp = sp - 2;
+    }
+    else if op == JOP_DEFINE_FIELD_DECL {
+        // [ctor proto key init] -> [ctor proto]   a: static 1. init = closure or undefined
+        let ctor = (vm.vx.vs_o[sp - 4] + 0); let kv = jv_get(&*vm, sp - 2); let init = jv_get(&*vm, sp - 1);
+        let name = js_to_prop_key(&mut *vm, &kv);
+        if vm.flow == JS_F_THROW { return; }
+        let stat = (a & 1) != 0;
+        if init.k == 5 { vm.o_home[init.o] = if stat { ctor } else { (vm.vx.vs_o[sp - 3] + 0) }; vm.o_super[init.o] = vm.o_super[ctor]; }
+        if stat {
+            let mut v = js_undef();
+            if init.k == 5 {
+                let cvv = js_objv(ctor);
+                v = jvm_call0(&mut *vm, &init, &cvv);
+                if vm.flow == JS_F_THROW { return; }
+            }
+            js_prop_define(&mut *vm, ctor, name, &v, JS_P_DEF);
+        } else { jvm_fields_add(&mut *vm, ctor, name, &init); }
+        st.sp = sp - 2;
+    }
+    else if op == JOP_CALL_STATIC_BLOCK {
+        // [ctor proto f] -> [ctor proto]
+        let ctor = (vm.vx.vs_o[sp - 3] + 0); let f = jv_get(&*vm, sp - 1);
+        vm.o_home[f.o] = ctor; vm.o_super[f.o] = vm.o_super[ctor];
+        let cvv = js_objv(ctor);
+        jvm_call0(&mut *vm, &f, &cvv);
+        if vm.flow == JS_F_THROW { return; }
+        st.sp = sp - 1;
+    }
+    else if op == JOP_SUPER_CALL { jvm_super_call(&mut *vm, &mut *st, false, a); }
+    else if op == JOP_SUPER_CALL_SPREAD { jvm_super_call(&mut *vm, &mut *st, true, 0); }
+    else if op == JOP_GET_SUPER_FIELD || op == JOP_GET_SUPER_ELEM {
+        if st.tk == -1 { js_throw_ref(&mut *vm, "Must call super constructor before accessing 'this'"); return; }
+        let mut name = -1;
+        if op == JOP_GET_SUPER_FIELD { name = jvm_name(&*vm, &*st, a); }
+        else { let kv = jv_get(&*vm, sp - 1); name = js_to_prop_key(&mut *vm, &kv); if vm.flow == JS_F_THROW { return; } }
+        let p = jvm_super_base(&mut *vm, &*st);
+        if p < 0 { return; }
+        let tv = JsVal { k: st.tk, n: st.tn, o: st.to };
+        let v = js_get_recv(&mut *vm, p, name, &tv);
+        if vm.flow == JS_F_THROW { return; }
+        if op == JOP_GET_SUPER_FIELD { jv_push(&mut *vm, &mut *st, &v); } else { jv_set(&mut *vm, sp - 1, &v); }
+    }
+    else if op == JOP_PUT_SUPER_FIELD || op == JOP_PUT_SUPER_ELEM {
+        if st.tk == -1 { js_throw_ref(&mut *vm, "Must call super constructor before accessing 'this'"); return; }
+        let v = jv_get(&*vm, sp - 1);
+        let mut name = -1;
+        if op == JOP_PUT_SUPER_FIELD { name = jvm_name(&*vm, &*st, a); }
+        else { let kv = jv_get(&*vm, sp - 2); name = js_to_prop_key(&mut *vm, &kv); if vm.flow == JS_F_THROW { return; } }
+        let p = jvm_super_base(&mut *vm, &*st);
+        if p < 0 { return; }
+        let tv = JsVal { k: st.tk, n: st.tn, o: st.to };
+        js_set_recv(&mut *vm, p, name, &v, &tv, st.strict);
+        if vm.flow == JS_F_THROW { return; }
+        st.sp = if op == JOP_PUT_SUPER_FIELD { sp - 1 } else { sp - 2 };
+    }
 }
