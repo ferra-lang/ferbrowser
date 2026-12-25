@@ -23,3 +23,15 @@ J7a: generator thật trong VM bytecode (initial_yield/yield/yield*, next/throw/
 
 ## Đường dẫn
 worktree `fb-work/j7`, log thô `tests/js-suite/data/j7-*`.
+
+## J7b checkpoint (3708cfe trở đi)
+Đã làm:
+- 0: attribution sửa → Opus 5.5, J7a hash mới `6fda5fd` (force-with-lease đã push).
+- 1: async function chạy trong VM (`--bc`): INITIAL_YIELD tạo state kind 1 + promise; `await` = lưu frame, `js_promise_then` với native 1940/1941 (o_env = state); microtask resume; lỗi → reject. `jvm_row0` mở cờ async (64); `JOP_AWAIT` whitelisted; top-level/module await vẫn ở tree-walker. Tick đúng V8 (await = 1 tick).
+- `jst_vm_async` 16 case (plain/promise/try-catch/lồng/method/arrow/class/loop/thenable/thứ tự) pass; `ferra test` 263 passed 0 failed (`data/j7-ferra-test.log`).
+Chưa làm:
+- 2: for-await + async generator (request queue, op ITER_ACLOSE/AWAIT_SWALLOW, await trong yield/return) — `JOP_GET_ITER_ASYNC/ITER_CALL_NEXT/ITER_RESULT` vẫn trong `j5ops` (fallback tree-walker). Layout dự kiến: gq_i[10] promise, [11] kind (0 gen,1 async fn,2 async gen), [12..13] queue head/tail. `yield*` trong async gen: bỏ qua (ponytail).
+- 3: test for-await/asyncgen return()/10 snippet thứ tự V8.
+- 4: tests/pages/await.html + file log Chrome.
+- 5: cmp.ps1 72 bench → results-j7.txt, corebench, BASELINE §18, suite 5 file tuần tự, shell-windows.
+Giới hạn hiện biết: hàm async rơi về tree-walker (do op không whitelist) vẫn lỗi "await of pending promise not supported".
