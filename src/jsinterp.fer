@@ -727,8 +727,8 @@ pub fn js_make_function(vm: &mut JsVm, node: i32, env: i32, home: i32, name_over
     }
     // Ordinary functions get a prototype; arrows/methods/getters
     // do not.
-    if vm.use_bc && (flags & 4) != 0 && (flags & 64) == 0 {      // J7a: generator function (not async): prototype inherits %GeneratorPrototype%, no constructor
-        let gp = jvm_gen_fn_proto(&mut *vm);
+    if vm.use_bc && (flags & 4) != 0 {      // J7a/c: generator / async generator function: prototype inherits %(Async)GeneratorPrototype%, no constructor
+        let gp = jvm_gen_fn_proto(&mut *vm, (flags & 2) != 0);
         let pv = js_objv(gp);
         let pn = vm.nm_prototype;
         js_prop_define(&mut *vm, obj, pn, &pv, JS_P_W);

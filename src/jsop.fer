@@ -197,6 +197,10 @@ pub const JOP_DECL_CONST_DVAR: i32 = 192; // CONST name: ->   (const/class-const
 pub const JOP_DVAR_SCOPE_TO: i32 = 193;   // U16 depth: ->  cut this frame's dynamic scope chain back to `depth` scopes (break/continue/handlers; 0 = frame base)
 pub const JOP_DVAR_SCOPE_COPY: i32 = 194; // ->  replace the innermost dynamic scope by a copy of itself (per-iteration copy of for(let ...))
 pub const JOP_GEN_NOT_RET: i32 = 196;   // LABEL: jump unless the generator was just resumed by return(v) (flag read once and cleared); falls through = return mode, the value is on the stack (J7a)
+pub const JOP_ITER_ACLOSE: i32 = 197;    // LABEL: iter next -> result   (for await close: calls return() unless the iterator is done; nothing to await: pushes undefined and jumps; else the codegen awaits the result) (J7c)
+pub const JOP_ITER_ACLOSE_T: i32 = 198;  // LABEL: iter next exc -> exc result   (close on the throw path: errors from return() are swallowed; nothing to await: pushes undefined and jumps) (J7c)
+pub const JOP_AWAIT_SWALLOW: i32 = 199;  // v -> result   (await whose rejection is ignored: resumes with undefined) (J7c)
+pub const JOP_ITER_RES_CHK: i32 = 200;   // v -> v   (TypeError unless v is an object) (J7c)
 pub const JOP_TEMPLATE_CAT: i32 = 195;  // U16 n: s1..sn -> string   (template literal: concatenate n strings in one go; each is already ToString'd, n >= 2)
 
 // operand kinds
@@ -394,6 +398,10 @@ pub fn jop_init(vm: &mut JsVm) {
     jop_def(&mut *t, JOP_CALL_EVAL, "call_eval", JOK_U16, 1, 1, JOF_NORMAL);     // + argc
     jop_def(&mut *t, JOP_EXPORT_NAME, "export_name", JOK_CONST, 1, 0, JOF_NORMAL);
     jop_def(&mut *t, JOP_IMPORT_META, "import_meta", JOK_NONE, 0, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ITER_ACLOSE, "iter_aclose", JOK_LABEL, 2, 1, JOF_COND);
+    jop_def(&mut *t, JOP_ITER_ACLOSE_T, "iter_aclose_t", JOK_LABEL, 3, 2, JOF_COND);
+    jop_def(&mut *t, JOP_AWAIT_SWALLOW, "await_swallow", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_ITER_RES_CHK, "iter_res_chk", JOK_NONE, 1, 1, JOF_NORMAL);
     jop_def(&mut *t, JOP_INITIAL_YIELD, "initial_yield", JOK_NONE, 0, 0, JOF_NORMAL);
     jop_def(&mut *t, JOP_DECL_CONST_DVAR, "decl_const_dvar", JOK_CONST, 0, 0, JOF_NORMAL);
     jop_def(&mut *t, JOP_DVAR_SCOPE_TO, "dvar_scope_to", JOK_U16, 0, 0, JOF_NORMAL);

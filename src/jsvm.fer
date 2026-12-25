@@ -23,7 +23,7 @@ pub struct JvmTab {
     // g_gen is bumped on any property delete, GC sweep, or property add to the two cached env objects (g_o0/g_o1); TDZ/getter/const are re-checked on every hit.
     g_name: Vec<i32>, g_row: Vec<i32>, g_g: Vec<i32>, g_gen: i32, g_e0: i32, g_o0: i32, g_o1: i32, g_d: i32,
     // J7a generators: slot q owns gq_i[q*15 ..] = state fnobj fb argc pc n tk to cb cap promise|queue-head kind queue-tail await-ok await-err (gq_tn[q] = this.n) and a chunk gs_*[cb .. cb+cap) holding the suspended vs[argbase .. sp)
-    gq_i: Vec<i32>, gq_tn: Vec<f64>, gq_n: i32, gq_free: Vec<i32>, gs_k: Vec<i32>, gs_n: Vec<f64>, gs_o: Vec<i32>, gproto: i32, gmode: i32, gout: i32,
+    gq_i: Vec<i32>, gq_tn: Vec<f64>, gq_n: i32, gq_free: Vec<i32>, gs_k: Vec<i32>, gs_n: Vec<f64>, gs_o: Vec<i32>, gproto: i32, agproto: i32, gmode: i32, gout: i32,
 }
 fn jvm_vec256(x: i32) -> Vec<i32> { let mut v: Vec<i32> = Vec::new(); let mut i = 0; while i < 256 { v.push(x); i += 1; } return v; }
 pub fn jvm_tab_new() -> JvmTab {
@@ -34,7 +34,7 @@ pub fn jvm_tab_new() -> JvmTab {
         fb_ok: Vec::new(),
         dx_op: Vec::new(), dx_a: Vec::new(), dx_b: Vec::new(), dx_c: Vec::new(), dx_len: Vec::new(),
         g_name: jvm_vec256(-1), g_row: jvm_vec256(-1), g_g: jvm_vec256(-1), g_gen: 0, g_e0: -1, g_o0: -1, g_o1: -1, g_d: 0,
-        gq_i: Vec::new(), gq_tn: Vec::new(), gq_n: 0, gq_free: Vec::new(), gs_k: Vec::new(), gs_n: Vec::new(), gs_o: Vec::new(), gproto: -1, gmode: 0, gout: 0,
+        gq_i: Vec::new(), gq_tn: Vec::new(), gq_n: 0, gq_free: Vec::new(), gs_k: Vec::new(), gs_n: Vec::new(), gs_o: Vec::new(), gproto: -1, agproto: -1, gmode: 0, gout: 0,
     };
 }
 
@@ -223,8 +223,10 @@ fn jvm_op_ok(op: i32) -> bool {
     if op >= JOP_GOTO && op <= JOP_IF_TRUE { return true; }
     if op >= JOP_CALL && op <= JOP_REST { return true; }
     if op >= JOP_CLOSURE && op <= JOP_SET_FN_NAME { return true; }
-    // J6c group A: iterators, for-in, spread, template, destructuring helpers (async-iter 133..135 stay out)
+    // J6c group A: iterators, for-in, spread, template, destructuring helpers
     if op >= JOP_GET_ITER && op <= JOP_FORIN_START { return true; }
+    if op >= JOP_GET_ITER_ASYNC && op <= JOP_ITER_RESULT { return true; }      // J7c: for await (jvm_scan: async functions only)
+    if op >= JOP_ITER_ACLOSE && op <= JOP_ITER_RES_CHK { return true; }
     if op >= JOP_ARRAY_SPREAD && op <= JOP_NEW_SPREAD { return true; }
     if op >= JOP_ITER_STEP && op <= JOP_ITER_REST { return true; }
     if op >= JOP_TO_STRING && op <= JOP_OBJ_REST { return true; }
@@ -258,7 +260,7 @@ pub fn jvm_scan(vm: &JsVm, fb: i32) -> bool {
     while pc < end {
         let op = vm.jbc.code[pc] as i32;
         if !jvm_op_ok(op) { return false; }
-        if op == JOP_AWAIT && (vm.jbc.fb_flags[fb] & JBC_FS_ASYNC) == 0 { return false; }      // J7b: top-level await / module stays in the tree-walker
+        if (op == JOP_AWAIT || (op >= JOP_GET_ITER_ASYNC && op <= JOP_ITER_RESULT) || (op >= JOP_ITER_ACLOSE && op <= JOP_ITER_RES_CHK)) && (vm.jbc.fb_flags[fb] & JBC_FS_ASYNC) == 0 { return false; }      // J7b/c: top-level await / for await / module stays in the tree-walker
         let kind = vm.jbc.op_kind[op];
         pc += 1 + (if kind <= 0 { 0 } else if kind == JOK_U16 { 2 } else { 4 });
     }
@@ -1447,7 +1449,8 @@ fn jvm_iter_return(vm: &mut JsVm, ip: i32, strict: bool) {
 }
 fn jvm_gj5(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
     if op >= JOP_PUSH_THIS_CHK && op <= JOP_PUT_SUPER_ELEM { jvm_cls(&mut *vm, &mut *st, op, a); return; }
-    if op == JOP_INITIAL_YIELD || op == JOP_YIELD || op == JOP_YIELD_STAR || op == JOP_GEN_NOT_RET || op == JOP_AWAIT { jvm_gen_op(&mut *vm, &mut *st, op, a); return; }
+    if op == JOP_INITIAL_YIELD || op == JOP_YIELD || op == JOP_YIELD_STAR || op == JOP_GEN_NOT_RET || op == JOP_AWAIT || op == JOP_AWAIT_SWALLOW { jvm_gen_op(&mut *vm, &mut *st, op, a); return; }
+    if (op >= JOP_GET_ITER_ASYNC && op <= JOP_ITER_RESULT) || op == JOP_ITER_ACLOSE || op == JOP_ITER_ACLOSE_T || op == JOP_ITER_RES_CHK { jvm_aiter_op(&mut *vm, &mut *st, op, a); return; }
     let sp = st.sp;
     if op == JOP_GET_ITER {
         let o = jv_get(&*vm, sp - 1);
@@ -1903,9 +1906,23 @@ fn jvm_gproto(vm: &mut JsVm) -> i32 {
     return p;
 }
 // `prototype` of a generator function object: an object inheriting %GeneratorPrototype%, no constructor (js_make_function)
-pub fn jvm_gen_fn_proto(vm: &mut JsVm) -> i32 {
-    let gp = jvm_gproto(&mut *vm);
+pub fn jvm_gen_fn_proto(vm: &mut JsVm, is_async: bool) -> i32 {
+    let gp = if is_async { jvm_agproto(&mut *vm) } else { jvm_gproto(&mut *vm) };
     return js_obj_new(&mut *vm, JS_O_PLAIN, gp);
+}
+// J7c %AsyncGeneratorPrototype%: next / throw / return queue a request and answer with a promise; [Symbol.asyncIterator]() returns this
+fn jvm_agproto(vm: &mut JsVm) -> i32 {
+    if vm.vx.agproto >= 0 { return vm.vx.agproto; }
+    let p = js_plain(&mut *vm);
+    vm.vx.agproto = p;
+    js_define_native(&mut *vm, p, "next", 1933, 1);
+    js_define_native(&mut *vm, p, "throw", 1934, 1);
+    js_define_native(&mut *vm, p, "return", 1935, 1);
+    let sf = js_make_native(&mut *vm, "[Symbol.asyncIterator]", 1702, 0);
+    let sv = js_objv(sf);
+    let an = js_sym_prop_name(&mut *vm, vm.sym_async_iterator);
+    js_prop_define(&mut *vm, p, an, &sv, JS_P_W | JS_P_C);
+    return p;
 }
 fn jvm_gq_alloc(vm: &mut JsVm, need: i32) -> i32 {
     let mut q = -1;
@@ -1936,6 +1953,8 @@ pub fn jvm_gen_mark(vm: &JsVm, stack: &mut Vec<i32>, obj: i32) {
     let q = vm.o_len[obj]; let b = q * JVM_GQ;
     if q < 0 || q >= vm.vx.gq_n || vm.vx.gq_i[b] == 3 { return; }
     js_gc_root_obj(&*vm, &mut *stack, vm.vx.gq_i[b + 1]);
+    if vm.vx.gq_i[b + 11] == 1 { js_gc_root_obj(&*vm, &mut *stack, vm.vx.gq_i[b + 10]); }      // J7c: the result promise of an async function
+    if vm.vx.gq_i[b + 11] == 2 { js_gc_root_obj(&*vm, &mut *stack, vm.vx.gq_i[b + 12]); }      // the request queue of an async generator
     js_gc_root_val(&*vm, &mut *stack, vm.vx.gq_i[b + 6], vm.vx.gq_i[b + 7]);
     let n = vm.vx.gq_i[b + 5]; let cb = vm.vx.gq_i[b + 8];
     let mut i = 0;
@@ -1957,11 +1976,13 @@ fn jvm_gen_op(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
         let q = jvm_gq_alloc(&mut *vm, st.opbase - st.argbase + vm.jbc.fb_stack_size[st.fb] + 2);
         jvm_gen_save(&mut *vm, &*st, q, st.pc);
         let pn = vm.nm_prototype; let pr = js_get(&mut *vm, st.fnobj, pn);
-        let proto = if pr.k == 5 { pr.o } else { jvm_gproto(&mut *vm) };
+        let ff0 = vm.jbc.fb_flags[st.fb];
+        let proto = if pr.k == 5 { pr.o } else if (ff0 & JBC_FS_ASYNC) != 0 { jvm_agproto(&mut *vm) } else { jvm_gproto(&mut *vm) };
         let g = js_obj_new(&mut *vm, JS_O_PLAIN, proto);
         vm.o_flags[g] = 1 + 1024; vm.o_len[g] = q;
         let ff = vm.jbc.fb_flags[st.fb]; let kind = if (ff & JBC_FS_ASYNC) == 0 { 0 } else if (ff & JBC_FS_GEN) == 0 { 1 } else { 2 };
         vm.vx.gq_i[q * JVM_GQ + 11] = kind;
+        if kind == 2 { let qa = js_array_new(&mut *vm, 0); vm.vx.gq_i[q * JVM_GQ + 12] = qa; vm.vx.gq_i[q * JVM_GQ + 13] = 0; }
         let gv = js_objv(g);
         if kind == 1 {
             // J7b async function: the promise is the result; the body runs now (nested) up to its first await
@@ -1980,11 +2001,11 @@ fn jvm_gen_op(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
         return;
     }
     if st.gq < 0 { js_throw_type(&mut *vm, "yield outside a generator frame"); return; }
-    if op == JOP_YIELD || op == JOP_AWAIT {
+    if op == JOP_YIELD || op == JOP_AWAIT || op == JOP_AWAIT_SWALLOW {
         let v = jv_get(&*vm, sp - 1);
         st.sp = sp - 1;
         jvm_gen_save(&mut *vm, &*st, st.gq, st.opc);      // resumes AT the yield: the resume code skips it and pushes the received value
-        st.done = if op == JOP_AWAIT { 5 } else { 3 }; st.rk = v.k; st.rn = v.n; st.ro = v.o;
+        st.done = if op == JOP_YIELD { 3 } else { 5 }; st.rk = v.k; st.rn = v.n; st.ro = v.o;
         return;
     }
     // yield*: stack [iter, next, received]; the same instruction runs again after every resume with vx.gmode = 0 next / 1 throw / 2 return
@@ -2062,9 +2083,10 @@ fn jvm_gen_exec(vm: &mut JsVm, gobj: i32, mode: i32, v: &JsVal) -> JsVal {
     let mut go = true;
     if state == 1 || state == 4 {
         let rop = vm.jbc.code[st.cb + pc] as i32;
-        if rop == JOP_YIELD || rop == JOP_AWAIT {
+        if rop == JOP_YIELD || rop == JOP_AWAIT || rop == JOP_AWAIT_SWALLOW {
             st.pc = pc + 1;
-            if mode == 1 {
+            if mode == 1 && rop == JOP_AWAIT_SWALLOW { jv_pushk(&mut *vm, &mut st, 0, 0.0, -1); }
+            else if mode == 1 {
                 js_throw_val(&mut *vm, v);
                 go = jvm_unwind(&mut *vm, &mut st);       // false: no handler, st.done == 2
             } else { jv_push(&mut *vm, &mut st, v); vm.vx.gmode = mode; }
@@ -2128,6 +2150,239 @@ fn jvm_await_on(vm: &mut JsVm, g: i32, v: &JsVal) {
 pub fn jvm_await_native(vm: &mut JsVm, id: i32, base: i32, argc: i32, fn_obj: i32) -> JsVal {
     let g = vm.o_env[fn_obj];
     let arg = js_arg_at(&mut *vm, base, 0, argc);
+    if id == 1942 || id == 1943 { jvm_ag_returned(&mut *vm, g, id == 1943, &arg); return js_undef(); }
+    if vm.vx.gq_i[vm.o_len[g] * JVM_GQ + 11] == 2 { jvm_ag_run(&mut *vm, g, if id == 1941 { 1 } else { 0 }, &arg); return js_undef(); }
     jvm_async_step(&mut *vm, g, if id == 1941 { 1 } else { 0 }, &arg);
     return js_undef();
+}
+// ---- J7c for await and async generators -----------------------------------------------------------------
+// for await keeps `iter next` on the stack like for-of. A sync iterable is wrapped without an object: `next` holds a marker native (id 1945) whose
+// o_env is the real next; ITER_CALL_NEXT then applies AsyncFromSyncIteratorContinuation (a promise of the unwrapped {value, done}).
+fn jvm_is_afs(vm: &JsVm, v: &JsVal) -> bool { return v.k == 5 && vm.o_kind[v.o] == JS_O_NATIVE && vm.o_native[v.o] == 1945; }
+// the thrown value of the throw just raised, flow cleared
+fn jvm_take_throw(vm: &mut JsVm) -> JsVal {
+    let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
+    vm.flow = JS_F_NORMAL;
+    return ev;
+}
+fn jvm_rejected(vm: &mut JsVm, ev: &JsVal) -> JsVal {
+    let p = js_promise_new(&mut *vm);
+    js_promise_reject(&mut *vm, p, ev);
+    return js_objv(p);
+}
+// result object r of a sync iterator -> promise of {unwrapped value, done}; (ponytail: no close of the sync iterator when the value rejects; add with the ES2025 behaviour)
+fn jvm_afs_cont(vm: &mut JsVm, r: &JsVal) -> JsVal {
+    if r.k != 5 { js_throw_type(&mut *vm, "Iterator result is not an object"); let ev = jvm_take_throw(&mut *vm); return jvm_rejected(&mut *vm, &ev); }
+    let dn = vm.nm_done; let d = js_get(&mut *vm, r.o, dn);
+    if vm.flow == JS_F_THROW { let ev = jvm_take_throw(&mut *vm); return jvm_rejected(&mut *vm, &ev); }
+    let done = js_to_bool(&*vm, &d);
+    let vn = vm.nm_value; let v = js_get(&mut *vm, r.o, vn);
+    if vm.flow == JS_F_THROW { let ev = jvm_take_throw(&mut *vm); return jvm_rejected(&mut *vm, &ev); }
+    let mut p = -1;
+    if v.k == 5 && vm.o_kind[v.o] == JS_O_PROMISE { p = v.o; }
+    else { p = js_promise_new(&mut *vm); js_promise_resolve(&mut *vm, p, &v); }
+    let f = js_make_native(&mut *vm, "", 1944, 1);
+    vm.o_box_k[f] = 0; vm.o_box_n[f] = if done { 1.0 } else { 0.0 }; vm.o_box_o[f] = -1;
+    let a = js_objv(f); let u = js_undef();
+    let res = js_promise_then(&mut *vm, p, &a, &u);
+    return js_objv(res);
+}
+// return() of the iterator at slot ip for a for-await close: the value to await, or k == JVM_DONE when there is nothing to await (done iterator, no return method).
+// swallow: the close of a throw, every error from return() is dropped. Otherwise a throw leaves flow == THROW.
+fn jvm_aclose_call(vm: &mut JsVm, ip: i32, swallow: bool) -> JsVal {
+    // (JsVal is not Copy: build the sentinel at each return)
+    let nk = vm.vx.vs_k[ip + 1];
+    if nk != 5 && nk != 0 { return JsVal { k: JVM_DONE, n: 0.0, o: -1 }; }
+    let it = jv_get(&*vm, ip);
+    let nx = jv_get(&*vm, ip + 1);
+    let marker = jvm_is_afs(&*vm, &nx);
+    let rn = js_intern(&mut *vm, "return");
+    let m = js_get_value(&mut *vm, &it, rn);
+    if vm.flow == JS_F_THROW { if swallow { vm.flow = JS_F_NORMAL; } return JsVal { k: JVM_DONE, n: 0.0, o: -1 }; }
+    if m.k == 0 || m.k == 1 { return JsVal { k: JVM_DONE, n: 0.0, o: -1 }; }
+    if !js_is_callable(&*vm, &m) { js_throw_type(&mut *vm, "Iterator return is not a function"); if swallow { vm.flow = JS_F_NORMAL; } return JsVal { k: JVM_DONE, n: 0.0, o: -1 }; }
+    let r = jvm_call0(&mut *vm, &m, &it);
+    if vm.flow == JS_F_THROW { if swallow { vm.flow = JS_F_NORMAL; } return JsVal { k: JVM_DONE, n: 0.0, o: -1 }; }
+    if marker {
+        if r.k != 5 { js_throw_type(&mut *vm, "Iterator result is not an object"); if swallow { vm.flow = JS_F_NORMAL; } return JsVal { k: JVM_DONE, n: 0.0, o: -1 }; }
+        return jvm_afs_cont(&mut *vm, &r);
+    }
+    return r;
+}
+fn jvm_aiter_op(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
+    let sp = st.sp;
+    if op == JOP_GET_ITER_ASYNC {
+        let o = jv_get(&*vm, sp - 1);
+        if o.k == 0 || o.k == 1 { let d = js_describe(&mut *vm, &o); js_throw_type(&mut *vm, &format!("{} is not async iterable", d)); return; }
+        let am = js_get_value_sym(&mut *vm, &o, vm.sym_async_iterator);
+        if vm.flow == JS_F_THROW { return; }
+        let nn = vm.nm_next;
+        if am.k != 0 && am.k != 1 {
+            if !js_is_callable(&*vm, &am) { let d = js_describe(&mut *vm, &o); js_throw_type(&mut *vm, &format!("{} is not async iterable", d)); return; }
+            let it = jvm_call0(&mut *vm, &am, &o);
+            if vm.flow == JS_F_THROW { return; }
+            if it.k != 5 { js_throw_type(&mut *vm, "Result of the Symbol.asyncIterator method is not an object"); return; }
+            jv_set(&mut *vm, sp - 1, &it);
+            let nx = js_get_value(&mut *vm, &it, nn);
+            if vm.flow == JS_F_THROW { return; }
+            if js_is_callable(&*vm, &nx) { jv_push(&mut *vm, &mut *st, &nx); } else { jv_pushk(&mut *vm, &mut *st, 0, 0.0, -1); }
+        } else {
+            let it = js_get_iterator(&mut *vm, &o);
+            if vm.flow == JS_F_THROW { return; }
+            if it.k != 5 { js_throw_type(&mut *vm, "Result of the Symbol.iterator method is not an object"); return; }
+            jv_set(&mut *vm, sp - 1, &it);
+            let nx = js_get_value(&mut *vm, &it, nn);
+            if vm.flow == JS_F_THROW { return; }
+            let mk = js_make_native(&mut *vm, "", 1945, 0);
+            vm.o_env[mk] = if js_is_callable(&*vm, &nx) { nx.o } else { -1 };
+            let mv = js_objv(mk);
+            jv_push(&mut *vm, &mut *st, &mv);
+        }
+        return;
+    }
+    if op == JOP_ITER_CALL_NEXT {
+        let nx = jv_get(&*vm, sp - 1); let it = jv_get(&*vm, sp - 2);
+        if jvm_is_afs(&*vm, &nx) {
+            let real = vm.o_env[nx.o];
+            if real < 0 { js_throw_type(&mut *vm, "Iterator next is not a function"); return; }
+            let rv = js_objv(real);
+            let r = jvm_call0(&mut *vm, &rv, &it);
+            if vm.flow == JS_F_THROW { let ev = jvm_take_throw(&mut *vm); let p = jvm_rejected(&mut *vm, &ev); jv_push(&mut *vm, &mut *st, &p); return; }
+            let p = jvm_afs_cont(&mut *vm, &r);
+            jv_push(&mut *vm, &mut *st, &p);
+            return;
+        }
+        if !js_is_callable(&*vm, &nx) { vm.vx.vs_k[sp - 1] = 1; js_throw_type(&mut *vm, "Iterator next is not a function"); return; }
+        let r = jvm_call0(&mut *vm, &nx, &it);
+        if vm.flow == JS_F_THROW { vm.vx.vs_k[sp - 1] = 1; return; }
+        jv_push(&mut *vm, &mut *st, &r);
+        return;
+    }
+    if op == JOP_ITER_RESULT {
+        let r = jv_get(&*vm, sp - 1);
+        if r.k != 5 { vm.vx.vs_k[sp - 2] = 1; js_throw_type(&mut *vm, "Iterator result is not an object"); return; }
+        let dn = vm.nm_done; let d = js_get(&mut *vm, r.o, dn);
+        if vm.flow == JS_F_THROW { vm.vx.vs_k[sp - 2] = 1; return; }
+        if js_to_bool(&*vm, &d) { vm.vx.vs_k[sp - 2] = 1; jv_setk(&mut *vm, sp - 1, 0, 0.0, -1); st.pc = a; return; }
+        let vn = vm.nm_value; let v = js_get(&mut *vm, r.o, vn);
+        if vm.flow == JS_F_THROW { vm.vx.vs_k[sp - 2] = 1; return; }
+        jv_set(&mut *vm, sp - 1, &v);
+        return;
+    }
+    if op == JOP_ITER_ACLOSE {
+        let r = jvm_aclose_call(&mut *vm, sp - 2, false);
+        if vm.flow == JS_F_THROW { return; }
+        st.sp = sp - 2;
+        if r.k == JVM_DONE { jv_pushk(&mut *vm, &mut *st, 0, 0.0, -1); st.pc = a; } else { jv_push(&mut *vm, &mut *st, &r); }
+        return;
+    }
+    if op == JOP_ITER_ACLOSE_T {
+        let exc = jv_get(&*vm, sp - 1);
+        let r = jvm_aclose_call(&mut *vm, sp - 3, true);
+        jv_set(&mut *vm, sp - 3, &exc);
+        st.sp = sp - 2;
+        if r.k == JVM_DONE { jv_pushk(&mut *vm, &mut *st, 0, 0.0, -1); st.pc = a; } else { jv_push(&mut *vm, &mut *st, &r); }
+        return;
+    }
+    // JOP_ITER_RES_CHK
+    let v = jv_get(&*vm, sp - 1);
+    if v.k != 5 { js_throw_type(&mut *vm, "Iterator result is not an object"); }
+}
+// ---- async generator objects: state gq_i[b]: 0 suspended at start, 1 suspended at a yield, 2 running, 4 awaiting inside the body, 5 awaiting a return() value, 3 completed.
+// gq_i[b+12] = JS array holding the request queue as triples (mode 0 next / 1 throw / 2 return, value, promise), gq_i[b+13] = index of the first live request.
+fn jvm_ag_empty(vm: &JsVm, g: i32) -> bool {
+    let b = vm.o_len[g] * JVM_GQ;
+    return vm.vx.gq_i[b + 13] * 3 >= vm.o_len[vm.vx.gq_i[b + 12]];
+}
+fn jvm_ag_req(vm: &mut JsVm, g: i32, i: i32) -> JsVal {
+    let b = vm.o_len[g] * JVM_GQ;
+    return js_get_idx(&mut *vm, vm.vx.gq_i[b + 12], vm.vx.gq_i[b + 13] * 3 + i);
+}
+fn jvm_ag_enqueue(vm: &mut JsVm, g: i32, mode: i32, v: &JsVal, p: i32) {
+    let b = vm.o_len[g] * JVM_GQ;
+    let arr = vm.vx.gq_i[b + 12]; let n = vm.o_len[arr];
+    let mv = js_num(mode as f64); let pv = js_objv(p);
+    js_arr_def(&mut *vm, arr, n, &mv); js_arr_def(&mut *vm, arr, n + 1, &*v); js_arr_def(&mut *vm, arr, n + 2, &pv);
+    vm.o_len[arr] = n + 3;
+}
+// AsyncGeneratorCompleteStep: settle the promise of the first request and drop it (kind 0 value / 1 throw)
+fn jvm_ag_complete(vm: &mut JsVm, g: i32, kind: i32, v: &JsVal, done: bool) {
+    let b = vm.o_len[g] * JVM_GQ;
+    let p = jvm_ag_req(&mut *vm, g, 2);
+    let arr = vm.vx.gq_i[b + 12]; let h = vm.vx.gq_i[b + 13] + 1;
+    vm.vx.gq_i[b + 13] = h;
+    if h * 3 >= vm.o_len[arr] { vm.o_len[arr] = 0; vm.vx.gq_i[b + 13] = 0; }
+    if kind == 1 { js_promise_reject(&mut *vm, p.o, &*v); }
+    else { let ir = js_iter_result(&mut *vm, &*v, done); js_promise_resolve(&mut *vm, p.o, &ir); }
+}
+// AsyncGeneratorDrainQueue (state is completed): answer the waiting requests; a return() waits for its value first
+fn jvm_ag_drain(vm: &mut JsVm, g: i32) {
+    let b = vm.o_len[g] * JVM_GQ;
+    while !jvm_ag_empty(&*vm, g) {
+        let m = jvm_ag_req(&mut *vm, g, 0); let v = jvm_ag_req(&mut *vm, g, 1);
+        if m.n == 2.0 { vm.vx.gq_i[b] = 5; jvm_ag_await_return(&mut *vm, g); return; }
+        if m.n == 1.0 { jvm_ag_complete(&mut *vm, g, 1, &v, true); }
+        else { let u = js_undef(); jvm_ag_complete(&mut *vm, g, 0, &u, true); }
+    }
+}
+// AsyncGeneratorAwaitReturn: PromiseResolve the value of the first request (a return), then settle it from the outcome (1942 / 1943)
+fn jvm_ag_await_return(vm: &mut JsVm, g: i32) {
+    let v = jvm_ag_req(&mut *vm, g, 1);
+    let mut p = -1;
+    if v.k == 5 && vm.o_kind[v.o] == JS_O_PROMISE { p = v.o; }
+    else { p = js_promise_new(&mut *vm); js_promise_resolve(&mut *vm, p, &v); }
+    let f1 = js_make_native(&mut *vm, "", 1942, 1); vm.o_env[f1] = g;
+    let f2 = js_make_native(&mut *vm, "", 1943, 1); vm.o_env[f2] = g;
+    let a = js_objv(f1); let c = js_objv(f2);
+    js_promise_then(&mut *vm, p, &a, &c);
+}
+fn jvm_ag_returned(vm: &mut JsVm, g: i32, rejected: bool, v: &JsVal) {
+    let b = vm.o_len[g] * JVM_GQ;
+    vm.vx.gq_i[b] = 3;
+    jvm_ag_complete(&mut *vm, g, if rejected { 1 } else { 0 }, &*v, true);
+    jvm_ag_drain(&mut *vm, g);
+}
+// run the body of async generator `g` with a resumption (mode 0 next / 1 throw / 2 return; or the result of an await) until it awaits, yields with nobody waiting, or ends
+fn jvm_ag_run(vm: &mut JsVm, g: i32, mode0: i32, v0: &JsVal) {
+    let mut mode = mode0; let mut v = js_clone(&*v0);
+    let mut again = true;
+    while again {
+        again = false;
+        let r = jvm_gen_exec(&mut *vm, g, mode, &v);
+        let go = vm.vx.gout;
+        if go == 3 { jvm_await_on(&mut *vm, g, &r); return; }
+        if go == 0 {
+            jvm_ag_complete(&mut *vm, g, 0, &r, false);
+            if !jvm_ag_empty(&*vm, g) {
+                let m = jvm_ag_req(&mut *vm, g, 0); v = jvm_ag_req(&mut *vm, g, 1); mode = m.n as i32; again = true;
+            }
+        } else if go == 2 {
+            let ev = jvm_take_throw(&mut *vm);
+            jvm_ag_complete(&mut *vm, g, 1, &ev, true);
+            jvm_ag_drain(&mut *vm, g);
+        } else {
+            jvm_ag_complete(&mut *vm, g, 0, &r, true);
+            jvm_ag_drain(&mut *vm, g);
+        }
+    }
+}
+// next (0) / throw (1) / return (2) of an async generator: queue the request and answer with its promise
+pub fn jvm_ag_native(vm: &mut JsVm, mode: i32, this_v: &JsVal, base: i32, argc: i32) -> JsVal {
+    let v = js_arg_at(&mut *vm, base, 0, argc);
+    let p = js_promise_new(&mut *vm);
+    if this_v.k != 5 || vm.o_kind[this_v.o] != JS_O_PLAIN || (vm.o_flags[this_v.o] & 1024) == 0 || vm.vx.gq_i[vm.o_len[this_v.o] * JVM_GQ + 11] != 2 {
+        js_throw_type(&mut *vm, "next method called on incompatible receiver");
+        let ev = jvm_take_throw(&mut *vm);
+        js_promise_reject(&mut *vm, p, &ev);
+        return js_objv(p);
+    }
+    let g = this_v.o; let b = vm.o_len[g] * JVM_GQ;
+    let state = vm.vx.gq_i[b];
+    if state == 3 && mode == 0 { let u = js_undef(); let ir = js_iter_result(&mut *vm, &u, true); js_promise_resolve(&mut *vm, p, &ir); return js_objv(p); }
+    if state == 3 && mode == 1 { js_promise_reject(&mut *vm, p, &v); return js_objv(p); }
+    if state == 0 && mode == 1 { vm.vx.gq_i[b] = 3; js_promise_reject(&mut *vm, p, &v); return js_objv(p); }
+    jvm_ag_enqueue(&mut *vm, g, mode, &v, p);
+    if mode == 2 && (state == 0 || state == 3) { vm.vx.gq_i[b] = 5; jvm_ag_await_return(&mut *vm, g); return js_objv(p); }
+    if state == 0 || state == 1 { jvm_ag_run(&mut *vm, g, mode, &v); }
+    return js_objv(p);
 }

@@ -2627,6 +2627,7 @@ pub fn js_gc_registry(vm: &JsVm) -> Vec<i32> {
     v.push(vm.ctor_eval_error); v.push(vm.ctor_aggregate_error);
     v.push(vm.ctor_proxy);
     if vm.vx.gproto >= 0 { v.push(vm.vx.gproto); }
+    if vm.vx.agproto >= 0 { v.push(vm.vx.agproto); }
     return v;
 }
 pub fn js_live_objects(vm: &JsVm) -> i32 {
