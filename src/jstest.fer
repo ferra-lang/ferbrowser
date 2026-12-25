@@ -1650,7 +1650,7 @@ fn jst_vm_both_modes() {
     sv.jbc.code[pc0] = 200 as u8; assert!(!jvm_scan(&sv, last));
     sv.jbc.code[pc0] = 166 as u8; assert!(!jvm_scan(&sv, last));
     // J5/J6c: every opcode the VM does not implement yet (async/generator = J7, class/dvar/module = see BASELINE 16) must send the function to the tree-walker
-    let j5ops: Vec<i32> = vec![JOP_DELETE_VAR, JOP_GET_ITER_ASYNC, JOP_ITER_CALL_NEXT, JOP_ITER_RESULT, JOP_AWAIT, JOP_DYN_IMPORT, JOP_IMPORT_MODULE, JOP_IMPORT_META, JOP_DECL_VAR_DVAR, JOP_DECL_LEX_DVAR, JOP_DVAR_SCOPE_ENTER, JOP_DVAR_SCOPE_EXIT, JOP_WITH_ENTER, JOP_WITH_EXIT, JOP_CALL_EVAL, JOP_EXPORT_NAME, JOP_DECL_CONST_DVAR, JOP_DVAR_SCOPE_TO, JOP_DVAR_SCOPE_COPY, JOP_GET_DVAR, JOP_PUT_DVAR, JOP_GET_DVAR_UNDEF, JOP_INIT_DVAR];
+    let j5ops: Vec<i32> = vec![JOP_DELETE_VAR, JOP_GET_ITER_ASYNC, JOP_ITER_CALL_NEXT, JOP_ITER_RESULT, JOP_DYN_IMPORT, JOP_IMPORT_MODULE, JOP_IMPORT_META, JOP_DECL_VAR_DVAR, JOP_DECL_LEX_DVAR, JOP_DVAR_SCOPE_ENTER, JOP_DVAR_SCOPE_EXIT, JOP_WITH_ENTER, JOP_WITH_EXIT, JOP_CALL_EVAL, JOP_EXPORT_NAME, JOP_DECL_CONST_DVAR, JOP_DVAR_SCOPE_TO, JOP_DVAR_SCOPE_COPY, JOP_GET_DVAR, JOP_PUT_DVAR, JOP_GET_DVAR_UNDEF, JOP_INIT_DVAR];
     let mut ji = 0;
     while ji < j5ops.len() { sv.jbc.code[pc0] = j5ops[ji] as u8; assert!(!jvm_scan(&sv, last), "VM whitelist lets J5 opcode {} through", j5ops[ji]); ji += 1; }
     sv.jbc.code[pc0] = keep; assert!(jvm_scan(&sv, last));
@@ -1753,4 +1753,51 @@ fn jst_bc_byname_scopes_eval_with() {
     assert_eq!(jst_bc_count(&c, "dvar_scope_copy"), 1);    // per-iteration copy of for (let ...)
     assert!(vm.jbc.fb_hist.len() <= JG_BYNAME || vm.jbc.fb_hist[JG_BYNAME] == 0);
     assert!(vm.jbc.fb_hist.len() <= JG_STACK || vm.jbc.fb_hist[JG_STACK] == 0);
+}
+
+// ---- J7b: async functions in the VM. Each case sets the global L, runs the microtask queue, then reads L (expected strings follow V8's order) ----
+pub fn jst_run_async(srcs: &Vec<String>, exps: &Vec<String>) -> i32 {
+    let mut pass = 0;
+    let mut i = 0;
+    while i < srcs.len() {
+        let mut vm = js_new();
+        js_set_step_limit(&mut vm, 20000000 as i64);
+        js_set_use_bc(&mut vm, true);
+        let first = js_eval_describe(&mut vm, &srcs[i].clone());
+        js_run_microtasks(&mut vm);
+        let got = js_eval_describe(&mut vm, &String::from("L"));
+        if got == exps[i] { pass += 1; }
+        else { println!("JS FAIL async: {} => got [{}] (first run [{}]) want [{}]", srcs[i], got, first, exps[i]); }
+        i += 1;
+    }
+    println!("JS async corpus: {}/{} passed", pass, srcs.len());
+    return pass;
+}
+#[test]
+fn jst_vm_async() {
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    // plain value and promise
+    jst_add(&mut s, &mut e, "var L = ''; async function f() { L += 'a'; const x = await 1; L += 'b' + x; return 5; } f().then(v => { L += 'r' + v; }); L += 'c';", "acb1r5");
+    jst_add(&mut s, &mut e, "var L = ''; async function f() { const x = await new Promise(r => r(7)); return x * 2; } f().then(v => { L = 'v' + v; });", "v14");
+    // rejection caught around await, and uncaught turning into a rejected promise
+    jst_add(&mut s, &mut e, "var L = ''; async function f() { try { await Promise.reject('x'); } catch (e) { L += 'c' + e; } return 'ok'; } f().then(v => { L += v; });", "cxok");
+    jst_add(&mut s, &mut e, "var L = ''; async function f() { await 0; throw new Error('boom'); } f().catch(e => { L = e.message; });", "boom");
+    jst_add(&mut s, &mut e, "var L = ''; async function f(a = (() => { throw 'p'; })()) { } f().catch(e => { L = 'rej' + e; });", "rejp");
+    // nesting, arrows and methods
+    jst_add(&mut s, &mut e, "var L = ''; async function a() { return 1; } async function b() { return (await a()) + 1; } async function c() { return (await b()) + 1; } c().then(v => { L = 'v' + v; });", "v3");
+    jst_add(&mut s, &mut e, "var L = ''; const o = { async m(x) { return await x + this.k; }, k: 10 }; o.m(5).then(v => { L = 'm' + v; });", "m15");
+    jst_add(&mut s, &mut e, "var L = ''; const f = async x => (await x) * 2; f(4).then(v => { L = 'a' + v; });", "a8");
+    jst_add(&mut s, &mut e, "var L = ''; class C { async go() { await null; return this.n; } constructor() { this.n = 3; } } new C().go().then(v => { L = 'c' + v; });", "c3");
+    jst_add(&mut s, &mut e, "var L = ''; async function f() { let r = ''; for (let i = 0; i < 3; i++) { r += await i; } return r; } f().then(v => { L = v; });", "012");
+    // thenables
+    jst_add(&mut s, &mut e, "var L = ''; async function f() { return await { then(r) { r('t'); } }; } f().then(v => { L = v; });", "t");
+    // ordering against V8 (derived from the spec job order; checked in Chrome by tests/pages/await.html)
+    jst_add(&mut s, &mut e, "var L = ''; async function f() { L += '1'; await null; L += '3'; } f(); Promise.resolve().then(() => { L += '4'; }); L += '2';", "1234");
+    jst_add(&mut s, &mut e, "var L = ''; async function a() { return Promise.resolve(1); } async function b() { return 1; } a().then(() => { L += 'a'; }); b().then(() => { L += 'b'; }); Promise.resolve().then(() => { L += '1'; }).then(() => { L += '2'; }).then(() => { L += '3'; }).then(() => { L += '4'; });", "b12a34");
+    jst_add(&mut s, &mut e, "var L = ''; async function f() { await Promise.resolve(); L += 'x'; await Promise.resolve(); L += 'y'; } f(); Promise.resolve().then(() => { L += '1'; }).then(() => { L += '2'; }).then(() => { L += '3'; });", "x1y23");
+    jst_add(&mut s, &mut e, "var L = ''; async function g() { L += 'g'; } async function f() { L += 'f'; await g(); L += 'F'; } f(); L += '.'; Promise.resolve().then(() => { L += 'p'; });", "fg.Fp");
+    jst_add(&mut s, &mut e, "var L = ''; const p = Promise.reject(1); async function f() { try { await p; } catch (e) { L += 'caught' + e; } } f();", "caught1");
+    let pass = jst_run_async(&s, &e);
+    assert!(pass == s.len() as i32, "async corpus: {}/{}", pass, s.len());
 }

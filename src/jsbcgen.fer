@@ -1405,7 +1405,7 @@ fn jg_function(g: &mut JbcGen, vm: &JsVm, fs: i32) {
         i += 1;
         p = vm.a_next[p];
     }
-    if (vm.jbc.fs_flags[fs] & JBC_FS_GEN) != 0 { jg_op(&mut *g, JOP_INITIAL_YIELD); }
+    if (vm.jbc.fs_flags[fs] & (JBC_FS_GEN + JBC_FS_ASYNC)) != 0 { jg_op(&mut *g, JOP_INITIAL_YIELD); }
     jg_scope_enter(&mut *g, vm, bs);
     let body = vm.a_b[node];
     if body >= 0 {

@@ -1,4 +1,4 @@
-running 262 tests in target `ferbrowser`
+running 263 tests in target `ferbrowser`
 test ferbrowser::bytes::byt_utf8_round_trip ... ok
 test ferbrowser::bytes::byt_invalid_utf8_replaced ... ok
 test ferbrowser::bytes::byt_substr_and_lower ... ok
@@ -261,5 +261,6 @@ test ferbrowser::jstest::jst_bc_class_derived_this_and_super ... ok
 test ferbrowser::jstest::jst_bc_async_generator_ops ... ok
 test ferbrowser::jstest::jst_bc_module_import_export_meta ... ok
 test ferbrowser::jstest::jst_bc_byname_scopes_eval_with ... ok
+test ferbrowser::jstest::jst_vm_async ... ok
 
-test result: ok. 262 passed; 0 failed; 0 filtered out
+test result: ok. 263 passed; 0 failed; 0 filtered out

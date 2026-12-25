@@ -22,8 +22,8 @@ pub struct JvmTab {
     // J6c global-binding row cache (get_gvar/put_gvar): direct-mapped by name; valid while g_gen is unchanged and g_e0 is the current start env.
     // g_gen is bumped on any property delete, GC sweep, or property add to the two cached env objects (g_o0/g_o1); TDZ/getter/const are re-checked on every hit.
     g_name: Vec<i32>, g_row: Vec<i32>, g_g: Vec<i32>, g_gen: i32, g_e0: i32, g_o0: i32, g_o1: i32, g_d: i32,
-    // J7a generators: slot q owns gq_i[q*10 ..] = state fnobj fb argc pc n tk to cb cap (gq_tn[q] = this.n) and a chunk gs_*[cb .. cb+cap) holding the suspended vs[argbase .. sp)
-    gq_i: Vec<i32>, gq_tn: Vec<f64>, gq_n: i32, gq_free: Vec<i32>, gs_k: Vec<i32>, gs_n: Vec<f64>, gs_o: Vec<i32>, gproto: i32, gmode: i32,
+    // J7a generators: slot q owns gq_i[q*15 ..] = state fnobj fb argc pc n tk to cb cap promise|queue-head kind queue-tail await-ok await-err (gq_tn[q] = this.n) and a chunk gs_*[cb .. cb+cap) holding the suspended vs[argbase .. sp)
+    gq_i: Vec<i32>, gq_tn: Vec<f64>, gq_n: i32, gq_free: Vec<i32>, gs_k: Vec<i32>, gs_n: Vec<f64>, gs_o: Vec<i32>, gproto: i32, gmode: i32, gout: i32,
 }
 fn jvm_vec256(x: i32) -> Vec<i32> { let mut v: Vec<i32> = Vec::new(); let mut i = 0; while i < 256 { v.push(x); i += 1; } return v; }
 pub fn jvm_tab_new() -> JvmTab {
@@ -34,7 +34,7 @@ pub fn jvm_tab_new() -> JvmTab {
         fb_ok: Vec::new(),
         dx_op: Vec::new(), dx_a: Vec::new(), dx_b: Vec::new(), dx_c: Vec::new(), dx_len: Vec::new(),
         g_name: jvm_vec256(-1), g_row: jvm_vec256(-1), g_g: jvm_vec256(-1), g_gen: 0, g_e0: -1, g_o0: -1, g_o1: -1, g_d: 0,
-        gq_i: Vec::new(), gq_tn: Vec::new(), gq_n: 0, gq_free: Vec::new(), gs_k: Vec::new(), gs_n: Vec::new(), gs_o: Vec::new(), gproto: -1, gmode: 0,
+        gq_i: Vec::new(), gq_tn: Vec::new(), gq_n: 0, gq_free: Vec::new(), gs_k: Vec::new(), gs_n: Vec::new(), gs_o: Vec::new(), gproto: -1, gmode: 0, gout: 0,
     };
 }
 
@@ -229,7 +229,8 @@ fn jvm_op_ok(op: i32) -> bool {
     if op >= JOP_ITER_STEP && op <= JOP_ITER_REST { return true; }
     if op >= JOP_TO_STRING && op <= JOP_OBJ_REST { return true; }
     if op == JOP_TEMPLATE_CAT { return true; }      // J6d
-    if op == JOP_INITIAL_YIELD || op == JOP_YIELD || op == JOP_YIELD_STAR || op == JOP_GEN_NOT_RET { return true; }      // J7a (await / async iteration stay out until J7b)
+    if op == JOP_INITIAL_YIELD || op == JOP_YIELD || op == JOP_YIELD_STAR || op == JOP_GEN_NOT_RET { return true; }      // J7a
+    if op == JOP_AWAIT { return true; }      // J7b
     if op >= JOP_PUSH_THIS_CHK && op <= JOP_PUT_SUPER_ELEM { return true; }   // J6d: classes and super
     return false;
 }
@@ -257,6 +258,7 @@ pub fn jvm_scan(vm: &JsVm, fb: i32) -> bool {
     while pc < end {
         let op = vm.jbc.code[pc] as i32;
         if !jvm_op_ok(op) { return false; }
+        if op == JOP_AWAIT && (vm.jbc.fb_flags[fb] & JBC_FS_ASYNC) == 0 { return false; }      // J7b: top-level await / module stays in the tree-walker
         let kind = vm.jbc.op_kind[op];
         pc += 1 + (if kind <= 0 { 0 } else if kind == JOK_U16 { 2 } else { 4 });
     }
@@ -291,7 +293,7 @@ fn jvm_row0(vm: &mut JsVm, fobj: i32) -> i32 {
     if node < 0 || node >= vm.jbc.fs_of.len() { return -1; }
     let fs = vm.jbc.fs_of[node];
     if fs < 0 || vm.jbc.fs_ncap[fs] != 0 { return -1; }
-    if (vm.o_flags[fobj] & (16 + 64 + 128)) != 0 { return -1; }
+    if (vm.o_flags[fobj] & (16 + 128)) != 0 { return -1; }      // J7b: async (64) runs in the VM
     let mut p = vm.jbc.fs_parent[fs];
     while p >= 0 {
         // a script root is DYN/ANC as soon as any function below it uses eval/with, but its names are global (by name) in the VM anyway
@@ -563,7 +565,7 @@ fn jvm_call_op(vm: &mut JsVm, st: &mut JvmSt, argc: i32, kind: i32) {
     }
     if f.k == 5 && vm.o_kind[f.o] == JS_O_FUNC && !vm.prof_on {
         let fb = jvm_row(&mut *vm, f.o);
-        if fb >= 0 && ((vm.o_flags[f.o] & 16) == 0 || kind == 2) {
+        if fb >= 0 && ((vm.o_flags[f.o] & 16) == 0 || kind == 2) && (vm.o_flags[f.o] & 64) == 0 {      // J7b: an async function goes through js_call
             if vm.vx.fr_n >= JVM_MAX_FRAMES {
                 js_throw_range(&mut *vm, "Maximum call stack size exceeded");
                 return;
@@ -891,7 +893,7 @@ fn jvm_run(vm: &mut JsVm, st: &mut JvmSt) {
             let argc = vm.vx.dx_a[at] + 0; let fi = st.sp - argc - 1;
             if vm.vx.vs_k[fi] == 5 && !vm.prof_on {
                 let fo = vm.vx.vs_o[fi] + 0;
-                if vm.o_kind[fo] == JS_O_FUNC && vm.o_bc[fo] >= 0 && (vm.o_flags[fo] & (16 + 32 + 256)) == 0 && vm.vx.fr_n < JVM_MAX_FRAMES {
+                if vm.o_kind[fo] == JS_O_FUNC && vm.o_bc[fo] >= 0 && (vm.o_flags[fo] & (16 + 32 + 64 + 256)) == 0 && vm.vx.fr_n < JVM_MAX_FRAMES {
                     let fb = vm.o_bc[fo] + 0;
                     st.opc = st.pc; st.pc += 3; vm.vs_top = st.sp + 0;
                     jvm_save(&mut *vm, &mut *st);
@@ -1445,7 +1447,7 @@ fn jvm_iter_return(vm: &mut JsVm, ip: i32, strict: bool) {
 }
 fn jvm_gj5(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
     if op >= JOP_PUSH_THIS_CHK && op <= JOP_PUT_SUPER_ELEM { jvm_cls(&mut *vm, &mut *st, op, a); return; }
-    if op == JOP_INITIAL_YIELD || op == JOP_YIELD || op == JOP_YIELD_STAR || op == JOP_GEN_NOT_RET { jvm_gen_op(&mut *vm, &mut *st, op, a); return; }
+    if op == JOP_INITIAL_YIELD || op == JOP_YIELD || op == JOP_YIELD_STAR || op == JOP_GEN_NOT_RET || op == JOP_AWAIT { jvm_gen_op(&mut *vm, &mut *st, op, a); return; }
     let sp = st.sp;
     if op == JOP_GET_ITER {
         let o = jv_get(&*vm, sp - 1);
@@ -1886,7 +1888,7 @@ fn jvm_cls(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
 // 7 this.o, 8 chunk base, 9 chunk capacity; the suspended frame vs[argbase .. sp) lives in the chunk gs_*[cb ..]. The frame is copied back
 // at a fresh stack top on every next/throw/return and runs as an entry frame of jvm_run, so the Ferra stack never holds a generator.
 // ponytail: a slot keeps its chunk when freed and a bigger need allocates a new one (old one leaks until exit); J8 owns compaction.
-pub const JVM_GQ: i32 = 10;
+pub const JVM_GQ: i32 = 15;
 fn jvm_gproto(vm: &mut JsVm) -> i32 {
     if vm.vx.gproto >= 0 { return vm.vx.gproto; }
     let p = js_plain(&mut *vm);
@@ -1914,7 +1916,7 @@ fn jvm_gq_alloc(vm: &mut JsVm, need: i32) -> i32 {
         vm.vx.gq_tn.push(0.0);
     }
     let b = q * JVM_GQ;
-    vm.vx.gq_i[b] = 0;
+    vm.vx.gq_i[b] = 0; vm.vx.gq_i[b + 10] = -1; vm.vx.gq_i[b + 11] = 0; vm.vx.gq_i[b + 12] = -1; vm.vx.gq_i[b + 13] = -1; vm.vx.gq_i[b + 14] = -1;
     if vm.vx.gq_i[b + 9] < need {
         vm.vx.gq_i[b + 8] = vm.vx.gs_k.len(); vm.vx.gq_i[b + 9] = need;
         let mut i = 0; while i < need { vm.vx.gs_k.push(0); vm.vx.gs_n.push(0.0); vm.vx.gs_o.push(-1); i += 1; }
@@ -1958,16 +1960,31 @@ fn jvm_gen_op(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
         let proto = if pr.k == 5 { pr.o } else { jvm_gproto(&mut *vm) };
         let g = js_obj_new(&mut *vm, JS_O_PLAIN, proto);
         vm.o_flags[g] = 1 + 1024; vm.o_len[g] = q;
+        let ff = vm.jbc.fb_flags[st.fb]; let kind = if (ff & JBC_FS_ASYNC) == 0 { 0 } else if (ff & JBC_FS_GEN) == 0 { 1 } else { 2 };
+        vm.vx.gq_i[q * JVM_GQ + 11] = kind;
         let gv = js_objv(g);
+        if kind == 1 {
+            // J7b async function: the promise is the result; the body runs now (nested) up to its first await
+            if vm.call_depth > 900 { js_throw_range(&mut *vm, "Maximum call stack size exceeded"); return; }
+            let pr = js_promise_new(&mut *vm);
+            vm.vx.gq_i[q * JVM_GQ + 10] = pr;
+            jv_set(&mut *vm, sp, &gv); vm.vs_top = sp + 1;      // root the state object during the nested run
+            vm.call_depth += 1;
+            let u0 = js_undef(); jvm_async_step(&mut *vm, g, 0, &u0);
+            vm.call_depth -= 1;
+            let rv = js_objv(pr);
+            jvm_ret(&mut *vm, &mut *st, &rv);
+            return;
+        }
         jvm_ret(&mut *vm, &mut *st, &gv);
         return;
     }
     if st.gq < 0 { js_throw_type(&mut *vm, "yield outside a generator frame"); return; }
-    if op == JOP_YIELD {
+    if op == JOP_YIELD || op == JOP_AWAIT {
         let v = jv_get(&*vm, sp - 1);
         st.sp = sp - 1;
         jvm_gen_save(&mut *vm, &*st, st.gq, st.opc);      // resumes AT the yield: the resume code skips it and pushes the received value
-        st.done = 3; st.rk = v.k; st.rn = v.n; st.ro = v.o;
+        st.done = if op == JOP_AWAIT { 5 } else { 3 }; st.rk = v.k; st.rn = v.n; st.ro = v.o;
         return;
     }
     // yield*: stack [iter, next, received]; the same instruction runs again after every resume with vx.gmode = 0 next / 1 throw / 2 return
@@ -2014,6 +2031,17 @@ pub fn jvm_gen_resume(vm: &mut JsVm, gobj: i32, mode: i32, v: &JsVal) -> JsVal {
         let rv = if mode == 2 { js_clone(v) } else { js_undef() };
         return js_iter_result(&mut *vm, &rv, true);
     }
+    let r = jvm_gen_exec(&mut *vm, gobj, mode, v);
+    let go = vm.vx.gout;
+    if go == 2 { return js_undef(); }
+    if go == 4 { return js_clone(&r); }
+    return js_iter_result(&mut *vm, &r, go == 1);
+}
+// J7b: run the saved frame of generator / async state `gobj` (state 0, 1 or 4) until it stops; vm.vx.gout: 0 yielded, 1 returned, 2 threw (vm.flow == THROW kept),
+// 3 awaits (the value to wait on is returned), 4 yield* handed out the inner result object as is
+fn jvm_gen_exec(vm: &mut JsVm, gobj: i32, mode: i32, v: &JsVal) -> JsVal {
+    let q = vm.o_len[gobj]; let b = q * JVM_GQ;
+    let state = vm.vx.gq_i[b];
     let top = vm.vs_top;
     let n = vm.vx.gq_i[b + 5]; let cb = vm.vx.gq_i[b + 8]; let fb = vm.vx.gq_i[b + 2]; let pc = vm.vx.gq_i[b + 4];
     jv_ensure(&mut *vm, top + vm.vx.gq_i[b + 9] + vm.jbc.fb_stack_size[fb] + 16);
@@ -2032,9 +2060,9 @@ pub fn jvm_gen_resume(vm: &mut JsVm, gobj: i32, mode: i32, v: &JsVal) -> JsVal {
     vm.flow = JS_F_NORMAL;
     vm.vx.gmode = 0;
     let mut go = true;
-    if state == 1 {
+    if state == 1 || state == 4 {
         let rop = vm.jbc.code[st.cb + pc] as i32;
-        if rop == JOP_YIELD {
+        if rop == JOP_YIELD || rop == JOP_AWAIT {
             st.pc = pc + 1;
             if mode == 1 {
                 js_throw_val(&mut *vm, v);
@@ -2048,18 +2076,17 @@ pub fn jvm_gen_resume(vm: &mut JsVm, gobj: i32, mode: i32, v: &JsVal) -> JsVal {
     if go { jvm_run(&mut *vm, &mut st); }
     vm.vs_top = top;
     vm.vx.gmode = 0;
-    if st.done == 3 || st.done == 4 {
-        vm.vx.gq_i[b] = 1;
+    if st.done == 3 || st.done == 4 || st.done == 5 {
+        vm.vx.gq_i[b] = if st.done == 5 { 4 } else { 1 };
         vm.flow = saved_flow;
-        let yv = JsVal { k: st.rk, n: st.rn, o: st.ro };
-        if st.done == 4 { return js_clone(&yv); }
-        return js_iter_result(&mut *vm, &yv, false);
+        vm.vx.gout = if st.done == 3 { 0 } else if st.done == 5 { 3 } else { 4 };
+        return JsVal { k: st.rk, n: st.rn, o: st.ro };
     }
     vm.vx.gq_i[b] = 3;
-    if st.done == 2 { return js_undef(); }
+    if st.done == 2 { vm.vx.gout = 2; return js_undef(); }
     vm.flow = saved_flow;
-    let rv = JsVal { k: st.rk, n: st.rn, o: st.ro };
-    return js_iter_result(&mut *vm, &rv, true);
+    vm.vx.gout = 1;
+    return JsVal { k: st.rk, n: st.rn, o: st.ro };
 }
 pub fn jvm_gen_native(vm: &mut JsVm, mode: i32, this_v: &JsVal, base: i32, argc: i32) -> JsVal {
     if this_v.k != 5 || vm.o_kind[this_v.o] != JS_O_PLAIN || (vm.o_flags[this_v.o] & 1024) == 0 {
@@ -2068,4 +2095,39 @@ pub fn jvm_gen_native(vm: &mut JsVm, mode: i32, this_v: &JsVal, base: i32, argc:
     }
     let v = js_arg_at(&mut *vm, base, 0, argc);
     return jvm_gen_resume(&mut *vm, this_v.o, mode, &v);
+}
+// ---- J7b async functions ------------------------------------------------------------------------------
+// An async function is a generator state of kind 1 whose gq_i[+10] holds the result promise. Calling it runs the prologue, initial_yield
+// makes the state and runs the body up to the first await (jvm_async_step); `await v` saves the frame and hangs the native reactions
+// 1940 / 1941 (o_env = state object) on PromiseResolve(v); a microtask then resumes it.
+// continue the async state `g` (mode 0 value, 1 throw) until the next await / completion
+pub fn jvm_async_step(vm: &mut JsVm, g: i32, mode: i32, v: &JsVal) {
+    let b = vm.o_len[g] * JVM_GQ;
+    let prom = vm.vx.gq_i[b + 10];
+    let r = jvm_gen_exec(&mut *vm, g, mode, v);
+    let go = vm.vx.gout;
+    if go == 3 { jvm_await_on(&mut *vm, g, &r); return; }
+    if go == 2 {
+        let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
+        vm.flow = JS_F_NORMAL;
+        js_promise_reject(&mut *vm, prom, &ev);
+        return;
+    }
+    js_promise_resolve(&mut *vm, prom, &r);
+}
+// PromiseResolve(%Promise%, v) then PerformPromiseThen(p, resume, throw-into) on the state object g
+fn jvm_await_on(vm: &mut JsVm, g: i32, v: &JsVal) {
+    let mut p = -1;
+    if v.k == 5 && vm.o_kind[v.o] == JS_O_PROMISE { p = v.o; }
+    else { p = js_promise_new(&mut *vm); js_promise_resolve(&mut *vm, p, v); }
+    let f1 = js_make_native(&mut *vm, "", 1940, 1); vm.o_env[f1] = g;
+    let f2 = js_make_native(&mut *vm, "", 1941, 1); vm.o_env[f2] = g;
+    let a = js_objv(f1); let c = js_objv(f2);
+    js_promise_then(&mut *vm, p, &a, &c);
+}
+pub fn jvm_await_native(vm: &mut JsVm, id: i32, base: i32, argc: i32, fn_obj: i32) -> JsVal {
+    let g = vm.o_env[fn_obj];
+    let arg = js_arg_at(&mut *vm, base, 0, argc);
+    jvm_async_step(&mut *vm, g, if id == 1941 { 1 } else { 0 }, &arg);
+    return js_undef();
 }
