@@ -1,0 +1,30 @@
+jsrun suite PASS test_op1() ms=18
+jsrun suite PASS test_cvt() ms=10
+jsrun suite PASS test_eq() ms=11
+jsrun suite PASS test_inc_dec() ms=18
+jsrun suite PASS test_op2() ms=9
+jsrun suite FAIL test_constructor() ms=3 error=Error: assertion failed: got |false|, expected |true|
+jsrun suite FAIL test_delete() ms=3 error=Error: assertion failed: got |false|, expected |true| (delete)
+jsrun suite PASS test_prototype() ms=3
+jsrun suite PASS test_arguments() ms=3
+jsrun suite FAIL test_class() ms=3 error=Error: assertion failed: got |false|, expected |true|
+jsrun suite PASS test_template() ms=3
+jsrun suite PASS test_template_skip() ms=5
+jsrun suite PASS test_template_tostring_order() ms=5
+jsrun suite PASS test_object_literal() ms=5
+jsrun suite PASS test_regexp_skip() ms=4
+jsrun suite PASS test_labels() ms=3
+jsrun suite PASS test_labels2() ms=3
+jsrun suite FAIL test_destructuring() ms=3 error=TypeError: 0 is not iterable
+jsrun suite PASS test_spread() ms=4
+jsrun suite PASS test_function_length() ms=4
+jsrun suite FAIL test_argument_scope() ms=4 error=Error: expected exception
+jsrun suite PASS test_function_expr_name() ms=4
+jsrun suite PASS test_parse_semicolon() ms=4
+jsrun suite FAIL test_optional_chaining() ms=5 error=Error: assertion failed: got |{"b":{"c":2}}|, expected |{"b":{}}| (optional chaining delete)
+jsrun suite PASS test_parse_arrow_function() ms=6
+jsrun suite PASS test_unicode_ident() ms=4
+jsrun suite FAIL test_global_var_opt() ms=4 error=TypeError: Cannot define property
+jsrun suite PASS test_number_literals() ms=4
+jsrun suite test_language.patched.js 21/28 ms=300
+jsrun suite bc (sum over tests; each test = fresh VM) vm_entries=37 calls_to_tree=145 fn_objs_vm=47 fn_objs_fallback=47
