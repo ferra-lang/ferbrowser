@@ -22,6 +22,8 @@ pub struct JvmTab {
     // J6c global-binding row cache (get_gvar/put_gvar): direct-mapped by name; valid while g_gen is unchanged and g_e0 is the current start env.
     // g_gen is bumped on any property delete, GC sweep, or property add to the two cached env objects (g_o0/g_o1); TDZ/getter/const are re-checked on every hit.
     g_name: Vec<i32>, g_row: Vec<i32>, g_g: Vec<i32>, g_gen: i32, g_e0: i32, g_o0: i32, g_o1: i32, g_d: i32,
+    // J7a generators: slot q owns gq_i[q*10 ..] = state fnobj fb argc pc n tk to cb cap (gq_tn[q] = this.n) and a chunk gs_*[cb .. cb+cap) holding the suspended vs[argbase .. sp)
+    gq_i: Vec<i32>, gq_tn: Vec<f64>, gq_n: i32, gq_free: Vec<i32>, gs_k: Vec<i32>, gs_n: Vec<f64>, gs_o: Vec<i32>, gproto: i32, gmode: i32,
 }
 fn jvm_vec256(x: i32) -> Vec<i32> { let mut v: Vec<i32> = Vec::new(); let mut i = 0; while i < 256 { v.push(x); i += 1; } return v; }
 pub fn jvm_tab_new() -> JvmTab {
@@ -32,6 +34,7 @@ pub fn jvm_tab_new() -> JvmTab {
         fb_ok: Vec::new(),
         dx_op: Vec::new(), dx_a: Vec::new(), dx_b: Vec::new(), dx_c: Vec::new(), dx_len: Vec::new(),
         g_name: jvm_vec256(-1), g_row: jvm_vec256(-1), g_g: jvm_vec256(-1), g_gen: 0, g_e0: -1, g_o0: -1, g_o1: -1, g_d: 0,
+        gq_i: Vec::new(), gq_tn: Vec::new(), gq_n: 0, gq_free: Vec::new(), gs_k: Vec::new(), gs_n: Vec::new(), gs_o: Vec::new(), gproto: -1, gmode: 0,
     };
 }
 
@@ -42,6 +45,7 @@ struct JvmSt {
     argbase: i32, argc: i32, base: i32, cellbase: i32, opbase: i32, nt: i32, ret: i32,
     tk: i32, tn: f64, to: i32, strict: bool, capb: i32,
     entry: i32, done: i32, rk: i32, rn: f64, ro: i32, steps: i32,
+    gq: i32,   // generator slot while a generator frame runs under jvm_gen_resume (J7a), else -1
 }
 
 // ---- value stack ---------------------------------------------------------------------------------
@@ -219,12 +223,13 @@ fn jvm_op_ok(op: i32) -> bool {
     if op >= JOP_GOTO && op <= JOP_IF_TRUE { return true; }
     if op >= JOP_CALL && op <= JOP_REST { return true; }
     if op >= JOP_CLOSURE && op <= JOP_SET_FN_NAME { return true; }
-    // J6c group A: iterators, for-in, spread, template, destructuring helpers (async-iter 133..135 and initial_yield stay out)
+    // J6c group A: iterators, for-in, spread, template, destructuring helpers (async-iter 133..135 stay out)
     if op >= JOP_GET_ITER && op <= JOP_FORIN_START { return true; }
     if op >= JOP_ARRAY_SPREAD && op <= JOP_NEW_SPREAD { return true; }
     if op >= JOP_ITER_STEP && op <= JOP_ITER_REST { return true; }
     if op >= JOP_TO_STRING && op <= JOP_OBJ_REST { return true; }
     if op == JOP_TEMPLATE_CAT { return true; }      // J6d
+    if op == JOP_INITIAL_YIELD || op == JOP_YIELD || op == JOP_YIELD_STAR || op == JOP_GEN_NOT_RET { return true; }      // J7a (await / async iteration stay out until J7b)
     if op >= JOP_PUSH_THIS_CHK && op <= JOP_PUT_SUPER_ELEM { return true; }   // J6d: classes and super
     return false;
 }
@@ -603,7 +608,7 @@ pub fn jvm_call(vm: &mut JsVm, fobj: i32, this_v: &JsVal, base: i32, argc: i32, 
     let mut st = JvmSt {
         fb: fb, fnobj: fobj, cb: 0, kb: 0, pc: 0, opc: 0, sp: top, argbase: top, argc: argc, base: top, cellbase: top, opbase: top,
         nt: nt, ret: top, tk: 0, tn: 0.0, to: -1, strict: false, capb: -1,
-        entry: vm.vx.fr_n, done: 0, rk: 0, rn: 0.0, ro: -1, steps: 0,
+        entry: vm.vx.fr_n, done: 0, rk: 0, rn: 0.0, ro: -1, steps: 0, gq: -1,
     };
     vm.vm_calls_bc += 1;
     jvm_prep(&mut *vm, &mut st, fobj, fb, this_v, top, argc, nt, top);
@@ -1440,6 +1445,7 @@ fn jvm_iter_return(vm: &mut JsVm, ip: i32, strict: bool) {
 }
 fn jvm_gj5(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
     if op >= JOP_PUSH_THIS_CHK && op <= JOP_PUT_SUPER_ELEM { jvm_cls(&mut *vm, &mut *st, op, a); return; }
+    if op == JOP_INITIAL_YIELD || op == JOP_YIELD || op == JOP_YIELD_STAR || op == JOP_GEN_NOT_RET { jvm_gen_op(&mut *vm, &mut *st, op, a); return; }
     let sp = st.sp;
     if op == JOP_GET_ITER {
         let o = jv_get(&*vm, sp - 1);
@@ -1872,4 +1878,194 @@ fn jvm_cls(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
         if vm.flow == JS_F_THROW { return; }
         st.sp = if op == JOP_PUT_SUPER_FIELD { sp - 1 } else { sp - 2 };
     }
+}
+
+// ---- J7a generators ----------------------------------------------------------------------------------
+// A generator object is a plain object (o_flags bit 1024) whose o_len is its slot q. Slot columns (JvmTab.gq_i, stride 10): 0 state
+// (0 not started, 1 suspended, 2 running, 3 done), 1 function object, 2 fb row, 3 argc, 4 pc to resume at, 5 saved value count, 6 this.k,
+// 7 this.o, 8 chunk base, 9 chunk capacity; the suspended frame vs[argbase .. sp) lives in the chunk gs_*[cb ..]. The frame is copied back
+// at a fresh stack top on every next/throw/return and runs as an entry frame of jvm_run, so the Ferra stack never holds a generator.
+// ponytail: a slot keeps its chunk when freed and a bigger need allocates a new one (old one leaks until exit); J8 owns compaction.
+pub const JVM_GQ: i32 = 10;
+fn jvm_gproto(vm: &mut JsVm) -> i32 {
+    if vm.vx.gproto >= 0 { return vm.vx.gproto; }
+    let p = js_plain(&mut *vm);
+    vm.vx.gproto = p;
+    js_define_native(&mut *vm, p, "next", 1930, 1);
+    js_define_native(&mut *vm, p, "throw", 1931, 1);
+    js_define_native(&mut *vm, p, "return", 1932, 1);
+    let sf = js_make_native(&mut *vm, "[Symbol.iterator]", 1702, 0);
+    let sv = js_objv(sf);
+    let iter_name = js_sym_prop_name(&mut *vm, vm.sym_iterator);
+    js_prop_define(&mut *vm, p, iter_name, &sv, JS_P_W | JS_P_C);
+    return p;
+}
+// `prototype` of a generator function object: an object inheriting %GeneratorPrototype%, no constructor (js_make_function)
+pub fn jvm_gen_fn_proto(vm: &mut JsVm) -> i32 {
+    let gp = jvm_gproto(&mut *vm);
+    return js_obj_new(&mut *vm, JS_O_PLAIN, gp);
+}
+fn jvm_gq_alloc(vm: &mut JsVm, need: i32) -> i32 {
+    let mut q = -1;
+    if vm.vx.gq_free.len() > 0 { q = vm.vx.gq_free[vm.vx.gq_free.len() - 1]; vm.vx.gq_free.truncate(vm.vx.gq_free.len() - 1); }
+    else {
+        q = vm.vx.gq_n; vm.vx.gq_n += 1;
+        let mut i = 0; while i < JVM_GQ { vm.vx.gq_i.push(0); i += 1; }
+        vm.vx.gq_tn.push(0.0);
+    }
+    let b = q * JVM_GQ;
+    vm.vx.gq_i[b] = 0;
+    if vm.vx.gq_i[b + 9] < need {
+        vm.vx.gq_i[b + 8] = vm.vx.gs_k.len(); vm.vx.gq_i[b + 9] = need;
+        let mut i = 0; while i < need { vm.vx.gs_k.push(0); vm.vx.gs_n.push(0.0); vm.vx.gs_o.push(-1); i += 1; }
+    }
+    return q;
+}
+// copy the live frame vs[argbase .. sp) and the scalars into slot q; `pc` is where it resumes
+fn jvm_gen_save(vm: &mut JsVm, st: &JvmSt, q: i32, pc: i32) {
+    let b = q * JVM_GQ; let n = st.sp - st.argbase; let cb = vm.vx.gq_i[b + 8];
+    let mut i = 0;
+    while i < n { let s = st.argbase + i; vm.vx.gs_k[cb + i] = vm.vx.vs_k[s]; vm.vx.gs_n[cb + i] = vm.vx.vs_n[s]; vm.vx.gs_o[cb + i] = vm.vx.vs_o[s]; i += 1; }
+    vm.vx.gq_i[b + 1] = st.fnobj; vm.vx.gq_i[b + 2] = st.fb; vm.vx.gq_i[b + 3] = st.argc; vm.vx.gq_i[b + 4] = pc; vm.vx.gq_i[b + 5] = n;
+    vm.vx.gq_i[b + 6] = st.tk; vm.vx.gq_i[b + 7] = st.to; vm.vx.gq_tn[q] = st.tn;
+}
+// GC: everything a live (not finished) generator keeps alive
+pub fn jvm_gen_mark(vm: &JsVm, stack: &mut Vec<i32>, obj: i32) {
+    let q = vm.o_len[obj]; let b = q * JVM_GQ;
+    if q < 0 || q >= vm.vx.gq_n || vm.vx.gq_i[b] == 3 { return; }
+    js_gc_root_obj(&*vm, &mut *stack, vm.vx.gq_i[b + 1]);
+    js_gc_root_val(&*vm, &mut *stack, vm.vx.gq_i[b + 6], vm.vx.gq_i[b + 7]);
+    let n = vm.vx.gq_i[b + 5]; let cb = vm.vx.gq_i[b + 8];
+    let mut i = 0;
+    while i < n { js_gc_root_val(&*vm, &mut *stack, vm.vx.gs_k[cb + i], vm.vx.gs_o[cb + i]); i += 1; }
+}
+pub fn jvm_gen_free(vm: &mut JsVm, obj: i32) {
+    let q = vm.o_len[obj];
+    if q >= 0 && q < vm.vx.gq_n { vm.vx.gq_i[q * JVM_GQ] = 3; vm.vx.gq_free.push(q); }
+}
+fn jvm_gen_op(vm: &mut JsVm, st: &mut JvmSt, op: i32, a: i32) {
+    let sp = st.sp;
+    if op == JOP_GEN_NOT_RET {
+        let m = vm.vx.gmode; vm.vx.gmode = 0;
+        if m != 2 { st.pc = a; }
+        return;
+    }
+    if op == JOP_INITIAL_YIELD {
+        if st.nt >= 0 { js_throw_type(&mut *vm, "generator function is not a constructor"); return; }
+        let q = jvm_gq_alloc(&mut *vm, st.opbase - st.argbase + vm.jbc.fb_stack_size[st.fb] + 2);
+        jvm_gen_save(&mut *vm, &*st, q, st.pc);
+        let pn = vm.nm_prototype; let pr = js_get(&mut *vm, st.fnobj, pn);
+        let proto = if pr.k == 5 { pr.o } else { jvm_gproto(&mut *vm) };
+        let g = js_obj_new(&mut *vm, JS_O_PLAIN, proto);
+        vm.o_flags[g] = 1 + 1024; vm.o_len[g] = q;
+        let gv = js_objv(g);
+        jvm_ret(&mut *vm, &mut *st, &gv);
+        return;
+    }
+    if st.gq < 0 { js_throw_type(&mut *vm, "yield outside a generator frame"); return; }
+    if op == JOP_YIELD {
+        let v = jv_get(&*vm, sp - 1);
+        st.sp = sp - 1;
+        jvm_gen_save(&mut *vm, &*st, st.gq, st.opc);      // resumes AT the yield: the resume code skips it and pushes the received value
+        st.done = 3; st.rk = v.k; st.rn = v.n; st.ro = v.o;
+        return;
+    }
+    // yield*: stack [iter, next, received]; the same instruction runs again after every resume with vx.gmode = 0 next / 1 throw / 2 return
+    let mode = vm.vx.gmode; vm.vx.gmode = 0;
+    let it = jv_get(&*vm, sp - 3); let nx = jv_get(&*vm, sp - 2); let recv = jv_get(&*vm, sp - 1);
+    let mut m = nx;
+    if mode != 0 {
+        let nm = js_intern(&mut *vm, if mode == 1 { "throw" } else { "return" });
+        m = js_get_value(&mut *vm, &it, nm);
+        if vm.flow == JS_F_THROW { return; }
+        if m.k == 0 || m.k == 1 {
+            if mode == 2 { st.sp = sp - 3; jv_push(&mut *vm, &mut *st, &recv); vm.vx.gmode = 2; return; }
+            jvm_iter_return(&mut *vm, sp - 3, false);
+            if vm.flow == JS_F_THROW { return; }
+            js_throw_type(&mut *vm, "The iterator does not provide a 'throw' method");
+            return;
+        }
+    }
+    if !js_is_callable(&*vm, &m) { js_throw_type(&mut *vm, "Iterator next is not a function"); return; }
+    let r = js_call1(&mut *vm, &m, &it, &recv);
+    if vm.flow == JS_F_THROW { return; }
+    if r.k != 5 { js_throw_type(&mut *vm, "Iterator result is not an object"); return; }
+    jv_set(&mut *vm, sp, &r); vm.vs_top = sp + 1;      // root the result while the done/value getters run
+    let dn = vm.nm_done; let d = js_get(&mut *vm, r.o, dn);
+    if vm.flow == JS_F_THROW { return; }
+    if js_to_bool(&*vm, &d) {
+        let vn = vm.nm_value; let v = js_get(&mut *vm, r.o, vn);
+        if vm.flow == JS_F_THROW { return; }
+        st.sp = sp - 3; jv_push(&mut *vm, &mut *st, &v);
+        if mode == 2 { vm.vx.gmode = 2; }
+        return;
+    }
+    jvm_gen_save(&mut *vm, &*st, st.gq, st.opc);        // the three slots stay on the saved stack; resume overwrites `received`
+    st.done = 4; st.rk = r.k; st.rn = r.n; st.ro = r.o;      // 4: hand the inner result object out as is
+}
+// next (mode 0) / throw (1) / return (2) on generator object `gobj`
+pub fn jvm_gen_resume(vm: &mut JsVm, gobj: i32, mode: i32, v: &JsVal) -> JsVal {
+    let q = vm.o_len[gobj]; let b = q * JVM_GQ;
+    let state = vm.vx.gq_i[b];
+    if state == 2 { js_throw_type(&mut *vm, "Generator is already running"); return js_undef(); }
+    if state == 3 || (state == 0 && mode != 0) {
+        vm.vx.gq_i[b] = 3;
+        if mode == 1 { js_throw_val(&mut *vm, v); return js_undef(); }
+        let rv = if mode == 2 { js_clone(v) } else { js_undef() };
+        return js_iter_result(&mut *vm, &rv, true);
+    }
+    let top = vm.vs_top;
+    let n = vm.vx.gq_i[b + 5]; let cb = vm.vx.gq_i[b + 8]; let fb = vm.vx.gq_i[b + 2]; let pc = vm.vx.gq_i[b + 4];
+    jv_ensure(&mut *vm, top + vm.vx.gq_i[b + 9] + vm.jbc.fb_stack_size[fb] + 16);
+    let mut i = 0;
+    while i < n { vm.vx.vs_k[top + i] = vm.vx.gs_k[cb + i]; vm.vx.vs_n[top + i] = vm.vx.gs_n[cb + i]; vm.vx.vs_o[top + i] = vm.vx.gs_o[cb + i]; i += 1; }
+    let argc = vm.vx.gq_i[b + 3];
+    let mut st = JvmSt {
+        fb: fb, fnobj: vm.vx.gq_i[b + 1], cb: 0, kb: 0, pc: pc, opc: pc, sp: top + n, argbase: top, argc: argc, base: top + argc, cellbase: 0, opbase: 0,
+        nt: -1, ret: top, tk: vm.vx.gq_i[b + 6], tn: vm.vx.gq_tn[q] + 0.0, to: vm.vx.gq_i[b + 7], strict: false, capb: -1,
+        entry: vm.vx.fr_n, done: 0, rk: 0, rn: 0.0, ro: -1, steps: 0, gq: q,
+    };
+    jvm_setfb(&mut *vm, &mut st, fb);
+    vm.vs_top = st.sp;
+    vm.vx.gq_i[b] = 2;
+    let saved_flow = vm.flow;
+    vm.flow = JS_F_NORMAL;
+    vm.vx.gmode = 0;
+    let mut go = true;
+    if state == 1 {
+        let rop = vm.jbc.code[st.cb + pc] as i32;
+        if rop == JOP_YIELD {
+            st.pc = pc + 1;
+            if mode == 1 {
+                js_throw_val(&mut *vm, v);
+                go = jvm_unwind(&mut *vm, &mut st);       // false: no handler, st.done == 2
+            } else { jv_push(&mut *vm, &mut st, v); vm.vx.gmode = mode; }
+        } else {
+            vm.vx.vs_k[st.sp - 1] = v.k; vm.vx.vs_n[st.sp - 1] = v.n; vm.vx.vs_o[st.sp - 1] = v.o;
+            vm.vx.gmode = mode;
+        }
+    }
+    if go { jvm_run(&mut *vm, &mut st); }
+    vm.vs_top = top;
+    vm.vx.gmode = 0;
+    if st.done == 3 || st.done == 4 {
+        vm.vx.gq_i[b] = 1;
+        vm.flow = saved_flow;
+        let yv = JsVal { k: st.rk, n: st.rn, o: st.ro };
+        if st.done == 4 { return js_clone(&yv); }
+        return js_iter_result(&mut *vm, &yv, false);
+    }
+    vm.vx.gq_i[b] = 3;
+    if st.done == 2 { return js_undef(); }
+    vm.flow = saved_flow;
+    let rv = JsVal { k: st.rk, n: st.rn, o: st.ro };
+    return js_iter_result(&mut *vm, &rv, true);
+}
+pub fn jvm_gen_native(vm: &mut JsVm, mode: i32, this_v: &JsVal, base: i32, argc: i32) -> JsVal {
+    if this_v.k != 5 || vm.o_kind[this_v.o] != JS_O_PLAIN || (vm.o_flags[this_v.o] & 1024) == 0 {
+        js_throw_type(&mut *vm, "next method called on incompatible receiver");
+        return js_undef();
+    }
+    let v = js_arg_at(&mut *vm, base, 0, argc);
+    return jvm_gen_resume(&mut *vm, this_v.o, mode, &v);
 }

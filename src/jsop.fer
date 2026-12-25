@@ -168,7 +168,7 @@ pub const JOP_REQUIRE_OBJ: i32 = 164;    // v -> v                 (TypeError "C
 pub const JOP_OBJ_REST: i32 = 165;       // obj excluded-keys-array -> restobject
 pub const JOP_AWAIT: i32 = 166;          // v -> result            (async functions; J7)
 pub const JOP_YIELD: i32 = 167;          // v -> received value    (generators; J7)
-pub const JOP_YIELD_STAR: i32 = 168;     // iterable -> result of the delegate
+pub const JOP_YIELD_STAR: i32 = 168;     // iter next received -> value of the delegate (J7a)
 pub const JOP_PUSH_THIS_CHK: i32 = 169;  // -> this                (derived constructor and its arrows: ReferenceError until super() has run)
 pub const JOP_DEFINE_CLASS: i32 = 170;   // CONST name: heritage ctor -> ctor proto   (ctor = closure of the explicit constructor or undefined = default one; heritage null = proto without parent; non-constructor: TypeError)
 pub const JOP_DEFINE_CLASS_BASE: i32 = 171; // CONST name: ctor -> ctor proto   (class without extends)
@@ -196,6 +196,7 @@ pub const JOP_EXPORT_NAME: i32 = 191;    // CONST name: v ->   (module: publish 
 pub const JOP_DECL_CONST_DVAR: i32 = 192; // CONST name: ->   (const/class-const in the TDZ state in the current dynamic scope; a later put_dvar throws TypeError)
 pub const JOP_DVAR_SCOPE_TO: i32 = 193;   // U16 depth: ->  cut this frame's dynamic scope chain back to `depth` scopes (break/continue/handlers; 0 = frame base)
 pub const JOP_DVAR_SCOPE_COPY: i32 = 194; // ->  replace the innermost dynamic scope by a copy of itself (per-iteration copy of for(let ...))
+pub const JOP_GEN_NOT_RET: i32 = 196;   // LABEL: jump unless the generator was just resumed by return(v) (flag read once and cleared); falls through = return mode, the value is on the stack (J7a)
 pub const JOP_TEMPLATE_CAT: i32 = 195;  // U16 n: s1..sn -> string   (template literal: concatenate n strings in one go; each is already ToString'd, n >= 2)
 
 // operand kinds
@@ -368,7 +369,8 @@ pub fn jop_init(vm: &mut JsVm) {
     jop_def(&mut *t, JOP_OBJ_REST, "obj_rest", JOK_NONE, 2, 1, JOF_NORMAL);
     jop_def(&mut *t, JOP_AWAIT, "await", JOK_NONE, 1, 1, JOF_NORMAL);
     jop_def(&mut *t, JOP_YIELD, "yield", JOK_NONE, 1, 1, JOF_NORMAL);
-    jop_def(&mut *t, JOP_YIELD_STAR, "yield_star", JOK_NONE, 1, 1, JOF_NORMAL);
+    jop_def(&mut *t, JOP_YIELD_STAR, "yield_star", JOK_NONE, 3, 1, JOF_NORMAL);   // J7a: iter next received -> value; re-executed on every resume (the codegen runs get_iter + push_undef first)
+    jop_def(&mut *t, JOP_GEN_NOT_RET, "gen_not_ret", JOK_LABEL, 0, 0, JOF_COND);
     jop_def(&mut *t, JOP_PUSH_THIS_CHK, "push_this_chk", JOK_NONE, 0, 1, JOF_NORMAL);
     jop_def(&mut *t, JOP_DEFINE_CLASS, "define_class", JOK_CONST, 2, 2, JOF_NORMAL);
     jop_def(&mut *t, JOP_DEFINE_CLASS_BASE, "define_class_base", JOK_CONST, 1, 2, JOF_NORMAL);

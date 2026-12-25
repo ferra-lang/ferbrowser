@@ -2499,6 +2499,7 @@ pub fn js_collect_run(vm: &mut JsVm) {
         if vm.o_home[obj] >= 0 { stack.push(vm.o_home[obj]); }
         if vm.o_super[obj] >= 0 { stack.push(vm.o_super[obj]); }
         let ok = vm.o_kind[obj];
+        if ok == JS_O_PLAIN && (vm.o_flags[obj] & 1024) != 0 { jvm_gen_mark(&*vm, &mut stack, obj); }
         if ok == JS_O_FUNC {
             if vm.o_cap[obj] >= 0 { stack.push(vm.o_cap[obj]); }
             if (vm.o_flags[obj] & 256) != 0 { js_gc_root_val(&*vm, &mut stack, vm.o_box_k[obj], vm.o_box_o[obj]); }
@@ -2569,6 +2570,7 @@ pub fn js_collect_run(vm: &mut JsVm) {
                 vm.e_free.push(e);
                 e = nx;
             }
+            if vm.o_kind[i] == JS_O_PLAIN && (vm.o_flags[i] & 1024) != 0 { jvm_gen_free(&mut *vm, i); }
             if vm.o_kind[i] == JS_O_ABUF && vm.o_fn[i] >= 0 {
                 vm.ab_free.push(vm.o_fn[i]);
             }
@@ -2624,6 +2626,7 @@ pub fn js_gc_registry(vm: &JsVm) -> Vec<i32> {
     v.push(vm.ctor_syntax_error); v.push(vm.ctor_uri_error);
     v.push(vm.ctor_eval_error); v.push(vm.ctor_aggregate_error);
     v.push(vm.ctor_proxy);
+    if vm.vx.gproto >= 0 { v.push(vm.vx.gproto); }
     return v;
 }
 pub fn js_live_objects(vm: &JsVm) -> i32 {

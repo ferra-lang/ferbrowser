@@ -741,9 +741,32 @@ pub fn jg_expr(g: &mut JbcGen, vm: &JsVm, n: i32) {
         jg_expr(&mut *g, vm, vm.a_a[n]);
         jg_op(&mut *g, JOP_AWAIT);
     } else if kind == JS_A_YIELD {
-        // yield* needs an operand; a bare `yield` yields undefined. J7 owns the suspension, the compiler only marks the point.
-        jg_expr(&mut *g, vm, vm.a_a[n]);
-        jg_op(&mut *g, if (vm.a_flags[n] & 1) != 0 { JOP_YIELD_STAR } else { JOP_YIELD });
+        // J7a: yield v: [v] -> [received]; yield* e: get_iter, undefined as the first received value, then yield_star (re-executed per resume).
+        // After either, gen_not_ret skips the return sequence unless the generator was resumed by return(v) (the value is on the stack then).
+        if (vm.a_flags[n] & 1) != 0 {
+            jg_expr(&mut *g, vm, vm.a_a[n]);
+            jg_op(&mut *g, JOP_GET_ITER); jg_op(&mut *g, JOP_PUSH_UNDEF); jg_op(&mut *g, JOP_YIELD_STAR);
+        } else {
+            if vm.a_a[n] >= 0 { jg_expr(&mut *g, vm, vm.a_a[n]); } else { jg_op(&mut *g, JOP_PUSH_UNDEF); }
+            jg_op(&mut *g, JOP_YIELD);
+        }
+        // the resumed value waits in a temp when finally blocks must run on the return() path; the label is placed at the depth the try rows expect
+        let lok = jg_label(&mut *g);
+        if jg_needs_unwind(&*g, -1) {
+            let t = jg_tmp(&mut *g, vm);
+            jg_op16(&mut *g, JOP_PUT_LOC, t);
+            jg_jump(&mut *g, JOP_GEN_NOT_RET, lok);
+            jg_unwind(&mut *g, vm, -1);
+            jg_op16(&mut *g, JOP_GET_LOC, t);
+            jg_op(&mut *g, JOP_RET);
+            jg_reseg(&mut *g, -1);
+            jg_place(&mut *g, lok);
+            jg_op16(&mut *g, JOP_GET_LOC, t);
+        } else {
+            jg_jump(&mut *g, JOP_GEN_NOT_RET, lok);
+            jg_op(&mut *g, JOP_RET);
+            jg_place(&mut *g, lok);
+        }
     } else if kind == JS_A_IMPORT_META {
         jg_op(&mut *g, JOP_IMPORT_META);
     } else if kind == JS_A_IMPORT_CALL {

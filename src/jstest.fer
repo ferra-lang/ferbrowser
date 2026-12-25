@@ -1454,6 +1454,29 @@ pub fn jst_run_bc(srcs: &Vec<String>, exps: &Vec<String>, bc: bool) -> i32 {
     return pass;
 }
 #[test]
+fn jst_vm_generators() {
+    // the tree-walker has no generators, so these run with use_bc only and compare against literals (V8 wording)
+    let mut s: Vec<String> = Vec::new();
+    let mut e: Vec<String> = Vec::new();
+    jst_add(&mut s, &mut e, "function* nat() { let i = 0; while (true) yield i++; } function take(g, n) { const r = []; for (const v of g) { if (r.length >= n) break; r.push(v); } return r.join(\",\"); } take(nat(), 5)", "0,1,2,3,4");
+    jst_add(&mut s, &mut e, "function* nat() { let i = 0; while (true) yield i++; } const g = nat(); g.next(); g.next(); g.next().value", "2");
+    jst_add(&mut s, &mut e, "function* a() { yield 1; yield 2; return 9; } function* b() { const r = yield* a(); yield r; yield* [7, 8]; } [...b()].join(\",\")", "1,2,9,7,8");
+    jst_add(&mut s, &mut e, "function* g() { try { yield 1; yield 2; } finally { g.log = \"fin\"; } } const it = g(); it.next(); const r = it.return(5); r.value + \",\" + r.done + \",\" + g.log + \",\" + it.next().done", "5,true,fin,true");
+    jst_add(&mut s, &mut e, "function* g() { try { yield 1; } catch (e) { yield \"c\" + e; } return \"end\"; } const it = g(); it.next(); const a = it.throw(\"X\"); const b = it.next(); a.value + \",\" + b.value + \",\" + b.done", "cX,end,true");
+    jst_add(&mut s, &mut e, "function* g() { yield 1; } const it = g(); it.next(); it.next(); try { it.throw(new Error(\"boom\")); } catch (e) { e.message }", "boom");
+    jst_add(&mut s, &mut e, "function* g() { yield it.next(); } const it = g(); try { it.next(); } catch (e) { e.name + \": \" + e.message }", "TypeError: Generator is already running");
+    jst_add(&mut s, &mut e, "function* g() { const x = yield 1; const y = yield x * 2; return x + y; } const it = g(); it.next(); const a = it.next(10).value; const b = it.next(5); a + \",\" + b.value + \",\" + b.done", "20,15,true");
+    jst_add(&mut s, &mut e, "function* g() { yield 1; yield 2; yield 3; } Math.max(...g()) + \":\" + Array.from(g()).length", "3:3");
+    jst_add(&mut s, &mut e, "class C { constructor() { this.n = 3; } *items() { for (let i = 0; i < this.n; i++) yield i * i; } } [...new C().items()].join(\",\")", "0,1,4");
+    jst_add(&mut s, &mut e, "const o = { *g() { yield \"a\"; yield \"b\"; } }; [...o.g()].join(\"\")", "ab");
+    jst_add(&mut s, &mut e, "function* g() { try { yield 1; } finally { yield \"f\"; } } const it = g(); it.next(); const a = it.return(7); const b = it.next(); a.value + \",\" + a.done + \",\" + b.value + \",\" + b.done", "f,false,7,true");
+    jst_add(&mut s, &mut e, "function* g() { yield 1; } g().next.call({})", "Error: TypeError: next method called on incompatible receiver");
+    jst_add(&mut s, &mut e, "function* inner() { try { yield 1; yield 2; } finally { inner.log = \"closed\"; } } function* outer() { yield* inner(); } const it = outer(); it.next(); it.return(0); inner.log", "closed");
+    jst_add(&mut s, &mut e, "function* g() { yield 1; } Object.prototype.toString.call(g()) + (g()[Symbol.iterator]() !== undefined) + (typeof g.prototype)", "[object Object]trueobject");
+    let pass = jst_run_bc(&s, &e, true);
+    assert!(pass == s.len() as i32, "generator corpus: {}/{}", pass, s.len());
+}
+#[test]
 fn jst_vm_both_modes() {
     let mut s: Vec<String> = Vec::new();
     let mut e: Vec<String> = Vec::new();
@@ -1627,7 +1650,7 @@ fn jst_vm_both_modes() {
     sv.jbc.code[pc0] = 200 as u8; assert!(!jvm_scan(&sv, last));
     sv.jbc.code[pc0] = 166 as u8; assert!(!jvm_scan(&sv, last));
     // J5/J6c: every opcode the VM does not implement yet (async/generator = J7, class/dvar/module = see BASELINE 16) must send the function to the tree-walker
-    let j5ops: Vec<i32> = vec![JOP_DELETE_VAR, JOP_GET_ITER_ASYNC, JOP_ITER_CALL_NEXT, JOP_ITER_RESULT, JOP_INITIAL_YIELD, JOP_AWAIT, JOP_YIELD, JOP_YIELD_STAR, JOP_DYN_IMPORT, JOP_IMPORT_MODULE, JOP_IMPORT_META, JOP_DECL_VAR_DVAR, JOP_DECL_LEX_DVAR, JOP_DVAR_SCOPE_ENTER, JOP_DVAR_SCOPE_EXIT, JOP_WITH_ENTER, JOP_WITH_EXIT, JOP_CALL_EVAL, JOP_EXPORT_NAME, JOP_DECL_CONST_DVAR, JOP_DVAR_SCOPE_TO, JOP_DVAR_SCOPE_COPY, JOP_GET_DVAR, JOP_PUT_DVAR, JOP_GET_DVAR_UNDEF, JOP_INIT_DVAR];
+    let j5ops: Vec<i32> = vec![JOP_DELETE_VAR, JOP_GET_ITER_ASYNC, JOP_ITER_CALL_NEXT, JOP_ITER_RESULT, JOP_AWAIT, JOP_DYN_IMPORT, JOP_IMPORT_MODULE, JOP_IMPORT_META, JOP_DECL_VAR_DVAR, JOP_DECL_LEX_DVAR, JOP_DVAR_SCOPE_ENTER, JOP_DVAR_SCOPE_EXIT, JOP_WITH_ENTER, JOP_WITH_EXIT, JOP_CALL_EVAL, JOP_EXPORT_NAME, JOP_DECL_CONST_DVAR, JOP_DVAR_SCOPE_TO, JOP_DVAR_SCOPE_COPY, JOP_GET_DVAR, JOP_PUT_DVAR, JOP_GET_DVAR_UNDEF, JOP_INIT_DVAR];
     let mut ji = 0;
     while ji < j5ops.len() { sv.jbc.code[pc0] = j5ops[ji] as u8; assert!(!jvm_scan(&sv, last), "VM whitelist lets J5 opcode {} through", j5ops[ji]); ji += 1; }
     sv.jbc.code[pc0] = keep; assert!(jvm_scan(&sv, last));
