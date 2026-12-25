@@ -502,4 +502,42 @@ Dùng thêm (đã có từ J4a/J4b): `get_dvar/get_dvar_undef/put_dvar/init_dvar
 - `jsrun suite` (tree / `--bc`; thô `data/j5-suite-*.txt`): test_language.patched **21/28** / 21/28; test_closure **6/7** / 6/7; test_loop.patched **16/18** / 16/18; test_builtin **2/20** / **2/20** (704 s / 794 s); test_loop gốc **16/18** / 16/18 (parser nay nhận `for(var k=2 in…)`, mốc cũ 0/18). Tập PASS/FAIL từng test của tree và `--bc` **giống nhau** ở cả 5 file (so từng tên test; thô `data/j5-suite-*.txt`, `*-bc.txt`). Không thấp hơn mốc.
 - `ferra test` gốc: **261 passed; 0 failed** (`data/j5-ferra-test-root.txt`). `shell-windows`: **43 passed; 0 failed**.
 - `jst_vm_both_modes` nay lặp qua 56 opcode J5 (đủ 40–44, 128–143, 160–194 = 5+16+35) và kiểm `jvm_scan` = false cho từng cái.
-- **Chưa kiểm chứng**: trang thật (ivivu/youtube) ở `--bc`, VM chạy opcode J5 (J6b).
+- **Chưa kiểm chứng**: trang thật (ivivu/youtube) ở `--bc`, VM chạy opcode J5 (J6c).
+
+## 15. J6b — tăng tốc VM bytecode (nhánh `dotJ/j6b`, base `4d0e418`, đo 2026-12-25; `use_bc` vẫn mặc định **false**)
+
+Chỉ sửa `src/jsvm.fer` (+ `js_prop_lookup` thành `pub` trong `js.fer`). **Không đổi định dạng bytecode**, không đụng `jsop.fer`/`jsbcgen.fer`.
+
+### 15.1 Chỗ tốn đã đo (J6 gốc ≈ **61 ns/lệnh**, empty_loop 8 lệnh/vòng = 490 ns)
+- Mỗi lệnh đều: ghi `vs_top`/`opc`, tra `op_kind`, giải mã toán hạng từ byte, chọn nhóm `g0..g9` bằng chuỗi if rồi gọi hàm nhóm (lại một chuỗi if), `js_step` mỗi lệnh nhảy/gọi. Sàn của codegen Ferra: một dispatch + chép 3 cột ≈ 10–12 ns (spike).
+- `get_gvar`/`get_field`/`get_elem` đi qua `js_get_var → js_env_lookup → js_prop_find → js_get_recv` + `JsVal` tạm: ~150–250 ns mỗi lần.
+- Lời gọi VM→VM ≈ **700 ns** (func_call 300k×4 lời gọi): **chưa tìm ra** nguyên nhân. Thử gộp 12 cột `fr_*` thành một vec phẳng và bỏ `js_step`/`jvm_row` mỗi lần gọi: **không đổi** (850→840 ms) nên bỏ (không commit). Còn nghi ngờ `jvm_prep`/`jvm_ret`; cần đo từng đoạn (xem 15.4).
+
+### 15.2 Sửa (một commit, đo cố định N, ms wall, trung vị 3 lần; harness `tests/js-bench/core.js`, mỗi lần 1 process)
+| bench (N) | tree | bc trước | bc sau | bc/tree |
+|---|---|---|---|---|
+| empty_loop (1M) | 1060 | 505 | ~105 | ~10× |
+| func_call (300k) | ~6700 | ~1450 | ~840 | ~8× |
+| prop_read (300k) | ~1800 | 600 | ~245 | ~7× |
+| array_read (300k) | ~3920 | ~1350 | ~515 | ~7,6× |
+| global_read (300k) | ~1670 | ~710 | ~300 | ~5,5× |
+| func_closure_call (300k) | ~6370 | ~1300 | ~1080 | ~5,9× |
+| int_arith (1000) | ~2400 | ~860 | ~260 | ~9× |
+Cách làm: (1) bảng giải mã sẵn `dx_op/dx_a/dx_b/dx_c/dx_len` (VM tự dựng khi hàm được xếp vào VM, lập chỉ mục như `jbc.code`): toán hạng đã giải mã, **lệnh gộp** (`get_loc,get_loc,cmp,if`; `get_loc,push_i32,cmp,if`; `get_loc,inc,put_loc`; `get_loc,get_loc,op,put_loc`) chỉ gộp khi không có đích nhảy/ranh giới ngoại lệ nằm giữa; guard sai (không phải số) thì chạy đường chung đúng một lệnh đầu. (2) đường nhanh trong `jvm_run` cho `get_loc/put_loc/push_i32/get_arg/goto/if_*/inc/dec/add..div/lt..gte/get_elem(mảng dense)/get_field(2)/get_gvar` — không ném lỗi, không cấp phát; getter, TDZ, proto không phẳng, hash-bảng chưa có hàng… đều rơi về đường chung. (3) `js_step` mỗi 64 lệnh và mỗi lần nhảy lùi, thay vì mỗi lệnh. Thứ tự if đặt lệnh hot lên đầu.
+
+### 15.3 Microbench đầy đủ cùng một lượt (`results-j6b.txt`: j2 = `8bb03c4`, tree, bc; `cmp.ps1`, 3 vòng xen kẽ, trung vị, 72/78 bench có số ở cả 3 chế độ; độ phân giải 1 ms nên lượng tử hoá)
+- Trung bình nhân: **bc nhanh hơn J0 5,80×** (69 bench chung, J6: 4,46×), **hơn J2 2,70×**, **hơn tree 2,16×** (J6: 1,91×). **Chưa đạt cổng J10 (≥10× vs J0).**
+- **bc có thật chậm hơn J2 không (§13.3)?** Không: không bench nào bc > 1,05× J2; ngoại lệ duy nhất `global_destruct_strict` (3750 vs 3750 J2; chậm hơn tree 3500 là 1 bước lượng tử). Ở J6 "1,07× vs J2" là trung bình nhân, không phải bench chậm hơn. Các bench bc ≈ tree (`prop_create`, `typed_array_*`, `int_toString`, `float_toString`, `string_template`, `global_destruct*`) bị chặn bởi native/chuỗi, VM không liên quan; `float_toExponential` bc 4667 < tree 5000.
+- Lõi: empty_loop 800/1000/80, array_read 1000/1000/100, prop_read 1000/1000/125, global_read 1000/1000/200, func_call 5000/5000/500, int_arith 2000/1000/200 (j2/tree/bc, ns).
+
+### 15.4 `test_builtin --bc` chậm hơn tree 7% (§13.2)
+- Là `test_rope` (692 961 ms tree vs 745 046 ms bc ở J6): `String.fromCharCode` + nối chuỗi + `charCodeAt` bậc hai của engine. Đo lại với `rope.js` (n=20000, 3 vòng xen kẽ, cùng binary): t_app tree 28,5–30,5 s / bc 29,0–30,1 s; t_pre 27,8–31,1 / 27,2–30,7; t_cc 38,0–42,8 / 38,0–42,7: **bằng nhau, nhiễu ±5%**. 7% là nhiễu một lượt, không phải `jvm_scan`/`jvm_prep`. Lượt J6b: tree 591 s, bc **470 s** (bc nhanh hơn, cũng nhiễu do máy khác).
+- `calls_to_tree=156713` là lời gọi **native** (`fromCharCode`, `charCodeAt`, `assert`…, qua `js_call`), không phải fallback; `fn_objs_fallback`=11. Với `rope.js` n=2000: 4000 = 2×2000 lời gọi native.
+
+### 15.5 Suite và test (cùng tập PASS/FAIL tree = `--bc`, không thấp hơn BASELINE)
+test_closure 6/7, test_language.patched 21/28, test_loop.patched 16/18, test_loop 16/18, test_builtin 2/20 (diff rỗng ở cả 5). Thô: `data/j6b-suite-{tree,bc}-*.txt`. `ferra test` gốc **255 passed; 0 failed**, shell-windows **43 passed; 0 failed** (`data/j6b-ferra-test-*.txt`). `jst_vm_both_modes` thêm 7 ca guard/fallback của đường nhanh (chuỗi so sánh, getter, lỗ mảng, TDZ/ReferenceError, nhảy trong vòng, null.f trong try).
+
+### 15.6 Còn lại / đề xuất
+- **Lời gọi 700 ns** là chi phí lớn nhất còn lại (func_call, closure_call): đo từng đoạn `jvm_prep`/`jvm_setfb`/`jvm_ret`/`jvm_restore` (spike), có thể inline prep cho hàm không arrow/strict. Cần thêm: cache hàng thuộc tính global (get_gvar ≈ 150 ns), đường nhanh `put_field`/`put_elem`/`call_method`/`get_cap`.
+- Cần đổi codegen (đề xuất, không làm ở J6b vì J5 sửa `jsop/jsbcgen`): hằng callee-text mỗi site gọi (thông báo "x is not a function"); lệnh gộp ngay ở codegen thay vì bảng VM (bỏ pha dựng bảng); inline cache theo shape cho `get_field` (cần id shape ở object).
+- **Chưa kiểm**: `FERB_JSDUAL`, trang thật ở `--bc`, GC ép buộc trong VM.

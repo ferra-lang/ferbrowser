@@ -1,0 +1,47 @@
+ferra.lock updated
+running 43 tests in target `ferbrowser`
+test ferbrowser_shell_windows::win32::win_pe_parse_synthetic ... ok
+test ferbrowser_shell_windows::win32::win_words_helpers ... ok
+test ferbrowser_shell_windows::persist::ps_roundtrip ... ok
+test ferbrowser_shell_windows::profile::pf_session_roundtrip ... ok
+test ferbrowser_shell_windows::profile::pf_session_bad_input ... ok
+test ferbrowser_shell_windows::profile::pf_parent_cases ... ok
+test ferbrowser_shell_windows::history::hist_push_basic ... ok
+test ferbrowser_shell_windows::history::hist_cuts_forward ... ok
+test ferbrowser_shell_windows::history::hist_replace_keeps_doc ... ok
+test ferbrowser_shell_windows::history::hist_target_bounds ... ok
+test ferbrowser_shell_windows::history::hist_full_shifts ... ok
+test ferbrowser_shell_windows::history::hist_tab_remove_shifts ... ok
+test ferbrowser_shell_windows::history::hist_scroll_title ... ok
+test ferbrowser_shell_windows::chrome::sh_nav_block_and_nonce ... ok
+test ferbrowser_shell_windows::chrome::sh_press_keep_rules ... ok
+test ferbrowser_shell_windows::ipc::ipc_i32_edges ... ok
+test ferbrowser_shell_windows::ipc::ipc_str_utf8 ... ok
+test ferbrowser_shell_windows::ipc::ipc_header ... ok
+test ferbrowser_shell_windows::ipc::ipc_rt_navigate ... ok
+test ferbrowser_shell_windows::ipc::ipc_rt_input ... ok
+test ferbrowser_shell_windows::ipc::ipc_rt_commit ... ok
+test ferbrowser_shell_windows::ipc::ipc_rt_frame ... ok
+test ferbrowser_shell_windows::ipc::ipc_rt_cookies ... ok
+test ferbrowser_shell_windows::ipc::ipc_rt_find_result ... ok
+test ferbrowser_shell_windows::ipc::ipc_rt_same_doc ... ok
+test ferbrowser_shell_windows::ipc::ipc_rt_shm ... ok
+test ferbrowser_shell_windows::ipc::ipc_truncated ... ok
+test ferbrowser_shell_windows::ipc::ipc_len_mismatch ... ok
+test ferbrowser_shell_windows::ipc::ipc_str_negative_len ... ok
+test ferbrowser_shell_windows::ipc::ipc_str_over_max ... ok
+test ferbrowser_shell_windows::ipc::ipc_trailing_bytes ... ok
+test ferbrowser_shell_windows::ipcwin::ipcwin_pipe_roundtrip ... ok
+test ferbrowser_shell_windows::ipcwin::shm_roundtrip ... ok
+test ferbrowser_shell_windows::proc::proc_table_slots ... ok
+test ferbrowser_shell_windows::proc::proc_ack_math ... ok
+test ferbrowser_shell_windows::proc::proc_spawn_kill_poll ... ok
+test ferbrowser_shell_windows::proc::proc_job_kills_children ... ok
+test ferbrowser_shell_windows::proc::proc_send_throttle ... ok
+test ferbrowser_shell_windows::proc::proc_job_kills_grandchild ... ok
+test ferbrowser_shell_windows::renderer::rd_flag_parse ... ok
+test ferbrowser_shell_windows::renderer::rd_node_at_overflow_child ... ok
+test ferbrowser_shell_windows::renderer::rd_node_at_nested_picks_child ... ok
+test ferbrowser_shell_windows::host::h_url_rewritable_rules ... ok
+
+test result: ok. 43 passed; 0 failed; 0 filtered out

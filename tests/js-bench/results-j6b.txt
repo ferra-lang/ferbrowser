@@ -1,0 +1,81 @@
+# J6b microbench, one interleaved run (cmp.ps1, 3 rounds, median ns/op). j2=8bb03c4 jsrun; tree and bc = same jsrun binary (6d47e81), bc=--bc
+# columns: name j2 tree bc   (empty = failed in all modes: date_parse, string_build_large1/2, bigint*)
+﻿name j2 tree bc
+empty_loop 800 1000 80
+empty_down_loop 500 500 50
+empty_down_loop2 500 500 100
+empty_do_loop 500 500 100
+date_now 1000 1000 500
+date_parse   
+prop_read 1000 1000 125
+prop_write 500 500 125
+prop_update 750 750 250
+prop_create 15000 15000 15000
+prop_clone 900 750 750
+prop_delete 20000 20000 20000
+array_read 1000 1000 100
+array_write 500 500 100
+array_update 500 800 400
+array_prop_create 1000 1000 200
+array_slice 120 120 100
+array_length_read 1000 1000 125
+array_length_decr 1700 1700 500
+array_hole_length_decr 1800 2000 500
+array_push 1000 1000 400
+array_pop 2600 2800 600
+typed_array_read 40000 40000 40000
+typed_array_write 40000 40000 40000
+arguments_read 5000 5000 2500
+arguments_strict_read 5000 5000 2500
+global_read 1000 1000 200
+prop_read_big 1250 1000 125
+global_read_big 1000 1000 125
+prop_create_big 43000 44000 43000
+global_write 500 500 250
+global_write_strict 500 500 250
+local_destruct 2500 2500 2500
+global_destruct 3750 3750 3750
+global_destruct_strict 3750 3500 3750
+global_func_call 5000 5000 500
+func_call 5000 5000 500
+func_closure_call 5000 5000 500
+int_arith 2000 1000 200
+float_arith 3000 3000 200
+map_set_string 127000 129000 128000
+map_set_int 31000 30000 28000
+map_set_bigint 122000 125000 119000
+map_delete 113000 118000 111000
+weak_map_set 20000 20000 17000
+weak_map_delete 22000 21000 17000
+array_for 2000 2000 200
+array_for_in 3800 3000 3000
+array_for_of 5000 4400 4400
+math_min 1500 1000 500
+regexp_ascii 39000 41000 38000
+regexp_utf16 39000 40000 39000
+regexp_replace 79000 85000 81000
+string_length 1000 1000 125
+string_build1 29000 28000 26000
+string_build1x 27000 28000 27000
+string_build2c 53000 54000 53000
+string_build2 30000 29000 26000
+string_build3 27000 28000 27000
+string_build4 30000 29000 26000
+string_build_large1   
+string_build_large2   
+string_concat 220000 440 400
+string_array_join 220000 400 300
+string_template 1000 200 200
+int_to_string 33333.33 33333.33 33333.33
+int_toString 33333.33 33333.33 33333.33
+float_to_string 33333.33 33333.33 33333.33
+float_toString 33333.33 33333.33 33333.33
+float_toFixed 5000 4666.67 3333.33
+float_toPrecision 4666.67 5000 3333.33
+float_toExponential 16666.67 5000 4666.67
+string_to_int 2000 2000 1000
+string_to_float 2000 2000 1000
+bigint32_arith   
+bigint64_arith   
+bigint256_arith   
+sort_bench 683 695 692
