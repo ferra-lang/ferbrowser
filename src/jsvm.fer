@@ -24,6 +24,10 @@ pub struct JvmTab {
     g_name: Vec<i32>, g_row: Vec<i32>, g_g: Vec<i32>, g_gen: i32, g_e0: i32, g_o0: i32, g_o1: i32, g_d: i32,
     // J7a generators: slot q owns gq_i[q*15 ..] = state fnobj fb argc pc n tk to cb cap promise|queue-head kind queue-tail await-ok await-err (gq_tn[q] = this.n) and a chunk gs_*[cb .. cb+cap) holding the suspended vs[argbase .. sp)
     gq_i: Vec<i32>, gq_tn: Vec<f64>, gq_n: i32, gq_free: Vec<i32>, gs_k: Vec<i32>, gs_n: Vec<f64>, gs_o: Vec<i32>, gproto: i32, agproto: i32, gmode: i32, gout: i32,
+    // J8 GC: ob/eb = allocation sequence number of every object / env row (seq counts allocations, never reset). wm = seq when the innermost VM entry
+    // (native->VM call, generator resume, microtask drain) began, -1 outside any entry: a GC then frees only rows born after it (older rows may be held by
+    // Ferra locals of the frames above). gc_lim = allocations between collections, gc_stress/gc_ctr = FERB_JSGC_STRESS, rt0..rt2 = running frame roots.
+    ob: Vec<i64>, eb: Vec<i64>, seq: i64, wm: i64, gc_lim: i32, gc_stress: i32, gc_ctr: i32, rt0: i32, rt1: i32, rt2: i32, gc_n: i32, gc_young: i32,
 }
 fn jvm_vec256(x: i32) -> Vec<i32> { let mut v: Vec<i32> = Vec::new(); let mut i = 0; while i < 256 { v.push(x); i += 1; } return v; }
 pub fn jvm_tab_new() -> JvmTab {
@@ -35,6 +39,7 @@ pub fn jvm_tab_new() -> JvmTab {
         dx_op: Vec::new(), dx_a: Vec::new(), dx_b: Vec::new(), dx_c: Vec::new(), dx_len: Vec::new(),
         g_name: jvm_vec256(-1), g_row: jvm_vec256(-1), g_g: jvm_vec256(-1), g_gen: 0, g_e0: -1, g_o0: -1, g_o1: -1, g_d: 0,
         gq_i: Vec::new(), gq_tn: Vec::new(), gq_n: 0, gq_free: Vec::new(), gs_k: Vec::new(), gs_n: Vec::new(), gs_o: Vec::new(), gproto: -1, agproto: -1, gmode: 0, gout: 0,
+        ob: Vec::new(), eb: Vec::new(), seq: 0 as i64, wm: (0 as i64) - (1 as i64), gc_lim: 20000, gc_stress: 0, gc_ctr: 0, rt0: -1, rt1: -1, rt2: -1, gc_n: 0, gc_young: 0,
     };
 }
 
@@ -600,6 +605,12 @@ fn jvm_call_op(vm: &mut JsVm, st: &mut JvmSt, argc: i32, kind: i32) {
 
 // native -> VM entry (called from js_call_user's place in js_call)
 pub fn jvm_call(vm: &mut JsVm, fobj: i32, this_v: &JsVal, base: i32, argc: i32, nt: i32) -> JsVal {
+    let w0 = vm.vx.wm; vm.vx.wm = vm.vx.seq;      // J8: everything allocated so far may be held by the caller's Ferra locals
+    let r = jvm_call_in(&mut *vm, fobj, this_v, base, argc, nt);
+    vm.vx.wm = w0;
+    return r;
+}
+fn jvm_call_in(vm: &mut JsVm, fobj: i32, this_v: &JsVal, base: i32, argc: i32, nt: i32) -> JsVal {
     let fb = vm.o_bc[fobj];
     let top = vm.vs_top;
     jv_ensure(&mut *vm, top + argc + 8);
@@ -714,7 +725,13 @@ fn jvm_run(vm: &mut JsVm, st: &mut JvmSt) {
         let at = st.cb + st.pc;
         let id = vm.vx.dx_op[at];
         st.steps += 1;
-        if (st.steps & 63) == 0 { st.opc = st.pc; vm.vs_top = st.sp + 0; js_step(&mut *vm); if vm.flow == JS_F_THROW { if !jvm_unwind(&mut *vm, &mut *st) { return; } continue; } }
+        if (st.steps & 63) == 0 {
+            st.opc = st.pc; vm.vs_top = st.sp + 0; js_step(&mut *vm);
+            if vm.flow == JS_F_THROW { if !jvm_unwind(&mut *vm, &mut *st) { return; } continue; }
+            // J8 GC point: between two instructions, every live value is on the value stack or in st (see jvm_gc_point)
+            if vm.alloc_since_gc > vm.vx.gc_lim { jvm_gc_point(&mut *vm, &*st); }
+            else if vm.vx.gc_stress != 0 { vm.vx.gc_ctr += 64; if vm.vx.gc_ctr >= 1000 { vm.vx.gc_ctr = 0; jvm_gc_point(&mut *vm, &*st); } }
+        }
         // ---- fast paths: pre-decoded hot ops (jvm_dx_build), none of which can throw or allocate ----
         if id == JDX_GETLOC {
             let i = st.base + vm.vx.dx_a[at]; let sp = st.sp;
@@ -1960,6 +1977,35 @@ pub fn jvm_gen_mark(vm: &JsVm, stack: &mut Vec<i32>, obj: i32) {
     let mut i = 0;
     while i < n { js_gc_root_val(&*vm, &mut *stack, vm.vx.gs_k[cb + i], vm.vx.gs_o[cb + i]); i += 1; }
 }
+// J8: collect from inside the VM loop. The running frame's fnobj / this / new.target live only in st (a Ferra local), so they are published as roots;
+// the operand stack is scanned up to vm.vs_top (= st.sp, set by the caller), saved caller frames through fr_i.
+fn jvm_gc_point(vm: &mut JsVm, st: &JvmSt) {
+    vm.vx.rt0 = st.fnobj; vm.vx.rt1 = if st.tk == 5 { st.to } else { -1 }; vm.vx.rt2 = st.nt;
+    js_collect(&mut *vm);
+    vm.vx.rt0 = -1; vm.vx.rt1 = -1; vm.vx.rt2 = -1;
+}
+// J8: generator slots only ever grew their chunk arrays (a slot that needed a bigger chunk abandoned the old one, a finished generator kept its chunk).
+// When more than half of gs_* is dead, repack the chunks of unfinished generators; finished ones (state 3) never read their chunk again.
+pub fn jvm_gen_compact(vm: &mut JsVm) {
+    let mut used = 0; let mut q = 0;
+    while q < vm.vx.gq_n { let b = q * JVM_GQ; if vm.vx.gq_i[b] != 3 { used += vm.vx.gq_i[b + 9]; } q += 1; }
+    if vm.vx.gs_k.len() < 2 * used + 4096 { return; }
+    let mut nk: Vec<i32> = Vec::new(); let mut nn: Vec<f64> = Vec::new(); let mut no: Vec<i32> = Vec::new();
+    q = 0;
+    while q < vm.vx.gq_n {
+        let b = q * JVM_GQ;
+        if vm.vx.gq_i[b] != 3 {
+            let cb = vm.vx.gq_i[b + 8]; let cap = vm.vx.gq_i[b + 9];
+            vm.vx.gq_i[b + 8] = nk.len();
+            let mut i = 0;
+            while i < cap { nk.push(vm.vx.gs_k[cb + i]); nn.push(vm.vx.gs_n[cb + i]); no.push(vm.vx.gs_o[cb + i]); i += 1; }
+        } else { vm.vx.gq_i[b + 8] = 0; vm.vx.gq_i[b + 9] = 0; }
+        q += 1;
+    }
+    vm.vx.gs_k.truncate(0); vm.vx.gs_n.truncate(0); vm.vx.gs_o.truncate(0);
+    q = 0;
+    while q < nk.len() { vm.vx.gs_k.push(nk[q]); vm.vx.gs_n.push(nn[q]); vm.vx.gs_o.push(no[q]); q += 1; }
+}
 pub fn jvm_gen_free(vm: &mut JsVm, obj: i32) {
     let q = vm.o_len[obj];
     if q >= 0 && q < vm.vx.gq_n { vm.vx.gq_i[q * JVM_GQ] = 3; vm.vx.gq_free.push(q); }
@@ -2061,6 +2107,12 @@ pub fn jvm_gen_resume(vm: &mut JsVm, gobj: i32, mode: i32, v: &JsVal) -> JsVal {
 // J7b: run the saved frame of generator / async state `gobj` (state 0, 1 or 4) until it stops; vm.vx.gout: 0 yielded, 1 returned, 2 threw (vm.flow == THROW kept),
 // 3 awaits (the value to wait on is returned), 4 yield* handed out the inner result object as is
 fn jvm_gen_exec(vm: &mut JsVm, gobj: i32, mode: i32, v: &JsVal) -> JsVal {
+    let w0 = vm.vx.wm; vm.vx.wm = vm.vx.seq;      // J8: a resume is a VM entry like jvm_call
+    let r = jvm_gen_exec0(&mut *vm, gobj, mode, v);
+    vm.vx.wm = w0;
+    return r;
+}
+fn jvm_gen_exec0(vm: &mut JsVm, gobj: i32, mode: i32, v: &JsVal) -> JsVal {
     let q = vm.o_len[gobj]; let b = q * JVM_GQ;
     let state = vm.vx.gq_i[b];
     let top = vm.vs_top;

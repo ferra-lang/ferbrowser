@@ -27,6 +27,7 @@ pub fn js_new() -> JsVm {
     let mut vm = js_vm_new();
     js_install_builtins(&mut vm);
     js_prof_env(&mut vm);
+    js_gc_stress_env(&mut vm);
     return vm;
 }
 // Run a script in the global scope, then drain microtasks.
@@ -185,6 +186,16 @@ pub fn js_prof_set(vm: &mut JsVm, on: bool) {
     }
     vm.prof_ovh_ns = sum / 2000;
     vm.prof_on = true;
+}
+// J8: FERB_JSGC_STRESS=1 forces a collection about every 1000 VM instructions (and every ~64 microtask jobs). Same gap as FERB_JSPROF: the core reads
+// the environment only through /proc/self/environ (Linux); on Windows a file named FERB_JSGC_STRESS in the working directory whose first byte is '1' does the same.
+pub fn js_gc_stress_set(vm: &mut JsVm, on: bool) { vm.vx.gc_stress = if on { 1 } else { 0 }; }
+pub fn js_gc_stress_env(vm: &mut JsVm) {
+    if net_env("FERB_JSGC_STRESS") == "1" { vm.vx.gc_stress = 1; return; }
+    match std::fs::read_bytes("FERB_JSGC_STRESS") {
+        Ok(v) => { if v.len() > 0 && (v[0] as i32) == 49 { vm.vx.gc_stress = 1; } }
+        Err(_) => {}
+    }
 }
 pub fn js_prof_env(vm: &mut JsVm) {
     if net_env("FERB_JSPROF") == "1" { js_prof_set(&mut *vm, true); }

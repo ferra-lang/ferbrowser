@@ -1,0 +1,14 @@
+﻿name j7tree j8tree j7bc j8bc
+prop_update 500 750 250 250
+prop_delete 20000 20000 20000 20000
+global_func_call 5000 5000 500 500
+func_closure_call 5000 5000 500 500
+float_arith 2000 3000 200 200
+global_read 1000 1000 125 100
+empty_down_loop2 500 500 200 200
+string_array_join 220000 440 220000 400
+array_read 1000 1000 100 100
+string_build1x 33000 33000 29000 27000
+string_to_float 2000 2000 1000 1000
+arguments_read 5000 5000 1250 1250
+prop_clone 900 750 750 750

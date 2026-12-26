@@ -1,0 +1,8 @@
+jsrun suite PASS test_closure1() ms=9
+jsrun suite PASS test_closure2() ms=10
+jsrun suite PASS test_closure3() ms=9
+jsrun suite FAIL test_arrow_function() ms=8 error=Error: assertion failed: got |false|, expected |true|
+jsrun suite PASS test_with() ms=7
+jsrun suite PASS test_eval_closure() ms=7
+jsrun suite PASS test_eval_const() ms=5
+jsrun suite C:/Users/Nitro V 15/Desktop/Source/browser-refs/quickjs/tests/test_closure.js 6/7 ms=311
