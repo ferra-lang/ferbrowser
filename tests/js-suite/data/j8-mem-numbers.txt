@@ -1,0 +1,3 @@
+J8 mem closures: after10% obj_rows=20459 live=440 env_rows=2 gen_chunk=0 gen_slots=0 | end obj_rows=20481 live=440 env_rows=2 gen_chunk=0 gen_slots=0 | gc_young=199
+J8 mem generators: after10% obj_rows=20454 live=447 env_rows=2 gen_chunk=0 gen_slots=0 | end obj_rows=20454 live=447 env_rows=2 gen_chunk=0 gen_slots=0 | gc_young=124
+J8 mem for_await: after10% obj_rows=778 live=440 env_rows=2 gen_chunk=11 gen_slots=0 | end obj_rows=778 live=440 env_rows=2 gen_chunk=11 gen_slots=0 | gc_young=9523

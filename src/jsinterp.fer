@@ -1327,9 +1327,17 @@ pub fn js_promise_then(vm: &mut JsVm, promise: i32, on_f: &JsVal, on_r: &JsVal) 
     return result;
 }
 pub fn js_run_microtasks(vm: &mut JsVm) {
+    let w0 = vm.vx.wm; vm.vx.wm = vm.vx.seq;      // J8: values the caller holds are older than the drain; only what the jobs allocate can be collected between jobs
+    js_run_microtasks0(&mut *vm);
+    vm.vx.wm = w0;
+}
+fn js_run_microtasks0(vm: &mut JsVm) {
     let mut guard = 0;
     while vm.mq_head < vm.mq.len() && guard < 1000000 {
         guard += 1;
+        // J8 GC point between jobs: no job is running, so no Ferra local of this loop holds a value
+        if vm.alloc_since_gc > vm.vx.gc_lim { js_collect(&mut *vm); }
+        else if vm.vx.gc_stress != 0 { vm.vx.gc_ctr += 16; if vm.vx.gc_ctr >= 1000 { vm.vx.gc_ctr = 0; js_collect(&mut *vm); } }
         let e = vm.mq[vm.mq_head];
         vm.mq_head += 1;
         let kind = vm.e_aux2[e];

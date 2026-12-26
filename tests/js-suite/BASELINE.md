@@ -650,3 +650,53 @@ Trung bình nhân (71 bench): **bc nhanh hơn J0 5,13×, hơn J2 3,08×, hơn tr
 - `ferra test` gốc **264 passed; 0 failed** (`data/j7-ferra-test-root.txt`, kèm `jst_vm_generators`, `jst_vm_async`, `jst_vm_asyncgen`); shell-windows **43 passed; 0 failed** (`data/j7-ferra-test-shell.txt`).
 - ponytail: `yield*` trong async generator vẫn ở tree-walker (codegen từ chối, cả hàm rơi về tree). Top-level/module await ở tree. Chunk của slot generator không co lại (J8 dọn).  Hàm async chứa opcode ngoài whitelist (module, dvar/with/eval, private #x) rơi về tree-walker, ở đó await promise đang pending vẫn báo "not supported" (ghi từ J7b, chưa kiểm lại ở J7c).
 - Chưa kiểm: generator/async trên trang thật ngoài `await.html`, `FERB_JSDUAL`, GC ép buộc giữa vòng `for await`, realm/worker khác, `corebench` J7.
+
+## 19. J8: GC trong VM (nhánh `dotJ/j8`, base main @908588a)
+
+### 19.1 Thiết kế
+- Vấn đề: biến cục bộ Ferra giữ JsVal (tree-walker, native, host) không scan được, nên GC chỉ chạy ở điểm an toàn của host (`web_gc_point`, cuối `js_run`). Vòng lặp dài trong hàm VM không bao giờ thu rác.
+- Giải pháp "mốc sinh" (born-sequence watermark): mỗi hàng object/env có số thứ tự cấp phát (`vx.ob[]`, `vx.eb[]`, `vx.seq` tăng đơn điệu). Mỗi lần vào VM (`jvm_call`, `jvm_gen_exec`, `js_run_microtasks`) đặt `vx.wm = vx.seq` (khôi phục khi ra; `-1` = ngoài VM = GC đầy đủ như cũ). GC khi `wm >= 0` ghim (coi là gốc) mọi hàng sống sinh trước `wm`; chỉ hàng sinh sau lần vào VM trong cùng cuộc gọi mới được thu. Nhờ đó mọi local Ferra bên ngoài lần vào VM an toàn.
+- Điểm GC: `jvm_run` mỗi 64 bước (giữa hai lệnh, sau `js_step`) khi `alloc_since_gc > vx.gc_lim`; `js_run_microtasks0` giữa các job. `gc_lim` = max(20000, số object sống sau GC trước).
+- Gốc VM: `vs_k/vs_o` đến `sp` (`vs_top`), `rt0..rt2` (fnobj, this nếu tk==5, new.target của frame đang chạy), mọi frame đã lưu `fr_i` (fnobj, this, new.target), slot generator/async (`jvm_gen_mark`), hằng bytecode kiểu object (`ck_o`). Cell/env đi theo closure qua mark hiện có.
+- Sửa lỗi có từ trước: `js_collect_run` `truncate(0)` `o_free`/`en_free` trước sweep nên mất hàng trống đã có (rò hàng); bỏ hai truncate.
+- `jvm_gen_compact`: dồn chunk slot generator khi `gs_k.len() >= 2*used + 4096` (dọn ponytail §18.5).
+- Cờ stress `FERB_JSGC_STRESS=1`: ép GC mỗi ~1000 lệnh VM (kiểm mỗi 64 bước, cộng dồn) và giữa job microtask. Core Ferra **chưa có đọc biến môi trường trên Windows**, nên: Linux đọc `net_env`; Windows đọc **file tên `FERB_JSGC_STRESS` trong thư mục làm việc, byte đầu `1`**. Trong code: `js_gc_stress_set(vm, true)`.
+- Đổi tên: thân cũ `jvm_call` -> `jvm_call_in`, `jvm_gen_exec` -> `jvm_gen_exec0`, `js_run_microtasks` -> `js_run_microtasks0` (hàm cũ là wrapper đặt/khôi phục `wm`).
+
+### 19.2 Test bộ nhớ (`jst_gc_vm_closures`, `jst_gc_vm_generators`, `jst_gc_vm_for_await`; `--bc`; thô `data/j8-mem-numbers.txt`)
+Mốc = sau 10% vòng lặp (kèm GC host đầy đủ để đếm); cuối = sau 100%. Điều kiện: cuối ≤ 1,2× mốc (+4096 hàng độ lệch bước tăng arena) cho hàng object, object sống, hàng env, chunk slot generator; và `gc_young > 0` (GC chạy trong VM).
+| test | vòng | hàng object mốc→cuối | object sống mốc→cuối | hàng env | chunk gen | `gc_young` |
+|---|---|---|---|---|---|---|
+| closures (closure + object mỗi vòng) | 10⁶ (10⁵ + 9·10⁵) | 20459 → 20481 | 440 → 440 | 2 → 2 | 0 → 0 | 199 |
+| generators (tạo generator, next 1–2 lần) | 10⁶ | 20454 → 20454 | 447 → 447 | 2 → 2 | 0 → 0 | 124 |
+| for await (stress bật, GC ép giữa chừng) | 10⁵ vòng ngoài × 2 phần tử | 778 → 778 | 440 → 440 | 2 → 2 | 11 → 11 | 9523 |
+Trước J8 cùng vòng closure không thu hàng nào trong VM (arena tăng theo số vòng). Với stress ở closure: hàng object 579 → 601, `gc_young` 32226.
+
+### 19.3 `ferra test` (thô `data/j8-ferra-test-{root,shell}-{normal,stress}.txt`)
+| | thường | stress (`FERB_JSGC_STRESS`) |
+|---|---|---|
+| gốc | **267 passed; 0 failed** (47 phút) | **267 passed; 0 failed** (49 phút) |
+| shell-windows | **43 passed; 0 failed** (9 phút) | **43 passed; 0 failed** (8 phút) |
+Gốc 267 = 264 của J7 + 3 test mới. Cờ stress có hiệu lực ở gốc (kiểm bằng `gc_young` 199 -> 32226). Với shell-windows chưa in số đếm GC ra để chứng minh; file cờ đặt đúng thư mục chạy `ferra test` (`shell-windows/`) và các test đó đi qua `web_page_from_html` -> `js_new`.
+
+### 19.4 Suite 5 file, tuần tự (thô `data/j8-suite-*`)
+| file | tree | bc | mốc J7 (tree / bc) |
+|---|---|---|---|
+| test_closure | 6/7 | 6/7 | 6/7 / 6/7 |
+| test_loop | 16/18 | 16/18 | 16/18 / 16/18 |
+| test_loop.patched | 16/18 | 16/18 | 16/18 / 16/18 |
+| test_language.patched | 21/28 | **22/28** | 21/28 / 22/28 |
+| test_builtin | 2/20 (808 s) | 2/20 (719 s) | 2/20 / 2/20 (677 / 663 s) |
+Không dưới mốc J7. Trang `await.html` với `--bc`: log `data/j8-await-bc.log` giống hệt `j7c-await-bc.log`.
+
+### 19.5 Microbench một lượt (`js-bench/results-j8.txt`: j7tree/j7bc = `jsrun-j7c`, j8tree/j8bc = jsrun `dotJ/j8`; 3 vòng xen kẽ, trung vị; 65 bench)
+- Trung bình nhân J8/J7 (63 bench, bỏ `string_concat`/`string_array_join` lỗi 220000 như J7): **tree 0,985, bc 0,942**. Chi phí thêm: một lần ghi `ob/eb` mỗi lần cấp phát và wrapper `jvm_call`; không đo thấy.
+- 13 bench lệch >10% ở vòng đầu (lượng tử 1 ms) đã chạy lại 5 vòng xen kẽ (`results-j8-rerun.txt`, `data/j8-cmp-rerun-stdout.txt`): bc bằng J7 ở tất cả. Còn lệch tree 1 lượng tử (`prop_update` 500→750, `float_arith` 2000→3000) và vài bench tree/bc ở lượng tử 1 ms (`array_length_read`, `array_for_of`, `math_min`, `regexp_replace`); J8 không đổi đường tree ngoài ghi `ob/eb`. Không bench nào chậm >10% ở bc.
+- Chưa chạy `corebench.ps1` (N lớn) ở J8.
+
+### 19.6 Giới hạn (ponytail)
+- GC giữa VM chỉ thu object sinh **sau** lần vào VM trong cùng cuộc gọi. Rác từ lần vào ngắn trước đó hoặc từ lát async trước là "cũ" với lần vào sau, chỉ GC host đầy đủ mới thu. Nâng cấp: scan được local Ferra (shadow stack) hoặc chỉ đi qua hàm GC an toàn ở mọi native.
+- Vòng lặp ở gốc script vẫn chạy trong tree-walker, không có GC giữa script (vòng phải nằm trong hàm VM).
+- Chuỗi và symbol không bao giờ bị thu.
+- Cờ stress trên Windows qua file trong cwd (xem 19.1); khi core có `std::env` thì đổi sang biến môi trường.
+- Chưa kiểm: worker/realm khác, trang thật ngoài `await.html`, `corebench`.

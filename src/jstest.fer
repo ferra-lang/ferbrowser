@@ -1827,3 +1827,75 @@ fn jst_vm_asyncgen() {
     let pass = jst_run_async(&s, &e);
     assert!(pass == s.len() as i32, "async generator corpus: {}/{}", pass, s.len());
 }
+
+// J8: GC inside the VM. A loop body allocates garbage; the arenas (object rows, env rows, generator slot chunk)
+// must stay flat: after the first 10% of iterations is the reference, after 100% must be <= 1.2x (+ small slack).
+// Probe = (object arena rows, live objects, env arena rows, generator slot chunk length, generator slots used).
+// A host-level full collection runs first (what web_gc_point does between tasks), so live counts are post-GC, not mid-cycle.
+fn jst_mem_probe(vm: &mut JsVm) -> Vec<i32> {
+    let mut p: Vec<i32> = Vec::new();
+    js_collect(&mut *vm);
+    p.push(vm.o_kind.len() as i32);
+    p.push(js_live_objects(&*vm));
+    p.push(vm.en_parent.len() as i32);
+    p.push(vm.vx.gs_k.len() as i32);
+    p.push(vm.vx.gq_n - vm.vx.gq_free.len() as i32);
+    return p;
+}
+fn jst_mem_check(name: &str, a: &Vec<i32>, b: &Vec<i32>, young: i32) {
+    println!("J8 mem {}: after10% obj_rows={} live={} env_rows={} gen_chunk={} gen_slots={} | end obj_rows={} live={} env_rows={} gen_chunk={} gen_slots={} | gc_young={}",
+        name, a[0], a[1], a[2], a[3], a[4], b[0], b[1], b[2], b[3], b[4], young);
+    assert!(young > 0, "{}: no GC ran inside the VM", name);
+    let mut k = 0;
+    while k < 4 {
+        // 1.2x of the reference, plus 4096 rows of slack for the arena's stepwise growth (gc_lim 20000 between collections)
+        assert!(b[k] <= a[k] * 12 / 10 + 4096, "{}: probe {} grew {} -> {}", name, k, a[k], b[k]);
+        k += 1;
+    }
+}
+#[test]
+fn jst_gc_vm_closures() {
+    let mut vm = js_new();
+    js_set_step_limit(&mut vm, 2000000000 as i64);
+    js_set_use_bc(&mut vm, true);
+    let r0 = js_eval_describe(&mut vm, "function run(n) { var s = 0; var keep = []; for (var i = 0; i < n; i++) { var g = function () { return i; }; var o = { a: i, f: g }; s += o.f() - i; if (i % 100000 == 0) keep.push(g); } return s + keep.length; }");
+    let r1 = js_eval_describe(&mut vm, "run(100000)");
+    assert_eq!(r1, "1");
+    let a = jst_mem_probe(&mut vm);
+    let r2 = js_eval_describe(&mut vm, "run(900000)");
+    assert_eq!(r2, "9");
+    let b = jst_mem_probe(&mut vm);
+    println!("{}", r0);
+    jst_mem_check("closures", &a, &b, vm.vx.gc_young);
+}
+#[test]
+fn jst_gc_vm_generators() {
+    let mut vm = js_new();
+    js_set_step_limit(&mut vm, 2000000000 as i64);
+    js_set_use_bc(&mut vm, true);
+    js_eval_describe(&mut vm, "function* gen(i) { var x = yield i; return x; } function run(n) { var s = 0; for (var i = 0; i < n; i++) { var it = gen(i); s += it.next().value; if (i % 2 == 0) it.next(1); } return s; }");
+    let r1 = js_eval_describe(&mut vm, "run(100000)");
+    assert_eq!(r1, "4999950000");
+    let a = jst_mem_probe(&mut vm);
+    let r2 = js_eval_describe(&mut vm, "run(900000)");
+    assert_eq!(r2, "404999550000");
+    let b = jst_mem_probe(&mut vm);
+    jst_mem_check("generators", &a, &b, vm.vx.gc_young);
+}
+#[test]
+fn jst_gc_vm_for_await() {
+    let mut vm = js_new();
+    js_set_step_limit(&mut vm, 2000000000 as i64);
+    js_set_use_bc(&mut vm, true);
+    js_gc_stress_set(&mut vm, true);   // forces a collection every ~1000 VM instructions, including between jobs
+    js_eval_describe(&mut vm, "var S = 0; async function run(n) { for (var i = 0; i < n; i++) { for await (const x of [i, i + 1]) { S += x - i; } } return S; }");
+    js_eval_describe(&mut vm, "run(10000).then(v => { S = S + 0; })");
+    js_run_microtasks(&mut vm);
+    assert_eq!(js_eval_describe(&mut vm, "S"), "10000");
+    let a = jst_mem_probe(&mut vm);
+    js_eval_describe(&mut vm, "run(90000)");
+    js_run_microtasks(&mut vm);
+    assert_eq!(js_eval_describe(&mut vm, "S"), "100000");
+    let b = jst_mem_probe(&mut vm);
+    jst_mem_check("for_await", &a, &b, vm.vx.gc_young);
+}

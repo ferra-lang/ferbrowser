@@ -1,0 +1,13 @@
+trace: end-of-load timers=0 due<1s=0 microtasks=0 scripts run=0 failed=0 cookie-reads=0 jar=[]
+sync start
+a start
+b start
+sync end
+a after await
+b caught
+micro
+b done
+timeout0
+a after timer
+a done a
+jsrun page bc ok=true vm_entries=18 calls_to_tree=15 fn_objs_vm=8 fn_objs_fallback=0

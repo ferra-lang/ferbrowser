@@ -729,6 +729,7 @@ pub fn js_sym_new(vm: &mut JsVm, desc: i32, key: i32) -> i32 {
 // ---- object / property / entry / env allocation --------------
 pub fn js_obj_new(vm: &mut JsVm, kind: i32, proto: i32) -> i32 {
     vm.alloc_since_gc += 1;
+    vm.vx.seq += 1;
     if vm.o_free.len() > 0 {
         let id = vm.o_free[vm.o_free.len() - 1];
         vm.o_free.truncate(vm.o_free.len() - 1);
@@ -737,7 +738,7 @@ pub fn js_obj_new(vm: &mut JsVm, kind: i32, proto: i32) -> i32 {
         vm.o_np[id] = 0; vm.o_last_prop[id] = -1; vm.o_ph[id] = 0; vm.o_bc[id] = -1; vm.o_cap[id] = -1;
         vm.o_len[id] = 0; vm.o_fn[id] = -1; vm.o_env[id] = -1;
         vm.o_native[id] = -1; vm.o_name[id] = -1;
-        vm.o_home[id] = -1; vm.o_super[id] = -1;
+        vm.o_home[id] = -1; vm.o_super[id] = -1; vm.vx.ob[id] = vm.vx.seq;
         vm.o_pstate[id] = 0; vm.o_first_entry[id] = -1;
         vm.o_num[id] = 0.0; vm.o_box_k[id] = 0;
         vm.o_box_n[id] = 0.0; vm.o_box_o[id] = -1;
@@ -751,7 +752,7 @@ pub fn js_obj_new(vm: &mut JsVm, kind: i32, proto: i32) -> i32 {
     vm.o_np.push(0); vm.o_last_prop.push(-1); vm.o_ph.push(0); vm.o_bc.push(-1); vm.o_cap.push(-1);
     vm.o_len.push(0); vm.o_fn.push(-1); vm.o_env.push(-1);
     vm.o_native.push(-1); vm.o_name.push(-1);
-    vm.o_home.push(-1); vm.o_super.push(-1);
+    vm.o_home.push(-1); vm.o_super.push(-1); vm.vx.ob.push(vm.vx.seq);
     vm.o_pstate.push(0); vm.o_first_entry.push(-1);
     vm.o_num.push(0.0); vm.o_box_k.push(0);
     vm.o_box_n.push(0.0); vm.o_box_o.push(-1);
@@ -1131,19 +1132,20 @@ pub fn js_entry_alloc(vm: &mut JsVm) -> i32 {
     return vm.e_k1.len() - 1;
 }
 pub fn js_env_new(vm: &mut JsVm, parent: i32, obj: i32, flags: i32) -> i32 {
+    vm.vx.seq += 1;
     if vm.en_free.len() > 0 {
         let id = vm.en_free[vm.en_free.len() - 1];
         vm.en_free.truncate(vm.en_free.len() - 1);
         vm.en_parent[id] = parent; vm.en_obj[id] = obj;
         vm.en_this_k[id] = 0; vm.en_this_n[id] = 0.0; vm.en_this_o[id] = -1;
         vm.en_flags[id] = flags; vm.en_home[id] = -1; vm.en_nt[id] = -1; vm.en_fn[id] = -1;
-        vm.en_super[id] = -1; vm.en_mark[id] = 0;
+        vm.en_super[id] = -1; vm.en_mark[id] = 0; vm.vx.eb[id] = vm.vx.seq;
         return id;
     }
     vm.en_parent.push(parent); vm.en_obj.push(obj);
     vm.en_this_k.push(0); vm.en_this_n.push(0.0); vm.en_this_o.push(-1);
     vm.en_flags.push(flags); vm.en_home.push(-1); vm.en_nt.push(-1); vm.en_fn.push(-1);
-    vm.en_super.push(-1); vm.en_mark.push(0);
+    vm.en_super.push(-1); vm.en_mark.push(0); vm.vx.eb.push(vm.vx.seq);
     return vm.en_parent.len() - 1;
 }
 
@@ -2425,6 +2427,15 @@ pub fn js_collect_run(vm: &mut JsVm) {
     while i < vm.en_mark.len() { vm.en_mark[i] = 0; i += 1; }
     let mut stack: Vec<i32> = Vec::new();     // object ids
     let mut env_stack: Vec<i32> = Vec::new();
+    // J8: inside a VM entry (vm.vx.wm >= 0) only objects/envs born after that entry may be freed. Everything older can be held by a Ferra
+    // local of a frame above the entry (tree-walker, native, host), which is not a scannable root, so it is a root itself.
+    let wm = vm.vx.wm;
+    if wm >= 0 {
+        i = 0;
+        while i < vm.o_kind.len() { if vm.o_kind[i] >= 0 && vm.vx.ob[i] <= wm { stack.push(i); } i += 1; }
+        i = 0;
+        while i < vm.en_parent.len() { if vm.vx.eb[i] <= wm { env_stack.push(i); } i += 1; }
+    }
     js_gc_root_obj(&*vm, &mut stack, vm.global_obj);
     let protos: Vec<i32> = js_gc_registry(&*vm);
     i = 0;
@@ -2442,6 +2453,18 @@ pub fn js_collect_run(vm: &mut JsVm) {
         js_gc_root_val(&*vm, &mut stack, vm.vx.vs_k[i], vm.vx.vs_o[i]);
         i += 1;
     }
+    // J8 VM roots: the running frame (rt0..rt2: fnobj, this, new.target), every saved caller frame (fnobj, this, new.target), bytecode constants.
+    js_gc_root_obj(&*vm, &mut stack, vm.vx.rt0); js_gc_root_obj(&*vm, &mut stack, vm.vx.rt1); js_gc_root_obj(&*vm, &mut stack, vm.vx.rt2);
+    i = 0;
+    while i < vm.vx.fr_n {
+        let fb = i * 11;
+        js_gc_root_obj(&*vm, &mut stack, vm.vx.fr_i[fb]);
+        if vm.vx.fr_i[fb + 7] == 5 { js_gc_root_obj(&*vm, &mut stack, vm.vx.fr_i[fb + 8]); }
+        js_gc_root_obj(&*vm, &mut stack, vm.vx.fr_i[fb + 9]);
+        i += 1;
+    }
+    i = 0;
+    while i < vm.jbc.ck_k.len() { if vm.jbc.ck_k[i] == 5 { js_gc_root_obj(&*vm, &mut stack, vm.jbc.ck_o[i]); } i += 1; }
     i = 0;
     while i < vm.arg_k.len() {
         js_gc_root_val(&*vm, &mut stack, vm.arg_k[i], vm.arg_o[i]);
@@ -2549,8 +2572,7 @@ pub fn js_collect_run(vm: &mut JsVm) {
             e = vm.e_next[e];
         }
     }
-    // Sweep objects.
-    vm.o_free.truncate(0);
+    // Sweep objects. J8: the free lists are NOT reset (rows freed by an earlier GC and not yet reused stay listed; before J8 they leaked).
     vm.vx.g_gen += 1; vm.vx.g_e0 = -1;
     i = 0;
     while i < vm.o_kind.len() {
@@ -2585,7 +2607,6 @@ pub fn js_collect_run(vm: &mut JsVm) {
         i += 1;
     }
     if vm.ph_obj.len() > 64 && vm.ph_live * 8 < vm.ph_obj.len() { jph_rebuild(&mut *vm, 0); }
-    vm.en_free.truncate(0);
     i = 0;
     while i < vm.en_parent.len() {
         if vm.en_mark[i] == 0 && vm.en_obj[i] >= 0 {
@@ -2595,6 +2616,10 @@ pub fn js_collect_run(vm: &mut JsVm) {
         i += 1;
     }
     vm.alloc_since_gc = 0;
+    vm.vx.gc_n += 1; if wm >= 0 { vm.vx.gc_young += 1; }
+    let live = vm.o_kind.len() - vm.o_free.len();
+    vm.vx.gc_lim = if live > 20000 { live } else { 20000 };      // collect again after as many allocations as there are live objects
+    jvm_gen_compact(&mut *vm);
 }
 pub fn js_gc_root_obj(vm: &JsVm, stack: &mut Vec<i32>, obj: i32) {
     if obj >= 0 && obj < vm.o_mark.len() && vm.o_mark[obj] == 0 {
