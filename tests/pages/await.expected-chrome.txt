@@ -1,0 +1,11 @@
+sync start
+a start
+b start
+sync end
+a after await
+b caught
+micro
+b done
+timeout0
+a after timer
+a done a

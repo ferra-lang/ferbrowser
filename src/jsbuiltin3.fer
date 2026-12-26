@@ -1961,10 +1961,10 @@ pub fn js_nat_misc2(vm: &mut JsVm, id: i32, this_v: &JsVal, base: i32, argc: i32
     if id == 1920 || id == 1921 {
         return js_combinator_handler(&mut *vm, id, base, argc, fn_obj);
     }
-    if id == 1930 {
-        js_throw_type(&mut *vm, "Generators are not supported in Stage 5a (no stack suspension)");
-        return js_undef();
-    }
+    if id >= 1940 && id <= 1943 { return jvm_await_native(&mut *vm, id, base, argc, fn_obj); }      // J7b: await reactions; 1942 / 1943: async generator return() settled
+    if id >= 1933 && id <= 1935 { return jvm_ag_native(&mut *vm, id - 1933, this_v, base, argc); }      // J7c: async generator next / throw / return
+    if id == 1944 { let av = js_arg_at(&mut *vm, base, 0, argc); return js_iter_result(&mut *vm, &av, vm.o_box_n[fn_obj] != 0.0); }      // J7c: async-from-sync unwrap
+    if id >= 1930 && id <= 1932 { return jvm_gen_native(&mut *vm, id - 1930, this_v, base, argc); }      // J7a: next / throw / return
     if id == 1960 {
         if this_v.k == 0 || this_v.k == 1 {
             js_throw_type(&mut *vm, "Cannot read __proto__ of null or undefined");

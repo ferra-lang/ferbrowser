@@ -617,3 +617,36 @@ Trung bình nhân (72 bench): **bc nhanh hơn J0 4,96×, hơn J2 2,83×, hơn tr
 - **module** (`dyn_import`, `import_module`, `import_meta`, `export_name`, 181–183, 191), **dvar/with/eval** (40–44, 184–190, 192–194), **`delete_var`**: vẫn nằm trong `j5ops`, rơi về tree-walker, ca tree = bc qua fallback. Không làm ở J6d theo quyết định Tech Lead (việc 4 bỏ qua).
 - `await`, `yield`, `yield_star`, `initial_yield`, async-iter (133–135, `for await`): J7.
 - Chưa kiểm: `FERB_JSDUAL`, trang thật ở `--bc`, GC ép buộc giữa vòng lặp global, realm/worker khác.
+
+## 18. J7 — generator, async/await, for-await và async generator trong VM (nhánh `dotJ/j7`, base `01dd4aa` = main có J6d; §14–§17 giữ nguyên)
+
+### 18.1 Làm gì
+- **J7a generator** (`6fda5fd`): `initial_yield`/`yield`/`yield_star`, `next`/`throw`/`return`; opcode mới 196 `gen_not_ret`; `return()` chạy `finally` nội tuyến; bảng generator trong `jsvm.fer`, GC mark/sweep trong `js.fer`. Tree-walker không có generator nên 15 ca `jst_vm_generators` chỉ chạy bc với giá trị mong đợi viết tay.
+- **J7b async/await** (`3708cfe`…`cb5f94d`): hàm async chạy trong VM (state kind 1 + promise; `await` = lưu frame + `js_promise_then` + microtask resume; tick như V8). 16 ca `jst_vm_async`. Top-level/module await vẫn ở tree-walker.
+- **J7c for-await + async generator** (`2dea579`): request queue theo spec, đóng async iterator, `await` trong `yield`/`return`, async-from-sync iterator; 18 ca đối chiếu V8 trong `jst_vm_asyncgen`. Generator strict nay cũng nhận prototype VM. `jsrun page <html> --bc` (runner mới) chạy script trang trong VM.
+- `await`, `yield`, `yield_star`, `initial_yield`, async-iter (133–135) đã bỏ khỏi `j5ops` (trừ các ca ponytail ở 18.5).
+
+### 18.2 `await.html` khớp Chrome
+`tests/pages/await.html` ở `jsrun page --bc` in 11 dòng, **diff rỗng** với `tests/pages/await.expected-chrome.txt` (đọc từ Chrome headless; thứ tự: sync start, a start, b start, sync end, a after await, b caught, micro, b done, timeout0, a after timer, a done a). Log `data/j7c-await-bc.log` (`vm_entries=18 calls_to_tree=15 fn_objs_fallback=0`).
+
+### 18.3 Suite 5 file, tree = `--bc` (tuần tự, thô `data/j7c-suite-*-{tree,bc}.txt`)
+| file | tree | bc | khác biệt |
+|---|---|---|---|
+| test_closure | 6/7 | 6/7 | không |
+| test_loop | 16/18 | 16/18 | không |
+| test_loop.patched | 16/18 | 16/18 | không |
+| test_language.patched | 21/28 | **22/28** | `test_destructuring`: tree FAIL, bc PASS (bc đúng hơn, không thấp hơn mốc) |
+| test_builtin | 2/20 | 2/20 | không (tree 677 s, bc 663 s; cùng fail `test_rope`, `test_line_column_numbers`) |
+Cùng mốc J6d (§17.4) ở cả 5 file, riêng test_language.patched bc +1. Lần đầu chạy song song 10 suite thì test_builtin bc báo out of memory; chạy tuần tự thì ổn (`data/j7-checkpoint.md`).
+
+### 18.4 Microbench một lượt (`js-bench/results-j7.txt`: j0, j2, tree, bc, j6d-bc = jsrun main @01dd4aa; 3 vòng, trung vị; 71 bench có số ở cả 5 chế độ; date_parse, string_build_large1/2, bigint* hỏng ở mọi chế độ như J6d; `sort_bench` j0 trống như J6d)
+Trung bình nhân (71 bench): **bc nhanh hơn J0 5,13×, hơn J2 3,08×, hơn tree 2,59×, hơn bc J6d 1,01×** (J6d: 4,96× / 2,83× / 2,27×). J7 không làm chậm đường nóng của J6d: cột bc J7 = bc J6d trong ±1 lượng tử 1 ms ở mọi bench ngoài các ca dưới đây, đều đã soi lại:
+- `string_concat` / `string_array_join`: lượt 3 vòng ra 220000 ns ở j2/tree/bc (j2 cũng 220000 ở J6d). Chạy lại riêng (j6d main vs j7c, tree và `--bc`, 3 vòng xen kẽ): tree 280/260, bc 260/240, j6d 280/260 → không hồi quy; cột tree/bc/j6d dùng số chạy lại.
+- `arguments_read` (bc 2500 vs J6d 1250), `array_pop` (700 vs 400), `string_to_float` (1000 vs 600): chạy lại 5 vòng xen kẽ j6d vs j7 cùng `--bc` ra đúng bằng nhau (1250/1250, 400/400, 400/400) → nhiễu máy; cột bc dùng số chạy lại.
+- Năm lệch lớn nhất còn lại (bc J7 / bc J6d): `empty_do_loop` 100/200, `array_length_decr` 500/750 (cả hai lượng tử/nhiễu 1 ms), `array_for_in` 2000/1500, `string_to_int` 1000/800, `weak_map_set` 17000/18000. Không có bench nào lệch có hệ thống.
+- Chưa chạy `corebench.ps1` (N lớn) ở J7; microbench một lượt đủ để kết luận không hồi quy vì J7 không đụng đường `put_field`/`push`/`pop`. Cổng J10 (≥ 10× J0) **chưa đạt** (5,13×).
+
+### 18.5 Test và giới hạn
+- `ferra test` gốc **264 passed; 0 failed** (`data/j7-ferra-test-root.txt`, kèm `jst_vm_generators`, `jst_vm_async`, `jst_vm_asyncgen`); shell-windows **43 passed; 0 failed** (`data/j7-ferra-test-shell.txt`).
+- ponytail: `yield*` trong async generator vẫn ở tree-walker (codegen từ chối, cả hàm rơi về tree). Top-level/module await ở tree. Chunk của slot generator không co lại (J8 dọn).  Hàm async chứa opcode ngoài whitelist (module, dvar/with/eval, private #x) rơi về tree-walker, ở đó await promise đang pending vẫn báo "not supported" (ghi từ J7b, chưa kiểm lại ở J7c).
+- Chưa kiểm: generator/async trên trang thật ngoài `await.html`, `FERB_JSDUAL`, GC ép buộc giữa vòng `for await`, realm/worker khác, `corebench` J7.

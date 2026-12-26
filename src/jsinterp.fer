@@ -727,7 +727,12 @@ pub fn js_make_function(vm: &mut JsVm, node: i32, env: i32, home: i32, name_over
     }
     // Ordinary functions get a prototype; arrows/methods/getters
     // do not.
-    if (flags & 1) == 0 && (flags & 8) == 0 {
+    if vm.use_bc && (flags & 4) != 0 {      // J7a/c: generator / async generator function: prototype inherits %(Async)GeneratorPrototype%, no constructor
+        let gp = jvm_gen_fn_proto(&mut *vm, (flags & 2) != 0);
+        let pv = js_objv(gp);
+        let pn = vm.nm_prototype;
+        js_prop_define(&mut *vm, obj, pn, &pv, JS_P_W);
+    } else if (flags & 1) == 0 && (flags & 8) == 0 {
         let proto = js_obj_new(&mut *vm, JS_O_PLAIN, vm.proto_object);
         let cv = js_objv(obj);
         let cn = vm.nm_constructor;
@@ -973,8 +978,8 @@ pub fn js_call(vm: &mut JsVm, f: &JsVal, this_v: &JsVal, base: i32, argc: i32, n
     let bcrow = if vm.use_bc { jvm_row(&mut *vm, f.o) } else { -1 };
     let r = if bcrow >= 0 { jvm_call(&mut *vm, f.o, this_v, base, argc, new_target) } else { js_call_user(&mut *vm, f.o, this_v, base, argc, new_target) };
     vm.call_depth -= 1;
-    if (vm.o_flags[f.o] & 64) != 0 && new_target < 0 {
-        // Async function: wrap completion in a promise.
+    if (vm.o_flags[f.o] & 64) != 0 && new_target < 0 && (bcrow < 0 || (vm.flow == JS_F_THROW && (vm.a_flags[vm.o_fn[f.o]] & 4) == 0)) {
+        // Async function: wrap completion in a promise (J7b: a function the VM ran returns its own promise / async generator; only a throw from before its first step is wrapped here).
         if vm.flow == JS_F_THROW {
             let ev = JsVal { k: vm.comp_k, n: vm.comp_n, o: vm.comp_o };
             vm.flow = JS_F_NORMAL;

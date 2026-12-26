@@ -120,7 +120,23 @@ fn jr_suite(file: &str, prof: bool, bc: bool) {
     if bc { println!("jsrun suite bc (sum over tests; each test = fresh VM) vm_entries={} calls_to_tree={} fn_objs_vm={} fn_objs_fallback={}", tot0, tot1, tot2, tot3); }
 }
 
-fn jr_page(file: &str, prof: bool) {
+// J7b: --bc page run. webhost builds its own VM (use_bc off), so load the page without its <script>, switch the VM to the bytecode VM, then run the script and pump timers.
+fn jr_page_bc(file: &str, html: &str) {
+    let a = ferbrowser::css::css_find(html, "<script>", 0);
+    let z = ferbrowser::css::css_find(html, "</script>", 0);
+    if a < 0 || z < 0 { println!("jsrun page bc: no <script>"); return; }
+    let js = ferbrowser::bytes::byt_substr(html, a + 8, z);
+    let shell = format!("{}{}", ferbrowser::bytes::byt_substr(html, 0, a), ferbrowser::bytes::byt_substr(html, z + 9, html.len() as i32));
+    let mut page = ferbrowser::webhost::web_page_from_html(&shell, &format!("file:///{}", file), 1280.0, 800.0, 3000);
+    ferbrowser::jshost::js_set_use_bc(&mut page.vm, true);
+    let r = ferbrowser::jshost::js_run(&mut page.vm, &js);
+    let _ = ferbrowser::webhost::web_page_pump(&mut page, 1000);
+    let ls = ferbrowser::jshost::js_console_drain(&mut page.vm); jr_print(&ls);
+    println!("jsrun page bc ok={} {}", r.ok, ferbrowser::jshost::js_bc_counts(&page.vm));
+}
+
+fn jr_page(file: &str, prof: bool, bc: bool) {
+    if bc { let h = jr_read(file); if h.len() > 0 { jr_page_bc(file, &h); } return; }
     let html = jr_read(file);
     if html.len() == 0 { return; }
     let t0 = std::time::monotonic_nanos();
@@ -178,7 +194,7 @@ fn main() {
     let prof = jr_has(&rest, "--prof");
     if mode == "run" { jr_run(&file, &rest, prof, jr_has(&rest, "--bc")); }
     else if mode == "suite" { jr_suite(&file, prof, jr_has(&rest, "--bc")); }
-    else if mode == "page" { jr_page(&file, prof); }
+    else if mode == "page" { jr_page(&file, prof, jr_has(&rest, "--bc")); }
     else if mode == "load" { jr_load(&file); }
     else if mode == "scopes" { jr_scopes(&file, &rest); }
     else if mode == "dis" { jr_dis(&file, &rest); }

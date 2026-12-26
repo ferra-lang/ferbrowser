@@ -1,0 +1,30 @@
+jsrun suite PASS test_op1() ms=16
+jsrun suite PASS test_cvt() ms=16
+jsrun suite PASS test_eq() ms=14
+jsrun suite PASS test_inc_dec() ms=14
+jsrun suite PASS test_op2() ms=10
+jsrun suite FAIL test_constructor() ms=3 error=Error: assertion failed: got |generator function is not a constructor|, expected |G is not a constructor|
+jsrun suite FAIL test_delete() ms=4 error=Error: assertion failed: got |false|, expected |true| (delete)
+jsrun suite PASS test_prototype() ms=3
+jsrun suite PASS test_arguments() ms=3
+jsrun suite FAIL test_class() ms=4 error=Error: assertion failed: got |false|, expected |true|
+jsrun suite PASS test_template() ms=4
+jsrun suite PASS test_template_skip() ms=3
+jsrun suite PASS test_template_tostring_order() ms=5
+jsrun suite PASS test_object_literal() ms=4
+jsrun suite PASS test_regexp_skip() ms=5
+jsrun suite PASS test_labels() ms=3
+jsrun suite PASS test_labels2() ms=4
+jsrun suite PASS test_destructuring() ms=4
+jsrun suite PASS test_spread() ms=5
+jsrun suite PASS test_function_length() ms=4
+jsrun suite FAIL test_argument_scope() ms=5 error=Error: expected exception
+jsrun suite PASS test_function_expr_name() ms=4
+jsrun suite PASS test_parse_semicolon() ms=5
+jsrun suite FAIL test_optional_chaining() ms=4 error=Error: assertion failed: got |{"b":{"c":2}}|, expected |{"b":{}}| (optional chaining delete)
+jsrun suite PASS test_parse_arrow_function() ms=5
+jsrun suite PASS test_unicode_ident() ms=4
+jsrun suite FAIL test_global_var_opt() ms=5 error=TypeError: Cannot define property
+jsrun suite PASS test_number_literals() ms=4
+jsrun suite tests/js-suite/test_language.patched.js 22/28 ms=352
+jsrun suite bc (sum over tests; each test = fresh VM) vm_entries=41 calls_to_tree=145 fn_objs_vm=60 fn_objs_fallback=43
